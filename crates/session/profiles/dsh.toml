@@ -1,0 +1,5 @@
+[sources.dsh]
+command = "dsh"
+args = ["--profile", "acp"]
+state_env = "DSH_HOME"
+env = ["DEEPSEEK_API_KEY"]

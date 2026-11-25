@@ -1,0 +1,4 @@
+[sources.omp]
+command = "omp"
+args = ["acp"]
+state_args = ["--session-dir"]

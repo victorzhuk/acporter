@@ -1,0 +1,108 @@
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use crate::registry::{Registry, RegistryError};
+
+pub(crate) const BASE_ENV: [&str; 4] = ["HOME", "LANG", "PATH", "TMPDIR"];
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LaunchError {
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+    #[error("search path entry {index} is empty or relative")]
+    SearchPathEntry { index: usize },
+    #[error("executable `{command}` is missing or not executable")]
+    ExecutableNotFound { command: String },
+    #[error("the state directory must be absolute")]
+    RelativeStateDir,
+}
+
+pub fn command(
+    registry: &Registry,
+    name: &str,
+    search_path: &OsStr,
+    state_dir: &Path,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Result<Command, LaunchError> {
+    let source = registry.source(name)?;
+    if !state_dir.is_absolute() {
+        return Err(LaunchError::RelativeStateDir);
+    }
+    let executable = resolve(&source.command, search_path)?;
+
+    let mut environment: Vec<(&str, OsString)> = BASE_ENV
+        .iter()
+        .map(|name| (*name, inherited_value(name, search_path, &inherited)))
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    for name in &source.env {
+        if let Some(value) = inherited(name).filter(|value| !value.is_empty()) {
+            environment.push((name.as_str(), value));
+        }
+    }
+    if let Some(variable) = &source.state_env {
+        environment.push((variable, state_dir.as_os_str().to_owned()));
+    }
+
+    let mut command = Command::new(&executable);
+    command.args(&source.args);
+    if !source.state_args.is_empty() {
+        command.args(&source.state_args).arg(state_dir);
+    }
+    command.env_clear().envs(environment);
+    Ok(command)
+}
+
+fn inherited_value(
+    name: &str,
+    search_path: &OsStr,
+    inherited: &dyn Fn(&str) -> Option<OsString>,
+) -> OsString {
+    if name == "PATH" {
+        search_path.to_owned()
+    } else {
+        inherited(name).unwrap_or_default()
+    }
+}
+
+fn resolve(command: &str, search_path: &OsStr) -> Result<PathBuf, LaunchError> {
+    let not_found = || LaunchError::ExecutableNotFound {
+        command: command.to_owned(),
+    };
+    if command.starts_with('/') {
+        let path = PathBuf::from(command);
+        return if is_executable(&path) {
+            Ok(path)
+        } else {
+            Err(not_found())
+        };
+    }
+    let entries: Vec<&OsStr> = search_path
+        .as_bytes()
+        .split(|byte| *byte == b':')
+        .map(OsStr::from_bytes)
+        .collect();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.is_empty() || !Path::new(entry).is_absolute() {
+            return Err(LaunchError::SearchPathEntry { index });
+        }
+    }
+    for entry in entries {
+        let candidate = Path::new(entry).join(command);
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(not_found())
+}
+
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}

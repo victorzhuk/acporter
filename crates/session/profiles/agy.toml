@@ -1,0 +1,5 @@
+[sources.agy]
+command = "agy"
+args = ["acp"]
+state_args = ["--app-data-dir"]
+env = ["GEMINI_API_KEY"]
