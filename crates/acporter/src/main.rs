@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     let code = match run(&args) {
         Ok(()) => 0,
         Err((code, message)) => {
-            eprintln!("acporter: {message}");
+            eprintln!("acporter: {}", message.replace(['\n', '\r'], " "));
             code
         }
     };

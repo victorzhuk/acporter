@@ -37,37 +37,40 @@ pub fn parse(request: &Value) -> Result<(u64, Request), &'static str> {
         .get("op")
         .and_then(Value::as_str)
         .ok_or("op must be one of status, spawn, send, close")?;
-    let cwd = string_of(object, "cwd")?;
     let request = match op {
         "status" => Request::Status {
-            cwd,
+            cwd: string_of(object, "cwd", "cwd must be a string")?,
             handle: optional_handle(object)?,
         },
         "spawn" => Request::Spawn {
-            cwd,
-            source: string_of(object, "source")?,
-            prompt: string_of(object, "prompt")?,
+            cwd: string_of(object, "cwd", "cwd must be a string")?,
+            source: string_of(object, "source", "source must be a string")?,
+            prompt: string_of(object, "prompt", "prompt must be a string")?,
         },
         "send" => Request::Send {
-            cwd,
-            handle: string_of(object, "handle")?,
-            prompt: string_of(object, "prompt")?,
+            cwd: string_of(object, "cwd", "cwd must be a string")?,
+            handle: string_of(object, "handle", "handle must be a string")?,
+            prompt: string_of(object, "prompt", "prompt must be a string")?,
         },
         "close" => Request::Close {
-            cwd,
-            handle: string_of(object, "handle")?,
+            cwd: string_of(object, "cwd", "cwd must be a string")?,
+            handle: string_of(object, "handle", "handle must be a string")?,
         },
         _ => return Err("op must be one of status, spawn, send, close"),
     };
     Ok((id, request))
 }
 
-fn string_of(object: &Map<String, Value>, field: &str) -> Result<String, &'static str> {
+fn string_of(
+    object: &Map<String, Value>,
+    field: &str,
+    message: &'static str,
+) -> Result<String, &'static str> {
     object
         .get(field)
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| message_of(field))
+        .ok_or(message)
 }
 
 fn optional_handle(object: &Map<String, Value>) -> Result<Option<String>, &'static str> {
@@ -76,17 +79,7 @@ fn optional_handle(object: &Map<String, Value>) -> Result<Option<String>, &'stat
         Some(value) => value
             .as_str()
             .map(|handle| Some(handle.to_owned()))
-            .ok_or_else(|| message_of("handle")),
-    }
-}
-
-fn message_of(field: &str) -> &'static str {
-    match field {
-        "cwd" => "cwd must be a string",
-        "handle" => "handle must be a string",
-        "source" => "source must be a string",
-        "prompt" => "prompt must be a string",
-        _ => "a field must be a string",
+            .ok_or("handle must be a string"),
     }
 }
 
@@ -211,6 +204,10 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":1,"op":"destroy","cwd":"/ws"})),
+            Err("op must be one of status, spawn, send, close")
+        );
+        assert_eq!(
+            parse(&json!({"id":1,"op":"noop","cwd":7})),
             Err("op must be one of status, spawn, send, close")
         );
         assert_eq!(

@@ -90,16 +90,23 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
 fn limits(args: &[OsString]) -> Result<Limits, (i32, String)> {
     let mut limits = Limits::default();
     let mut rest = args;
+    let mut given = false;
     while let Some(flag) = rest.first() {
         if flag != "--memory-max-mib" {
             return Err((2, super::USAGE.to_string()));
         }
-        let parsed = rest
-            .get(1)
-            .and_then(|value| value.to_str())
-            .and_then(|text| text.parse::<u64>().ok());
-        let mib = match parsed {
-            Some(mib) if (16..=1_048_576).contains(&mib) => mib,
+        if given {
+            return Err((2, super::USAGE.to_string()));
+        }
+        given = true;
+        let Some(value) = rest.get(1).and_then(|value| value.to_str()) else {
+            return Err((2, super::USAGE.to_string()));
+        };
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err((2, super::USAGE.to_string()));
+        }
+        let mib = match value.parse::<u64>() {
+            Ok(mib) if (16..=1_048_576).contains(&mib) => mib,
             _ => return Err((2, super::USAGE.to_string())),
         };
         limits.memory_max = mib << 20;
@@ -112,7 +119,8 @@ fn handle(stream: UnixStream, supervisor: Arc<Supervisor>) {
     loop {
         let line = match read_frame(&stream) {
             Ok(Some(line)) => line,
-            Ok(None) | Err(_) => return,
+            Ok(None) => return,
+            Err(error) => return refuse(&stream, &error.to_string()),
         };
         let (id, request) = match serde_json::from_str::<Value>(&line) {
             Ok(value) => match ipc::parse(&value) {
@@ -180,7 +188,8 @@ fn entry_frame(entry: Status) -> Value {
 }
 
 /// One JSON object per line. `Ok(None)` ends the connection: EOF or an idle
-/// timeout; a line longer than `MAX_FRAME` is an error, not a request.
+/// timeout; a line longer than `MAX_FRAME` or not UTF-8 is an error, not a
+/// request.
 fn read_frame(stream: &UnixStream) -> io::Result<Option<String>> {
     let mut stream = stream;
     let mut line = Vec::new();
@@ -190,7 +199,10 @@ fn read_frame(stream: &UnixStream) -> io::Result<Option<String>> {
             Ok(0) => return Ok(None),
             Ok(_) => {
                 if byte[0] == b'\n' {
-                    return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                    let text = String::from_utf8(line).map_err(|_| {
+                        io::Error::new(ErrorKind::InvalidData, "frame is not UTF-8")
+                    })?;
+                    return Ok(Some(text));
                 }
                 line.push(byte[0]);
                 if line.len() > ipc::MAX_FRAME {
@@ -232,5 +244,95 @@ impl TurnSink for Decline {
             }
         }
         Decision::Cancel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn limits_accept_one_decimal_flag() {
+        assert_eq!(limits(&[]).unwrap(), Limits::default());
+        assert_eq!(
+            limits(&args(&["--memory-max-mib", "64"]))
+                .unwrap()
+                .memory_max,
+            64 << 20
+        );
+        assert_eq!(
+            limits(&args(&["--memory-max-mib", "1048576"]))
+                .unwrap()
+                .memory_max,
+            1_048_576 << 20
+        );
+        for shape in [
+            vec!["--memory-max-mib"],
+            vec!["--memory-max-mib", "15"],
+            vec!["--memory-max-mib", "1048577"],
+            vec!["--memory-max-mib", "+16"],
+            vec!["--memory-max-mib", "16x"],
+            vec!["--memory-max-mib", "16", "--memory-max-mib", "32"],
+            vec!["--memory-max-mib", "16", "extra"],
+        ] {
+            assert_eq!(
+                limits(&args(&shape)),
+                Err((2, crate::USAGE.to_string())),
+                "shape {shape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_connection_ends_at_the_read_timeout() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let start = Instant::now();
+        assert_eq!(read_frame(&mine).unwrap(), None);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        drop(theirs);
+    }
+
+    #[test]
+    fn closed_connection_ends_without_a_frame() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        assert_eq!(read_frame(&mine).unwrap(), None);
+    }
+
+    #[test]
+    fn frame_then_idle_connection() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        theirs.write_all(b"{\"id\":1}\n").unwrap();
+        assert_eq!(read_frame(&mine).unwrap(), Some("{\"id\":1}".to_string()));
+        assert_eq!(read_frame(&mine).unwrap(), None);
+    }
+
+    #[test]
+    fn oversize_frame_is_refused() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || theirs.write_all(&vec![b'a'; ipc::MAX_FRAME + 1]));
+        let error = read_frame(&mine).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "frame too large");
+        drop(mine);
+        let _ = writer.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_frame_is_refused() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(b"\xff\n").unwrap();
+        let error = read_frame(&mine).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "frame is not UTF-8");
     }
 }

@@ -101,6 +101,12 @@ impl Endpoint {
             return Err(EndpointError::SocketPathTooLong { path: socket });
         }
         let lock_path = dir.join("acporter.lock");
+        if fs::symlink_metadata(&lock_path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+            return Err(EndpointError::UnsafeRuntimeDir {
+                path: lock_path,
+                reason: "the lock file must be a regular file owned by this user",
+            });
+        }
         let lock = OpenOptions::new()
             .create(true)
             .read(true)
@@ -158,7 +164,13 @@ impl Endpoint {
                 }
             }
             Ok(_) => return Err(EndpointError::NotSocket { path: socket }),
-            Err(_) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(EndpointError::Io {
+                    path: socket,
+                    source,
+                });
+            }
         }
         let listener = match UnixListener::bind(&socket) {
             Ok(listener) => listener,
@@ -172,34 +184,61 @@ impl Endpoint {
                 });
             }
         };
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            EndpointError::Io {
-                path: socket.clone(),
-                source,
-            }
-        })?;
-        let state_root = dir.join("acporter");
-        match fs::symlink_metadata(&state_root) {
-            Ok(metadata)
-                if metadata.is_dir()
-                    && metadata.uid() == uid
-                    && metadata.mode() & 0o777 == 0o700 => {}
-            Ok(_) => {
-                return Err(EndpointError::UnsafeRuntimeDir {
-                    path: state_root,
-                    reason: "the state directory must be a 0700 directory owned by this user",
-                });
-            }
-            Err(_) => {
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&state_root)
-                    .map_err(|source| EndpointError::Io {
-                        path: state_root.clone(),
+        let state_root = (|| -> Result<PathBuf, EndpointError> {
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|source| {
+                EndpointError::Io {
+                    path: socket.clone(),
+                    source,
+                }
+            })?;
+            let state_root = dir.join("acporter");
+            let state_root = match fs::symlink_metadata(&state_root) {
+                Ok(metadata)
+                    if metadata.is_dir()
+                        && metadata.uid() == uid
+                        && metadata.mode() & 0o7777 == 0o700 =>
+                {
+                    state_root
+                }
+                Ok(_) => {
+                    return Err(EndpointError::UnsafeRuntimeDir {
+                        path: state_root,
+                        reason: "the state directory must be a 0700 directory owned by this user",
+                    });
+                }
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&state_root)
+                        .map_err(|source| EndpointError::Io {
+                            path: state_root.clone(),
+                            source,
+                        })?;
+                    fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).map_err(
+                        |source| EndpointError::Io {
+                            path: state_root.clone(),
+                            source,
+                        },
+                    )?;
+                    state_root
+                }
+                Err(source) => {
+                    return Err(EndpointError::Io {
+                        path: state_root,
                         source,
-                    })?;
+                    });
+                }
+            };
+            Ok(state_root)
+        })();
+        let state_root = match state_root {
+            Ok(state_root) => state_root,
+            Err(error) => {
+                drop(listener);
+                let _ = fs::remove_file(&socket);
+                return Err(error);
             }
-        }
+        };
         Ok(Endpoint {
             listener,
             socket,
@@ -275,6 +314,7 @@ mod tests {
             &missing,
             "not a directory",
         );
+        assert!(!home.path().join("acporter.sock").exists());
 
         let home = private_dir();
         let file = home.path().join("file");
@@ -285,6 +325,7 @@ mod tests {
             &file,
             "not a directory",
         );
+        assert!(!home.path().join("acporter.sock").exists());
 
         let home = private_dir();
         let open = home.path().join("open");
@@ -295,6 +336,7 @@ mod tests {
             &open,
             "mode must be 0700",
         );
+        assert!(!home.path().join("acporter.sock").exists());
 
         if current_uid().unwrap() != 0 {
             let map = environment(&[("XDG_RUNTIME_DIR", "/usr")]);
@@ -314,6 +356,7 @@ mod tests {
             &state,
             "the state directory must be a 0700 directory owned by this user",
         );
+        assert!(!home.path().join("acporter.sock").exists());
 
         let home = private_dir();
         let state = home.path().join("acporter");
@@ -324,6 +367,57 @@ mod tests {
             &state,
             "the state directory must be a 0700 directory owned by this user",
         );
+        assert!(!home.path().join("acporter.sock").exists());
+
+        let home = private_dir();
+        let state = home.path().join("acporter");
+        fs::DirBuilder::new().mode(0o1700).create(&state).unwrap();
+        let map = environment(&[("XDG_RUNTIME_DIR", home.path().to_str().unwrap())]);
+        expect_unsafe(
+            Endpoint::bind(|name| map.get(name).cloned()),
+            &state,
+            "the state directory must be a 0700 directory owned by this user",
+        );
+        assert!(!home.path().join("acporter.sock").exists());
+    }
+
+    #[test]
+    fn planted_lock_object_is_refused() {
+        let home = private_dir();
+        let map = environment(&[("XDG_RUNTIME_DIR", home.path().to_str().unwrap())]);
+        let lock = home.path().join("acporter.lock");
+        std::os::unix::fs::symlink("acporter.sock", &lock).unwrap();
+        match Endpoint::bind(|name| map.get(name).cloned()) {
+            Err(EndpointError::UnsafeRuntimeDir { path, reason }) => {
+                assert_eq!(path, lock);
+                assert_eq!(
+                    reason,
+                    "the lock file must be a regular file owned by this user"
+                );
+            }
+            other => panic!("expected UnsafeRuntimeDir, got {other:?}"),
+        }
+        assert!(!home.path().join("acporter.sock").exists());
+        assert!(
+            fs::symlink_metadata(&lock)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        match Endpoint::bind(|name| map.get(name).cloned()) {
+            Err(EndpointError::UnsafeRuntimeDir { path, reason }) => {
+                assert_eq!(path, lock);
+                assert_eq!(
+                    reason,
+                    "the lock file must be a regular file owned by this user"
+                );
+            }
+            other => panic!("expected UnsafeRuntimeDir, got {other:?}"),
+        }
+        assert!(!home.path().join("acporter.sock").exists());
     }
 
     #[test]
