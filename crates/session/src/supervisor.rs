@@ -552,6 +552,21 @@ impl Supervisor {
         self.manager.daemon_unit()
     }
 
+    /// Whether a caller control group is one of this supervisor's workers
+    /// or below one. `Path::starts_with` compares path components, so a
+    /// sub-cgroup of a worker unit matches and a longer sibling name does
+    /// not.
+    pub fn owns_worker(&self, control_group: &str) -> bool {
+        let caller = self.manager.cgroup_path(control_group);
+        let sessions = lock(&self.sessions);
+        sessions.values().any(|session| {
+            session
+                .cgroup
+                .get()
+                .is_some_and(|worker| caller.starts_with(worker))
+        })
+    }
+
     pub fn spawn(
         &self,
         sink: &mut dyn TurnSink,

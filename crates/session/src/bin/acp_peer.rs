@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
     env,
-    fs::{File, OpenOptions},
-    io::{self, BufRead, StdinLock, StdoutLock, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, StdinLock, StdoutLock, Write},
     path::Path,
     process::{self, Command, Stdio},
+    sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -109,6 +110,21 @@ fn prompt_turn(
                 }),
             )?;
         }
+        return Ok(Some("end_turn"));
+    }
+    if text == "bridge" {
+        let answer = bridge_call();
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}},
+                },
+            }),
+        )?;
         return Ok(Some("end_turn"));
     }
     if let Some(rest) = text.strip_prefix("reply ") {
@@ -409,6 +425,153 @@ fn cgroup_memory_max() -> Option<String> {
         .map(|line| line["0::".len()..].trim().to_string())?;
     let limit = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")).ok()?;
     Some(limit.trim().to_string())
+}
+
+/// Serves the `bridge` prompt: the acporter host registration speaks MCP
+/// over its own pipes, and the spawn outcome decides the answer text.
+fn bridge_call() -> String {
+    let Some(config) = env::var_os("ACP_PEER_HOST_CONFIG") else {
+        return "bridge:no-config".into();
+    };
+    let Some((command, args)) = bridge_launch(&config) else {
+        return "bridge:no-config".into();
+    };
+    let Ok(mut child) = Command::new(command)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return "bridge:unavailable".into();
+    };
+    let answer = bridge_turn(&mut child);
+    let _ = child.kill();
+    let _ = child.wait();
+    answer
+}
+
+/// The registered launch from the host config: `mcpServers.acporter`
+/// command and string args.
+fn bridge_launch(config: &std::ffi::OsStr) -> Option<(String, Vec<String>)> {
+    let text = fs::read_to_string(config).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let entry = &value["mcpServers"]["acporter"];
+    let args = entry["args"]
+        .as_array()?
+        .iter()
+        .map(|argument| argument.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    Some((entry["command"].as_str()?.to_owned(), args))
+}
+
+fn bridge_turn(child: &mut process::Child) -> String {
+    let Some(mut stdin) = child.stdin.take() else {
+        return "bridge:unavailable".into();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return "bridge:unavailable".into();
+    };
+    let (sender, replies) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if sender.send(line.clone()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = |value: &Value| -> bool {
+        writeln!(stdin, "{value}")
+            .and_then(|()| stdin.flush())
+            .is_ok()
+    };
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "acp_peer", "version": env!("CARGO_PKG_VERSION")},
+        },
+    });
+    if !send(&initialize) || await_bridge_reply(&replies, 1).is_none() {
+        return "bridge:unavailable".into();
+    }
+    if !send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})) {
+        return "bridge:unavailable".into();
+    }
+    if !send(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})) {
+        return "bridge:unavailable".into();
+    }
+    let Some(count) =
+        await_bridge_reply(&replies, 2).and_then(|result| result["tools"].as_array().map(Vec::len))
+    else {
+        return "bridge:unavailable".into();
+    };
+    if !send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "acp_spawn",
+            "arguments": {"source": "peer", "prompt": "notify"},
+        },
+    })) {
+        return bridge_answer(count, "unavailable");
+    }
+    let Some(result) = await_bridge_reply(&replies, 3) else {
+        return bridge_answer(count, "unavailable");
+    };
+    if result["isError"].as_bool().unwrap_or(false) {
+        let code = result["structuredContent"]["code"]
+            .as_str()
+            .unwrap_or("unavailable");
+        return bridge_answer(count, code);
+    }
+    if let Some(handle) = result["structuredContent"]["handle"].as_str() {
+        send(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "acp_close", "arguments": {"handle": handle}},
+        }));
+        let _ = await_bridge_reply(&replies, 4);
+    }
+    bridge_answer(count, "granted")
+}
+
+fn bridge_answer(count: usize, outcome: &str) -> String {
+    format!("bridge:{count}:{outcome}")
+}
+
+/// The reply of one MCP request id, skipping notifications and
+/// server-initiated requests; `20 s` per reply.
+fn await_bridge_reply(replies: &mpsc::Receiver<String>, id: u64) -> Option<Value> {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = Instant::now();
+        if now >= end {
+            return None;
+        }
+        let Ok(line) = replies.recv_timeout(end - now) else {
+            return None;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if value.get("method").is_some() {
+            continue;
+        }
+        if value.get("id").and_then(Value::as_u64) == Some(id) {
+            return value.get("result").cloned();
+        }
+    }
 }
 
 fn start_delay() {

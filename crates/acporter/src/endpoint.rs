@@ -51,7 +51,7 @@ pub enum EndpointError {
 /// The uid that socket peers and file owners are compared with.
 pub fn current_uid() -> io::Result<u32> {
     let (mine, _theirs) = UnixStream::pair()?;
-    peer::uid(&mine)
+    Ok(peer::credentials(&mine)?.uid)
 }
 
 /// `$XDG_RUNTIME_DIR/acporter.sock`, refusing an unset or relative runtime
@@ -260,7 +260,7 @@ impl Endpoint {
 
     /// True when the peer runs as the daemon user.
     pub fn admits(&self, stream: &UnixStream) -> bool {
-        peer::uid(stream).is_ok_and(|peer_uid| peer_uid == self.uid)
+        peer::credentials(stream).is_ok_and(|credentials| credentials.uid == self.uid)
     }
 }
 

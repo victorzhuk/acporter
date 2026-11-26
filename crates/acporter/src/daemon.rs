@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use session::acp::{Decision, Permission, TurnSink, Update};
 use session::manager::Manager;
+use session::peer;
 use session::registry::Registry;
 use session::supervisor::{Config, Fault, Limits, Status, Supervisor, TurnToken};
 
@@ -84,6 +85,13 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         if !endpoint.admits(&stream) {
             continue;
         }
+        // Unreadable ancestry is treated as not nested: the guard targets
+        // accidental recursion among cooperating same-user programs, and a
+        // connection whose cgroup cannot be read is not provably a worker.
+        let nested = peer::credentials(&stream)
+            .ok()
+            .and_then(|credentials| peer::control_group(credentials.pid))
+            .is_some_and(|group| shared.supervisor.owns_worker(&group));
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= shared.limits.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             let refusal = ipc::error(None, "busy", "connection limit reached");
@@ -102,6 +110,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             stream,
             writer: Mutex::new(writer),
             dead: AtomicBool::new(false),
+            nested,
             ops: Mutex::new(HashMap::new()),
             _guard: Guard(Arc::clone(&shared.connections)),
         });
@@ -315,6 +324,7 @@ struct Connection {
     stream: UnixStream,
     writer: Mutex<UnixStream>,
     dead: AtomicBool,
+    nested: bool,
     ops: Mutex<HashMap<u64, Arc<Op>>>,
     _guard: Guard,
 }
@@ -479,6 +489,14 @@ impl Connection {
 
     fn request(self: &Arc<Self>, id: u64, request: Request) {
         let (kind, workspace, handle) = match request {
+            Request::Spawn { .. } if self.nested => {
+                let _ = self.write(&ipc::error(
+                    Some(id),
+                    "nested_spawn",
+                    "a process inside a broker-owned worker cannot start a session",
+                ));
+                return;
+            }
             Request::Status { cwd, handle } => {
                 if self.duplicate(id) {
                     return;

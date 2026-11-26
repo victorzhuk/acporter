@@ -214,7 +214,9 @@ impl Manager {
             return Err(ManagerError::Tools);
         };
         let (left, _) = UnixStream::pair().map_err(|source| ManagerError::Io { source })?;
-        let uid = peer::uid(&left).map_err(|source| ManagerError::Io { source })?;
+        let uid = peer::credentials(&left)
+            .map_err(|source| ManagerError::Io { source })?
+            .uid;
         drop(left);
         let mut control_env = Vec::new();
         for name in CONTROL_VARIABLES {
