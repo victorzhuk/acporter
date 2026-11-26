@@ -1,0 +1,327 @@
+//! Hermetic ACP client tests against the acp_peer fixture.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use session::acp::{AcpError, Agent, Decision, PermissionOption, TurnSink, Update};
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+struct Peer {
+    home: tempfile::TempDir,
+    child: Child,
+    agent: Arc<Agent>,
+}
+
+impl Peer {
+    fn start(token: bool) -> Peer {
+        let home = tempfile::tempdir().expect("peer home tempdir");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
+        command
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if token {
+            command.env("ACP_PEER_TOKEN", "t");
+        }
+        command.env("ACP_PEER_HOME", home.path());
+        let mut child = command.spawn().expect("spawn acp_peer");
+        let agent = Arc::new(Agent::from_child(&mut child).expect("agent over the peer pipes"));
+        Peer { home, child, agent }
+    }
+
+    fn home(&self) -> &Path {
+        self.home.path()
+    }
+
+    fn session(&self) -> String {
+        self.agent.initialize(LIMIT).expect("initialize");
+        let cwd = self.home().to_path_buf();
+        self.agent.new_session(&cwd, LIMIT).expect("session/new")
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct Record {
+    updates: Vec<Update>,
+    permissions: Vec<session::acp::Permission>,
+    decide: Option<Decision>,
+}
+
+impl TurnSink for Record {
+    fn update(&mut self, update: Update) {
+        self.updates.push(update);
+    }
+
+    fn permission(&mut self, request: session::acp::Permission) -> Decision {
+        self.permissions.push(request);
+        self.decide.clone().unwrap_or(Decision::Cancel)
+    }
+}
+
+fn prompt(
+    agent: &Agent,
+    session_id: &str,
+    text: &str,
+    sink: &mut dyn TurnSink,
+) -> Result<String, AcpError> {
+    agent.prompt(session_id, text, sink, LIMIT, &|| false)
+}
+
+#[test]
+fn two_turns_reach_one_worker() {
+    let peer = Peer::start(true);
+    assert_eq!(peer.agent.initialize(LIMIT).expect("initialize"), 1);
+    let cwd = peer.home().to_path_buf();
+    let session_id = peer.agent.new_session(&cwd, LIMIT).expect("session/new");
+    assert!(
+        session_id.starts_with("peer-"),
+        "unexpected session id {session_id}"
+    );
+    let mut sink = Record::default();
+    let first = prompt(&peer.agent, &session_id, "echo", &mut sink).expect("first turn");
+    let second = prompt(&peer.agent, &session_id, "echo", &mut sink).expect("second turn");
+    assert_eq!(first, "end_turn");
+    assert_eq!(second, "end_turn");
+}
+
+#[test]
+fn notifications_arrive_as_typed_updates_in_order() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let stop = prompt(&peer.agent, &session_id, "notify", &mut sink).expect("notify turn");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(
+        sink.updates,
+        vec![
+            Update::Message {
+                text: "hello ".to_string()
+            },
+            Update::Message {
+                text: "world".to_string()
+            },
+            Update::Thought {
+                text: "thinking".to_string()
+            },
+            Update::ToolCall {
+                id: "call_1".to_string(),
+                title: Some("List files".to_string()),
+                kind: Some("execute".to_string()),
+                status: Some("pending".to_string()),
+            },
+            Update::ToolCall {
+                id: "call_1".to_string(),
+                title: None,
+                kind: None,
+                status: Some("completed".to_string()),
+            },
+            Update::Other {
+                kind: "future_kind".to_string()
+            },
+        ]
+    );
+}
+
+#[test]
+fn permission_request_gets_one_decision() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record {
+        decide: Some(Decision::Select("reject".to_string())),
+        ..Record::default()
+    };
+    let stop = prompt(&peer.agent, &session_id, "permission", &mut sink).expect("permission turn");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(sink.permissions.len(), 1);
+    let request = &sink.permissions[0];
+    assert_eq!(request.tool_call_id, "call_2");
+    assert_eq!(request.title, "Run tests");
+    assert_eq!(
+        request.options,
+        vec![
+            PermissionOption {
+                id: "allow".to_string(),
+                name: "Allow".to_string(),
+                kind: "allow_once".to_string(),
+            },
+            PermissionOption {
+                id: "reject".to_string(),
+                name: "Reject".to_string(),
+                kind: "reject_once".to_string(),
+            },
+        ]
+    );
+    let written = fs::read_to_string(peer.home().join("permission.txt")).expect("permission.txt");
+    assert_eq!(written, "selected:reject\n");
+}
+
+#[test]
+fn permission_defaults_to_cancel() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let stop = prompt(&peer.agent, &session_id, "permission", &mut sink).expect("permission turn");
+    assert_eq!(stop, "end_turn");
+    let written = fs::read_to_string(peer.home().join("permission.txt")).expect("permission.txt");
+    assert_eq!(written, "cancelled:\n");
+}
+
+#[test]
+fn unsupported_agent_request_is_refused() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let stop =
+        prompt(&peer.agent, &session_id, "unsupported", &mut sink).expect("unsupported turn");
+    assert_eq!(stop, "end_turn");
+    let raw = fs::read_to_string(peer.home().join("unsupported.txt")).expect("unsupported.txt");
+    let answer: serde_json::Value = serde_json::from_str(&raw).expect("the answer is JSON");
+    assert_eq!(answer["id"], "fs-1");
+    assert_eq!(answer["error"]["code"], -32601);
+}
+
+#[test]
+fn worker_stderr_does_not_block_the_turn() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let stop =
+        prompt(&peer.agent, &session_id, "echo-stderr flood", &mut sink).expect("flood turn");
+    assert_eq!(stop, "end_turn");
+    let diagnostics = peer.agent.diagnostics();
+    assert_eq!(diagnostics.len(), 4096);
+    assert!(diagnostics.iter().all(|byte| *byte == b'S'));
+}
+
+#[test]
+fn worker_error_is_typed() {
+    let peer = Peer::start(false);
+    peer.agent
+        .initialize(LIMIT)
+        .expect("initialize without a token");
+    let cwd = peer.home().to_path_buf();
+    match peer.agent.new_session(&cwd, LIMIT) {
+        Err(AcpError::Rpc { code, .. }) => assert_eq!(code, -32000),
+        other => panic!("expected Rpc, got {other:?}"),
+    }
+}
+
+#[test]
+fn turn_deadline_and_worker_exit_are_typed() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let timed_out = peer.agent.prompt(
+        &session_id,
+        "slow 5000",
+        &mut sink,
+        Duration::from_millis(300),
+        &|| false,
+    );
+    assert!(
+        matches!(timed_out, Err(AcpError::Timeout)),
+        "expected Timeout, got {timed_out:?}"
+    );
+
+    let fresh = Peer::start(true);
+    let fresh_id = fresh.session();
+    let closed = prompt(&fresh.agent, &fresh_id, "exit 3", &mut sink);
+    assert!(
+        matches!(closed, Err(AcpError::Closed)),
+        "expected Closed, got {closed:?}"
+    );
+}
+
+#[test]
+fn dropping_the_agent_closes_the_worker_input() {
+    let home = tempfile::tempdir().expect("peer home tempdir");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
+    command
+        .env_clear()
+        .env("ACP_PEER_TOKEN", "t")
+        .env("ACP_PEER_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn acp_peer");
+    let agent = Agent::from_child(&mut child).expect("agent over the peer pipes");
+    assert_eq!(agent.initialize(LIMIT).expect("initialize"), 1);
+    drop(agent);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        match child.try_wait().expect("wait probe") {
+            Some(status) => break Some(status),
+            None if Instant::now() >= deadline => break None,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let status = exited.expect("the peer exited after the agent dropped");
+    assert!(status.success(), "the peer exited with {status}");
+}
+
+#[test]
+fn a_blocked_write_ends_at_the_deadline() {
+    let peer = Peer::start(true);
+    assert_eq!(peer.agent.initialize(LIMIT).expect("initialize"), 1);
+    let cwd = peer.home().to_path_buf();
+    let session_id = peer.agent.new_session(&cwd, LIMIT).expect("session/new");
+
+    let slow = {
+        let agent = Arc::clone(&peer.agent);
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let mut sink = Record::default();
+            agent.prompt(
+                &session_id,
+                "slow 600000",
+                &mut sink,
+                Duration::from_millis(300),
+                &|| false,
+            )
+        })
+    };
+    let hung = slow.join().expect("slow turn thread");
+    assert!(
+        matches!(hung, Err(AcpError::Timeout)),
+        "expected Timeout, got {hung:?}"
+    );
+
+    let flood = {
+        let agent = Arc::clone(&peer.agent);
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let prompt = format!("junk {}", "x".repeat(256 * 1024));
+            let mut sink = Record::default();
+            let started = Instant::now();
+            let result = agent.prompt(
+                &session_id,
+                &prompt,
+                &mut sink,
+                Duration::from_secs(5),
+                &|| false,
+            );
+            (started.elapsed(), result)
+        })
+    };
+    let (elapsed, flooded) = flood.join().expect("flood turn thread");
+    assert!(
+        matches!(flooded, Err(AcpError::Io { .. })),
+        "expected Io, got {flooded:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "the blocked write took {elapsed:?}"
+    );
+}

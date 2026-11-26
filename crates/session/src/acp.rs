@@ -1,0 +1,652 @@
+//! ACP v1 client over one worker's stdin and stdout.
+
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub(crate) const MAX_LINE: usize = 1 << 20;
+const QUEUE: usize = 16;
+const DIAGNOSTIC_BYTES: usize = 4096;
+const MESSAGE_CUT: usize = 200;
+const TICK: Duration = Duration::from_millis(100);
+const WRITE_RETRY: Duration = Duration::from_millis(10);
+const SHORT_WRITE_BUDGET: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Update {
+    Message {
+        text: String,
+    },
+    Thought {
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        title: Option<String>,
+        kind: Option<String>,
+        status: Option<String>,
+    },
+    Other {
+        kind: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Permission {
+    pub tool_call_id: String,
+    pub title: String,
+    pub options: Vec<PermissionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Decision {
+    Select(String),
+    Cancel,
+}
+
+pub trait TurnSink {
+    #[allow(unused_variables)]
+    fn update(&mut self, update: Update) {}
+    #[allow(unused_variables)]
+    fn permission(&mut self, request: Permission) -> Decision {
+        Decision::Cancel
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AcpError {
+    #[error("the worker did not answer before the deadline")]
+    Timeout,
+    #[error("the worker closed its output before it answered")]
+    Closed,
+    #[error("the worker rejected the request: {code} {message}")]
+    Rpc { code: i64, message: String },
+    #[error("the worker sent an invalid response: {reason}")]
+    Protocol { reason: &'static str },
+    #[error("worker I/O failed: {source}")]
+    Io {
+        #[source]
+        source: io::Error,
+    },
+}
+
+enum Event {
+    Response {
+        id: u64,
+        result: Result<Value, (i64, String)>,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+}
+
+enum Handled {
+    Continue,
+    Done(Result<Value, AcpError>),
+}
+
+enum Outcome {
+    Line(Vec<u8>),
+    Overflow,
+    Eof,
+}
+
+struct PassSink;
+
+impl TurnSink for PassSink {}
+
+struct EndState {
+    flag: bool,
+    cause: Option<&'static str>,
+}
+
+struct Shared {
+    end: Mutex<EndState>,
+    end_signal: Condvar,
+    diagnostics: Mutex<Vec<u8>>,
+}
+
+impl Shared {
+    fn mark_ended(&self, cause: Option<&'static str>) {
+        let mut end = self.end.lock().unwrap();
+        end.flag = true;
+        if end.cause.is_none() {
+            end.cause = cause;
+        }
+        self.end_signal.notify_all();
+    }
+
+    fn has_ended(&self) -> bool {
+        self.end.lock().unwrap().flag
+    }
+
+    fn end_error(&self) -> AcpError {
+        match self.end.lock().unwrap().cause {
+            Some(reason) => AcpError::Protocol { reason },
+            None => AcpError::Closed,
+        }
+    }
+
+    fn record_stderr(&self, bytes: &[u8]) {
+        let mut ring = self.diagnostics.lock().unwrap();
+        ring.extend_from_slice(bytes);
+        let excess = ring.len().saturating_sub(DIAGNOSTIC_BYTES);
+        if excess > 0 {
+            ring.drain(..excess);
+        }
+    }
+}
+
+pub struct Agent {
+    shared: Arc<Shared>,
+    stdin: Mutex<Option<ChildStdin>>,
+    frames: Mutex<()>,
+    desynced: AtomicBool,
+    rx: Mutex<Receiver<Event>>,
+    next_id: AtomicU64,
+}
+
+impl Agent {
+    pub fn from_child(child: &mut Child) -> io::Result<Agent> {
+        let piped = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (stdin, stdout, stderr): (ChildStdin, ChildStdout, ChildStderr) = match piped {
+            (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "worker stdio must be piped",
+                ));
+            }
+        };
+        set_nonblocking(&stdin)?;
+        let (sender, receiver) = sync_channel::<Event>(QUEUE);
+        let shared = Arc::new(Shared {
+            end: Mutex::new(EndState {
+                flag: false,
+                cause: None,
+            }),
+            end_signal: Condvar::new(),
+            diagnostics: Mutex::new(Vec::new()),
+        });
+        spawn_reader(sender, shared.clone(), stdout);
+        spawn_stderr_reader(shared.clone(), stderr);
+        Ok(Agent {
+            shared,
+            stdin: Mutex::new(Some(stdin)),
+            frames: Mutex::new(()),
+            desynced: AtomicBool::new(false),
+            rx: Mutex::new(receiver),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    pub fn initialize(&self, timeout: Duration) -> Result<u64, AcpError> {
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {"name": "acporter", "version": env!("CARGO_PKG_VERSION")},
+        });
+        let result = self.exchange("initialize", params, &mut PassSink, timeout, &|| false)?;
+        if result["protocolVersion"].as_u64() == Some(1) {
+            Ok(1)
+        } else {
+            Err(AcpError::Protocol {
+                reason: "protocol version",
+            })
+        }
+    }
+
+    pub fn new_session(&self, cwd: &Path, timeout: Duration) -> Result<String, AcpError> {
+        let params = json!({
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": [],
+        });
+        let result = self.exchange("session/new", params, &mut PassSink, timeout, &|| false)?;
+        match result["sessionId"].as_str() {
+            Some(id) if !id.is_empty() => Ok(id.to_string()),
+            _ => Err(AcpError::Protocol {
+                reason: "session id",
+            }),
+        }
+    }
+
+    pub fn prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        sink: &mut dyn TurnSink,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, AcpError> {
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": text}],
+        });
+        let result = self.exchange("session/prompt", params, sink, timeout, cancelled)?;
+        match result["stopReason"].as_str() {
+            Some(reason) => Ok(reason.to_string()),
+            None => Err(AcpError::Protocol {
+                reason: "stop reason",
+            }),
+        }
+    }
+
+    pub fn cancel(&self, session_id: &str) {
+        let _ = self.write_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": session_id},
+            }),
+            SHORT_WRITE_BUDGET,
+        );
+    }
+
+    pub fn close_input(&self) {
+        *self.stdin.lock().unwrap() = None;
+    }
+
+    pub fn diagnostics(&self) -> Vec<u8> {
+        self.shared.diagnostics.lock().unwrap().clone()
+    }
+
+    pub fn wait_end(&self, timeout: Duration) -> bool {
+        let mut end = self.shared.end.lock().unwrap();
+        if !end.flag {
+            end = self.shared.end_signal.wait_timeout(end, timeout).unwrap().0;
+        }
+        end.flag
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn write_message(&self, value: &Value, budget: Duration) -> Result<(), AcpError> {
+        let out_of_sync = || AcpError::Io {
+            source: io::Error::new(
+                ErrorKind::InvalidData,
+                "the worker input holds a partial frame",
+            ),
+        };
+        if self.desynced.load(Ordering::Acquire) {
+            return Err(out_of_sync());
+        }
+        let deadline = Instant::now() + budget;
+        let mut line = value.to_string().into_bytes();
+        line.push(b'\n');
+        let _frame = self.lock_frame(deadline)?;
+        if self.desynced.load(Ordering::Acquire) {
+            return Err(out_of_sync());
+        }
+        let mut written = 0;
+        let result = self.write_frame(&line, &mut written, deadline);
+        if result.is_err() && written > 0 {
+            self.desynced.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    // The whole frame holds this lock, so no other writer can splice bytes
+    // into a partially written JSON line. `close_input` never takes it and
+    // stays free to drop the pipe while a frame waits.
+    fn lock_frame(&self, deadline: Instant) -> Result<MutexGuard<'_, ()>, AcpError> {
+        loop {
+            match self.frames.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(AcpError::Io {
+                    source: io::Error::new(
+                        ErrorKind::TimedOut,
+                        "another frame holds the worker input",
+                    ),
+                });
+            }
+            std::thread::sleep(WRITE_RETRY);
+        }
+    }
+
+    fn write_frame(
+        &self,
+        line: &[u8],
+        written: &mut usize,
+        deadline: Instant,
+    ) -> Result<(), AcpError> {
+        while *written < line.len() {
+            if Instant::now() >= deadline {
+                return Err(AcpError::Io {
+                    source: io::Error::new(
+                        ErrorKind::TimedOut,
+                        "the worker did not read its input in time",
+                    ),
+                });
+            }
+            let attempt = {
+                let mut guard = self.stdin.lock().unwrap();
+                match guard.as_mut() {
+                    Some(worker) => worker.write(&line[*written..]),
+                    None => Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "the worker input is closed",
+                    )),
+                }
+            };
+            match attempt {
+                Ok(0) => {
+                    return Err(AcpError::Io {
+                        source: io::Error::new(
+                            ErrorKind::WriteZero,
+                            "the worker pipe accepted no bytes",
+                        ),
+                    });
+                }
+                Ok(n) => *written += n,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(WRITE_RETRY);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(source) => return Err(AcpError::Io { source }),
+            }
+        }
+        Ok(())
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        sink: &mut dyn TurnSink,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, AcpError> {
+        let deadline = Instant::now() + timeout;
+        let id = self.next_id();
+        let rx = self.rx.lock().unwrap();
+        self.drain(&rx, sink)?;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.write_message(&request, deadline.saturating_duration_since(Instant::now()))?;
+        loop {
+            if cancelled() {
+                return Err(AcpError::Closed);
+            }
+            match rx.recv_timeout(TICK) {
+                Ok(event) => {
+                    if let Handled::Done(result) = self.serve(Some(id), event, sink) {
+                        return result;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(AcpError::Closed),
+            }
+            if self.shared.has_ended() {
+                return Err(self.shared.end_error());
+            }
+            if Instant::now() >= deadline {
+                return Err(AcpError::Timeout);
+            }
+        }
+    }
+
+    fn drain(&self, rx: &Receiver<Event>, sink: &mut dyn TurnSink) -> Result<(), AcpError> {
+        loop {
+            if self.shared.has_ended() {
+                return Err(self.shared.end_error());
+            }
+            match rx.try_recv() {
+                Ok(event) => {
+                    if let Handled::Done(result) = self.serve(None, event, sink) {
+                        return result.map(|_| ());
+                    }
+                }
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err(AcpError::Closed),
+            }
+        }
+    }
+
+    fn serve(&self, expected: Option<u64>, event: Event, sink: &mut dyn TurnSink) -> Handled {
+        match event {
+            Event::Response { id, result } if Some(id) == expected => Handled::Done(match result {
+                Ok(value) => Ok(value),
+                Err((code, message)) => Err(AcpError::Rpc { code, message }),
+            }),
+            Event::Response { .. } => Handled::Continue,
+            Event::Request { id, method, params } => {
+                self.answer(&id, &method, params, sink);
+                Handled::Continue
+            }
+            Event::Notification { method, params } => {
+                self.notice(&method, params, sink);
+                Handled::Continue
+            }
+        }
+    }
+
+    fn answer(&self, id: &Value, method: &str, params: Value, sink: &mut dyn TurnSink) {
+        let reply = if method == "session/request_permission" {
+            let call = &params["toolCall"];
+            let options = params["options"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| {
+                            let id = entry["optionId"].as_str()?;
+                            let name = entry["name"].as_str()?;
+                            let kind = entry["kind"].as_str()?;
+                            Some(PermissionOption {
+                                id: id.to_string(),
+                                name: name.to_string(),
+                                kind: kind.to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let request = Permission {
+                tool_call_id: text_at(call, "toolCallId"),
+                title: text_at(call, "title"),
+                options,
+            };
+            let outcome = match sink.permission(request) {
+                Decision::Select(option) => json!({"outcome": "selected", "optionId": option}),
+                Decision::Cancel => json!({"outcome": "cancelled"}),
+            };
+            json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
+        } else {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": "Method not found"},
+            })
+        };
+        let _ = self.write_message(&reply, SHORT_WRITE_BUDGET);
+    }
+
+    fn notice(&self, method: &str, params: Value, sink: &mut dyn TurnSink) {
+        if method != "session/update" {
+            return;
+        }
+        let update = &params["update"];
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        let mapped =
+            match kind {
+                "agent_message_chunk" | "user_message_chunk" => update["content"]["text"]
+                    .as_str()
+                    .map(|text| Update::Message {
+                        text: text.to_string(),
+                    }),
+                "agent_thought_chunk" => {
+                    update["content"]["text"]
+                        .as_str()
+                        .map(|text| Update::Thought {
+                            text: text.to_string(),
+                        })
+                }
+                "tool_call" | "tool_call_update" => Some(Update::ToolCall {
+                    id: text_at(update, "toolCallId"),
+                    title: update["title"].as_str().map(str::to_string),
+                    kind: update["kind"].as_str().map(str::to_string),
+                    status: update["status"].as_str().map(str::to_string),
+                }),
+                _ => Some(Update::Other {
+                    kind: kind.to_string(),
+                }),
+            };
+        if let Some(update) = mapped {
+            sink.update(update);
+        }
+    }
+}
+
+fn text_at(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or("").to_string()
+}
+
+// The descriptor is owned by the `ChildStdin` handle and stays open for the
+// duration of the call, so the two `fcntl` calls touch only a valid descriptor.
+fn set_nonblocking(file: &ChildStdin) -> io::Result<()> {
+    let descriptor = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cut(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn parse_line(line: &str) -> Option<Event> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object()?;
+    let method = object.get("method").and_then(Value::as_str);
+    let Some(method) = method else {
+        let id = object.get("id").and_then(Value::as_u64)?;
+        let result = if let Some(error) = object.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let message = cut(
+                error.get("message").and_then(Value::as_str).unwrap_or(""),
+                MESSAGE_CUT,
+            );
+            Err((code, message))
+        } else if object.contains_key("result") {
+            Ok(object.get("result").cloned().unwrap_or(Value::Null))
+        } else {
+            return None;
+        };
+        return Some(Event::Response { id, result });
+    };
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    match object.get("id") {
+        Some(id) => Some(Event::Request {
+            id: id.clone(),
+            method: method.to_string(),
+            params,
+        }),
+        None => Some(Event::Notification {
+            method: method.to_string(),
+            params,
+        }),
+    }
+}
+
+fn spawn_reader(sender: SyncSender<Event>, shared: Arc<Shared>, stdout: ChildStdout) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            let outcome = 'assemble: loop {
+                let chunk = match reader.fill_buf() {
+                    Ok([]) => break 'assemble Outcome::Eof,
+                    Ok(chunk) => chunk,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break 'assemble Outcome::Eof,
+                };
+                match chunk.iter().position(|byte| *byte == b'\n') {
+                    Some(end) => {
+                        if line.len() + end > MAX_LINE {
+                            break 'assemble Outcome::Overflow;
+                        }
+                        line.extend_from_slice(&chunk[..end]);
+                        reader.consume(end + 1);
+                        break 'assemble Outcome::Line(std::mem::take(&mut line));
+                    }
+                    None => {
+                        if line.len() + chunk.len() > MAX_LINE {
+                            break 'assemble Outcome::Overflow;
+                        }
+                        line.extend_from_slice(chunk);
+                        let buffered = chunk.len();
+                        reader.consume(buffered);
+                    }
+                }
+            };
+            match outcome {
+                Outcome::Line(line) => match std::str::from_utf8(&line) {
+                    Ok(text) => {
+                        if parse_line(text).is_some_and(|event| sender.send(event).is_err()) {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        shared.mark_ended(Some("a line is not UTF-8"));
+                        break;
+                    }
+                },
+                Outcome::Overflow => {
+                    shared.mark_ended(Some("a line exceeds 1 MiB"));
+                    break;
+                }
+                Outcome::Eof => break,
+            }
+        }
+        shared.mark_ended(None);
+    });
+}
+
+fn spawn_stderr_reader(shared: Arc<Shared>, stderr: ChildStderr) {
+    std::thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut chunk = [0u8; DIAGNOSTIC_BYTES];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => shared.record_stderr(&chunk[..read]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}

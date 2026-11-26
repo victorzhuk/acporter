@@ -1,9 +1,11 @@
 use std::{
     env,
     fs::File,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, StdinLock, StdoutLock, Write},
     path::Path,
-    process,
+    process::{self, Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -19,35 +21,232 @@ fn run() -> io::Result<()> {
         write_report(Path::new(&report))?;
     }
     let mut sessions = 0;
-    for line in io::stdin().lock().lines() {
-        let Ok(line) = line else { continue };
-        let Ok(Value::Object(request)) = serde_json::from_str(&line) else {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let Ok(Value::Object(request)) = serde_json::from_str(line.trim()) else {
             continue;
         };
         let (Some(id), Some(method)) = (request.get("id"), method_of(&request)) else {
             continue;
         };
         let response = match method {
-            "initialize" => reply(
-                id,
-                json!({
-                    "protocolVersion": 1,
-                    "agentCapabilities": {"loadSession": false},
-                    "authMethods": [],
-                    "agentInfo": {"name": "acp_peer", "version": env!("CARGO_PKG_VERSION")},
-                }),
-            ),
+            "initialize" => {
+                start_delay();
+                reply(
+                    id,
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"loadSession": false},
+                        "authMethods": [],
+                        "agentInfo": {"name": "acp_peer", "version": env!("CARGO_PKG_VERSION")},
+                    }),
+                )
+            }
             "session/new" => match new_session(&mut sessions) {
                 Ok(session_id) => reply(id, json!({"sessionId": session_id})),
                 Err(rejected) => failure(id, rejected),
             },
-            "session/prompt" => reply(id, json!({"stopReason": "end_turn"})),
+            "session/prompt" => {
+                let session_id = request["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                match prompt_turn(&request, &session_id, &mut reader, &mut out)? {
+                    Some(stop) => reply(id, json!({"stopReason": stop})),
+                    None => continue,
+                }
+            }
             _ => failure(id, (-32601, "Method not found")),
         };
-        writeln!(io::stdout().lock(), "{response}")?;
-        io::stdout().flush()?;
+        writeln!(out, "{response}")?;
+        out.flush()?;
     }
-    Ok(())
+}
+
+fn prompt_turn(
+    request: &serde_json::Map<String, Value>,
+    session_id: &str,
+    reader: &mut StdinLock<'_>,
+    out: &mut StdoutLock<'_>,
+) -> io::Result<Option<&'static str>> {
+    let text = request["params"]["prompt"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    if text == "notify" {
+        for update in [
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello "}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "world"}}),
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "call_1", "title": "List files", "kind": "execute", "status": "pending"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_1", "status": "completed"}),
+            json!({"sessionUpdate": "future_kind"}),
+        ] {
+            emit(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": session_id, "update": update},
+                }),
+            )?;
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "permission" {
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"toolCallId": "call_2", "title": "Run tests", "kind": "execute", "status": "pending"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            }),
+        )?;
+        if let Some((_, answer)) = await_reply(reader, "perm-1")? {
+            if let Some(home) = env::var_os("ACP_PEER_HOME") {
+                let outcome = &answer["result"]["outcome"];
+                let chosen = outcome["outcome"].as_str().unwrap_or("");
+                let option = outcome["optionId"].as_str().unwrap_or("");
+                File::create(Path::new(&home).join("permission.txt"))
+                    .and_then(|mut file| writeln!(file, "{chosen}:{option}"))?;
+            }
+            return Ok(Some("end_turn"));
+        }
+        return Ok(None);
+    }
+    if text == "unsupported" {
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "fs-1",
+                "method": "fs/read_text_file",
+                "params": {"sessionId": session_id, "path": "x"},
+            }),
+        )?;
+        if let Some((line, _)) = await_reply(reader, "fs-1")? {
+            if let Some(home) = env::var_os("ACP_PEER_HOME") {
+                File::create(Path::new(&home).join("unsupported.txt"))
+                    .and_then(|mut file| file.write_all(line.as_bytes()))?;
+            }
+            return Ok(Some("end_turn"));
+        }
+        return Ok(None);
+    }
+    if let Some(rest) = text.strip_prefix("slow ") {
+        if let Ok(millis) = rest.trim().parse::<u64>() {
+            thread::sleep(Duration::from_millis(millis));
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "stubborn" {
+        let child = spawn_descendant()?;
+        if let Some(home) = env::var_os("ACP_PEER_HOME") {
+            File::create(Path::new(&home).join("stubborn.pid"))
+                .and_then(|mut file| writeln!(file, "{}", child.id()))?;
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "linger" {
+        spawn_descendant()?;
+        thread::sleep(Duration::from_secs(600));
+        return Ok(None);
+    }
+    if text == "hog" {
+        if cgroup_memory_max().as_deref() != Some("67108864") {
+            process::exit(1);
+        }
+        let mut blocks = Vec::new();
+        for _ in 0..8 {
+            blocks.push(vec![1u8; 16 << 20]);
+        }
+        drop(blocks);
+        process::exit(1);
+    }
+    if let Some(rest) = text.strip_prefix("echo-stderr ") {
+        let payload = if rest == "flood" {
+            vec![b'S'; 256 << 10]
+        } else {
+            format!("{rest}\n").into_bytes()
+        };
+        let stderr = io::stderr();
+        let mut sink = stderr.lock();
+        sink.write_all(&payload)?;
+        sink.flush()?;
+        return Ok(Some("end_turn"));
+    }
+    if let Some(rest) = text.strip_prefix("exit ") {
+        let _ = out.flush();
+        match rest.trim().parse::<u8>() {
+            Ok(code) => process::exit(i32::from(code)),
+            Err(_) => process::exit(1),
+        }
+    }
+    Ok(Some("end_turn"))
+}
+
+fn emit(out: &mut StdoutLock<'_>, value: &Value) -> io::Result<()> {
+    writeln!(out, "{value}")?;
+    out.flush()
+}
+
+fn await_reply(reader: &mut StdinLock<'_>, id: &str) -> io::Result<Option<(String, Value)>> {
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let Ok(Value::Object(answer)) = serde_json::from_str(line.trim()) else {
+            continue;
+        };
+        if answer.get("id").and_then(Value::as_str) == Some(id) {
+            return Ok(Some((line, Value::Object(answer))));
+        }
+    }
+}
+
+fn spawn_descendant() -> io::Result<process::Child> {
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap \"\" TERM; sleep 600")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+fn cgroup_memory_max() -> Option<String> {
+    let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = self_cgroup
+        .lines()
+        .find(|line| line.starts_with("0::"))
+        .map(|line| line["0::".len()..].trim().to_string())?;
+    let limit = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.max")).ok()?;
+    Some(limit.trim().to_string())
+}
+
+fn start_delay() {
+    if let Some(millis) = env::var("ACP_PEER_START_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(millis));
+    }
 }
 
 fn write_report(path: &Path) -> io::Result<()> {
