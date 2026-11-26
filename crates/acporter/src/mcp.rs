@@ -5,7 +5,7 @@
 //! permissions as input-required continuations.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
     ffi::OsString,
     io::{self, BufRead, Write},
@@ -1702,7 +1702,7 @@ fn decision_from_response(
 fn fingerprint(tool: &str, arguments: &Map<String, Value>) -> String {
     serde_json::to_string(&json!({
         "name": tool,
-        "arguments": Value::Object(arguments.clone()),
+        "arguments": BTreeMap::from_iter(arguments.iter()),
     }))
     .expect("fingerprints are valid JSON")
 }

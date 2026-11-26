@@ -161,7 +161,7 @@ fn simple(client: &Client, request: Request) -> Result<(), (i32, String)> {
     print_result(&line)
 }
 
-fn print_result(line: &str) -> Result<(), (i32, String)> {
+pub(crate) fn print_result(line: &str) -> Result<(), (i32, String)> {
     let mut stdout = io::stdout();
     stdout
         .write_all(line.as_bytes())

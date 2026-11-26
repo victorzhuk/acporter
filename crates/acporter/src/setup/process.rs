@@ -1,0 +1,277 @@
+//! Child processes for `acporter setup`: bounded host commands, JSONL
+//! conversations, and the stdio-bridge handshake.
+
+use std::{
+    env,
+    ffi::OsStr,
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{Receiver, sync_channel},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+use super::{Registration, SetupError, TOOLS, reader};
+
+/// One finished host command: captured stdout and its exit status.
+pub(super) struct HostOutput {
+    pub(super) stdout: Vec<u8>,
+    pub(super) code: Option<i32>,
+}
+
+/// Stdout is captured up to this size; extra bytes are discarded.
+const STDOUT_CAP: usize = 4 * 1024 * 1024;
+
+/// One reply line may hold at most this many bytes.
+const LINE_CAP: usize = 4 * 1024 * 1024;
+
+/// At most this many unread reply lines are buffered; a chattier child
+/// then blocks on its stdout pipe.
+const QUEUE_CAP: usize = 64;
+
+const POLL: Duration = Duration::from_millis(20);
+
+/// Runs `program` with `args` until exit or `deadline`, killing the child
+/// at the deadline and discarding stdout beyond 4 MiB. A timeout is a
+/// `Reader` error; the exit status is returned for the caller to judge.
+pub(super) fn run_host(
+    program: &str,
+    args: &[&str],
+    deadline: Duration,
+) -> Result<HostOutput, SetupError> {
+    let resolved = super::on_path(program, &|name: &str| env::var_os(name)).ok_or_else(|| {
+        SetupError::HostUnavailable {
+            program: program.to_owned(),
+        }
+    })?;
+    let started = Instant::now();
+    let mut child = Command::new(&resolved)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| reader(program, format!("cannot be started ({error})")))?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let (sender, receiver) = sync_channel(QUEUE_CAP);
+    thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if buffer.len() < STDOUT_CAP {
+                        let keep = read.min(STDOUT_CAP - buffer.len());
+                        buffer.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+        }
+        let _ = sender.send(buffer);
+    });
+    let mut status = None;
+    let mut failure = None;
+    while status.is_none() && failure.is_none() {
+        if started.elapsed() >= deadline {
+            let _ = child.kill();
+            failure = Some(reader(program, "timeout".into()));
+            break;
+        }
+        match child.try_wait() {
+            Ok(waited) => status = waited,
+            Err(error) => {
+                let _ = child.kill();
+                failure = Some(reader(program, format!("cannot be waited ({error})")));
+            }
+        }
+        if status.is_none() && failure.is_none() {
+            thread::sleep(POLL);
+        }
+    }
+    let _ = child.wait();
+    let grace = if failure.is_some() {
+        Duration::from_secs(1)
+    } else {
+        // Draining stdout must not extend the run far past the deadline.
+        deadline
+            .saturating_sub(started.elapsed())
+            .clamp(Duration::from_millis(200), Duration::from_secs(1))
+    };
+    let stdout = receiver.recv_timeout(grace).unwrap_or_default();
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(HostOutput {
+            stdout,
+            code: status.and_then(|status| status.code()),
+        }),
+    }
+}
+
+/// One JSONL conversation with a spawned helper over piped stdio. The
+/// child is stopped on every end, including a caller's early return.
+pub(super) struct JsonlTalk {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    receiver: Receiver<Option<String>>,
+}
+
+impl JsonlTalk {
+    /// Spawns `program` with `args`, piping its newline JSON replies
+    /// through a bounded reader thread.
+    pub(super) fn spawn<I, S>(program: impl AsRef<OsStr>, args: I) -> io::Result<JsonlTalk>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut child = Command::new(program.as_ref())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (sender, receiver) = sync_channel(QUEUE_CAP);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line.len() > LINE_CAP => break,
+                    Ok(_) => {
+                        if sender.send(Some(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = sender.send(None);
+        });
+        Ok(JsonlTalk {
+            child: Some(child),
+            stdin: Some(stdin),
+            receiver,
+        })
+    }
+
+    /// Writes one JSON value as a line.
+    pub(super) fn send(&mut self, value: &Value) -> io::Result<()> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin is closed"));
+        };
+        writeln!(stdin, "{value}")?;
+        stdin.flush()
+    }
+
+    /// The reply line with `id`, skipping unrelated lines; fails once
+    /// `deadline` passes or the child closes its output.
+    pub(super) fn reply(&mut self, id: i64, deadline: Instant) -> io::Result<Value> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let line = self.receiver.recv_timeout(remaining).map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "the reply did not arrive in time")
+            })?;
+            let Some(line) = line else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the child closed its output",
+                ));
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if value.get("id").and_then(Value::as_i64) == Some(id) {
+                return Ok(value);
+            }
+        }
+    }
+
+    /// Closes the child's stdin, waits up to five seconds, then kills it.
+    pub(super) fn finish(mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = stop(&mut child, Duration::from_secs(5));
+        }
+    }
+}
+
+impl Drop for JsonlTalk {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Proves the registered command serves the stdio-bridge protocol and
+/// lists the session tools, within a 10 second deadline.
+pub(super) fn bridge_lists_tools(registration: &Registration) -> Result<(), SetupError> {
+    let failure = || SetupError::Bridge {
+        command: registration.command.to_string_lossy().into_owned(),
+    };
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(10);
+    let mut talk =
+        JsonlTalk::spawn(&registration.command, &registration.args).map_err(|_| failure())?;
+    let listed = (|| -> Result<(), SetupError> {
+        talk.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "acporter-setup", "version": crate::ipc::BUILD},
+            },
+        }))
+        .map_err(|_| failure())?;
+        let initialize = talk.reply(1, deadline).map_err(|_| failure())?;
+        if initialize.get("result").is_none() {
+            return Err(failure());
+        }
+        talk.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .map_err(|_| failure())?;
+        talk.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {},
+        }))
+        .map_err(|_| failure())?;
+        let reply = talk.reply(2, deadline).map_err(|_| failure())?;
+        let tools = reply
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(Value::as_array);
+        let listed = tools.is_some_and(|tools| {
+            TOOLS.iter().all(|tool| {
+                tools.iter().any(|item| {
+                    item.as_str() == Some(*tool)
+                        || item.get("name").and_then(Value::as_str) == Some(*tool)
+                })
+            })
+        });
+        if listed { Ok(()) } else { Err(failure()) }
+    })();
+    talk.finish();
+    listed
+}
+
+fn stop(child: &mut Child, grace: Duration) -> io::Result<()> {
+    let started = Instant::now();
+    while started.elapsed() < grace {
+        if child.try_wait()?.is_some() {
+            return child.wait().map(|_| ());
+        }
+        thread::sleep(POLL);
+    }
+    let _ = child.kill();
+    child.wait().map(|_| ())
+}
