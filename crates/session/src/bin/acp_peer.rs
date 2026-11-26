@@ -1,6 +1,7 @@
 use std::{
+    collections::HashMap,
     env,
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, BufRead, StdinLock, StdoutLock, Write},
     path::Path,
     process::{self, Command, Stdio},
@@ -20,7 +21,8 @@ fn run() -> io::Result<()> {
     if let Some(report) = env::var_os("ACP_PEER_REPORT") {
         write_report(Path::new(&report))?;
     }
-    let mut sessions = 0;
+    let mut sessions: Vec<String> = Vec::new();
+    let mut prompt_counts: HashMap<String, u32> = HashMap::new();
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let stdout = io::stdout();
@@ -58,9 +60,18 @@ fn run() -> io::Result<()> {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                match prompt_turn(&request, &session_id, &mut reader, &mut out)? {
-                    Some(stop) => reply(id, json!({"stopReason": stop})),
-                    None => continue,
+                if !sessions.iter().any(|known| known == &session_id) {
+                    failure(id, (-32000, "Unknown session"))
+                } else {
+                    match record_prompt(&session_id, &mut prompt_counts) {
+                        Ok(()) => {
+                            match prompt_turn(&request, &session_id, &mut reader, &mut out)? {
+                                Some(stop) => reply(id, json!({"stopReason": stop})),
+                                None => continue,
+                            }
+                        }
+                        Err(()) => failure(id, (-32603, "cannot write session state")),
+                    }
                 }
             }
             _ => failure(id, (-32601, "Method not found")),
@@ -146,6 +157,57 @@ fn prompt_turn(
             }
             return Ok(Some("end_turn"));
         }
+        return Ok(None);
+    }
+    if text == "mute" {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        emit(out, &reply(&id, json!({"stopReason": "end_turn"})))?;
+        thread::sleep(Duration::from_secs(600));
+        return Ok(None);
+    }
+    if text == "oversize" {
+        let payload = vec![b'x'; (1 << 20) + 1];
+        out.write_all(&payload)?;
+        out.flush()?;
+        thread::sleep(Duration::from_secs(600));
+        return Ok(None);
+    }
+    if let Some(rest) = text.strip_prefix("late ") {
+        if let Ok(millis) = rest.trim().parse::<u64>() {
+            thread::sleep(Duration::from_millis(millis));
+        }
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late"}},
+                },
+            }),
+        )?;
+        return Ok(Some("end_turn"));
+    }
+    if text == "permission-closed" {
+        // The peer owns descriptor 0 for its whole run and never reads it
+        // again during this prompt, so closing it makes the client's next
+        // write fail instead of parking in the pipe buffer.
+        unsafe { libc::close(0) };
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "perm-closed",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"toolCallId": "call_3", "title": "Hold", "kind": "execute", "status": "pending"},
+                    "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+                },
+            }),
+        )?;
+        thread::sleep(Duration::from_secs(600));
         return Ok(None);
     }
     if let Some(rest) = text.strip_prefix("slow ") {
@@ -269,12 +331,11 @@ fn method_of(request: &serde_json::Map<String, Value>) -> Option<&str> {
     request.get("method")?.as_str()
 }
 
-fn new_session(sessions: &mut u32) -> Result<String, (i64, &'static str)> {
+fn new_session(sessions: &mut Vec<String>) -> Result<String, (i64, &'static str)> {
     if env::var_os("ACP_PEER_TOKEN").is_none_or(|token| token.is_empty()) {
         return Err((-32000, "Authentication required"));
     }
-    *sessions += 1;
-    let session_id = format!("peer-{}-{sessions}", process::id());
+    let session_id = format!("peer-{}-{}", process::id(), sessions.len() + 1);
     if let Some(home) = env::var_os("ACP_PEER_HOME") {
         let written = File::create(Path::new(&home).join("session.txt"))
             .and_then(|mut file| writeln!(file, "{session_id}"));
@@ -282,7 +343,23 @@ fn new_session(sessions: &mut u32) -> Result<String, (i64, &'static str)> {
             return Err((-32603, "cannot write session state"));
         }
     }
+    sessions.push(session_id.clone());
     Ok(session_id)
+}
+
+fn record_prompt(session_id: &str, counts: &mut HashMap<String, u32>) -> Result<(), ()> {
+    let count = counts.entry(session_id.to_string()).or_insert(0);
+    *count += 1;
+    let Some(home) = env::var_os("ACP_PEER_HOME") else {
+        return Ok(());
+    };
+    let record = format!("{session_id} {count}\n");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(&home).join("prompts.log"))
+        .and_then(|mut file| file.write_all(record.as_bytes()))
+        .map_err(|_| ())
 }
 
 fn reply(id: &Value, result: Value) -> Value {

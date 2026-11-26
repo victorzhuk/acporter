@@ -1,6 +1,7 @@
 //! Hermetic ACP client tests against the acp_peer fixture.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -323,5 +324,160 @@ fn a_blocked_write_ends_at_the_deadline() {
     assert!(
         elapsed < Duration::from_secs(8),
         "the blocked write took {elapsed:?}"
+    );
+}
+
+#[test]
+fn from_child_requires_piped_stdio_before_taking_any_pipe() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
+    command
+        .env_clear()
+        .env("ACP_PEER_TOKEN", "t")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn acp_peer");
+    let error = match Agent::from_child(&mut child) {
+        Err(error) => error,
+        Ok(_) => panic!("a null stdin was accepted"),
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "worker stdio must be piped");
+    assert!(child.stdout.is_some(), "stdout stayed with the child");
+    assert!(child.stderr.is_some(), "stderr stayed with the child");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn unknown_session_is_refused_by_the_peer() {
+    let peer = Peer::start(true);
+    let _known = peer.session();
+    let mut sink = Record::default();
+    let refused = prompt(&peer.agent, "peer-0-1", "echo", &mut sink);
+    match refused {
+        Err(AcpError::Rpc { code, message }) => {
+            assert_eq!(code, -32000);
+            assert_eq!(message, "Unknown session");
+        }
+        other => panic!("expected Rpc, got {other:?}"),
+    }
+}
+
+#[test]
+fn oversize_worker_line_reports_its_cause() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let overflow = prompt(&peer.agent, &session_id, "oversize", &mut sink);
+    match overflow {
+        Err(AcpError::Protocol { reason }) => assert_eq!(reason, "a line exceeds 1 MiB"),
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+}
+
+#[test]
+fn late_notifications_are_dropped_before_the_next_turn() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let timed_out = peer.agent.prompt(
+        &session_id,
+        "late 400",
+        &mut sink,
+        Duration::from_millis(200),
+        &|| false,
+    );
+    assert!(
+        matches!(timed_out, Err(AcpError::Timeout)),
+        "expected Timeout, got {timed_out:?}"
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    let mut fresh = Record::default();
+    let stop = prompt(&peer.agent, &session_id, "echo", &mut fresh).expect("echo turn");
+    assert_eq!(stop, "end_turn");
+    assert!(
+        fresh.updates.is_empty(),
+        "stale updates reached the sink: {:?}",
+        fresh.updates
+    );
+}
+
+#[test]
+fn unwritable_permission_reply_fails_the_turn() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let failed = peer.agent.prompt(
+        &session_id,
+        "permission-closed",
+        &mut sink,
+        Duration::from_secs(1),
+        &|| false,
+    );
+    match failed {
+        Err(AcpError::Io { source }) => assert_eq!(source.kind(), ErrorKind::BrokenPipe),
+        other => panic!("expected Io, got {other:?}"),
+    }
+}
+
+struct BlockingSink {
+    asked: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl TurnSink for BlockingSink {
+    fn permission(&mut self, _request: session::acp::Permission) -> Decision {
+        // The blocked callback pins the first call inside `serve`, which
+        // proves it still holds the receive queue.
+        let _ = self.asked.send(());
+        let _ = self.release.recv();
+        Decision::Cancel
+    }
+}
+
+#[test]
+fn a_second_call_times_out_while_the_first_holds_the_worker() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let (asked, asked_recv) = std::sync::mpsc::channel();
+    let (release, release_recv) = std::sync::mpsc::channel();
+    let turn = {
+        let agent = Arc::clone(&peer.agent);
+        let session_id = session_id.clone();
+        std::thread::spawn(move || {
+            let mut sink = BlockingSink {
+                asked,
+                release: release_recv,
+            };
+            agent.prompt(
+                &session_id,
+                "permission-closed",
+                &mut sink,
+                Duration::from_secs(20),
+                &|| false,
+            )
+        })
+    };
+    asked_recv
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first turn reached the permission request");
+    let second = peer.agent.initialize(Duration::from_millis(200));
+    assert!(
+        matches!(second, Err(AcpError::Timeout)),
+        "expected Timeout, got {second:?}"
+    );
+    assert!(
+        !turn.is_finished(),
+        "the first turn ended before the second timed out"
+    );
+    release.send(()).expect("release the first turn");
+    let finished = turn.join().expect("turn thread");
+    assert!(
+        matches!(
+            &finished,
+            Err(AcpError::Io { source }) if source.kind() == ErrorKind::BrokenPipe
+        ),
+        "expected BrokenPipe, got {finished:?}"
     );
 }

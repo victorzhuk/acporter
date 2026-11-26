@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use crate::acp::{AcpError, Agent, TurnSink};
 use crate::launch::{self, LaunchError};
 use crate::manager::{
-    Manager, ManagerError, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitPlan, read_limit_value,
+    Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitPlan,
+    read_limit_value, unit_outcome,
 };
 use crate::registry::{Registry, RegistryError};
 
@@ -120,20 +121,10 @@ impl Fault {
     pub fn code(&self) -> &'static str {
         match self {
             Fault::InvalidWorkspace => "invalid_workspace",
-            Fault::Launch(error) => {
-                let mut cause: Option<&(dyn std::error::Error + 'static)> =
-                    std::error::Error::source(error);
-                while let Some(error) = cause {
-                    if matches!(
-                        error.downcast_ref::<RegistryError>(),
-                        Some(RegistryError::UnknownSource(_))
-                    ) {
-                        return "unknown_source";
-                    }
-                    cause = error.source();
-                }
-                "launch_failed"
+            Fault::Launch(LaunchError::Registry(RegistryError::UnknownSource(_))) => {
+                "unknown_source"
             }
+            Fault::Launch(_) => "launch_failed",
             Fault::Capacity => "capacity",
             Fault::Busy => "busy",
             Fault::UnknownHandle => "unknown_handle",
@@ -156,6 +147,13 @@ enum Phase {
     Closing,
 }
 
+/// A failed turn whose fault is known, or one where the worker ended without
+/// a response and the cleanup owner supplies the terminal detail.
+enum TurnError {
+    Fault(Fault),
+    Ended,
+}
+
 struct Session {
     handle: String,
     unit: String,
@@ -163,7 +161,6 @@ struct Session {
     workspace: PathBuf,
     state_dir: PathBuf,
     cgroup: OnceLock<PathBuf>,
-    closing: AtomicBool,
     phase: Mutex<Phase>,
     control: Mutex<Option<Arc<Control>>>,
 }
@@ -189,7 +186,6 @@ pub struct Supervisor {
     search_path: OsString,
     inherited: Inherited,
     log: Log,
-    daemon_unit: Option<String>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
@@ -198,6 +194,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn canonical_dir(path: &Path) -> Result<PathBuf, Fault> {
+    if !path.is_absolute() {
+        return Err(Fault::InvalidWorkspace);
+    }
     let real = fs::canonicalize(path).map_err(|_| Fault::InvalidWorkspace)?;
     if !real.is_dir() {
         return Err(Fault::InvalidWorkspace);
@@ -209,13 +208,6 @@ fn random_hex(bytes: usize) -> Result<String, ()> {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer).map_err(|_| ())?;
     Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn is_state_dir_name(name: &str) -> bool {
-    name.len() == 32
-        && name
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn write_release(child: &mut Child) -> io::Result<()> {
@@ -251,7 +243,7 @@ fn join_waiter(control: &Control) {
     }
 }
 
-/// Reads a bounded diagnostic tail from a terminated manager child.
+/// Reads the first 8 KiB of a terminated manager child's stderr.
 ///
 /// The worker gate holds the source until release, so this text comes from
 /// `systemd-run` alone. Source stderr and environment values never reach it.
@@ -278,13 +270,7 @@ fn sanitize_diagnostic(text: &str) -> String {
     for line in text.lines() {
         let clean: String = line
             .chars()
-            .map(|character| {
-                if character.is_control() {
-                    ' '
-                } else {
-                    character
-                }
-            })
+            .filter(|character| !character.is_control())
             .collect();
         let clean = clean.trim();
         if clean.is_empty() {
@@ -357,7 +343,7 @@ impl Supervisor {
         let uid = manager.uid();
         match fs::symlink_metadata(&state_root) {
             Ok(meta) => {
-                let safe = meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700;
+                let safe = meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700;
                 if !safe {
                     return Err(Fault::StartFailed {
                         reason: "the state directory must be a 0700 directory owned by this user"
@@ -372,41 +358,54 @@ impl Supervisor {
                     .map_err(|error| Fault::StartFailed {
                         reason: format!("cannot create the state directory: {error}"),
                     })?;
+                fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).map_err(
+                    |error| Fault::StartFailed {
+                        reason: format!("cannot create the state directory: {error}"),
+                    },
+                )?;
             }
         }
         let units = manager.owned_units()?;
         for unit in &units {
-            let _ = manager.stop(unit);
+            manager.stop(unit)?;
             manager.reset_failed(unit);
         }
         let mut directories = 0usize;
-        if let Ok(entries) = fs::read_dir(&state_root) {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let Some(name) = file_name.to_str() else {
-                    continue;
-                };
-                if !is_state_dir_name(name) {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                    continue;
-                };
-                if !meta.is_dir() || meta.uid() != uid {
-                    continue;
-                }
-                fs::remove_dir_all(entry.path()).map_err(|error| Fault::StartFailed {
-                    reason: format!("cannot remove {}: {error}", entry.path().display()),
-                })?;
-                directories += 1;
+        let entries = fs::read_dir(&state_root).map_err(|error| Fault::StartFailed {
+            reason: format!("cannot list the state directory: {error}"),
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| Fault::StartFailed {
+                reason: format!("cannot inspect {}: {error}", state_root.display()),
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !Manager::is_unit_id(name) {
+                continue;
             }
+            let meta = fs::symlink_metadata(entry.path()).map_err(|error| Fault::StartFailed {
+                reason: format!("cannot inspect {}: {error}", entry.path().display()),
+            })?;
+            if !meta.is_dir() || meta.uid() != uid {
+                continue;
+            }
+            if directories == RECLAIM_LIMIT {
+                return Err(Fault::StartFailed {
+                    reason: format!("more than {RECLAIM_LIMIT} state directories remain"),
+                });
+            }
+            fs::remove_dir_all(entry.path()).map_err(|error| Fault::StartFailed {
+                reason: format!("cannot remove {}: {error}", entry.path().display()),
+            })?;
+            directories += 1;
         }
         (log)(&format!(
             "reclaimed {} worker unit(s) and {directories} state directory(s)",
             units.len()
         ));
         Ok(Supervisor {
-            daemon_unit: manager.daemon_unit().map(str::to_string),
             manager,
             registry,
             limits,
@@ -424,7 +423,7 @@ impl Supervisor {
 
     /// The `.service` unit of this daemon when it runs under the user manager.
     pub fn daemon_unit(&self) -> Option<&str> {
-        self.daemon_unit.as_deref()
+        self.manager.daemon_unit()
     }
 
     pub fn spawn(
@@ -435,6 +434,15 @@ impl Supervisor {
         prompt: &str,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
+        {
+            let sessions = lock(&self.sessions);
+            let starting = sessions.values().filter(|s| s.is_starting()).count();
+            if starting >= self.limits.max_pending_starts
+                || sessions.len() >= self.limits.max_sessions
+            {
+                return Err(Fault::Capacity);
+            }
+        }
         let exe = std::env::current_exe().map_err(|_| Fault::StartFailed {
             reason: "cannot locate the daemon executable".into(),
         })?;
@@ -451,6 +459,11 @@ impl Supervisor {
             .map_err(|error| Fault::StartFailed {
                 reason: format!("cannot create the state directory: {error}"),
             })?;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            Fault::StartFailed {
+                reason: format!("cannot create the state directory: {error}"),
+            }
+        })?;
         let command = match launch::command(
             &self.registry,
             source,
@@ -490,22 +503,26 @@ impl Supervisor {
             workspace: workspace.clone(),
             state_dir: state_dir.clone(),
             cgroup: OnceLock::new(),
-            closing: AtomicBool::new(false),
             phase: Mutex::new(Phase::Starting),
             control: Mutex::new(None),
         });
-        // Budget check and publication share one critical section so
-        // concurrent spawns cannot exceed either limit.
+        // The publication check repeats the budget check so concurrent
+        // spawns cannot exceed either limit.
+        let mut capacity = false;
         {
             let mut sessions = lock(&self.sessions);
             let starting = sessions.values().filter(|s| s.is_starting()).count();
             if starting >= self.limits.max_pending_starts
                 || sessions.len() >= self.limits.max_sessions
             {
-                let _ = fs::remove_dir_all(&state_dir);
-                return Err(Fault::Capacity);
+                capacity = true;
+            } else {
+                sessions.insert(handle.clone(), session.clone());
             }
-            sessions.insert(handle.clone(), session.clone());
+        }
+        if capacity {
+            let _ = fs::remove_dir_all(&state_dir);
+            return Err(Fault::Capacity);
         }
         let mut child = match self.manager.start(&unit, &gate_argv, &env, &plan) {
             Ok(child) => child,
@@ -592,9 +609,12 @@ impl Supervisor {
                 return Err(start_fault(error));
             }
         }
-        (self.log)(&format!("worker {unit} started as {source}"));
+        (self.log)(&format!(
+            "worker {unit} started as {}",
+            sanitize_diagnostic(source)
+        ));
         *lock(&session.phase) = Phase::Busy;
-        match self.run_turn(&session, &control, prompt, sink) {
+        match self.run_turn(&control, prompt, sink) {
             Ok(stop_reason) => {
                 self.set_idle(&session);
                 Ok(Turn {
@@ -602,7 +622,12 @@ impl Supervisor {
                     stop_reason,
                 })
             }
-            Err(error) => {
+            // The close that set `closing` owns the cleanup.
+            Err(TurnError::Fault(Fault::Cancelled)) => Err(Fault::Cancelled),
+            Err(TurnError::Ended) => Err(Fault::WorkerFailed {
+                reason: self.release(&session),
+            }),
+            Err(TurnError::Fault(error)) => {
                 self.release(&session);
                 Err(error)
             }
@@ -635,7 +660,7 @@ impl Supervisor {
             let control = lock(&session.control).clone().ok_or(Fault::UnknownHandle)?;
             (session, control)
         };
-        match self.run_turn(&session, &control, prompt, sink) {
+        match self.run_turn(&control, prompt, sink) {
             Ok(stop_reason) => {
                 self.set_idle(&session);
                 Ok(Turn {
@@ -643,11 +668,16 @@ impl Supervisor {
                     stop_reason,
                 })
             }
-            Err(error @ Fault::WorkerRpc { .. }) => {
+            // The close that set `closing` owns the cleanup.
+            Err(TurnError::Fault(Fault::Cancelled)) => Err(Fault::Cancelled),
+            Err(TurnError::Fault(error @ Fault::WorkerRpc { .. })) => {
                 self.set_idle(&session);
                 Err(error)
             }
-            Err(error) => {
+            Err(TurnError::Ended) => Err(Fault::WorkerFailed {
+                reason: self.release(&session),
+            }),
+            Err(TurnError::Fault(error)) => {
                 self.release(&session);
                 Err(error)
             }
@@ -656,15 +686,26 @@ impl Supervisor {
 
     pub fn close(&self, handle: &str, workspace: &Path) -> Result<(), Fault> {
         let workspace = canonical_dir(workspace)?;
-        let session = {
-            let sessions = lock(&self.sessions);
-            sessions
+        let (session, control) = {
+            let mut sessions = lock(&self.sessions);
+            let session = sessions
                 .get(handle)
                 .filter(|session| session.workspace == workspace)
                 .cloned()
-                .ok_or(Fault::UnknownHandle)?
+                .ok_or(Fault::UnknownHandle)?;
+            // The claim and the `closing` flag land in one section so a turn
+            // error can never run its own cleanup.
+            *lock(&session.phase) = Phase::Closing;
+            let control = lock(&session.control).take();
+            if let Some(control) = &control {
+                control.closing.store(true, Ordering::Release);
+            }
+            sessions.remove(&session.handle);
+            (session, control)
         };
-        self.close_session(session).map_err(Fault::Manager)
+        self.shutdown(&session, control.as_deref())
+            .map(|_| ())
+            .map_err(Fault::Manager)
     }
 
     pub fn status(&self, workspace: &Path, handle: Option<&str>) -> Result<Vec<Status>, Fault> {
@@ -731,7 +772,6 @@ impl Supervisor {
                     *phase = Phase::Closing;
                 }
                 let control = lock(&session.control).take();
-                session.closing.store(true, Ordering::Release);
                 sessions.remove(&session.handle);
                 due.push((session.clone(), control));
             }
@@ -744,43 +784,39 @@ impl Supervisor {
 
     fn run_turn(
         &self,
-        session: &Session,
         control: &Control,
         prompt: &str,
         sink: &mut dyn TurnSink,
-    ) -> Result<String, Fault> {
-        let session_id = lock(&control.acp_session).clone().ok_or(Fault::Protocol {
-            reason: "session id",
-        })?;
+    ) -> Result<String, TurnError> {
+        let session_id =
+            lock(&control.acp_session)
+                .clone()
+                .ok_or(TurnError::Fault(Fault::Protocol {
+                    reason: "session id",
+                }))?;
         match control
             .agent
             .prompt(&session_id, prompt, sink, self.limits.turn_timeout, &|| {
                 control.closing.load(Ordering::Acquire)
             }) {
             Ok(stop_reason) => Ok(stop_reason),
-            Err(AcpError::Timeout) => Err(Fault::Timeout),
+            Err(AcpError::Timeout) => Err(TurnError::Fault(Fault::Timeout)),
             Err(AcpError::Closed) if control.closing.load(Ordering::Acquire) => {
-                Err(Fault::Cancelled)
+                Err(TurnError::Fault(Fault::Cancelled))
             }
-            Err(AcpError::Closed) => Err(Fault::WorkerFailed {
-                reason: self.outcome(&session.unit),
-            }),
-            Err(AcpError::Rpc { code, message }) => Err(Fault::WorkerRpc { code, message }),
-            Err(AcpError::Protocol { reason }) => Err(Fault::Protocol { reason }),
-            Err(AcpError::Io { source }) => Err(Fault::WorkerFailed {
+            // No stop here: the cleanup owner captures the unit outcome, so
+            // the OOM result survives without a second stop.
+            Err(AcpError::Closed) => Err(TurnError::Ended),
+            Err(AcpError::Rpc { code, message }) => {
+                Err(TurnError::Fault(Fault::WorkerRpc { code, message }))
+            }
+            Err(AcpError::Protocol { reason }) => Err(TurnError::Fault(Fault::Protocol { reason })),
+            Err(AcpError::Io { .. }) if control.closing.load(Ordering::Acquire) => {
+                Err(TurnError::Fault(Fault::Cancelled))
+            }
+            Err(AcpError::Io { source }) => Err(TurnError::Fault(Fault::WorkerFailed {
                 reason: source.to_string(),
-            }),
-        }
-    }
-
-    fn outcome(&self, unit: &str) -> String {
-        if let Err(error) = self.manager.stop(unit) {
-            return error.to_string();
-        }
-        match self.manager.show(unit) {
-            Ok(info) if info.result != "success" && !info.result.is_empty() => info.result,
-            Ok(info) => format!("exit {}", info.exec_main_status),
-            Err(_) => String::from("exit"),
+            })),
         }
     }
 
@@ -793,34 +829,38 @@ impl Supervisor {
         }
     }
 
-    fn release(&self, session: &Arc<Session>) {
-        let control = {
+    /// Claims cleanup under the session map lock and returns the outcome the
+    /// one authoritative stop captured. A caller that lost the claim to a
+    /// concurrent close reports the unit state without stopping it.
+    fn release(&self, session: &Arc<Session>) -> String {
+        let (claimed, control) = {
             let mut sessions = lock(&self.sessions);
-            *lock(&session.phase) = Phase::Closing;
-            let control = lock(&session.control).take();
-            session.closing.store(true, Ordering::Release);
-            sessions.remove(&session.handle);
-            control
+            if sessions.remove(&session.handle).is_none() {
+                (false, None)
+            } else {
+                *lock(&session.phase) = Phase::Closing;
+                let control = lock(&session.control).take();
+                if let Some(control) = &control {
+                    control.closing.store(true, Ordering::Release);
+                }
+                (true, control)
+            }
         };
-        let _ = self.shutdown(session, control.as_deref());
+        if !claimed {
+            let info = self.manager.show(&session.unit).unwrap_or_default();
+            return unit_outcome(&info);
+        }
+        match self.shutdown(session, control.as_deref()) {
+            Ok(outcome) => outcome,
+            Err(error) => error.to_string(),
+        }
     }
 
-    fn close_session(&self, session: Arc<Session>) -> Result<(), ManagerError> {
-        let control = {
-            let mut sessions = lock(&self.sessions);
-            *lock(&session.phase) = Phase::Closing;
-            let control = lock(&session.control).take();
-            session.closing.store(true, Ordering::Release);
-            sessions.remove(&session.handle);
-            control
-        };
-        let Some(control) = control.as_ref() else {
-            return Ok(());
-        };
-        self.shutdown(&session, Some(control))
-    }
-
-    fn shutdown(&self, session: &Session, control: Option<&Control>) -> Result<(), ManagerError> {
+    fn shutdown(
+        &self,
+        session: &Session,
+        control: Option<&Control>,
+    ) -> Result<String, ManagerError> {
         if let Some(control) = control {
             control.closing.store(true, Ordering::Release);
             let session_id = lock(&control.acp_session).clone();
@@ -844,18 +884,14 @@ impl Supervisor {
         if info.active == "failed" {
             self.manager.reset_failed(&session.unit);
         }
-        let outcome = if info.result != "success" && !info.result.is_empty() {
-            info.result.clone()
-        } else {
-            format!("exit {}", info.exec_main_status)
-        };
+        let outcome = unit_outcome(&info);
         (self.log)(&format!("worker {} ended ({outcome})", session.unit));
         if let Some(control) = control {
             join_waiter(control);
         }
         let _ = fs::remove_dir_all(&session.state_dir);
         stopped?;
-        Ok(())
+        Ok(outcome)
     }
 
     fn log_stop_failure(&self, unit: &str, result: Result<(), ManagerError>) {
@@ -917,5 +953,39 @@ mod tests {
         write(enforced.path(), "memory.max", "2147483648");
         write(enforced.path(), "pids.max", "512");
         assert_eq!(verify_limits(enforced.path(), &limits), Ok(()));
+    }
+
+    #[test]
+    fn fault_codes_follow_the_wire_names() {
+        let unknown = Fault::Launch(LaunchError::Registry(RegistryError::UnknownSource(
+            "peer".into(),
+        )));
+        assert_eq!(unknown.code(), "unknown_source");
+        let missing = Fault::Launch(LaunchError::ExecutableNotFound {
+            command: "peer".into(),
+        });
+        assert_eq!(missing.code(), "launch_failed");
+    }
+
+    #[test]
+    fn relative_workspaces_are_invalid() {
+        assert!(matches!(
+            canonical_dir(Path::new(".")),
+            Err(Fault::InvalidWorkspace)
+        ));
+        assert!(matches!(
+            canonical_dir(Path::new("relative/dir")),
+            Err(Fault::InvalidWorkspace)
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            canonical_dir(dir.path()).unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn sanitize_diagnostic_keeps_printable_lines() {
+        assert_eq!(sanitize_diagnostic("a\nb\x1b[31m"), "a | b[31m");
     }
 }

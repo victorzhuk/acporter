@@ -172,16 +172,16 @@ pub struct Agent {
 
 impl Agent {
     pub fn from_child(child: &mut Child) -> io::Result<Agent> {
-        let piped = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let (stdin, stdout, stderr): (ChildStdin, ChildStdout, ChildStderr) = match piped {
-            (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "worker stdio must be piped",
-                ));
-            }
-        };
+        let piped = child.stdin.is_some() && child.stdout.is_some() && child.stderr.is_some();
+        if !piped {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "worker stdio must be piped",
+            ));
+        }
+        let stdin = child.stdin.take().expect("checked piped stdin");
+        let stdout = child.stdout.take().expect("checked piped stdout");
+        let stderr = child.stderr.take().expect("checked piped stderr");
         set_nonblocking(&stdin)?;
         let (sender, receiver) = sync_channel::<Event>(QUEUE);
         let shared = Arc::new(Shared {
@@ -275,9 +275,15 @@ impl Agent {
     }
 
     pub fn wait_end(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         let mut end = self.shared.end.lock().unwrap();
-        if !end.flag {
-            end = self.shared.end_signal.wait_timeout(end, timeout).unwrap().0;
+        while !end.flag {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, _) = self.shared.end_signal.wait_timeout(end, remaining).unwrap();
+            end = guard;
         }
         end.flag
     }
@@ -388,50 +394,139 @@ impl Agent {
     ) -> Result<Value, AcpError> {
         let deadline = Instant::now() + timeout;
         let id = self.next_id();
-        let rx = self.rx.lock().unwrap();
-        self.drain(&rx, sink)?;
+        let rx = self.lock_receiver(deadline, cancelled)?;
+        self.drain(&rx, sink, deadline, cancelled)?;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.write_message(&request, deadline.saturating_duration_since(Instant::now()))?;
         loop {
             if cancelled() {
                 return Err(AcpError::Closed);
             }
-            match rx.recv_timeout(TICK) {
+            if self.shared.has_ended() {
+                return self.finish(&rx, id, sink, deadline, cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AcpError::Timeout);
+            }
+            match rx.recv_timeout(TICK.min(remaining)) {
                 Ok(event) => {
-                    if let Handled::Done(result) = self.serve(Some(id), event, sink) {
+                    Self::gate(deadline, cancelled)?;
+                    if let Handled::Done(result) = self.serve(Some(id), event, sink, deadline) {
+                        Self::gate(deadline, cancelled)?;
                         return result;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(AcpError::Closed),
-            }
-            if self.shared.has_ended() {
-                return Err(self.shared.end_error());
-            }
-            if Instant::now() >= deadline {
-                return Err(AcpError::Timeout);
+                Err(RecvTimeoutError::Disconnected) => {
+                    return self.finish(&rx, id, sink, deadline, cancelled);
+                }
             }
         }
     }
 
-    fn drain(&self, rx: &Receiver<Event>, sink: &mut dyn TurnSink) -> Result<(), AcpError> {
+    /// Claims the worker's receive queue within the turn deadline.
+    fn lock_receiver(
+        &self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MutexGuard<'_, Receiver<Event>>, AcpError> {
+        loop {
+            match self.rx.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if cancelled() {
+                return Err(AcpError::Closed);
+            }
+            if Instant::now() >= deadline {
+                return Err(AcpError::Timeout);
+            }
+            std::thread::sleep(WRITE_RETRY);
+        }
+    }
+
+    /// Drops stale notifications and replies so they cannot reach this sink.
+    fn drain(
+        &self,
+        rx: &Receiver<Event>,
+        sink: &mut dyn TurnSink,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), AcpError> {
         loop {
             if self.shared.has_ended() {
                 return Err(self.shared.end_error());
             }
+            if cancelled() {
+                return Err(AcpError::Closed);
+            }
+            if Instant::now() >= deadline {
+                return Err(AcpError::Timeout);
+            }
             match rx.try_recv() {
-                Ok(event) => {
-                    if let Handled::Done(result) = self.serve(None, event, sink) {
-                        return result.map(|_| ());
-                    }
+                Ok(Event::Request { id, method, params }) => {
+                    self.answer(&id, &method, params, sink, deadline)?;
                 }
+                Ok(Event::Notification { .. }) | Ok(Event::Response { .. }) => {}
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => return Err(AcpError::Closed),
             }
         }
     }
 
-    fn serve(&self, expected: Option<u64>, event: Event, sink: &mut dyn TurnSink) -> Handled {
+    /// Rejects a call that was cancelled or ran past its deadline.
+    fn gate(deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<(), AcpError> {
+        if cancelled() {
+            return Err(AcpError::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(AcpError::Timeout);
+        }
+        Ok(())
+    }
+
+    /// Answers queued events after the worker ended, else reports its cause.
+    /// The deadline and cancellation gate every accepted event, so nothing is
+    /// served after the call expired.
+    fn finish(
+        &self,
+        rx: &Receiver<Event>,
+        id: u64,
+        sink: &mut dyn TurnSink,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, AcpError> {
+        loop {
+            if cancelled() {
+                return Err(AcpError::Closed);
+            }
+            if Instant::now() >= deadline {
+                return Err(AcpError::Timeout);
+            }
+            match rx.try_recv() {
+                Ok(event) => {
+                    Self::gate(deadline, cancelled)?;
+                    if let Handled::Done(result) = self.serve(Some(id), event, sink, deadline) {
+                        Self::gate(deadline, cancelled)?;
+                        return result;
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {
+                    return Err(self.shared.end_error());
+                }
+            }
+        }
+    }
+
+    fn serve(
+        &self,
+        expected: Option<u64>,
+        event: Event,
+        sink: &mut dyn TurnSink,
+        deadline: Instant,
+    ) -> Handled {
         match event {
             Event::Response { id, result } if Some(id) == expected => Handled::Done(match result {
                 Ok(value) => Ok(value),
@@ -439,8 +534,10 @@ impl Agent {
             }),
             Event::Response { .. } => Handled::Continue,
             Event::Request { id, method, params } => {
-                self.answer(&id, &method, params, sink);
-                Handled::Continue
+                match self.answer(&id, &method, params, sink, deadline) {
+                    Ok(()) => Handled::Continue,
+                    Err(error) => Handled::Done(Err(error)),
+                }
             }
             Event::Notification { method, params } => {
                 self.notice(&method, params, sink);
@@ -449,7 +546,14 @@ impl Agent {
         }
     }
 
-    fn answer(&self, id: &Value, method: &str, params: Value, sink: &mut dyn TurnSink) {
+    fn answer(
+        &self,
+        id: &Value,
+        method: &str,
+        params: Value,
+        sink: &mut dyn TurnSink,
+        deadline: Instant,
+    ) -> Result<(), AcpError> {
         let reply = if method == "session/request_permission" {
             let call = &params["toolCall"];
             let options = params["options"]
@@ -487,7 +591,10 @@ impl Agent {
                 "error": {"code": -32601, "message": "Method not found"},
             })
         };
-        let _ = self.write_message(&reply, SHORT_WRITE_BUDGET);
+        self.write_message(
+            &reply,
+            SHORT_WRITE_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
+        )
     }
 
     fn notice(&self, method: &str, params: Value, sink: &mut dyn TurnSink) {

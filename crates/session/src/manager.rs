@@ -5,9 +5,11 @@ use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ use crate::peer;
 
 pub const UNIT_PREFIX: &str = "acporter-w-";
 pub const UNIT_SUFFIX: &str = ".service";
+pub const RECLAIM_LIMIT: usize = 64;
 
 const CGROUP_FS: &str = "/sys/fs/cgroup";
 const CONTROL_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
@@ -51,6 +54,8 @@ pub enum ManagerError {
         #[source]
         source: io::Error,
     },
+    #[error("more than {limit} owned worker units remain")]
+    ReclaimLimit { limit: usize },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -101,6 +106,15 @@ pub(crate) fn read_limit_value(cgroup_dir: &Path, file: &str) -> io::Result<Opti
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "not a decimal limit"))
 }
 
+/// The final outcome text of one unit: its `Result`, else the exit status.
+pub(crate) fn unit_outcome(info: &UnitInfo) -> String {
+    if info.result != "success" && !info.result.is_empty() {
+        info.result.clone()
+    } else {
+        format!("exit {}", info.exec_main_status)
+    }
+}
+
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
         .map(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
@@ -115,11 +129,68 @@ fn self_daemon_unit() -> Option<String> {
     name.ends_with(".service").then(|| name.to_string())
 }
 
-fn drain(pipe: impl Read) -> String {
+// The pipe end is owned by this reader alone, so the flag changes only
+// these reads; the child's write end keeps its own description.
+fn set_nonblocking(pipe: &(impl Read + AsRawFd)) -> io::Result<()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fcntl` runs on a pipe fd this function owns; each call
+    // returns the flags or -1.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: same fd, and `flags` came from `F_GETFL` above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn drain(pipe: impl Read + AsRawFd, deadline: Instant) -> io::Result<String> {
+    set_nonblocking(&pipe)?;
     let mut pipe = pipe;
     let mut buffer = Vec::new();
-    let _ = pipe.read_to_end(&mut buffer);
-    String::from_utf8_lossy(&buffer).into_owned()
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(String::from_utf8_lossy(&buffer).into_owned()),
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(source) if source.kind() == ErrorKind::Interrupted => {}
+            Err(source) if source.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "the tool output did not end before its deadline",
+                    ));
+                }
+                thread::sleep(
+                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(source) => return Err(source),
+        }
+    }
+}
+
+/// Maps a late or failed output reader onto the tool errors.
+fn collected(
+    recv: &Receiver<io::Result<String>>,
+    deadline: Instant,
+    args: &str,
+) -> Result<String, ManagerError> {
+    let deadline_error = || ManagerError::Deadline {
+        tool: "systemctl",
+        args: args.to_string(),
+    };
+    match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(source)) if source.kind() == ErrorKind::TimedOut => Err(deadline_error()),
+        Ok(Err(source)) => Err(ManagerError::Io { source }),
+        Err(RecvTimeoutError::Timeout) => Err(deadline_error()),
+        Err(RecvTimeoutError::Disconnected) => Err(ManagerError::Io {
+            source: io::Error::new(ErrorKind::BrokenPipe, "the output reader did not finish"),
+        }),
+    }
 }
 
 impl Manager {
@@ -160,7 +231,7 @@ impl Manager {
         };
         let args = ["--user", "show", "--property=Version", "--value"];
         let (version, _, status) =
-            manager.run_tool("systemctl", &args, Instant::now() + VERSION_DEADLINE)?;
+            manager.run_systemctl(&args, Instant::now() + VERSION_DEADLINE)?;
         if version.trim().is_empty() {
             return Err(ManagerError::Failed {
                 tool: "systemctl",
@@ -179,17 +250,17 @@ impl Manager {
         self.daemon_unit.as_deref()
     }
 
-    pub fn is_unit_name(name: &str) -> bool {
-        let Some(hex) = name
-            .strip_prefix(UNIT_PREFIX)
-            .and_then(|rest| rest.strip_suffix(UNIT_SUFFIX))
-        else {
-            return false;
-        };
-        hex.len() == 32
-            && hex
+    pub fn is_unit_id(id: &str) -> bool {
+        id.len() == 32
+            && id
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    pub fn is_unit_name(name: &str) -> bool {
+        name.strip_prefix(UNIT_PREFIX)
+            .and_then(|rest| rest.strip_suffix(UNIT_SUFFIX))
+            .is_some_and(Self::is_unit_id)
     }
 
     pub fn start(
@@ -239,15 +310,6 @@ impl Manager {
         args.push("--".into());
         args.extend(argv.iter().cloned());
 
-        for (name, _) in env {
-            let Some(name) = name.to_str() else { continue };
-            if name == "LC_ALL" || CONTROL_VARIABLES.contains(&name) {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("{name} may not be overridden by a source environment"),
-                ));
-            }
-        }
         let mut command = Command::new(&self.systemd_run);
         command.args(&args);
         command.env_clear();
@@ -273,7 +335,8 @@ impl Manager {
             if Instant::now() >= deadline {
                 return Err(UnitEvent::Timeout);
             }
-            let info = self.show(unit).map_err(|_| UnitEvent::Failed)?;
+            let poll = deadline.min(Instant::now() + SHOW_DEADLINE);
+            let info = self.show_at(unit, poll).map_err(|_| UnitEvent::Failed)?;
             if info.load == "loaded" && info.active == "active" && !info.control_group.is_empty() {
                 return Ok(PathBuf::from(info.control_group));
             }
@@ -286,11 +349,17 @@ impl Manager {
             if info.load == "not-found" && began.elapsed() >= REGISTRATION_GRACE {
                 return Err(UnitEvent::Failed);
             }
-            thread::sleep(WAIT_ACTIVE_SLEEP);
+            thread::sleep(
+                WAIT_ACTIVE_SLEEP.min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
     pub fn show(&self, unit: &str) -> Result<UnitInfo, ManagerError> {
+        self.show_at(unit, Instant::now() + SHOW_DEADLINE)
+    }
+
+    fn show_at(&self, unit: &str, deadline: Instant) -> Result<UnitInfo, ManagerError> {
         let args = [
             "--user",
             "show",
@@ -311,7 +380,7 @@ impl Manager {
             "ExecMainStatus",
             unit,
         ];
-        let (out, _, _) = self.run_tool("systemctl", &args, Instant::now() + SHOW_DEADLINE)?;
+        let (out, _, _) = self.run_systemctl(&args, deadline)?;
         let mut info = UnitInfo::default();
         for line in out.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -333,7 +402,7 @@ impl Manager {
 
     pub fn stop(&self, unit: &str) -> Result<(), ManagerError> {
         let args = ["--user", "stop", unit];
-        match self.run_tool("systemctl", &args, Instant::now() + STOP_DEADLINE) {
+        match self.run_systemctl(&args, Instant::now() + STOP_DEADLINE) {
             Ok(_) => Ok(()),
             Err(error) => {
                 // A transient unit unloads itself once it ends, so a stop
@@ -352,7 +421,7 @@ impl Manager {
 
     pub fn reset_failed(&self, unit: &str) {
         let args = ["--user", "reset-failed", unit];
-        let _ = self.run_tool("systemctl", &args, Instant::now() + RESET_DEADLINE);
+        let _ = self.run_systemctl(&args, Instant::now() + RESET_DEADLINE);
     }
 
     pub fn owned_units(&self) -> Result<Vec<String>, ManagerError> {
@@ -365,10 +434,10 @@ impl Manager {
             "--no-pager",
             "acporter-w-*.service",
         ];
-        let (out, _, _) = self.run_tool("systemctl", &args, Instant::now() + LIST_DEADLINE)?;
-        let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
-            return Ok(Vec::new());
-        };
+        let (out, _, _) = self.run_systemctl(&args, Instant::now() + LIST_DEADLINE)?;
+        let exe = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|source| ManagerError::Io { source })?;
         let mut units = Vec::new();
         for line in out.lines() {
             let Some(name) = line.split_whitespace().next() else {
@@ -379,6 +448,11 @@ impl Manager {
             }
             if self.exec_start_is(name, &exe)? {
                 units.push(name.to_string());
+                if units.len() > RECLAIM_LIMIT {
+                    return Err(ManagerError::ReclaimLimit {
+                        limit: RECLAIM_LIMIT,
+                    });
+                }
             }
         }
         Ok(units)
@@ -394,7 +468,7 @@ impl Manager {
 
     fn exec_start_is(&self, unit: &str, exe: &Path) -> Result<bool, ManagerError> {
         let args = ["--user", "show", "--no-pager", "-p", "ExecStart", unit];
-        let (out, _, _) = self.run_tool("systemctl", &args, Instant::now() + SHOW_DEADLINE)?;
+        let (out, _, _) = self.run_systemctl(&args, Instant::now() + SHOW_DEADLINE)?;
         let Some(line) = out.lines().find(|line| line.starts_with("ExecStart=")) else {
             return Ok(false);
         };
@@ -410,22 +484,18 @@ impl Manager {
         Ok(real == exe)
     }
 
-    fn run_tool(
+    fn run_systemctl(
         &self,
-        tool: &'static str,
         args: &[&str],
         deadline: Instant,
     ) -> Result<(String, String, ExitStatus), ManagerError> {
-        let executable = match tool {
-            "systemd-run" => &self.systemd_run,
-            _ => &self.systemctl,
-        };
-        let mut command = Command::new(executable);
+        let mut command = Command::new(&self.systemctl);
         command.args(args);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command.env_clear();
         command.env("LC_ALL", "C");
         for (name, value) in &self.control_env {
             command.env(name, value);
@@ -447,17 +517,32 @@ impl Manager {
                 source: io::Error::new(ErrorKind::InvalidData, "stderr is not piped"),
             });
         };
-        let read_out = thread::spawn(move || drain(stdout));
-        let read_err = thread::spawn(move || drain(stderr));
+        let (out_send, out_recv) = std::sync::mpsc::channel();
+        let (err_send, err_recv) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = out_send.send(drain(stdout, deadline));
+        });
+        thread::spawn(move || {
+            let _ = err_send.send(drain(stderr, deadline));
+        });
         let args_text = args.join(" ");
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let out = read_out.join().unwrap_or_default();
-                    let err = read_err.join().unwrap_or_default();
+                    if Instant::now() >= deadline {
+                        return Err(ManagerError::Deadline {
+                            tool: "systemctl",
+                            args: args_text,
+                        });
+                    }
+                    // A process holding a pipe open cannot hang the wait:
+                    // the readers stop at the deadline and the failure
+                    // surfaces.
+                    let out = collected(&out_recv, deadline, &args_text)?;
+                    let err = collected(&err_recv, deadline, &args_text)?;
                     if !status.success() {
                         return Err(ManagerError::Failed {
-                            tool,
+                            tool: "systemctl",
                             args: args_text,
                             status,
                         });
@@ -469,11 +554,13 @@ impl Manager {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(ManagerError::Deadline {
-                            tool,
+                            tool: "systemctl",
                             args: args_text,
                         });
                     }
-                    thread::sleep(POLL_INTERVAL);
+                    thread::sleep(
+                        POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
                 Err(source) => {
                     let _ = child.kill();
@@ -482,5 +569,50 @@ impl Manager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_environment_is_closed() {
+        let search = std::env::var_os("PATH").expect("PATH is set for the test");
+        let mut tool = None;
+        for entry in search.as_os_str().as_bytes().split(|byte| *byte == b':') {
+            let dir = Path::new(OsStr::from_bytes(entry));
+            if dir.is_relative() {
+                continue;
+            }
+            let candidate = dir.join("env");
+            if is_executable_file(&candidate) {
+                tool = Some(candidate);
+                break;
+            }
+        }
+        let executable = tool.expect("env on PATH");
+        let manager = Manager {
+            systemd_run: executable.clone(),
+            systemctl: executable,
+            uid: 0,
+            control_env: vec![(
+                OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+                OsString::from("unix:path=/x"),
+            )],
+            daemon_unit: None,
+        };
+        let (out, _, _) = manager
+            .run_systemctl(&[], Instant::now() + Duration::from_secs(10))
+            .expect("env ran with the closed environment");
+        let mut lines: Vec<String> = out.lines().map(str::to_string).collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/x".to_string(),
+                "LC_ALL=C".to_string(),
+            ]
+        );
     }
 }
