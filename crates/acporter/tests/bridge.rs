@@ -34,7 +34,7 @@ fn require_prerequisites() {
     }
 }
 
-/// One `acporter mcp` process over piped stdio; inbound messages queue in
+/// One `acporter stdio-bridge` process over piped stdio; inbound messages queue in
 /// arrival order so tests can pull responses by id and requests by method.
 struct Bridge {
     child: Mutex<Child>,
@@ -45,7 +45,7 @@ struct Bridge {
 
 impl Bridge {
     fn start(daemon: &Daemon, workspace: &Path) -> Bridge {
-        let mut command = daemon.command(&["mcp"]);
+        let mut command = daemon.command(&["stdio-bridge"]);
         command.current_dir(workspace);
         command
             .stdin(Stdio::piped())
