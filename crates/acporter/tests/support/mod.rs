@@ -10,14 +10,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
 /// The peer argument that looks hostile and must reach the source verbatim.
 pub const PEER_ARG: &str = "one arg with spaces; $(rm -rf /tmp/x) `echo hi` *";
+
+/// The daemon's frame bound, mirrored from `ipc::MAX_FRAME` in the binary
+/// crate, which integration tests cannot reach.
+pub const MAX_FRAME: usize = 1 << 20;
 
 const AWAIT: Duration = Duration::from_secs(30);
 
@@ -47,17 +52,21 @@ pub struct Client {
 }
 
 impl Daemon {
-    /// Starts the binary and waits up to 30 seconds for a status answer.
+    /// Starts the binary and waits up to 30 seconds for a status answer. The
+    /// daemon runs against its own private runtime directory, which dies with
+    /// the daemon.
     pub fn start(env_names: &[&str], env: &[(&str, &str)], args: &[&str]) -> Daemon {
-        let mut daemon = Daemon::launch(env_names, env, args, &[], None);
+        let dir = private_dir();
+        let mut daemon = Daemon::launch(env_names, env, args, &[], Some(dir.path()));
+        daemon.own(dir);
         daemon.await_ready();
         daemon
     }
 
     /// Same start without waiting: `prefix` runs before the binary. `None`
-    /// creates a fresh private runtime directory that the daemon owns through
-    /// this harness; `Some(path)` targets an existing private directory and
-    /// leaves its cleanup to the owner of that path.
+    /// leaves `XDG_RUNTIME_DIR` unset, so the daemon refuses to share a
+    /// fallback runtime directory and exits; `Some(path)` targets an existing
+    /// private directory and leaves its cleanup to the owner of that path.
     pub fn launch(
         env_names: &[&str],
         env: &[(&str, &str)],
@@ -105,7 +114,9 @@ impl Daemon {
         if let Some(tmpdir) = std::env::var_os("TMPDIR") {
             command.env("TMPDIR", tmpdir);
         }
-        command.env("XDG_RUNTIME_DIR", &dir);
+        if runtime.is_some() {
+            command.env("XDG_RUNTIME_DIR", &dir);
+        }
         command.env("XDG_CONFIG_HOME", dir.join("xdg"));
         command.env("DBUS_SESSION_BUS_ADDRESS", session_bus());
         command.env("ACP_PEER_TOKEN", "s3cret");
@@ -198,14 +209,28 @@ impl Daemon {
             .into_owned()
     }
 
-    /// Entry names of `<runtime>/acporter`.
+    /// Entry names of `<runtime>/acporter`. A listing error other than a
+    /// missing directory fails the test: a silent empty list would let the
+    /// drop sweep skip worker units.
     pub fn state_dirs(&self) -> Vec<String> {
         let mut names: Vec<String> = match fs::read_dir(self.runtime.join("acporter")) {
             Ok(entries) => entries
                 .filter_map(|entry| entry.ok())
                 .filter_map(|entry| entry.file_name().into_string().ok())
                 .collect(),
-            Err(_) => Vec::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                let path = self.runtime.join("acporter");
+                if thread::panicking() {
+                    eprintln!("STATE_DIR_ERROR {}: {error}", path.display());
+                    Vec::new()
+                } else {
+                    panic!(
+                        "{}: cannot list the state directory: {error}",
+                        path.display()
+                    );
+                }
+            }
         };
         names.sort();
         names
@@ -218,6 +243,12 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(unit.to_string());
+    }
+
+    /// Adopts a scratch runtime directory the daemon was launched with: the
+    /// directory must outlive the daemon and be removed with it.
+    fn own(&mut self, dir: tempfile::TempDir) {
+        self.owner = Some(dir);
     }
 
     fn answers(&self, budget: Duration) -> bool {
@@ -309,8 +340,8 @@ impl Client {
         }
     }
 
-    pub fn send_raw(&mut self, text: &str) {
-        let _ = self.stream.write_all(text.as_bytes());
+    pub fn send_raw(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
         let _ = self.stream.flush();
     }
 
@@ -410,6 +441,128 @@ pub fn stop_unit(name: &str) {
     let _ = Command::new("systemctl")
         .args(["--user", "reset-failed", name])
         .output();
+}
+
+static PARKED_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// A transient unit named like a daemon worker, parked on `acporter gate`:
+/// the gate reads EOF and exits, and `RemainAfterExit` keeps the unit active
+/// and owned until it is unparked. A bound unit also carries a helper unit,
+/// because a manual stop of a `RefuseManualStop` unit is refused and this
+/// systemd refuses runtime property changes, so the refusal cannot be
+/// lifted; stopping the helper pulls the parked unit down. Dropping the
+/// value unparks the unit.
+pub struct Parked {
+    unit: String,
+    helper: Option<String>,
+}
+
+impl std::ops::Deref for Parked {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.unit
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        unpark_worker_unit(self.helper.as_deref(), &self.unit);
+        let mut names: Vec<&str> = vec![&self.unit];
+        names.extend(self.helper.as_deref());
+        wait_until(Duration::from_secs(10), || {
+            names
+                .iter()
+                .all(|name| unit(name)["ActiveState"] != "active")
+        });
+        let leftovers: Vec<String> = names
+            .iter()
+            .filter(|name| unit(name)["ActiveState"] == "active")
+            .map(|name| (*name).to_string())
+            .collect();
+        for name in &leftovers {
+            println!("LEFTOVER_UNIT {name}");
+        }
+        if !thread::panicking() {
+            assert!(leftovers.is_empty(), "LEFTOVER_UNIT {:?}", leftovers);
+        }
+    }
+}
+
+/// Starts a unit the daemon reclaims as its own, carrying `-p` properties.
+/// The unit binds to a helper unit, so a `RefuseManualStop` refusal can be
+/// lifted by stopping the helper: this manager refuses runtime property
+/// changes, so the refusal itself cannot be lifted. The cleanup guard exists
+/// before any unit starts, so a failed start cannot leave either behind.
+/// Dropping the value unparks the unit.
+pub fn parked_worker_unit(properties: &[&str]) -> Parked {
+    let id = parked_id();
+    let unit = format!("acporter-w-{id}.service");
+    let helper = format!("acporter-helper-{id}.service");
+    let mut bound = vec![
+        "RemainAfterExit=yes".to_string(),
+        format!("BindsTo={helper}"),
+    ];
+    bound.extend(properties.iter().map(|property| property.to_string()));
+    let bound: Vec<&str> = bound.iter().map(String::as_str).collect();
+    let parked = Parked {
+        unit,
+        helper: Some(helper.clone()),
+    };
+    run_parked_unit(&helper, &["RemainAfterExit=yes"]);
+    run_parked_unit(&parked.unit, &bound);
+    parked
+}
+
+/// A bare worker-named parked unit, for cases that only need the unit to
+/// exist and stay active. The guard stops the unit on drop.
+pub fn parked_bare_unit() -> Parked {
+    let id = parked_id();
+    let unit = format!("acporter-w-{id}.service");
+    let parked = Parked { unit, helper: None };
+    run_parked_unit(&parked.unit, &["RemainAfterExit=yes"]);
+    parked
+}
+
+fn parked_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("the clock works")
+        .as_nanos() as u64;
+    let seq = PARKED_SEQ.fetch_add(1, Ordering::SeqCst) as u32;
+    format!("{:08x}{:016x}{:08x}", std::process::id(), nanos, seq)
+}
+
+fn run_parked_unit(name: &str, properties: &[&str]) {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+    let mut command = Command::new("systemd-run");
+    command
+        .args(["--user", "--quiet"])
+        .arg(format!("--unit={name}"));
+    for property in properties {
+        command.args(["-p", property]);
+    }
+    let output = command
+        .arg("--")
+        .arg(&exe)
+        .args(["gate", "--", "true"])
+        .output()
+        .expect("systemd-run runs");
+    assert!(
+        output.status.success(),
+        "the parked unit did not start: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Stops the helper so the bound parked unit is pulled down, then stops the
+/// parked unit itself in case the binding did not. A guard without a helper
+/// only stops its own unit.
+fn unpark_worker_unit(helper: Option<&str>, unit: &str) {
+    if let Some(helper) = helper {
+        stop_unit(helper);
+    }
+    stop_unit(unit);
 }
 
 /// A private 0700 scratch directory; `mkdir` applies the umask, so the mode is

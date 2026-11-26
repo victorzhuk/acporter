@@ -13,8 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, PEER_ARG, Reply, cgroup_dir, close, private_dir, send, session_bus, spawn,
-    status, status_of, stop_unit, unit, unit_name, wait_until,
+    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, cgroup_dir, close, parked_bare_unit,
+    parked_worker_unit, private_dir, send, session_bus, spawn, status, status_of, stop_unit, unit,
+    unit_name, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -37,6 +38,19 @@ fn err_of(reply: Reply) -> (String, String) {
     match reply {
         Reply::Err { code, message } => (code, message),
         other => panic!("expected an error reply, got {other:?}"),
+    }
+}
+
+/// After a refusal the daemon must close the connection on its own: EOF has
+/// to arrive well inside the deadline, never at it.
+fn assert_connection_closed(client: &mut Client, frame: &str) {
+    let began = Instant::now();
+    match client.read_line(Duration::from_secs(5)) {
+        Some(line) => panic!("{frame}: the refused connection answered {line:?}"),
+        None if began.elapsed() >= Duration::from_secs(4) => {
+            panic!("{frame}: the refused connection stayed open")
+        }
+        None => {}
     }
 }
 
@@ -162,13 +176,7 @@ fn unsafe_endpoint_objects_survive() {
     assert!(daemon.log().contains("mode must be 0700"));
 
     let absent = private_dir();
-    let mut daemon = Daemon::launch(
-        &[],
-        &[("XDG_RUNTIME_DIR", "")],
-        &[],
-        &[],
-        Some(absent.path()),
-    );
+    let mut daemon = Daemon::launch(&[], &[], &[], &[], None);
     let exit = daemon.wait_exit(CALL).expect("the daemon exits");
     assert!(!exit.success());
     thread::sleep(Duration::from_millis(100));
@@ -211,6 +219,24 @@ fn two_turns_reach_one_worker_and_wrong_workspace_fails() {
     );
     assert_eq!(daemon.state_dirs(), dirs);
     assert_eq!(unit(&worker)["MainPID"], main_pid);
+    let prompts = fs::read_to_string(
+        daemon
+            .runtime
+            .join("acporter")
+            .join(&dirs[0])
+            .join("prompts.log"),
+    )
+    .expect("the prompt log exists");
+    let logged: Vec<&str> = prompts.lines().collect();
+    assert_eq!(logged.len(), 2, "prompt log: {prompts:?}");
+    let session_id = logged[0]
+        .split_once(' ')
+        .map(|(id, _)| id)
+        .expect("the logged session id");
+    assert!(
+        logged[0].ends_with(" 1") && logged[1] == format!("{session_id} 2"),
+        "prompt log: {prompts:?}"
+    );
 
     for reply in [
         second.call(send(ws2.path(), &handle, "echo"), CALL),
@@ -225,18 +251,19 @@ fn two_turns_reach_one_worker_and_wrong_workspace_fails() {
             .map(|sessions| sessions.len()),
         Some(0)
     );
-    assert_eq!(
-        ok_of(second.call(status_of(ws1.path(), &handle), CALL))["sessions"]
-            .as_array()
-            .map(|sessions| sessions.len()),
-        Some(1)
-    );
+    let listed = ok_of(second.call(status_of(ws1.path(), &handle), CALL));
+    assert_eq!(listed["sessions"][0]["state"], "idle");
+    assert_eq!(listed["sessions"][0]["source"], "peer");
 
     assert_eq!(
         ok_of(second.call(send(ws1.path(), &handle, "echo"), CALL))["stopReason"],
         "end_turn"
     );
     assert_eq!(unit(&worker)["MainPID"], main_pid);
+    let (code, message) = err_of(second.call(spawn(ws1.path(), "nosuch", "echo"), CALL));
+    assert_eq!(code, "unknown_source");
+    assert_eq!(message, "unknown source `nosuch`");
+    assert_eq!(daemon.state_dirs(), dirs);
     assert_eq!(
         ok_of(second.call(close(ws1.path(), &handle), CALL)),
         json!({})
@@ -319,6 +346,10 @@ fn status_omits_handles_and_prompts() {
 
     for request in [status(ws.path()), status_of(ws.path(), &handle)] {
         let reply = ok_of(daemon.client().call(request, CALL));
+        assert_eq!(
+            reply["sessions"].as_array().map(|sessions| sessions.len()),
+            Some(1)
+        );
         let text = reply.to_string();
         assert!(
             !text.contains(&handle),
@@ -515,13 +546,18 @@ fn capacity_keeps_existing_clients_served() {
 
     let mut handles = Vec::new();
     for _ in 0..16 {
-        handles.push(handle_of(ok_of(
-            daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL),
-        )));
+        let spawned = ok_of(daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL));
+        assert_eq!(spawned["stopReason"], "end_turn");
+        handles.push(handle_of(spawned));
     }
     let mut observer = daemon.client();
     assert_eq!(
-        err_of(daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL)).0,
+        err_of(
+            daemon
+                .client()
+                .call(spawn(ws.path(), "nosuch", "echo"), CALL)
+        )
+        .0,
         "capacity"
     );
     assert_eq!(
@@ -587,10 +623,10 @@ fn unavailable_isolation_fails_spawn_before_the_source_runs() {
     let ws = private_dir();
     let runtime = private_dir();
     let report = runtime.path().join("report.json");
-    // A fresh cgroup2 mount inside mount and cgroup namespaces roots the view
-    // at the namespace root, so the gate finds no unit `memory.max`. This
-    // host denies mounts over cgroup2 even in a user namespace, so the test
-    // can only run on a capable host.
+    // The daemon is root inside a user namespace, which keeps the capability
+    // to mount; a uid-only map loses every capability at exec. The empty
+    // tmpfs is what a manager without the memory controller produces: the
+    // unit cgroup has no `memory.max`.
     let mut daemon = Daemon::launch(
         &["ACP_PEER_REPORT"],
         &[(
@@ -601,13 +637,12 @@ fn unavailable_isolation_fails_spawn_before_the_source_runs() {
         &[
             "unshare",
             "--user",
-            "--map-current-user",
+            "--map-root-user",
             "--mount",
-            "--cgroup",
             "--",
             "sh",
             "-c",
-            "mount -t cgroup2 none /sys/fs/cgroup && exec \"$0\" \"$@\"",
+            "mount -t tmpfs tmpfs /sys/fs/cgroup && exec \"$0\" \"$@\"",
         ],
         Some(runtime.path()),
     );
@@ -849,15 +884,236 @@ fn worker_units_stop_with_the_daemon_unit() {
 
     stop_unit(&daemon_unit);
 
+    // The fixture ignores SIGTERM, so the bound stop may escalate to SIGKILL
+    // and systemd then records the unit as failed instead of inactive; both
+    // are terminal. The captured cgroup path must vanish: a blank
+    // ControlGroup property alone does not prove the directory was removed.
     assert!(
         wait_until(Duration::from_secs(15), || {
-            unit(&worker)["ActiveState"] == "inactive"
-                && cgroup_dir(&worker).is_none_or(|path| !path.exists())
+            matches!(unit(&worker)["ActiveState"].as_str(), "inactive" | "failed")
+                && !cgroup.exists()
         }),
-        "the worker never stops with its daemon unit"
+        "the worker never stops with its daemon unit: {:?}",
+        unit(&worker)
     );
+    daemon.cleanup_unit(&worker);
     assert!(matches!(
         linger.join().expect("the lingering spawn ends"),
         Reply::Closed
     ));
+}
+
+#[ignore]
+#[test]
+fn relative_workspace_is_refused() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let (code, _) = err_of(
+        daemon
+            .client()
+            .call(spawn(Path::new("."), "peer", "echo"), CALL),
+    );
+    assert_eq!(code, "invalid_workspace");
+    let (code, _) = err_of(
+        daemon
+            .client()
+            .call(status(Path::new("relative/dir")), CALL),
+    );
+    assert_eq!(code, "invalid_workspace");
+    assert!(daemon.state_dirs().is_empty());
+}
+
+#[ignore]
+#[test]
+fn control_named_source_environment_is_passed() {
+    let ws = private_dir();
+    let runtime = private_dir();
+    let report = runtime.path().join("report.json");
+    let mut daemon = Daemon::launch(
+        &["ACP_PEER_REPORT", "XDG_RUNTIME_DIR"],
+        &[(
+            "ACP_PEER_REPORT",
+            report.to_str().expect("a UTF-8 runtime path"),
+        )],
+        &[],
+        &[],
+        Some(runtime.path()),
+    );
+    daemon.await_ready();
+
+    let spawned = ok_of(daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL));
+    assert_eq!(spawned["stopReason"], "end_turn");
+    let handle = handle_of(spawned);
+    assert_eq!(
+        ok_of(daemon.client().call(send(ws.path(), &handle, "echo"), CALL))["stopReason"],
+        "end_turn"
+    );
+
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(&report).expect("the report exists"))
+            .expect("the report parses");
+    let names = report["env_names"].as_array().expect("env_names is a list");
+    assert!(
+        names.iter().any(|name| name == "XDG_RUNTIME_DIR"),
+        "env_names: {names:?}"
+    );
+}
+
+#[ignore]
+#[test]
+fn oversize_and_malformed_frames_are_refused_with_a_frame() {
+    let daemon = Daemon::start(&[], &[], &[]);
+
+    let mut oversize = daemon.client();
+    let frame = vec![b'a'; MAX_FRAME + 1];
+    oversize.send_raw(&frame);
+    let refusal = oversize
+        .read_line(Duration::from_secs(5))
+        .expect("the daemon refuses the oversize frame");
+    let refusal: Value = serde_json::from_str(&refusal).expect("the refusal parses");
+    assert_eq!(refusal["id"], Value::Null);
+    assert_eq!(refusal["error"]["code"], "invalid_request");
+    assert_eq!(refusal["error"]["message"], "frame too large");
+    assert_connection_closed(&mut oversize, "oversize frame");
+
+    let mut malformed = daemon.client();
+    malformed.send_raw(b"{\"id\":1,\"op\":\"status\",\"cwd\":\"/tmp\",\"x\":\"\xff\"}\n");
+    let refusal = malformed
+        .read_line(Duration::from_secs(5))
+        .expect("the daemon refuses the malformed frame");
+    let refusal: Value = serde_json::from_str(&refusal).expect("the refusal parses");
+    assert_eq!(refusal["id"], Value::Null);
+    assert_eq!(refusal["error"]["code"], "invalid_request");
+    assert_eq!(refusal["error"]["message"], "frame is not UTF-8");
+    assert_connection_closed(&mut malformed, "malformed frame");
+
+    let mut survivor = daemon.client();
+    assert!(matches!(
+        survivor.call(status(Path::new("/tmp")), CALL),
+        Reply::Ok(_)
+    ));
+}
+
+#[ignore]
+#[test]
+fn startup_fails_while_an_owned_unit_cannot_stop() {
+    let runtime = private_dir();
+    let parked = parked_worker_unit(&["RefuseManualStop=yes"]);
+    let parked_unit = parked.to_string();
+    let mut daemon = Daemon::launch(&[], &[], &[], &[], Some(runtime.path()));
+    let exit = daemon
+        .wait_exit(Duration::from_secs(20))
+        .expect("the daemon exits");
+    assert!(!exit.success());
+    thread::sleep(Duration::from_millis(100));
+    let log = daemon.log();
+    assert!(
+        log.contains("systemctl --user stop acporter-w-"),
+        "log: {log}"
+    );
+    assert!(!log.contains("listening on"), "log: {log}");
+    assert_eq!(unit(&parked_unit)["ActiveState"], "active");
+    drop(parked);
+    assert_ne!(unit(&parked_unit)["ActiveState"], "active");
+}
+
+#[ignore]
+#[test]
+fn startup_fails_above_the_reclaim_limit() {
+    let runtime = private_dir();
+    let parked: Vec<Parked> = (0..65).map(|_| parked_bare_unit()).collect();
+    let mut daemon = Daemon::launch(&[], &[], &[], &[], Some(runtime.path()));
+    let exit = daemon
+        .wait_exit(Duration::from_secs(30))
+        .expect("the daemon exits");
+    assert!(!exit.success());
+    thread::sleep(Duration::from_millis(100));
+    let log = daemon.log();
+    assert!(
+        log.contains("more than 64 owned worker units remain"),
+        "log: {log}"
+    );
+    for name in &parked {
+        assert_eq!(
+            unit(name)["ActiveState"],
+            "active",
+            "{} left active",
+            &**name
+        );
+    }
+}
+
+#[ignore]
+#[test]
+fn close_preempts_a_blocked_prompt_write() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let handle = handle_of(ok_of(
+        daemon.client().call(spawn(ws.path(), "peer", "mute"), CALL),
+    ));
+
+    let ws_path = ws.path().to_path_buf();
+    let mute_handle = handle.clone();
+    let mut writer = daemon.client();
+    let blocked = thread::spawn(move || {
+        writer.call(send(&ws_path, &mute_handle, &"p".repeat(300_000)), CALL)
+    });
+
+    let mut watcher = daemon.client();
+    assert!(
+        wait_until(CALL, || matches!(
+            watcher.call(status_of(ws.path(), &handle), Duration::from_secs(2)),
+            Reply::Ok(value) if value["sessions"][0]["state"] == "busy"
+        )),
+        "the blocked write never turned busy\n--- daemon log ---\n{}",
+        daemon.log()
+    );
+    assert_eq!(
+        ok_of(daemon.client().call(close(ws.path(), &handle), CALL)),
+        json!({})
+    );
+    assert_eq!(
+        err_of(blocked.join().expect("the blocked turn ends")).0,
+        "cancelled"
+    );
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+    let log = daemon.log();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("worker ") && line.contains(" ended ("))
+            .count(),
+        1,
+        "log: {log}"
+    );
+}
+
+#[ignore]
+#[test]
+fn a_second_close_reports_unknown_handle() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let handle = handle_of(ok_of(
+        daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL),
+    ));
+
+    let first_path = ws.path().to_path_buf();
+    let second_path = ws.path().to_path_buf();
+    let first_handle = handle.clone();
+    let mut first = daemon.client();
+    let mut second = daemon.client();
+    let (one, two) = thread::scope(|scope| {
+        let first_close = scope.spawn(move || first.call(close(&first_path, &first_handle), CALL));
+        let second_close = scope.spawn(move || second.call(close(&second_path, &handle), CALL));
+        (
+            first_close.join().expect("the first closer ends"),
+            second_close.join().expect("the second closer ends"),
+        )
+    });
+    let outcome = |reply: Reply| match reply {
+        Reply::Ok(_) => "ok".to_string(),
+        Reply::Err { code, .. } => code,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let mut outcomes = [outcome(one), outcome(two)];
+    outcomes.sort();
+    assert_eq!(outcomes, ["ok", "unknown_handle"]);
 }
