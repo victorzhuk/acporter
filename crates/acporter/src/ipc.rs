@@ -1,8 +1,46 @@
 //! Newline-delimited JSON frames of the private socket.
 
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    os::unix::net::UnixStream,
+    time::Duration,
+};
+
 use serde_json::{Map, Value, json};
+use session::acp::{Decision, Permission, PermissionOption, Update};
 
 pub const MAX_FRAME: usize = 1 << 20;
+
+/// The only IPC revision this build speaks.
+pub const REVISION: u64 = 1;
+
+/// The daemon build identity reported in the hello reply.
+pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim";
+const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
+const UPDATE_TEXT_CUT: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    Hello {
+        versions: Vec<u64>,
+    },
+    Request(u64, Request),
+    Decision {
+        id: u64,
+        action: String,
+        decision: Decision,
+    },
+    Cancel {
+        id: u64,
+    },
+    Claim {
+        id: u64,
+        cwd: String,
+        handle: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -27,38 +65,90 @@ pub enum Request {
 }
 
 /// `Err` carries the message of an `invalid_request` frame.
-pub fn parse(request: &Value) -> Result<(u64, Request), &'static str> {
-    let object = request.as_object().ok_or("request must be a JSON object")?;
-    let id = object
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or("id must be a non-negative integer")?;
-    let op = object
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or("op must be one of status, spawn, send, close")?;
-    let request = match op {
-        "status" => Request::Status {
+pub fn parse(frame: &Value) -> Result<Input, &'static str> {
+    let object = frame.as_object().ok_or("request must be a JSON object")?;
+    let op = object.get("op").and_then(Value::as_str).ok_or(OP_MESSAGE)?;
+    match op {
+        "hello" => Ok(Input::Hello {
+            versions: versions_of(object)?,
+        }),
+        "status" | "spawn" | "send" | "close" => {
+            let id = id_of(object)?;
+            Ok(Input::Request(id, request_of(op, object)?))
+        }
+        "decision" => Ok(Input::Decision {
+            id: id_of(object)?,
+            action: action_of(object)?,
+            decision: decision_of(object)?,
+        }),
+        "cancel" => Ok(Input::Cancel { id: id_of(object)? }),
+        "claim" => Ok(Input::Claim {
+            id: id_of(object)?,
+            cwd: string_of(object, "cwd", "cwd must be a string")?,
+            handle: string_of(object, "handle", "handle must be a string")?,
+        }),
+        _ => Err(OP_MESSAGE),
+    }
+}
+
+fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static str> {
+    match op {
+        "status" => Ok(Request::Status {
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             handle: optional_handle(object)?,
-        },
-        "spawn" => Request::Spawn {
+        }),
+        "spawn" => Ok(Request::Spawn {
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             source: string_of(object, "source", "source must be a string")?,
             prompt: string_of(object, "prompt", "prompt must be a string")?,
-        },
-        "send" => Request::Send {
+        }),
+        "send" => Ok(Request::Send {
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             handle: string_of(object, "handle", "handle must be a string")?,
             prompt: string_of(object, "prompt", "prompt must be a string")?,
-        },
-        "close" => Request::Close {
+        }),
+        _ => Ok(Request::Close {
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             handle: string_of(object, "handle", "handle must be a string")?,
+        }),
+    }
+}
+
+fn id_of(object: &Map<String, Value>) -> Result<u64, &'static str> {
+    object
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or("id must be a non-negative integer")
+}
+
+fn versions_of(object: &Map<String, Value>) -> Result<Vec<u64>, &'static str> {
+    let message = "versions must be a non-empty array of non-negative integers";
+    match object.get("versions").and_then(Value::as_array) {
+        Some(versions) if !versions.is_empty() => versions
+            .iter()
+            .map(Value::as_u64)
+            .collect::<Option<Vec<_>>>()
+            .ok_or(message),
+        _ => Err(message),
+    }
+}
+
+fn action_of(object: &Map<String, Value>) -> Result<String, &'static str> {
+    match object.get("action") {
+        Some(Value::String(action)) if !action.is_empty() => Ok(action.clone()),
+        _ => Err("action must be a non-empty string"),
+    }
+}
+
+fn decision_of(object: &Map<String, Value>) -> Result<Decision, &'static str> {
+    match object.get("decision") {
+        Some(Value::String(text)) if text == "cancel" => Ok(Decision::Cancel),
+        Some(Value::Object(decision)) => match decision.get("option") {
+            Some(Value::String(option)) => Ok(Decision::Select(option.clone())),
+            _ => Err(DECISION_MESSAGE),
         },
-        _ => return Err("op must be one of status, spawn, send, close"),
-    };
-    Ok((id, request))
+        _ => Err(DECISION_MESSAGE),
+    }
 }
 
 fn string_of(
@@ -83,6 +173,140 @@ fn optional_handle(object: &Map<String, Value>) -> Result<Option<String>, &'stat
     }
 }
 
+/// The daemon's hello frame announcing the IPC revisions it accepts.
+pub fn hello(versions: &[u64]) -> String {
+    line(&json!({ "op": "hello", "versions": versions }))
+}
+
+/// `{"ok":{"revision":…,"build":…}}` for a shared IPC revision.
+pub fn hello_reply(revision: u64) -> String {
+    line(&json!({ "ok": { "revision": revision, "build": BUILD } }))
+}
+
+impl Request {
+    /// The client frame for this request under the operation id.
+    pub fn frame(&self, id: u64) -> String {
+        match self {
+            Request::Status { cwd, handle } => {
+                let mut frame = json!({ "id": id, "op": "status", "cwd": cwd });
+                if let Some(handle) = handle {
+                    frame["handle"] = Value::String(handle.clone());
+                }
+                line(&frame)
+            }
+            Request::Spawn {
+                cwd,
+                source,
+                prompt,
+            } => line(&json!(
+                { "id": id, "op": "spawn", "cwd": cwd, "source": source, "prompt": prompt }
+            )),
+            Request::Send {
+                cwd,
+                handle,
+                prompt,
+            } => line(&json!(
+                { "id": id, "op": "send", "cwd": cwd, "handle": handle, "prompt": prompt }
+            )),
+            Request::Close { cwd, handle } => line(&json!(
+                { "id": id, "op": "close", "cwd": cwd, "handle": handle }
+            )),
+        }
+    }
+}
+
+/// `{"id":N,"op":"decision","action":…,"decision":…}`. `Decision::Cancel` and
+/// any future decision kind send the `"cancel"` string.
+pub fn decision_frame(id: u64, action: &str, decision: &Decision) -> String {
+    let decision = match decision {
+        Decision::Select(option) => json!({ "option": option }),
+        _ => json!("cancel"),
+    };
+    line(&json!({ "id": id, "op": "decision", "action": action, "decision": decision }))
+}
+
+/// `{"id":N,"op":"cancel"}`; the daemon never answers this frame.
+pub fn cancel_frame(id: u64) -> String {
+    line(&json!({ "id": id, "op": "cancel" }))
+}
+
+/// `{"id":N,"op":"claim","cwd":…,"handle":…}`, taking ownership of a spawn result.
+pub fn claim_frame(id: u64, cwd: &str, handle: &str) -> String {
+    line(&json!({ "id": id, "op": "claim", "cwd": cwd, "handle": handle }))
+}
+
+/// The update frame, with texts cut to 256 characters. `Update::Message`
+/// becomes the turn answer instead of a frame.
+pub fn update(id: u64, update: &Update) -> Option<String> {
+    let update = match update {
+        Update::Message { .. } => return None,
+        Update::Thought { text } => json!({ "kind": "thought", "text": cut(text) }),
+        Update::ToolCall {
+            id: tool_call_id,
+            title,
+            status,
+            ..
+        } => json!({
+            "kind": "tool_call",
+            "toolCallId": tool_call_id,
+            "title": title.as_deref().map(cut),
+            "status": status,
+        }),
+        Update::Other { kind } => json!({ "kind": "other", "name": kind }),
+        _ => return None,
+    };
+    Some(line(&json!({ "id": id, "update": update })))
+}
+
+fn cut(text: &str) -> String {
+    text.chars().take(UPDATE_TEXT_CUT).collect()
+}
+
+/// The permission frame carrying the pending action id and expiry.
+pub fn permission(id: u64, action: &str, permission: &Permission, expires_in: Duration) -> String {
+    let options: Vec<Value> = permission
+        .options
+        .iter()
+        .map(|option| json!({ "id": option.id, "name": option.name, "kind": option.kind }))
+        .collect();
+    line(&json!({
+        "id": id,
+        "permission": {
+            "action": action,
+            "toolCallId": permission.tool_call_id,
+            "title": permission.title,
+            "options": options,
+            "expiresInMs": expires_in.as_millis() as u64,
+        },
+    }))
+}
+
+/// The pending action, request and expiry of a permission frame.
+pub fn parse_permission(frame: &Value) -> Option<(String, Permission, Duration)> {
+    let permission = frame.get("permission")?.as_object()?;
+    let options = permission
+        .get("options")?
+        .as_array()?
+        .iter()
+        .map(|option| {
+            Some(PermissionOption {
+                id: option.get("id")?.as_str()?.to_owned(),
+                name: option.get("name")?.as_str()?.to_owned(),
+                kind: option.get("kind")?.as_str()?.to_owned(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((
+        permission.get("action")?.as_str()?.to_owned(),
+        Permission::new(
+            permission.get("toolCallId")?.as_str()?.to_owned(),
+            permission.get("title")?.as_str()?.to_owned(),
+            options,
+        ),
+        Duration::from_millis(permission.get("expiresInMs")?.as_u64()?),
+    ))
+}
+
 /// `{"id":N,"ok":…}` plus newline
 pub fn ok(id: u64, value: Value) -> String {
     format!("{{\"id\":{id},\"ok\":{value}}}\n")
@@ -91,33 +315,188 @@ pub fn ok(id: u64, value: Value) -> String {
 /// `{"id":N|null,"error":{"code":…,"message":…}}` plus newline
 pub fn error(id: Option<u64>, code: &str, message: &str) -> String {
     let id = id.map_or("null".to_owned(), |id| id.to_string());
-    let error = json!({"code": code, "message": message});
+    let error = json!({ "code": code, "message": message });
     format!("{{\"id\":{id},\"error\":{error}}}\n")
 }
 
-/// `{"sessions":[{"source","state","memoryBytes","cpuUsec"}…]}`
+/// `{"id":N,"action":…,"accepted":true}` for a stored decision.
+pub fn accepted(id: u64, action: &str) -> String {
+    line(&json!({ "id": id, "action": action, "accepted": true }))
+}
+
+/// `{"id":N,"action":…,"error":…}` for a decision matching no pending action.
+pub fn rejected(id: u64, action: &str, code: &str, message: &str) -> String {
+    let error = json!({ "code": code, "message": message });
+    line(&json!({ "id": id, "action": action, "error": error }))
+}
+
+/// `{"sessions":[…]}` for a status reply value.
 pub fn status_reply(sessions: Vec<Value>) -> Value {
     json!({ "sessions": sessions })
 }
 
-/// `{"handle":…,"stopReason":…}`, or `{"stopReason":…}` without a handle
-pub fn turn_reply(handle: Option<&str>, stop_reason: &str) -> Value {
-    match handle {
-        Some(handle) => json!({ "handle": handle, "stopReason": stop_reason }),
-        None => json!({ "stopReason": stop_reason }),
+/// The terminal `ok` frame of a turn: handle, stop reason and answer text.
+pub fn turn_reply(id: u64, handle: Option<&str>, stop_reason: &str, answer: &str) -> String {
+    let mut turn = json!({ "stopReason": stop_reason, "answer": answer });
+    if let Some(handle) = handle {
+        turn["handle"] = Value::String(handle.to_owned());
     }
+    line(&json!({ "id": id, "ok": turn }))
+}
+
+fn line(value: &Value) -> String {
+    format!("{value}\n")
+}
+
+/// Reads newline-delimited frames from a clone of the connection stream. A
+/// read timeout keeps the partial line buffered, so a live turn never loses
+/// half a frame.
+pub struct FrameReader {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    /// Bytes of `buffer` already searched for a newline.
+    scanned: usize,
+}
+
+impl FrameReader {
+    pub fn new(stream: &UnixStream) -> io::Result<Self> {
+        Ok(Self {
+            stream: stream.try_clone()?,
+            buffer: Vec::new(),
+            scanned: 0,
+        })
+    }
+
+    /// One JSON object per line. `Ok(None)` ends the connection at EOF; an
+    /// expired read timeout is `ErrorKind::TimedOut` with the partial line
+    /// kept for the next call; a line longer than `MAX_FRAME` is refused as
+    /// soon as it passes `MAX_FRAME`, even before its newline, and nothing
+    /// is consumed: `skip_line` drains the rejected line, and a line that is
+    /// not UTF-8 is an error, not a frame.
+    pub fn read_frame(&mut self) -> io::Result<Option<String>> {
+        loop {
+            if let Some(end) = self.newline() {
+                if end > MAX_FRAME {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, "frame too large"));
+                }
+                let frame = self.buffer.drain(..end).collect::<Vec<u8>>();
+                self.buffer.remove(0);
+                self.scanned = 0;
+                return String::from_utf8(frame)
+                    .map(Some)
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame is not UTF-8"));
+            }
+            self.scanned = self.buffer.len();
+            if self.buffer.len() > MAX_FRAME {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "frame too large"));
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok(None),
+                Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                Err(error) if Self::expired(&error) => return Err(Self::timed_out()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Discards bytes through the next newline, so a rejected line never
+    /// leaks into later reads.
+    #[allow(dead_code)]
+    pub fn skip_line(&mut self) -> io::Result<()> {
+        loop {
+            if let Some(end) = self.newline() {
+                self.buffer.drain(..=end);
+                self.scanned = 0;
+                return Ok(());
+            }
+            self.scanned = self.buffer.len();
+            if self.buffer.len() > MAX_FRAME {
+                self.buffer.clear();
+                self.scanned = 0;
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.buffer.clear();
+                    self.scanned = 0;
+                    return Ok(());
+                }
+                Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                Err(error) if Self::expired(&error) => return Err(Self::timed_out()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The first newline at or after the bytes already scanned, so each
+    /// chunk is searched once.
+    fn newline(&self) -> Option<usize> {
+        self.buffer[self.scanned..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|at| at + self.scanned)
+    }
+
+    fn expired(error: &io::Error) -> bool {
+        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    }
+
+    fn timed_out() -> io::Error {
+        io::Error::from(ErrorKind::TimedOut)
+    }
+}
+
+/// Writes one frame with its newline to the stream.
+pub fn write_frame(stream: &UnixStream, frame: &str) -> io::Result<()> {
+    let mut stream = stream;
+    stream.write_all(frame.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use std::thread;
+    use std::time::Instant;
+
+    fn parsed(frame: &str) -> Value {
+        serde_json::from_str(frame).expect("frames are JSON")
+    }
 
     #[test]
-    fn parse_accepts_the_four_operations() {
+    fn parse_accepts_hello() {
+        assert_eq!(
+            parse(&json!({"op":"hello","versions":[1]})),
+            Ok(Input::Hello { versions: vec![1] })
+        );
+        assert_eq!(
+            parse(&json!({"op":"hello","versions":[2,3],"x":true})),
+            Ok(Input::Hello {
+                versions: vec![2, 3]
+            })
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_versions() {
+        let message = "versions must be a non-empty array of non-negative integers";
+        for frame in [
+            json!({"op":"hello"}),
+            json!({"op":"hello","versions":[]}),
+            json!({"op":"hello","versions":1}),
+            json!({"op":"hello","versions":[1,"x"]}),
+            json!({"op":"hello","versions":[-1]}),
+            json!({"op":"hello","versions":[1.5]}),
+        ] {
+            assert_eq!(parse(&frame), Err(message), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn parse_accepts_the_requests() {
         assert_eq!(
             parse(&json!({"id":1,"op":"status","cwd":"/ws"})),
-            Ok((
+            Ok(Input::Request(
                 1,
                 Request::Status {
                     cwd: "/ws".into(),
@@ -127,7 +506,7 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":2,"op":"status","cwd":"/ws","handle":"ab"})),
-            Ok((
+            Ok(Input::Request(
                 2,
                 Request::Status {
                     cwd: "/ws".into(),
@@ -137,7 +516,7 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":3,"op":"status","cwd":"/ws","handle":null})),
-            Ok((
+            Ok(Input::Request(
                 3,
                 Request::Status {
                     cwd: "/ws".into(),
@@ -147,7 +526,7 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":4,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo"})),
-            Ok((
+            Ok(Input::Request(
                 4,
                 Request::Spawn {
                     cwd: "/ws".into(),
@@ -158,7 +537,7 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":5,"op":"send","cwd":"/ws","handle":"ab","prompt":"echo"})),
-            Ok((
+            Ok(Input::Request(
                 5,
                 Request::Send {
                     cwd: "/ws".into(),
@@ -169,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":6,"op":"close","cwd":"/ws","handle":"ab"})),
-            Ok((
+            Ok(Input::Request(
                 6,
                 Request::Close {
                     cwd: "/ws".into(),
@@ -180,36 +559,62 @@ mod tests {
     }
 
     #[test]
+    fn parse_accepts_decisions_cancels_and_claims() {
+        assert_eq!(
+            parse(&json!({"id":7,"op":"decision","action":"ab","decision":{"option":"allow"}})),
+            Ok(Input::Decision {
+                id: 7,
+                action: "ab".into(),
+                decision: Decision::Select("allow".into()),
+            })
+        );
+        assert_eq!(
+            parse(&json!({"id":8,"op":"decision","action":"cd","decision":"cancel"})),
+            Ok(Input::Decision {
+                id: 8,
+                action: "cd".into(),
+                decision: Decision::Cancel,
+            })
+        );
+        assert_eq!(
+            parse(&json!({"id":9,"op":"cancel"})),
+            Ok(Input::Cancel { id: 9 })
+        );
+        assert_eq!(
+            parse(&json!({"id":10,"op":"claim","cwd":"/ws","handle":"ab"})),
+            Ok(Input::Claim {
+                id: 10,
+                cwd: "/ws".into(),
+                handle: "ab".into(),
+            })
+        );
+    }
+
+    #[test]
     fn parse_rejects_invalid_frames() {
-        assert_eq!(parse(&json!("frame")), Err("request must be a JSON object"));
-        assert_eq!(
-            parse(&json!({"op":"status","cwd":"/ws"})),
-            Err("id must be a non-negative integer")
-        );
-        assert_eq!(
-            parse(&json!({"id":"1","op":"status","cwd":"/ws"})),
-            Err("id must be a non-negative integer")
-        );
-        assert_eq!(
-            parse(&json!({"id":-1,"op":"status","cwd":"/ws"})),
-            Err("id must be a non-negative integer")
-        );
-        assert_eq!(
-            parse(&json!({"id":1.5,"op":"status","cwd":"/ws"})),
-            Err("id must be a non-negative integer")
-        );
-        assert_eq!(
-            parse(&json!({"id":1})),
-            Err("op must be one of status, spawn, send, close")
-        );
-        assert_eq!(
-            parse(&json!({"id":1,"op":"destroy","cwd":"/ws"})),
-            Err("op must be one of status, spawn, send, close")
-        );
-        assert_eq!(
-            parse(&json!({"id":1,"op":"noop","cwd":7})),
-            Err("op must be one of status, spawn, send, close")
-        );
+        for frame in [json!("frame"), json!(5), json!([1]), json!(null)] {
+            assert_eq!(
+                parse(&frame),
+                Err("request must be a JSON object"),
+                "frame {frame}"
+            );
+        }
+        let id_message = "id must be a non-negative integer";
+        for frame in [
+            json!({"op":"status","cwd":"/ws"}),
+            json!({"id":"1","op":"status","cwd":"/ws"}),
+            json!({"id":-1,"op":"status","cwd":"/ws"}),
+            json!({"id":1.5,"op":"status","cwd":"/ws"}),
+        ] {
+            assert_eq!(parse(&frame), Err(id_message), "frame {frame}");
+        }
+        for frame in [
+            json!({"id":1}),
+            json!({"id":1,"op":"destroy","cwd":"/ws"}),
+            json!({"id":1,"op":7,"cwd":"/ws"}),
+        ] {
+            assert_eq!(parse(&frame), Err(OP_MESSAGE), "frame {frame}");
+        }
         assert_eq!(
             parse(&json!({"id":1,"op":"spawn","cwd":"/ws","source":"peer"})),
             Err("prompt must be a string")
@@ -219,13 +624,239 @@ mod tests {
             Err("handle must be a string")
         );
         assert_eq!(
+            parse(&json!({"id":1,"op":"spawn","cwd":"/ws","prompt":"echo"})),
+            Err("source must be a string")
+        );
+        assert_eq!(
             parse(&json!({"id":1,"op":"status","cwd":"/ws","handle":7})),
             Err("handle must be a string")
+        );
+        assert_eq!(
+            parse(&json!({"id":1,"op":"claim","cwd":"/ws"})),
+            Err("handle must be a string")
+        );
+        assert_eq!(
+            parse(&json!({"id":1,"op":"claim","handle":"ab"})),
+            Err("cwd must be a string")
         );
     }
 
     #[test]
-    fn frames_match_the_wire() {
+    fn parse_rejects_bad_decisions() {
+        let action_message = "action must be a non-empty string";
+        for frame in [
+            json!({"id":1,"op":"decision","decision":"cancel"}),
+            json!({"id":1,"op":"decision","action":"","decision":"cancel"}),
+            json!({"id":1,"op":"decision","action":7,"decision":"cancel"}),
+        ] {
+            assert_eq!(parse(&frame), Err(action_message), "frame {frame}");
+        }
+        for frame in [
+            json!({"id":1,"op":"decision","action":"ab"}),
+            json!({"id":1,"op":"decision","action":"ab","decision":"nope"}),
+            json!({"id":1,"op":"decision","action":"ab","decision":5}),
+            json!({"id":1,"op":"decision","action":"ab","decision":{}}),
+            json!({"id":1,"op":"decision","action":"ab","decision":{"choice":"allow"}}),
+            json!({"id":1,"op":"decision","action":"ab","decision":{"option":7}}),
+        ] {
+            assert_eq!(parse(&frame), Err(DECISION_MESSAGE), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn hello_frames_match_the_wire() {
+        assert_eq!(REVISION, 1);
+        assert!(!BUILD.is_empty());
+        assert_eq!(parsed(&hello(&[1])), json!({"op":"hello","versions":[1]}));
+        assert!(hello(&[1]).ends_with('\n'));
+        assert_eq!(
+            parsed(&hello_reply(REVISION)),
+            json!({"ok":{"revision":1,"build":BUILD}})
+        );
+    }
+
+    #[test]
+    fn request_frames_carry_operation_ids() {
+        let status = Request::Status {
+            cwd: "/ws".into(),
+            handle: None,
+        };
+        assert_eq!(
+            parsed(&status.frame(3)),
+            json!({"id":3,"op":"status","cwd":"/ws"})
+        );
+        assert!(!status.frame(3).contains("handle"));
+        let status = Request::Status {
+            cwd: "/ws".into(),
+            handle: Some("ab".into()),
+        };
+        assert_eq!(
+            parsed(&status.frame(1)),
+            json!({"id":1,"op":"status","cwd":"/ws","handle":"ab"})
+        );
+        let spawn = Request::Spawn {
+            cwd: "/ws".into(),
+            source: "peer".into(),
+            prompt: "echo".into(),
+        };
+        assert_eq!(
+            parsed(&spawn.frame(4)),
+            json!({"id":4,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo"})
+        );
+        let send = Request::Send {
+            cwd: "/ws".into(),
+            handle: "ab".into(),
+            prompt: "echo".into(),
+        };
+        assert_eq!(
+            parsed(&send.frame(5)),
+            json!({"id":5,"op":"send","cwd":"/ws","handle":"ab","prompt":"echo"})
+        );
+        let close = Request::Close {
+            cwd: "/ws".into(),
+            handle: "ab".into(),
+        };
+        assert_eq!(
+            parsed(&close.frame(6)),
+            json!({"id":6,"op":"close","cwd":"/ws","handle":"ab"})
+        );
+    }
+
+    #[test]
+    fn decision_cancel_and_claim_frames_match_the_wire() {
+        assert_eq!(
+            parsed(&decision_frame(7, "ab", &Decision::Select("allow".into()))),
+            json!({"id":7,"op":"decision","action":"ab","decision":{"option":"allow"}})
+        );
+        assert_eq!(
+            parsed(&decision_frame(8, "cd", &Decision::Cancel)),
+            json!({"id":8,"op":"decision","action":"cd","decision":"cancel"})
+        );
+        assert_eq!(parsed(&cancel_frame(9)), json!({"id":9,"op":"cancel"}));
+        assert_eq!(
+            parsed(&claim_frame(10, "/ws", "ab")),
+            json!({"id":10,"op":"claim","cwd":"/ws","handle":"ab"})
+        );
+    }
+
+    #[test]
+    fn update_frames_map_session_updates() {
+        assert_eq!(update(1, &Update::Message { text: "hi".into() }), None);
+        assert_eq!(
+            parsed(&update(2, &Update::Thought { text: "hi".into() }).unwrap()),
+            json!({"id":2,"update":{"kind":"thought","text":"hi"}})
+        );
+        let flood = Update::Thought {
+            text: "t".repeat(300),
+        };
+        let Value::Object(frame) = parsed(&update(3, &flood).unwrap()) else {
+            panic!("update frames are objects");
+        };
+        let text = frame["update"]["text"].as_str().unwrap();
+        assert_eq!(text.chars().count(), UPDATE_TEXT_CUT);
+        let tool = Update::ToolCall {
+            id: "call_2".into(),
+            title: Some("Run tests".into()),
+            kind: Some("tool_call".into()),
+            status: Some("completed".into()),
+        };
+        assert_eq!(
+            parsed(&update(4, &tool).unwrap()),
+            json!({"id":4,"update":{"kind":"tool_call","toolCallId":"call_2","title":"Run tests","status":"completed"}})
+        );
+        let bare = Update::ToolCall {
+            id: "c".into(),
+            title: None,
+            kind: None,
+            status: None,
+        };
+        assert_eq!(
+            parsed(&update(5, &bare).unwrap()),
+            json!({"id":5,"update":{"kind":"tool_call","toolCallId":"c","title":null,"status":null}})
+        );
+        assert_eq!(
+            parsed(
+                &update(
+                    6,
+                    &Update::Other {
+                        kind: "user_message_chunk".into()
+                    }
+                )
+                .unwrap()
+            ),
+            json!({"id":6,"update":{"kind":"other","name":"user_message_chunk"}})
+        );
+    }
+
+    fn sample_permission() -> (Permission, Value) {
+        let permission = Permission::new(
+            "call_2".into(),
+            "Run tests".into(),
+            vec![
+                PermissionOption {
+                    id: "allow".into(),
+                    name: "Allow".into(),
+                    kind: "allow_once".into(),
+                },
+                PermissionOption {
+                    id: "reject".into(),
+                    name: "Reject".into(),
+                    kind: "reject_once".into(),
+                },
+            ],
+        );
+        let frame = json!({
+            "id": 7,
+            "permission": {
+                "action": "ab",
+                "toolCallId": "call_2",
+                "title": "Run tests",
+                "options": [
+                    {"id":"allow","name":"Allow","kind":"allow_once"},
+                    {"id":"reject","name":"Reject","kind":"reject_once"},
+                ],
+                "expiresInMs": 300000,
+            },
+        });
+        (permission, frame)
+    }
+
+    #[test]
+    fn permission_frames_carry_the_pending_action() {
+        let (request, frame) = sample_permission();
+        let wire = permission(7, "ab", &request, Duration::from_millis(300_000));
+        assert_eq!(parsed(&wire), frame);
+        assert!(wire.ends_with('\n'));
+    }
+
+    #[test]
+    fn parse_permission_round_trips_the_frame() {
+        let (request, frame) = sample_permission();
+        let (action, parsed_request, expires_in) = parse_permission(&frame).unwrap();
+        assert_eq!(action, "ab");
+        assert_eq!(parsed_request, request);
+        assert_eq!(expires_in, Duration::from_millis(300_000));
+    }
+
+    #[test]
+    fn parse_permission_needs_a_complete_frame() {
+        let (_, frame) = sample_permission();
+        for field in ["action", "toolCallId", "title", "options", "expiresInMs"] {
+            let mut broken = frame.clone();
+            broken["permission"].as_object_mut().unwrap().remove(field);
+            assert_eq!(parse_permission(&broken), None, "missing {field}");
+        }
+        let mut broken = frame.clone();
+        broken["permission"]["options"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        assert_eq!(parse_permission(&broken), None);
+        assert_eq!(parse_permission(&json!({"permission":{}})), None);
+    }
+
+    #[test]
+    fn replies_match_the_wire() {
         assert_eq!(
             ok(7, json!({"stopReason":"end_turn"})),
             "{\"id\":7,\"ok\":{\"stopReason\":\"end_turn\"}}\n"
@@ -237,6 +868,164 @@ mod tests {
         assert_eq!(
             error(None, "busy", "connection limit reached"),
             "{\"id\":null,\"error\":{\"code\":\"busy\",\"message\":\"connection limit reached\"}}\n"
+        );
+        assert_eq!(
+            parsed(&accepted(5, "ab")),
+            json!({"id":5,"action":"ab","accepted":true})
+        );
+        assert_eq!(
+            parsed(&rejected(
+                5,
+                "ab",
+                "unknown_action",
+                "no pending action ab on operation 5"
+            )),
+            json!({"id":5,"action":"ab","error":{"code":"unknown_action","message":"no pending action ab on operation 5"}})
+        );
+        assert_eq!(
+            parsed(&turn_reply(4, Some("cd"), "end_turn", "out")),
+            json!({"id":4,"ok":{"handle":"cd","stopReason":"end_turn","answer":"out"}})
+        );
+        assert_eq!(
+            parsed(&turn_reply(5, None, "cancelled", "")),
+            json!({"id":5,"ok":{"stopReason":"cancelled","answer":""}})
+        );
+        assert_eq!(
+            status_reply(vec![json!({"source":"peer","state":"idle"})]),
+            json!({"sessions":[{"source":"peer","state":"idle"}]})
+        );
+    }
+
+    #[test]
+    fn idle_read_times_out() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut reader = FrameReader::new(&mine).unwrap();
+        let start = Instant::now();
+        let error = reader.read_frame().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        drop(theirs);
+    }
+
+    #[test]
+    fn closed_connection_ends_without_a_frame() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut reader = FrameReader::new(&mine).unwrap();
+        assert_eq!(reader.read_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn frame_then_idle_read_times_out() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut reader = FrameReader::new(&mine).unwrap();
+        theirs.write_all(b"{\"id\":1}\n").unwrap();
+        assert_eq!(reader.read_frame().unwrap(), Some("{\"id\":1}".to_string()));
+        let error = reader.read_frame().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn partial_line_survives_a_timeout() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut reader = FrameReader::new(&mine).unwrap();
+        theirs.write_all(b"hel").unwrap();
+        let error = reader.read_frame().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        theirs.write_all(b"lo\n").unwrap();
+        assert_eq!(reader.read_frame().unwrap(), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn oversize_line_is_refused_before_its_newline() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut outgoing = theirs.try_clone().unwrap();
+        let writer = thread::spawn(move || outgoing.write_all(&vec![b'a'; MAX_FRAME + 1]));
+        let mut reader = FrameReader::new(&mine).unwrap();
+        let error = reader.read_frame().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "frame too large");
+        writer.join().unwrap().unwrap();
+        theirs.write_all(b"\n{\"id\":1}\n").unwrap();
+        reader.skip_line().unwrap();
+        assert_eq!(reader.read_frame().unwrap(), Some("{\"id\":1}".to_string()));
+        drop(theirs);
+        assert_eq!(reader.read_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn frame_of_exactly_max_frame_is_accepted() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        let mut line = vec![b'a'; MAX_FRAME];
+        line.push(b'\n');
+        let writer = thread::spawn(move || theirs.write_all(&line));
+        let mut reader = FrameReader::new(&mine).unwrap();
+        let frame = reader.read_frame().unwrap().unwrap();
+        assert_eq!(frame.len(), MAX_FRAME);
+        assert!(frame.bytes().all(|byte| byte == b'a'));
+        writer.join().unwrap().unwrap();
+        assert_eq!(reader.read_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn oversize_line_refusal_leaves_the_next_frame_after_skip_line() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut payload = vec![b'a'; MAX_FRAME + 1];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"{\"id\":1}\n");
+        let mut outgoing = theirs.try_clone().unwrap();
+        let writer = thread::spawn(move || outgoing.write_all(&payload));
+        let mut reader = FrameReader::new(&mine).unwrap();
+        let error = reader.read_frame().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "frame too large");
+        reader.skip_line().unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(reader.read_frame().unwrap(), Some("{\"id\":1}".to_string()));
+        drop(theirs);
+        assert_eq!(reader.read_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn invalid_utf8_frame_is_refused() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(b"\xff\n").unwrap();
+        let mut reader = FrameReader::new(&mine).unwrap();
+        let error = reader.read_frame().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "frame is not UTF-8");
+    }
+
+    #[test]
+    fn skip_line_discards_through_the_newline() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        mine.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut reader = FrameReader::new(&mine).unwrap();
+        theirs.write_all(b"not a frame\n{\"id\":1}\n").unwrap();
+        reader.skip_line().unwrap();
+        assert_eq!(reader.read_frame().unwrap(), Some("{\"id\":1}".to_string()));
+        drop(theirs);
+        reader.skip_line().unwrap();
+    }
+
+    #[test]
+    fn write_frame_sends_one_parseable_line() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        write_frame(&theirs, &hello(&[1])).unwrap();
+        let mut reader = FrameReader::new(&mine).unwrap();
+        let frame = reader.read_frame().unwrap().unwrap();
+        assert_eq!(
+            parse(&serde_json::from_str::<Value>(&frame).unwrap()),
+            Ok(Input::Hello { versions: vec![1] })
         );
     }
 }

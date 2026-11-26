@@ -35,6 +35,8 @@ pub struct Daemon {
     log: Arc<Mutex<Vec<u8>>>,
     owner: Option<tempfile::TempDir>,
     cleanup_units: Mutex<Vec<String>>,
+    /// The launch-time extra pairs `command` replays for CLI children.
+    env: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,7 @@ pub struct Client {
     stream: UnixStream,
     buf: Vec<u8>,
     next_id: u64,
+    build: String,
 }
 
 impl Daemon {
@@ -107,22 +110,11 @@ impl Daemon {
             command.arg("daemon");
         }
         command.args(args);
-        command.env_clear();
-        command.env("HOME", std::env::var_os("HOME").expect("HOME is not set"));
-        command.env("PATH", std::env::var_os("PATH").expect("PATH is not set"));
-        command.env("LANG", "C");
-        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-            command.env("TMPDIR", tmpdir);
-        }
-        if runtime.is_some() {
-            command.env("XDG_RUNTIME_DIR", &dir);
-        }
-        command.env("XDG_CONFIG_HOME", dir.join("xdg"));
-        command.env("DBUS_SESSION_BUS_ADDRESS", session_bus());
-        command.env("ACP_PEER_TOKEN", "s3cret");
-        for (name, value) in env {
-            command.env(name, value);
-        }
+        let env_pairs: Vec<(String, String)> = env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        apply_env(&mut command, &dir, runtime.is_some(), &env_pairs);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -149,7 +141,19 @@ impl Daemon {
             log,
             owner,
             cleanup_units: Mutex::new(Vec::new()),
+            env: env_pairs,
         }
+    }
+
+    /// Builds `acporter <args...>` with the environment the daemon runs
+    /// with: its runtime directory, config path, session bus, fixture token,
+    /// and the launch-time extra pairs. Stdio is left to the caller.
+    pub fn command(&self, args: &[&str]) -> Command {
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+        let mut command = Command::new(&exe);
+        command.args(args);
+        apply_env(&mut command, &self.runtime, true, &self.env);
+        command
     }
 
     pub fn client(&self) -> Client {
@@ -285,21 +289,80 @@ impl Drop for Daemon {
     }
 }
 
+/// The environment of every `acporter` process the harness starts: a clean
+/// slate, the manager sockets of the enclosing session, the fixture token,
+/// and the launch-time pairs. A CLI child shares the daemon's runtime
+/// directory only when it has one.
+fn apply_env(command: &mut Command, dir: &Path, with_runtime: bool, env: &[(String, String)]) {
+    command.env_clear();
+    command.env("HOME", std::env::var_os("HOME").expect("HOME is not set"));
+    command.env("PATH", std::env::var_os("PATH").expect("PATH is not set"));
+    command.env("LANG", "C");
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        command.env("TMPDIR", tmpdir);
+    }
+    if with_runtime {
+        command.env("XDG_RUNTIME_DIR", dir);
+    }
+    command.env("XDG_CONFIG_HOME", dir.join("xdg"));
+    command.env("DBUS_SESSION_BUS_ADDRESS", session_bus());
+    command.env("ACP_PEER_TOKEN", "s3cret");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+}
+
 impl Client {
     pub fn connect(socket: &Path) -> std::io::Result<Client> {
+        let mut client = Client::raw(socket)?;
+        client.handshake();
+        Ok(client)
+    }
+
+    /// A client that speaks raw frames; the hello handshake is up to the
+    /// caller, so refusal scenarios can drive the wire by hand.
+    pub fn raw(socket: &Path) -> std::io::Result<Client> {
         Ok(Client {
             stream: UnixStream::connect(socket)?,
             buf: Vec::new(),
             next_id: 1,
+            build: String::new(),
         })
     }
 
+    fn handshake(&mut self) {
+        self.send_raw(format!("{}\n", hello()).as_bytes());
+        let reply = self
+            .read_line(Duration::from_secs(5))
+            .expect("the daemon answers the hello");
+        let value: Value = serde_json::from_str(&reply).expect("the hello reply parses");
+        let ok = value
+            .get("ok")
+            .unwrap_or_else(|| panic!("the daemon refuses the hello: {reply}"));
+        assert_eq!(ok["revision"], 1, "IPC revision mismatch: {reply}");
+        self.build = ok["build"]
+            .as_str()
+            .expect("the hello reply carries the build")
+            .to_string();
+    }
+
+    /// The daemon build identity from the hello reply.
+    pub fn build(&self) -> &str {
+        &self.build
+    }
+
     /// Adds a fresh `"id"`, writes the request, and returns the answer with
-    /// that id.
+    /// that id. Progress, permission and decision frames are skipped; a
+    /// spawn answer is claimed before it is returned, because the daemon
+    /// reclaims an unclaimed session within seconds.
     pub fn call(&mut self, mut request: Value, deadline: Duration) -> Reply {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
+        let workspace = request
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let end = Instant::now() + deadline;
         let line = format!("{request}\n");
         if self.stream.write_all(line.as_bytes()).is_err() {
@@ -316,10 +379,19 @@ impl Client {
                     let Ok(value) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
+                    if value.get("update").is_some()
+                        || value.get("permission").is_some()
+                        || value.get("action").is_some()
+                    {
+                        continue;
+                    }
                     if value.get("id").and_then(Value::as_u64) != Some(id) {
                         continue;
                     }
                     if let Some(ok) = value.get("ok") {
+                        if let Some(handle) = ok.get("handle").and_then(Value::as_str) {
+                            self.claim(handle, workspace.as_deref(), end);
+                        }
                         return Reply::Ok(ok.clone());
                     }
                     if let Some(error) = value.get("error") {
@@ -336,6 +408,47 @@ impl Client {
                         Reply::Closed
                     };
                 }
+            }
+        }
+    }
+
+    fn claim(&mut self, handle: &str, workspace: Option<&str>, end: Instant) {
+        let Some(workspace) = workspace else {
+            panic!("a spawn answer without a workspace cannot claim {handle}");
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({"id": id, "op": "claim", "cwd": workspace, "handle": handle});
+        if self
+            .stream
+            .write_all(format!("{frame}\n").as_bytes())
+            .is_err()
+        {
+            panic!("the claim of {handle} cannot be written");
+        }
+        let _ = self.stream.flush();
+        loop {
+            let now = Instant::now();
+            if now >= end {
+                panic!("the claim of {handle} never answered");
+            }
+            match self.read_line(end - now) {
+                Some(line) => {
+                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if value.get("update").is_some() || value.get("permission").is_some() {
+                        continue;
+                    }
+                    if value.get("id").and_then(Value::as_u64) == Some(id) {
+                        assert!(
+                            value.get("ok").is_some(),
+                            "the claim of {handle} failed: {value}"
+                        );
+                        return;
+                    }
+                }
+                None => panic!("the daemon closed the connection during the claim of {handle}"),
             }
         }
     }
@@ -391,6 +504,30 @@ pub fn send(cwd: &Path, handle: &str, prompt: &str) -> Value {
 
 pub fn close(cwd: &Path, handle: &str) -> Value {
     json!({"id": 0, "op": "close", "cwd": cwd.to_string_lossy(), "handle": handle})
+}
+
+/// The client hello announcing the one IPC revision the harness speaks.
+pub fn hello() -> Value {
+    json!({"op": "hello", "versions": [1]})
+}
+
+/// A claim taking ownership of a spawn result; `call` overwrites the id.
+pub fn claim(cwd: &Path, handle: &str) -> Value {
+    json!({"id": 0, "op": "claim", "cwd": cwd.to_string_lossy(), "handle": handle})
+}
+
+/// A decision for one pending action; `None` cancels the request.
+pub fn decision(id: u64, action: &str, option: Option<&str>) -> Value {
+    let decision = match option {
+        Some(option) => json!({ "option": option }),
+        None => json!("cancel"),
+    };
+    json!({"id": id, "op": "decision", "action": action, "decision": decision})
+}
+
+/// `{"id":N,"op":"cancel"}`; the daemon never answers this frame.
+pub fn cancel_op(id: u64) -> Value {
+    json!({"id": id, "op": "cancel"})
 }
 
 /// `systemctl --user show` of one unit as `Key=Value` pairs.

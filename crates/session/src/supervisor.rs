@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::acp::{AcpError, Agent, TurnSink};
+use crate::acp::{AcpError, Agent, Decision, Permission, TurnSink, Update};
 use crate::launch::{self, LaunchError};
 use crate::manager::{
     Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitPlan,
     read_limit_value, unit_outcome,
 };
+use crate::random_hex;
 use crate::registry::{Registry, RegistryError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct Limits {
     pub connection_idle_ttl: Duration,
     pub start_timeout: Duration,
     pub turn_timeout: Duration,
+    /// How long a permission request may wait inside a turn for a decision.
+    pub permission_timeout: Duration,
     pub close_grace: Duration,
     pub stop_timeout: Duration,
 }
@@ -49,6 +52,7 @@ impl Default for Limits {
             connection_idle_ttl: Duration::from_secs(5 * 60),
             start_timeout: Duration::from_secs(60),
             turn_timeout: Duration::from_secs(30 * 60),
+            permission_timeout: Duration::from_secs(300),
             close_grace: Duration::from_secs(2),
             stop_timeout: Duration::from_secs(2),
         }
@@ -77,10 +81,52 @@ pub struct Status {
     pub cpu_usec: Option<u64>,
 }
 
+/// The answer budget every turn enforces before its answer reaches a caller.
+pub const MAX_ANSWER: usize = 128 * 1024;
+
+/// `wait_active` is polled in slices of at most this long so spawn can react
+/// to cancellation between slices.
+const START_SLICE: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub handle: Option<String>,
     pub stop_reason: String,
+    pub answer: String,
+}
+
+/// The cancellation token of one operation. The session binds a turn to its
+/// token at admission, under the same phase lock that turns the session
+/// busy: a marked token is refused instead of admitted, and a cancel acts
+/// only on the turn that carries the same token, so a queued cancel never
+/// reaches another operation's turn and a late cancel never lands on the
+/// next one.
+pub struct TurnToken {
+    cancelled: AtomicBool,
+}
+
+impl Default for TurnToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TurnToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks this operation cancelled. Its admission is refused, and a turn
+    /// that already admitted it is asked to end through `Supervisor::cancel`.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +156,8 @@ pub enum Fault {
     Timeout,
     #[error("the session closed during the turn")]
     Cancelled,
+    #[error("the answer exceeds the output budget")]
+    OutputLimit,
     #[error(transparent)]
     Manager(#[from] ManagerError),
 }
@@ -117,7 +165,7 @@ pub enum Fault {
 impl Fault {
     /// `invalid_workspace`, `launch_failed`, `unknown_source`, `capacity`, `busy`, `unknown_handle`,
     /// `isolation_unavailable`, `start_failed`, `worker_failed`, `worker_error`, `worker_protocol`,
-    /// `timeout`, `cancelled`, `manager_unavailable`.
+    /// `timeout`, `cancelled`, `output_limit`, `manager_unavailable`.
     pub fn code(&self) -> &'static str {
         match self {
             Fault::InvalidWorkspace => "invalid_workspace",
@@ -135,6 +183,7 @@ impl Fault {
             Fault::Protocol { .. } => "worker_protocol",
             Fault::Timeout => "timeout",
             Fault::Cancelled => "cancelled",
+            Fault::OutputLimit => "output_limit",
             Fault::Manager(_) => "manager_unavailable",
         }
     }
@@ -154,6 +203,12 @@ enum TurnError {
     Ended,
 }
 
+/// The terminal outcome of one completed turn.
+struct TurnDone {
+    stop_reason: String,
+    answer: String,
+}
+
 struct Session {
     handle: String,
     unit: String,
@@ -163,6 +218,9 @@ struct Session {
     cgroup: OnceLock<PathBuf>,
     phase: Mutex<Phase>,
     control: Mutex<Option<Arc<Control>>>,
+    /// The token whose turn is current. Written only under the phase lock
+    /// at admission, so a cancel binds to exactly one turn.
+    admitted: Mutex<Option<Arc<TurnToken>>>,
 }
 
 impl Session {
@@ -176,6 +234,80 @@ struct Control {
     acp_session: Mutex<Option<String>>,
     waiter: Mutex<Option<Child>>,
     closing: AtomicBool,
+    /// Deadline by which a requested turn cancel must have produced an answer.
+    cancel: Mutex<Option<Instant>>,
+    overflow: AtomicBool,
+}
+
+impl Control {
+    fn cancel_requested(&self) -> bool {
+        self.closing.load(Ordering::Acquire) || lock(&self.cancel).is_some()
+    }
+
+    fn cancel_deadline_passed(&self) -> bool {
+        lock(&self.cancel).is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Sets the cancel deadline and returns the ACP session id for the
+    /// worker notification. Callers hold the session phase lock across this
+    /// so a cancel binds to exactly the turn that is current.
+    fn begin_cancel(&self, grace: Duration) -> Option<String> {
+        let session_id = lock(&self.acp_session).clone();
+        let mut cancel = lock(&self.cancel);
+        let deadline = Instant::now() + grace;
+        *cancel = Some(match *cancel {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        });
+        session_id
+    }
+
+    /// Asks the running turn to end: the worker keeps `grace` to answer its
+    /// prompt before the turn ends cancelled without an answer.
+    fn request_cancel(&self, grace: Duration) {
+        if let Some(session_id) = self.begin_cancel(grace) {
+            self.agent.cancel(&session_id);
+        }
+    }
+
+    /// Clears turn-scoped state under the caller's phase lock, before the
+    /// phase admits cancels, so no deadline from the previous turn leaks
+    /// into this one and no new cancel is erased.
+    fn begin_turn(&self) {
+        *lock(&self.cancel) = None;
+        self.overflow.store(false, Ordering::Release);
+    }
+}
+
+/// Forwards sink events, accumulates the answer within `MAX_ANSWER`, and
+/// turns overflow into an immediate turn cancel.
+struct Assembler<'a> {
+    inner: &'a mut dyn TurnSink,
+    control: &'a Control,
+    answer: String,
+}
+
+impl TurnSink for Assembler<'_> {
+    fn update(&mut self, update: Update) {
+        if let Update::Message { text } = &update {
+            if self.answer.len() + text.len() > MAX_ANSWER {
+                self.control.overflow.store(true, Ordering::Release);
+                self.control.request_cancel(Duration::ZERO);
+            } else {
+                self.answer.push_str(text);
+            }
+        }
+        self.inner.update(update);
+    }
+
+    fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
+        if self.control.overflow.load(Ordering::Acquire) || self.control.cancel_requested() {
+            return Decision::Cancel;
+        }
+        let control = self.control;
+        self.inner
+            .permission(request, &|| cancelled() || control.cancel_requested())
+    }
 }
 
 pub struct Supervisor {
@@ -202,12 +334,6 @@ fn canonical_dir(path: &Path) -> Result<PathBuf, Fault> {
         return Err(Fault::InvalidWorkspace);
     }
     Ok(real)
-}
-
-fn random_hex(bytes: usize) -> Result<String, ()> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::fill(&mut buffer).map_err(|_| ())?;
-    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn write_release(child: &mut Child) -> io::Result<()> {
@@ -432,6 +558,7 @@ impl Supervisor {
         source: &str,
         workspace: &Path,
         prompt: &str,
+        abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
         {
@@ -449,8 +576,8 @@ impl Supervisor {
         let missing_random = || Fault::StartFailed {
             reason: "cannot read the system random source".into(),
         };
-        let id = random_hex(16).map_err(|_| missing_random())?;
-        let handle = random_hex(32).map_err(|_| missing_random())?;
+        let id = random_hex(16).ok_or_else(&missing_random)?;
+        let handle = random_hex(32).ok_or_else(missing_random)?;
         let unit = format!("{UNIT_PREFIX}{id}{UNIT_SUFFIX}");
         let state_dir = self.state_root.join(&id);
         fs::DirBuilder::new()
@@ -505,6 +632,7 @@ impl Supervisor {
             cgroup: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
             control: Mutex::new(None),
+            admitted: Mutex::new(None),
         });
         // The publication check repeats the budget check so concurrent
         // spawns cannot exceed either limit.
@@ -533,35 +661,52 @@ impl Supervisor {
                 });
             }
         };
+        if abort() {
+            reap_child(&mut child);
+            self.release(&session);
+            return Err(Fault::Cancelled);
+        }
         let start_deadline = Instant::now() + self.limits.start_timeout;
-        let cgroup = match self.manager.wait_active(&unit, start_deadline) {
-            Ok(cgroup) => cgroup,
-            Err(UnitEvent::Failed) => {
-                let info = self.manager.show(&unit).unwrap_or_default();
-                reap_child(&mut child);
-                let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
-                self.release(&session);
-                let mut detail = format!(
-                    "worker {unit} start failed (unit {}/{} result {})",
-                    info.load, info.active, info.result
-                );
-                if !diagnostic.is_empty() {
-                    detail.push_str(": ");
-                    detail.push_str(&diagnostic);
+        let cgroup = loop {
+            match self
+                .manager
+                .wait_active(&unit, start_deadline.min(Instant::now() + START_SLICE))
+            {
+                Ok(cgroup) => break cgroup,
+                Err(UnitEvent::Failed) => {
+                    let info = self.manager.show(&unit).unwrap_or_default();
+                    reap_child(&mut child);
+                    let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
+                    self.release(&session);
+                    let mut detail = format!(
+                        "worker {unit} start failed (unit {}/{} result {})",
+                        info.load, info.active, info.result
+                    );
+                    if !diagnostic.is_empty() {
+                        detail.push_str(": ");
+                        detail.push_str(&diagnostic);
+                    }
+                    (self.log)(&detail);
+                    return Err(Fault::StartFailed {
+                        reason: format!("unit {}", info.result),
+                    });
                 }
-                (self.log)(&detail);
-                return Err(Fault::StartFailed {
-                    reason: format!("unit {}", info.result),
-                });
-            }
-            Err(UnitEvent::Timeout) => {
-                reap_child(&mut child);
-                let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
-                self.release(&session);
-                if !diagnostic.is_empty() {
-                    (self.log)(&format!("worker {unit} start timed out: {diagnostic}"));
+                Err(UnitEvent::Timeout) => {
+                    if abort() {
+                        reap_child(&mut child);
+                        self.release(&session);
+                        return Err(Fault::Cancelled);
+                    }
+                    if Instant::now() >= start_deadline {
+                        reap_child(&mut child);
+                        let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
+                        self.release(&session);
+                        if !diagnostic.is_empty() {
+                            (self.log)(&format!("worker {unit} start timed out: {diagnostic}"));
+                        }
+                        return Err(Fault::Timeout);
+                    }
                 }
-                return Err(Fault::Timeout);
             }
         };
         let cgroup_dir = self.manager.cgroup_path(cgroup.to_string_lossy().as_ref());
@@ -573,6 +718,11 @@ impl Supervisor {
             });
         }
         let _ = session.cgroup.set(cgroup_dir);
+        if abort() {
+            reap_child(&mut child);
+            self.release(&session);
+            return Err(Fault::Cancelled);
+        }
         if write_release(&mut child).is_err() {
             self.release(&session);
             reap_child(&mut child);
@@ -595,17 +745,25 @@ impl Supervisor {
             acp_session: Mutex::new(None),
             waiter: Mutex::new(Some(child)),
             closing: AtomicBool::new(false),
+            cancel: Mutex::new(None),
+            overflow: AtomicBool::new(false),
         });
         *lock(&session.control) = Some(control.clone());
         let remaining = || start_deadline.saturating_duration_since(Instant::now());
-        if let Err(error) = control.agent.initialize(remaining()) {
+        if let Err(error) = control.agent.initialize(remaining(), &abort) {
             self.release(&session);
+            if abort() && matches!(error, AcpError::Closed) {
+                return Err(Fault::Cancelled);
+            }
             return Err(start_fault(error));
         }
-        match control.agent.new_session(&workspace, remaining()) {
+        match control.agent.new_session(&workspace, remaining(), &abort) {
             Ok(session_id) => *lock(&control.acp_session) = Some(session_id),
             Err(error) => {
                 self.release(&session);
+                if abort() && matches!(error, AcpError::Closed) {
+                    return Err(Fault::Cancelled);
+                }
                 return Err(start_fault(error));
             }
         }
@@ -613,17 +771,29 @@ impl Supervisor {
             "worker {unit} started as {}",
             sanitize_diagnostic(source)
         ));
-        *lock(&session.phase) = Phase::Busy;
-        match self.run_turn(&control, prompt, sink) {
-            Ok(stop_reason) => {
+        {
+            let mut phase = lock(&session.phase);
+            if abort() {
+                drop(phase);
+                self.release(&session);
+                return Err(Fault::Cancelled);
+            }
+            control.begin_turn();
+            *phase = Phase::Busy;
+        }
+        match self.run_turn(&control, prompt, sink, &abort) {
+            Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
                     handle: Some(handle),
-                    stop_reason,
+                    stop_reason: done.stop_reason,
+                    answer: done.answer,
                 })
             }
             // The close that set `closing` owns the cleanup.
-            Err(TurnError::Fault(Fault::Cancelled)) => Err(Fault::Cancelled),
+            Err(TurnError::Fault(Fault::Cancelled)) if control.closing.load(Ordering::Acquire) => {
+                Err(Fault::Cancelled)
+            }
             Err(TurnError::Ended) => Err(Fault::WorkerFailed {
                 reason: self.release(&session),
             }),
@@ -634,12 +804,44 @@ impl Supervisor {
         }
     }
 
+    /// Sends one follow-up prompt to an idle session. Admission turns the
+    /// session busy under the phase lock; `abort()` true before admission
+    /// refuses the turn with `Fault::Cancelled`.
     pub fn send(
         &self,
         sink: &mut dyn TurnSink,
         handle: &str,
         workspace: &Path,
         prompt: &str,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Turn, Fault> {
+        self.send_with(sink, handle, workspace, prompt, None, abort)
+    }
+
+    /// The daemon-facing variant: `token` is bound to the admitted turn
+    /// under the phase lock, so `cancel_with_token` reaches exactly the
+    /// turn this call started. A token already marked cancelled refuses
+    /// the admission with `Fault::Cancelled`.
+    pub fn send_with_token(
+        &self,
+        sink: &mut dyn TurnSink,
+        handle: &str,
+        workspace: &Path,
+        prompt: &str,
+        token: &Arc<TurnToken>,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Turn, Fault> {
+        self.send_with(sink, handle, workspace, prompt, Some(token), abort)
+    }
+
+    fn send_with(
+        &self,
+        sink: &mut dyn TurnSink,
+        handle: &str,
+        workspace: &Path,
+        prompt: &str,
+        token: Option<&Arc<TurnToken>>,
+        abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
         let (session, control) = {
@@ -649,27 +851,44 @@ impl Supervisor {
                 .filter(|session| session.workspace == workspace)
                 .cloned()
                 .ok_or(Fault::UnknownHandle)?;
+            let control = lock(&session.control).clone().ok_or(Fault::UnknownHandle)?;
             {
                 let mut phase = lock(&session.phase);
                 match &*phase {
-                    Phase::Idle { .. } => *phase = Phase::Busy,
+                    Phase::Idle { .. } => {
+                        // Admission and the token bind share the phase lock:
+                        // a cancelled operation never turns the session
+                        // busy, and the token a turn admits is exactly the
+                        // one a cancel can stop.
+                        if token.is_some_and(|token| token.is_cancelled()) || abort() {
+                            return Err(Fault::Cancelled);
+                        }
+                        control.begin_turn();
+                        // Every admission rebinds the slot, so a turn sent
+                        // without a token clears it and a late token cancel
+                        // can never spill onto that turn.
+                        *lock(&session.admitted) = token.cloned();
+                        *phase = Phase::Busy;
+                    }
                     Phase::Busy => return Err(Fault::Busy),
                     Phase::Starting | Phase::Closing => return Err(Fault::UnknownHandle),
                 }
             }
-            let control = lock(&session.control).clone().ok_or(Fault::UnknownHandle)?;
             (session, control)
         };
-        match self.run_turn(&control, prompt, sink) {
-            Ok(stop_reason) => {
+        match self.run_turn(&control, prompt, sink, &abort) {
+            Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
                     handle: None,
-                    stop_reason,
+                    stop_reason: done.stop_reason,
+                    answer: done.answer,
                 })
             }
             // The close that set `closing` owns the cleanup.
-            Err(TurnError::Fault(Fault::Cancelled)) => Err(Fault::Cancelled),
+            Err(TurnError::Fault(Fault::Cancelled)) if control.closing.load(Ordering::Acquire) => {
+                Err(Fault::Cancelled)
+            }
             Err(TurnError::Fault(error @ Fault::WorkerRpc { .. })) => {
                 self.set_idle(&session);
                 Err(error)
@@ -682,6 +901,71 @@ impl Supervisor {
                 Err(error)
             }
         }
+    }
+
+    /// Cancels the session's current turn: under the phase lock a Busy
+    /// session is bound — the worker keeps `close_grace` to answer its
+    /// prompt; an answer returns its stop reason and leaves the session
+    /// idle, no answer ends the turn cancelled and releases the session.
+    /// Any other phase is a no-op.
+    pub fn cancel(&self, handle: &str, workspace: &Path) -> Result<(), Fault> {
+        self.cancel_with(handle, workspace, None)
+    }
+
+    /// The daemon-facing variant: the token is marked first, so a send
+    /// that has not been admitted yet ends cancelled at admission, and
+    /// only the turn that admitted this token is bound under the phase
+    /// lock — a cancel never reaches the turn of another operation.
+    pub fn cancel_with_token(
+        &self,
+        handle: &str,
+        workspace: &Path,
+        token: &Arc<TurnToken>,
+    ) -> Result<(), Fault> {
+        token.cancel();
+        self.cancel_with(handle, workspace, Some(token))
+    }
+
+    fn cancel_with(
+        &self,
+        handle: &str,
+        workspace: &Path,
+        token: Option<&Arc<TurnToken>>,
+    ) -> Result<(), Fault> {
+        let workspace = canonical_dir(workspace)?;
+        let (control, session_id) = {
+            let sessions = lock(&self.sessions);
+            let session = sessions
+                .get(handle)
+                .filter(|session| session.workspace == workspace)
+                .ok_or(Fault::UnknownHandle)?;
+            // The Busy verdict, the token identity and the deadline land in
+            // one section so a cancel binds to exactly the turn that is
+            // current: admission shares this lock, so a token cancel can
+            // neither be erased by the next turn's reset nor spill onto it.
+            let phase = lock(&session.phase);
+            if !matches!(&*phase, Phase::Busy) {
+                return Ok(());
+            }
+            if let Some(token) = token {
+                let admitted = lock(&session.admitted).clone();
+                if !admitted.is_some_and(|current| Arc::ptr_eq(&current, token)) {
+                    return Ok(());
+                }
+            }
+            let Some(control) = lock(&session.control).clone() else {
+                return Ok(());
+            };
+            let session_id = control.begin_cancel(self.limits.close_grace);
+            (control, session_id)
+        };
+        // The worker notification takes the frame and stdin locks and can
+        // block up to its write budget, so it runs outside every supervisor
+        // lock.
+        if let Some(session_id) = session_id {
+            control.agent.cancel(&session_id);
+        }
+        Ok(())
     }
 
     pub fn close(&self, handle: &str, workspace: &Path) -> Result<(), Fault> {
@@ -787,21 +1071,59 @@ impl Supervisor {
         control: &Control,
         prompt: &str,
         sink: &mut dyn TurnSink,
-    ) -> Result<String, TurnError> {
+        abort: &dyn Fn() -> bool,
+    ) -> Result<TurnDone, TurnError> {
         let session_id =
             lock(&control.acp_session)
                 .clone()
                 .ok_or(TurnError::Fault(Fault::Protocol {
                     reason: "session id",
                 }))?;
-        match control
-            .agent
-            .prompt(&session_id, prompt, sink, self.limits.turn_timeout, &|| {
-                control.closing.load(Ordering::Acquire)
-            }) {
-            Ok(stop_reason) => Ok(stop_reason),
+        let mut assembler = Assembler {
+            inner: sink,
+            control,
+            answer: String::new(),
+        };
+        let ended = || {
+            control.closing.load(Ordering::Acquire) || control.cancel_deadline_passed() || abort()
+        };
+        let result = control.agent.prompt(
+            &session_id,
+            prompt,
+            &mut assembler,
+            self.limits.turn_timeout,
+            &ended,
+        );
+        let answer = assembler.answer;
+        match result {
+            Ok(stop_reason) => {
+                // A recorded overflow or an observed abort outranks the
+                // worker's terminal response.
+                if control.overflow.load(Ordering::Acquire) {
+                    return Err(TurnError::Fault(Fault::OutputLimit));
+                }
+                if abort() {
+                    return Err(TurnError::Fault(Fault::Cancelled));
+                }
+                Ok(TurnDone {
+                    stop_reason,
+                    answer,
+                })
+            }
             Err(AcpError::Timeout) => Err(TurnError::Fault(Fault::Timeout)),
-            Err(AcpError::Closed) if control.closing.load(Ordering::Acquire) => {
+            Err(AcpError::Closed | AcpError::Io { .. })
+                if control.overflow.load(Ordering::Acquire) =>
+            {
+                Err(TurnError::Fault(Fault::OutputLimit))
+            }
+            Err(AcpError::Closed | AcpError::Io { .. })
+                if control.closing.load(Ordering::Acquire) =>
+            {
+                Err(TurnError::Fault(Fault::Cancelled))
+            }
+            Err(AcpError::Closed | AcpError::Io { .. })
+                if control.cancel_requested() || abort() =>
+            {
                 Err(TurnError::Fault(Fault::Cancelled))
             }
             // No stop here: the cleanup owner captures the unit outcome, so
@@ -811,9 +1133,6 @@ impl Supervisor {
                 Err(TurnError::Fault(Fault::WorkerRpc { code, message }))
             }
             Err(AcpError::Protocol { reason }) => Err(TurnError::Fault(Fault::Protocol { reason })),
-            Err(AcpError::Io { .. }) if control.closing.load(Ordering::Acquire) => {
-                Err(TurnError::Fault(Fault::Cancelled))
-            }
             Err(AcpError::Io { source }) => Err(TurnError::Fault(Fault::WorkerFailed {
                 reason: source.to_string(),
             })),

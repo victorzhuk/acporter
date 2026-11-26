@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, cgroup_dir, close, parked_bare_unit,
-    parked_worker_unit, private_dir, send, session_bus, spawn, status, status_of, stop_unit, unit,
-    unit_name, wait_until,
+    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, cancel_op, cgroup_dir, claim, close,
+    decision, hello, parked_bare_unit, parked_worker_unit, private_dir, send, session_bus, spawn,
+    status, status_of, stop_unit, unit, unit_name, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -527,7 +527,8 @@ fn capacity_keeps_existing_clients_served() {
     let daemon = Daemon::start(&[], &[], &[]);
 
     let mut clients: Vec<Client> = (0..64).map(|_| daemon.client()).collect();
-    let mut extra = daemon.client();
+    // The extra client is refused before the handshake, so it speaks raw.
+    let mut extra = Client::raw(&daemon.socket).expect("the socket accepts a client");
     let refusal = extra
         .read_line(Duration::from_secs(2))
         .expect("the extra client is refused");
@@ -713,6 +714,21 @@ fn memory_exhaustion_fails_one_session_only() {
         )["stopReason"],
         "end_turn"
     );
+
+    // The gated hog holds its worker busy until the harness drops the
+    // release file, so the busy phase above is deterministic and the kill
+    // below is real memory exhaustion, not a race with a 5 ms window.
+    for dir in daemon.state_dirs() {
+        fs::write(
+            daemon
+                .runtime
+                .join("acporter")
+                .join(&dir)
+                .join("hog.release"),
+            "",
+        )
+        .expect("the hog gate writes");
+    }
 
     let (code, message) = err_of(hog_turn.join().expect("the hog turn ends"));
     assert_eq!(code, "worker_failed");
@@ -963,7 +979,9 @@ fn control_named_source_environment_is_passed() {
 fn oversize_and_malformed_frames_are_refused_with_a_frame() {
     let daemon = Daemon::start(&[], &[], &[]);
 
-    let mut oversize = daemon.client();
+    let mut oversize = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    oversize.send_raw(format!("{}\n", hello()).as_bytes());
+    assert_eq!(frame_of(&mut oversize, CALL)["ok"]["revision"], 1);
     let frame = vec![b'a'; MAX_FRAME + 1];
     oversize.send_raw(&frame);
     let refusal = oversize
@@ -975,7 +993,9 @@ fn oversize_and_malformed_frames_are_refused_with_a_frame() {
     assert_eq!(refusal["error"]["message"], "frame too large");
     assert_connection_closed(&mut oversize, "oversize frame");
 
-    let mut malformed = daemon.client();
+    let mut malformed = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    malformed.send_raw(format!("{}\n", hello()).as_bytes());
+    assert_eq!(frame_of(&mut malformed, CALL)["ok"]["revision"], 1);
     malformed.send_raw(b"{\"id\":1,\"op\":\"status\",\"cwd\":\"/tmp\",\"x\":\"\xff\"}\n");
     let refusal = malformed
         .read_line(Duration::from_secs(5))
@@ -1116,4 +1136,538 @@ fn a_second_close_reports_unknown_handle() {
     let mut outcomes = [outcome(one), outcome(two)];
     outcomes.sort();
     assert_eq!(outcomes, ["ok", "unknown_handle"]);
+}
+
+/// One frame as JSON; the deadline fails the test, not the assertion.
+fn frame_of(client: &mut Client, deadline: Duration) -> Value {
+    let line = client
+        .read_line(deadline)
+        .expect("the daemon sends a frame");
+    serde_json::from_str(&line).expect("the frame parses")
+}
+
+/// Reads through progress frames until the terminal frame of `id`.
+fn terminal_of(client: &mut Client, id: u64, deadline: Duration) -> Value {
+    let end = Instant::now() + deadline;
+    loop {
+        let now = Instant::now();
+        assert!(
+            now < end,
+            "the terminal frame of operation {id} never arrived"
+        );
+        let frame = frame_of(client, end - now);
+        if frame["id"].as_u64() != Some(id) {
+            continue;
+        }
+        if frame.get("update").is_some() || frame.get("permission").is_some() {
+            continue;
+        }
+        return frame;
+    }
+}
+
+/// The permission frame of one operation.
+fn permission_of(client: &mut Client, id: u64) -> Value {
+    let end = Instant::now() + CALL;
+    loop {
+        let now = Instant::now();
+        assert!(
+            now < end,
+            "the permission frame of operation {id} never arrived"
+        );
+        let frame = frame_of(client, end - now);
+        if frame["id"].as_u64() == Some(id) && frame.get("permission").is_some() {
+            return frame["permission"].clone();
+        }
+    }
+}
+
+/// A client past the hello handshake, for scenarios that drive the raw wire.
+fn raw_client(daemon: &Daemon) -> Client {
+    let mut client = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    client.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = frame_of(&mut client, CALL);
+    assert_eq!(reply["ok"]["revision"], 1);
+    client
+}
+
+fn raw_spawn(client: &mut Client, ws: &Path, prompt: &str, id: u64) {
+    let frame = json!({
+        "id": id, "op": "spawn", "cwd": ws.to_string_lossy(),
+        "source": "peer", "prompt": prompt,
+    });
+    client.send_raw(format!("{frame}\n").as_bytes());
+}
+
+fn raw_send(client: &mut Client, ws: &Path, handle: &str, prompt: &str, id: u64) {
+    let frame = json!({
+        "id": id, "op": "send", "cwd": ws.to_string_lossy(),
+        "handle": handle, "prompt": prompt,
+    });
+    client.send_raw(format!("{frame}\n").as_bytes());
+}
+
+fn raw_claim(client: &mut Client, ws: &Path, handle: &str) {
+    let mut frame = claim(ws, handle);
+    frame["id"] = json!(99);
+    client.send_raw(format!("{frame}\n").as_bytes());
+    let reply = frame_of(client, CALL);
+    assert!(reply.get("ok").is_some(), "the claim failed: {reply}");
+}
+
+/// Counts the update frames of one operation on its own connection and
+/// returns them with the terminal frame and the number of foreign ids.
+fn count_updates(mut client: Client, id: u64) -> thread::JoinHandle<(usize, usize, Value)> {
+    thread::spawn(move || {
+        let end = Instant::now() + CALL;
+        let mut updates = 0usize;
+        let mut foreign = 0usize;
+        let terminal;
+        loop {
+            let now = Instant::now();
+            assert!(now < end, "operation {id} never finished");
+            let frame = frame_of(&mut client, end - now);
+            if frame.get("update").is_some() {
+                updates += 1;
+                continue;
+            }
+            if frame.get("permission").is_some() || frame.get("action").is_some() {
+                continue;
+            }
+            if frame["id"].as_u64() != Some(id) {
+                foreign += 1;
+                continue;
+            }
+            terminal = frame;
+            break;
+        }
+        (updates, foreign, terminal)
+    })
+}
+
+/// Every `<state>/<suffix>` fixture file with its content, so assertions can
+/// tell the sessions apart by which files exist yet.
+fn state_file(daemon: &Daemon, suffix: &str) -> Vec<(String, String)> {
+    daemon
+        .state_dirs()
+        .into_iter()
+        .filter_map(|dir| {
+            fs::read_to_string(daemon.runtime.join("acporter").join(&dir).join(suffix))
+                .ok()
+                .map(|text| (dir, text))
+        })
+        .collect()
+}
+
+#[ignore]
+#[test]
+fn handshake_precedes_dispatch_and_reports_the_build() {
+    let daemon = Daemon::start(&[], &[], &[]);
+
+    // A status before the hello is refused and the connection closes.
+    let mut early = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    early.send_raw(format!("{}\n", status(Path::new("/tmp"))).as_bytes());
+    let refusal = frame_of(&mut early, CALL);
+    assert_eq!(refusal["id"], Value::Null);
+    assert_eq!(refusal["error"]["code"], "invalid_request");
+    assert_eq!(
+        refusal["error"]["message"],
+        "the first frame must be a hello"
+    );
+    assert_connection_closed(&mut early, "status before hello");
+
+    // A shared revision answers with the build and then serves requests.
+    let mut client = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    client.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = frame_of(&mut client, CALL);
+    assert_eq!(reply["ok"]["revision"], 1);
+    assert_eq!(reply["ok"]["build"], env!("CARGO_PKG_VERSION"));
+    let listed = ok_of(client.call(status(Path::new("/tmp")), CALL));
+    assert_eq!(
+        listed["sessions"].as_array().map(|sessions| sessions.len()),
+        Some(0)
+    );
+
+    // A foreign revision is refused and the connection closes.
+    let mut foreign = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    foreign.send_raw("{\"op\":\"hello\",\"versions\":[2]}\n".as_bytes());
+    let refusal = frame_of(&mut foreign, CALL);
+    assert_eq!(refusal["id"], Value::Null);
+    assert_eq!(refusal["error"]["code"], "unsupported_version");
+    assert_eq!(
+        refusal["error"]["message"],
+        "no shared IPC version; the daemon supports 1"
+    );
+    assert_connection_closed(&mut foreign, "hello revision 2");
+}
+
+#[ignore]
+#[test]
+fn operations_are_correlated_per_connection() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let mut a = raw_client(&daemon);
+    let mut b = raw_client(&daemon);
+    raw_spawn(&mut a, ws.path(), "flood 200", 7);
+    raw_spawn(&mut b, ws.path(), "flood 200", 9);
+    let drained_a = count_updates(a, 7);
+    let drained_b = count_updates(b, 9);
+    let (updates_a, foreign_a, terminal_a) = drained_a.join().expect("the reader of a ends");
+    let (updates_b, foreign_b, terminal_b) = drained_b.join().expect("the reader of b ends");
+    assert_eq!(updates_a, 200);
+    assert_eq!(updates_b, 200);
+    assert_eq!(foreign_a + foreign_b, 0);
+    assert_eq!(terminal_a["ok"]["stopReason"], "end_turn");
+    assert_eq!(terminal_b["ok"]["stopReason"], "end_turn");
+    assert_eq!(terminal_a["id"], 7);
+    assert_eq!(terminal_b["id"], 9);
+}
+
+#[ignore]
+#[test]
+fn blocked_reader_loses_its_connection_only() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+
+    let mut a = raw_client(&daemon);
+    raw_spawn(&mut a, ws.path(), "flood 20000", 1);
+
+    // B works while A never reads.
+    let mut b = raw_client(&daemon);
+    raw_spawn(&mut b, ws.path(), "echo", 2);
+    let terminal_b = terminal_of(&mut b, 2, CALL);
+    assert_eq!(terminal_b["ok"]["stopReason"], "end_turn");
+
+    // A never reads: B works while the daemon's writer to A stalls on the
+    // full socket buffer and dies at the write timeout. After that A finds
+    // only the buffered frames before EOF; the buffered remainder plus the
+    // write timeout can take just over 15s on a loaded host.
+    thread::sleep(Duration::from_secs(14));
+    let began = Instant::now();
+    let mut drained = 0usize;
+    while a.read_line(Duration::from_secs(25)).is_some() {
+        drained += 1;
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(25),
+        "the blocked reader saw EOF only after {:?} (drained {drained} frames)\n--- daemon log ---\n{}",
+        began.elapsed(),
+        daemon.log()
+    );
+    // The writer died on the stalled socket, so the daemon cannot have
+    // delivered the whole turn to it.
+    assert!(
+        drained < 20001,
+        "the daemon wrote every frame to a reader that never read: drained {drained}"
+    );
+
+    // B never claimed, so its disconnect releases its session.
+    drop(b);
+    assert!(
+        wait_until(CALL, || daemon.state_dirs().is_empty()),
+        "state dirs never emptied: {:?}\n--- daemon log ---\n{}",
+        daemon.state_dirs(),
+        daemon.log()
+    );
+}
+
+#[ignore]
+#[test]
+fn decisions_are_bound_to_one_action() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let mut a = raw_client(&daemon);
+    let mut b = raw_client(&daemon);
+    raw_spawn(&mut a, ws.path(), "permission", 1);
+    raw_spawn(&mut b, ws.path(), "permission", 1);
+
+    let permission_a = permission_of(&mut a, 1);
+    let permission_b = permission_of(&mut b, 1);
+    let action_a = permission_a["action"].as_str().expect("the action of a");
+    let action_b = permission_b["action"].as_str().expect("the action of b");
+    assert_ne!(action_a, action_b);
+    for action in [action_a, action_b] {
+        assert_eq!(action.len(), 32);
+        assert!(action.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    // A decision on B's connection naming A's operation id and action is
+    // refused, and no fixture answered anything yet.
+    b.send_raw(format!("{}\n", decision(1, action_a, Some("allow"))).as_bytes());
+    let rejected = frame_of(&mut b, CALL);
+    assert_eq!(rejected["id"], 1);
+    assert_eq!(rejected["action"], action_a);
+    assert_eq!(rejected["error"]["code"], "unknown_action");
+    assert_eq!(
+        rejected["error"]["message"],
+        format!("no pending action {action_a} on operation 1")
+    );
+    assert!(
+        state_file(&daemon, "decisions.log").is_empty(),
+        "a foreign decision answered a fixture: {:?}",
+        state_file(&daemon, "decisions.log")
+    );
+
+    // A's own decision lands, the turn ends, and the fixture logged it.
+    a.send_raw(format!("{}\n", decision(1, action_a, Some("allow"))).as_bytes());
+    let accepted = frame_of(&mut a, CALL);
+    assert_eq!(accepted["id"], 1);
+    assert_eq!(accepted["action"], action_a);
+    assert_eq!(accepted["accepted"], true);
+    let terminal_a = terminal_of(&mut a, 1, CALL);
+    assert_eq!(terminal_a["ok"]["stopReason"], "end_turn");
+    let handle_a = terminal_a["ok"]["handle"]
+        .as_str()
+        .expect("the handle of a");
+    raw_claim(&mut a, ws.path(), handle_a);
+    assert!(
+        wait_until(CALL, || state_file(&daemon, "permission.txt")
+            .iter()
+            .any(|(_, text)| text == "selected:allow\n")),
+        "the permission of a never landed: {:?}",
+        state_file(&daemon, "permission.txt")
+    );
+
+    // Two racing decisions for B's action: exactly one is accepted.
+    let before = decided_dirs(&daemon);
+    b.send_raw(format!("{}\n", decision(1, action_b, Some("allow"))).as_bytes());
+    b.send_raw(format!("{}\n", decision(1, action_b, Some("reject"))).as_bytes());
+    let first = frame_of(&mut b, CALL);
+    assert_eq!(first["accepted"], true, "the first decision wins: {first}");
+    let second = frame_of(&mut b, CALL);
+    assert_eq!(second["error"]["code"], "unknown_action");
+    let terminal_b = terminal_of(&mut b, 1, CALL);
+    assert_eq!(terminal_b["ok"]["stopReason"], "end_turn");
+    let handle_b = terminal_b["ok"]["handle"]
+        .as_str()
+        .expect("the handle of b");
+    raw_claim(&mut b, ws.path(), handle_b);
+
+    // B's log is the one that appeared with the race: A logged `allow`.
+    assert!(
+        wait_until(CALL, || state_file(&daemon, "decisions.log").len() == 2),
+        "the race decisions never landed: {:?}",
+        state_file(&daemon, "decisions.log")
+    );
+    let logs = state_file(&daemon, "decisions.log");
+    let logged_b = logs
+        .iter()
+        .filter(|(dir, _)| !before.contains(dir))
+        .collect::<Vec<_>>();
+    assert_eq!(logged_b.len(), 1, "logs: {logs:?}");
+    assert_eq!(logged_b[0].1, "call_2 selected:allow\n");
+}
+
+/// Directories that carry a decisions.log, for telling sessions apart.
+fn decided_dirs(daemon: &Daemon) -> Vec<String> {
+    state_file(daemon, "decisions.log")
+        .into_iter()
+        .map(|(dir, _)| dir)
+        .collect()
+}
+
+#[ignore]
+#[test]
+fn permission_deadline_declines_and_expired_decisions_are_refused() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &["--permission-timeout-secs", "1"]);
+    let mut a = raw_client(&daemon);
+    raw_spawn(&mut a, ws.path(), "permission", 1);
+    let permission = permission_of(&mut a, 1);
+    let action = permission["action"]
+        .as_str()
+        .expect("the action")
+        .to_string();
+    assert_eq!(permission["expiresInMs"].as_u64(), Some(1000));
+
+    let began = Instant::now();
+    let terminal = terminal_of(&mut a, 1, Duration::from_secs(5));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(terminal["ok"]["stopReason"], "end_turn");
+    assert!(
+        wait_until(Duration::from_secs(2), || state_file(
+            &daemon,
+            "permission.txt"
+        )
+        .iter()
+        .any(|(_, text)| text == "selected:reject\n")),
+        "the deadline decline never landed: {:?}",
+        state_file(&daemon, "permission.txt")
+    );
+
+    a.send_raw(format!("{}\n", decision(1, &action, Some("allow"))).as_bytes());
+    let rejected = frame_of(&mut a, CALL);
+    assert_eq!(rejected["error"]["code"], "unknown_action");
+}
+
+#[ignore]
+#[test]
+fn cancel_acks_or_terminates() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let handle = handle_of(ok_of(
+        daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL),
+    ));
+
+    // A cancel during a pending permission answers the turn cancelled and
+    // leaves the session idle.
+    let mut turn = raw_client(&daemon);
+    raw_send(&mut turn, ws.path(), &handle, "permission", 1);
+    let _ = permission_of(&mut turn, 1);
+    turn.send_raw(format!("{}\n", cancel_op(1)).as_bytes());
+    let terminal = terminal_of(&mut turn, 1, Duration::from_secs(5));
+    assert_eq!(terminal["ok"]["stopReason"], "cancelled");
+    assert!(
+        wait_until(Duration::from_secs(2), || state_file(
+            &daemon,
+            "permission.txt"
+        )
+        .iter()
+        .any(|(_, text)| text == "cancelled:\n")),
+        "the cancel never answered the permission: {:?}",
+        state_file(&daemon, "permission.txt")
+    );
+    let listed = ok_of(daemon.client().call(status_of(ws.path(), &handle), CALL));
+    assert_eq!(listed["sessions"][0]["state"], "idle");
+
+    // A cancel on a turn that never answers releases the session.
+    let mut linger = raw_client(&daemon);
+    raw_send(&mut linger, ws.path(), &handle, "linger", 2);
+    let mut watcher = daemon.client();
+    assert!(
+        wait_busy(&mut watcher, ws.path(), &handle),
+        "the linger turn never turned busy"
+    );
+    linger.send_raw(format!("{}\n", cancel_op(2)).as_bytes());
+    // The release behind the cancelled turn stops a unit that carries the
+    // linger descendant, so the terminal error can trail the cancel by the
+    // unit stop rather than the close grace alone.
+    let terminal = terminal_of(&mut linger, 2, Duration::from_secs(15));
+    assert_eq!(terminal["error"]["code"], "cancelled");
+    assert!(
+        wait_until(Duration::from_secs(5), || daemon.state_dirs().is_empty()),
+        "the released session left state behind: {:?}",
+        daemon.state_dirs()
+    );
+
+    // A cancel the worker answers keeps the session. The linger cancel
+    // above released its session, so this phase runs on a fresh one.
+    let answered = handle_of(ok_of(
+        daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL),
+    ));
+    let mut awaiter = raw_client(&daemon);
+    raw_send(&mut awaiter, ws.path(), &answered, "await-cancel", 3);
+    let mut watcher = daemon.client();
+    assert!(
+        wait_busy(&mut watcher, ws.path(), &answered),
+        "the await-cancel turn never turned busy"
+    );
+    awaiter.send_raw(format!("{}\n", cancel_op(3)).as_bytes());
+    let terminal = terminal_of(&mut awaiter, 3, Duration::from_secs(5));
+    assert_eq!(terminal["ok"]["stopReason"], "cancelled");
+    let listed = ok_of(daemon.client().call(status_of(ws.path(), &answered), CALL));
+    assert_eq!(listed["sessions"][0]["state"], "idle");
+    assert_eq!(
+        ok_of(daemon.client().call(close(ws.path(), &answered), CALL)),
+        json!({})
+    );
+}
+
+#[ignore]
+#[test]
+fn answer_budget_fails_explicitly() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let mut a = raw_client(&daemon);
+    raw_spawn(&mut a, ws.path(), "answer 1048576", 1);
+    let terminal = terminal_of(&mut a, 1, CALL);
+    assert_eq!(terminal["error"]["code"], "output_limit");
+    assert_eq!(
+        terminal["error"]["message"],
+        "the answer exceeds the output budget"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || daemon.state_dirs().is_empty()),
+        "state dirs never emptied: {:?}",
+        daemon.state_dirs()
+    );
+}
+
+#[ignore]
+#[test]
+fn abandoned_operations_are_reclaimed() {
+    let ws = private_dir();
+
+    // (a) A spawn abandoned while the source is still starting.
+    let delayed = Daemon::start(
+        &["ACP_PEER_START_DELAY_MS"],
+        &[("ACP_PEER_START_DELAY_MS", "4000")],
+        &[],
+    );
+    let mut a = raw_client(&delayed);
+    raw_spawn(&mut a, ws.path(), "echo", 1);
+    drop(a);
+    assert!(
+        wait_until(Duration::from_secs(10), || delayed.state_dirs().is_empty()),
+        "the abandoned spawn never released its state: {:?}",
+        delayed.state_dirs()
+    );
+
+    // (b) A send abandoned mid-turn cancels the session's turn.
+    let daemon = Daemon::start(&[], &[], &[]);
+    let handle = handle_of(ok_of(
+        daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL),
+    ));
+    let mut send_client = raw_client(&daemon);
+    raw_send(&mut send_client, ws.path(), &handle, "slow 10000", 1);
+    // The disconnect must land during the turn: an abandoned send that never
+    // started leaves the session idle by design.
+    let mut watcher = daemon.client();
+    assert!(
+        wait_busy(&mut watcher, ws.path(), &handle),
+        "the abandoned send never turned busy"
+    );
+    drop(send_client);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let reply = daemon
+                .client()
+                .call(status(ws.path()), Duration::from_secs(2));
+            matches!(
+                &reply,
+                Reply::Ok(value) if value["sessions"].as_array().is_some_and(|sessions| {
+                    sessions.is_empty()
+                        || sessions.iter().all(|entry| entry["state"] == "idle")
+                })
+            )
+        }),
+        "the abandoned send never settled: {:?}",
+        ok_of(daemon.client().call(status(ws.path()), CALL))
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon
+            .state_dirs()
+            .iter()
+            .all(|dir| unit(&unit_name(dir))["ActiveState"] != "active")),
+        "a worker unit stayed active: {:?}",
+        daemon.state_dirs()
+    );
+
+    // (c) A spawn result nobody claims is reclaimed while the client stays
+    // connected, and promptly when the client disconnects.
+    let mut holder = raw_client(&daemon);
+    raw_spawn(&mut holder, ws.path(), "echo", 1);
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the unclaimed spawn was never reclaimed: {:?}",
+        daemon.state_dirs()
+    );
+    let mut leaver = raw_client(&daemon);
+    raw_spawn(&mut leaver, ws.path(), "echo", 1);
+    drop(leaver);
+    assert!(
+        wait_until(Duration::from_secs(5), || daemon.state_dirs().is_empty()),
+        "the disconnected spawn was never reclaimed: {:?}",
+        daemon.state_dirs()
+    );
 }

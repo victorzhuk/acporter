@@ -1,0 +1,2767 @@
+//! MCP stdio bridge: JSON-RPC 2.0 over newline-delimited stdin and stdout,
+//! delegating ACP turns to the daemon through the shared client. Legacy
+//! 2025-11-25 clients get one handshake and inline permission elicitation;
+//! modern 2026-07-28 clients are detected per request and suspend pending
+//! permissions as input-required continuations.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    env,
+    ffi::OsString,
+    io::{self, BufRead, Write},
+    path::PathBuf,
+    process,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Map, Value, json};
+use session::{
+    acp::{Decision, Permission, PermissionOption},
+    random_hex,
+};
+
+use crate::{
+    USAGE,
+    client::{self, CallError, Client, Failure, Frame, Op},
+    endpoint,
+    ipc::Request,
+};
+
+/// One inbound JSON-RPC line; longer lines are refused without parsing.
+const MAX_LINE: usize = 1 << 20;
+
+/// Bound of concurrent tool calls; past this the call is refused with
+/// code 100 instead of queueing without end.
+const MAX_INFLIGHT: usize = 64;
+
+/// Bound of suspended permission continuations; past this a fresh
+/// permission is declined instead of deferred, so nothing is granted
+/// without a tracked continuation.
+const PENDING_CAP: usize = 256;
+
+/// Bound of consumed and expired request-state tombstones, evicting the
+/// oldest first.
+const TOMBSTONE_CAP: usize = 1024;
+
+/// Budget of the stdin sweep that cancels and closes on disconnect.
+const SWEEP: Duration = Duration::from_secs(30);
+
+/// Upper bound of one control-frame write, matching the client write
+/// timeout; the disconnect sweep reserves it before each cancel.
+const WRITE: Duration = Duration::from_secs(10);
+
+/// Interval of the idle sweeper that retires expired continuations.
+const EXPIRY_TICK: Duration = Duration::from_secs(1);
+
+/// Slice of the elicitation wait, so terminal frames stay visible.
+const POLL: Duration = Duration::from_millis(50);
+
+/// The legacy protocol this bridge speaks after `initialize`.
+const PROTOCOL: &str = "2025-11-25";
+
+/// The modern protocol this bridge speaks without a handshake.
+const MODERN: &str = "2026-07-28";
+
+const MODERN_META: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INFO_META: &str = "io.modelcontextprotocol/serverInfo";
+
+const INSTRUCTIONS: &str = "Each tool call delegates one turn to a local ACP source in this workspace. Results are JSON text: acp_spawn returns handle, stopReason and answer; pass the handle to acp_send or acp_close. Sessions close after 15 idle minutes.";
+
+const TIMEOUT_MESSAGE: &str = "the daemon did not answer in time";
+const CLOSED_MESSAGE: &str = "the daemon closed the connection";
+
+/// The MCP surface: tool order and schemas are part of the contract.
+struct Tool {
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    fields: &'static [&'static str],
+    required: &'static [&'static str],
+    read_only: bool,
+}
+
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "acp_spawn",
+        title: "Spawn ACP session",
+        description: "Start a session from an ACP source profile in the current workspace, run the first prompt, and return {handle, stopReason, answer}. Keep the handle for acp_send and acp_close. The session closes after 15 idle minutes.",
+        fields: &["source", "prompt"],
+        required: &["source", "prompt"],
+        read_only: false,
+    },
+    Tool {
+        name: "acp_send",
+        title: "Send ACP prompt",
+        description: "Run one follow-up prompt on an existing session and return {stopReason, answer}.",
+        fields: &["handle", "prompt"],
+        required: &["handle", "prompt"],
+        read_only: false,
+    },
+    Tool {
+        name: "acp_close",
+        title: "Close ACP session",
+        description: "Close a session and stop its worker.",
+        fields: &["handle"],
+        required: &["handle"],
+        read_only: false,
+    },
+    Tool {
+        name: "acp_status",
+        title: "ACP session status",
+        description: "List sessions in the current workspace with source, state, memory and CPU. With a handle, report that session only.",
+        fields: &["handle"],
+        required: &[],
+        read_only: true,
+    },
+];
+
+fn find_tool(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|tool| tool.name == name)
+}
+
+fn tools_value() -> Value {
+    Value::Array(TOOLS.iter().map(tool_entry).collect())
+}
+
+fn tool_entry(tool: &Tool) -> Value {
+    let properties = tool
+        .fields
+        .iter()
+        .map(|field| (field.to_string(), json!({"type": "string"})))
+        .collect::<Map<String, Value>>();
+    let mut entry = json!({
+        "name": tool.name,
+        "title": tool.title,
+        "description": tool.description,
+        "inputSchema": {
+            "type": "object",
+            "properties": Value::Object(properties),
+            "required": tool.required,
+            "additionalProperties": false,
+        },
+    });
+    if tool.read_only {
+        entry["annotations"] = json!({"readOnlyHint": true});
+    }
+    entry
+}
+
+fn server_info() -> Value {
+    json!({"name": "acporter", "version": crate::ipc::BUILD})
+}
+
+/// One JSON-RPC error reply.
+#[derive(Debug)]
+struct McpError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl McpError {
+    fn invalid_params(message: impl Into<String>) -> McpError {
+        McpError {
+            code: -32602,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn method_not_found(message: impl Into<String>) -> McpError {
+        McpError {
+            code: -32601,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn reply(&self, id: &Value) -> Value {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(data) = &self.data {
+            error["data"] = data.clone();
+        }
+        json!({"jsonrpc": "2.0", "id": id, "error": error})
+    }
+}
+
+/// One inbound line after the JSON-RPC envelope check.
+enum Parsed {
+    /// Not a valid JSON-RPC message: `-32600` with this id.
+    Invalid {
+        id: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Response {
+        id: Value,
+        message: Value,
+    },
+}
+
+/// Pure envelope classification: era and state are decided later.
+fn classify(message: &Value) -> Parsed {
+    let Some(object) = message.as_object() else {
+        return Parsed::Invalid { id: Value::Null };
+    };
+    let id = match object.get("id") {
+        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        _ => Value::Null,
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Parsed::Invalid { id };
+    }
+    if object
+        .get("params")
+        .is_some_and(|params| !params.is_object())
+    {
+        return Parsed::Invalid { id };
+    }
+    let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
+    let method = object.get("method").and_then(Value::as_str);
+    let id_key = object.contains_key("id");
+    let valid_id = matches!(
+        object.get("id"),
+        Some(Value::String(_)) | Some(Value::Number(_))
+    );
+    match (method, valid_id) {
+        (Some(method), true) => Parsed::Request {
+            id: object["id"].clone(),
+            method: method.to_owned(),
+            params,
+        },
+        (Some(method), false) if !id_key => Parsed::Notification {
+            method: method.to_owned(),
+            params,
+        },
+        (_, true)
+            if method.is_none()
+                && (object.contains_key("result") || object.contains_key("error")) =>
+        {
+            Parsed::Response {
+                id,
+                message: message.clone(),
+            }
+        }
+        _ => Parsed::Invalid { id },
+    }
+}
+
+/// Modern requests must name the supported version and present client
+/// capabilities before any method dispatch.
+fn modern_guard(params: &Value) -> Result<(), McpError> {
+    let meta = &params["_meta"];
+    if !meta.get(CLIENT_CAPABILITIES).is_some_and(Value::is_object) {
+        return Err(McpError::invalid_params(
+            "_meta.io.modelcontextprotocol/clientCapabilities is required",
+        ));
+    }
+    let requested = meta.get(MODERN_META).cloned().unwrap_or(Value::Null);
+    if requested.as_str() != Some(MODERN) {
+        return Err(McpError {
+            code: -32022,
+            message: "Unsupported protocol version".to_owned(),
+            data: Some(json!({"supported": [MODERN], "requested": requested})),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LegacyState {
+    #[default]
+    Fresh,
+    Initializing,
+    Ready,
+}
+
+#[derive(Default)]
+struct Legacy {
+    state: LegacyState,
+    elicitation: bool,
+}
+
+/// The legacy `initialize` decision, pure so the error table is testable.
+fn legacy_initialize(legacy: &mut Legacy, params: &Value) -> Result<Value, McpError> {
+    if params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .is_none()
+    {
+        return Err(McpError::invalid_params("protocolVersion must be a string"));
+    }
+    if legacy.state != LegacyState::Fresh {
+        return Err(McpError {
+            code: -32600,
+            message: "Invalid Request: already initialized".to_owned(),
+            data: None,
+        });
+    }
+    legacy.state = LegacyState::Initializing;
+    legacy.elicitation = params
+        .get("capabilities")
+        .and_then(|caps| caps.get("elicitation"))
+        .is_some_and(form_elicitation);
+    Ok(json!({
+        "protocolVersion": PROTOCOL,
+        "capabilities": {"tools": {}},
+        "serverInfo": server_info(),
+        "instructions": INSTRUCTIONS,
+    }))
+}
+
+/// One tool call waiting for its terminal frame, with the JSON-RPC id
+/// that cancels it. The key is a bridge-lifetime serial, not the daemon
+/// operation id, so a reconnect cannot route a cancellation into a new
+/// operation that reused the id.
+struct LiveOp {
+    op: Arc<Op>,
+    gate: Arc<Mutex<Gate>>,
+    mcp_id: Option<Value>,
+}
+
+/// Decision gate of one live operation. `cancelled` records a processed
+/// cancellation, and the mutex serializes permission-decision frames
+/// against the cancel frame: whoever holds the gate submits its frame
+/// first, so a cancellation the bridge has recorded is never followed
+/// by a permission decision on the wire. The registry lock never spans
+/// those writes.
+struct Gate {
+    cancelled: bool,
+}
+
+/// A permission deferred as `input_required`, retryable through its
+/// request state. The op stays inside the record so the retry drives the
+/// same turn instead of starting a second one.
+struct Pending {
+    op: Arc<Op>,
+    client: Arc<Client>,
+    action: String,
+    fingerprint: String,
+    expires: Instant,
+    choices: Vec<(String, String)>,
+    fallback: Decision,
+}
+
+/// Bounded set of retired string keys: used request states and
+/// cancelled request ids. The oldest entry is evicted so a hostile host
+/// cannot grow it without end.
+#[derive(Default)]
+struct Tombstones {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl Tombstones {
+    fn insert(&mut self, state: String) {
+        if self.set.len() >= TOMBSTONE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(state.clone());
+        self.order.push_back(state);
+    }
+
+    fn contains(&self, state: &str) -> bool {
+        self.set.contains(state)
+    }
+
+    fn remove(&mut self, state: &str) -> bool {
+        if !self.set.remove(state) {
+            return false;
+        }
+        if let Some(index) = self.order.iter().position(|entry| entry == state) {
+            self.order.remove(index);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Continuations {
+    pending: HashMap<String, Pending>,
+    consumed: Tombstones,
+    expired: Tombstones,
+}
+
+/// Outcome of presenting a request state to the continuation table.
+enum Retry {
+    Consumed,
+    Expired,
+    Unknown,
+    Mismatch,
+    Take {
+        op: Arc<Op>,
+        client: Arc<Client>,
+        action: String,
+        choices: Vec<(String, String)>,
+        fallback: Decision,
+    },
+}
+
+/// The continuation table with an injected clock. Consumed and expired
+/// tombstones outlive the operation they named, so a replay after the
+/// terminal frame still answers `consumed_decision` or `expired_decision`
+/// instead of silently retrying.
+fn retry_outcome(
+    continuations: &mut Continuations,
+    state: &str,
+    fingerprint: &str,
+    now: Instant,
+) -> Retry {
+    sweep_expired(continuations, now);
+    if continuations.consumed.contains(state) {
+        return Retry::Consumed;
+    }
+    if continuations.expired.contains(state) {
+        return Retry::Expired;
+    }
+    let Some(pending) = continuations.pending.get(state) else {
+        return Retry::Unknown;
+    };
+    if now >= pending.expires {
+        drop(continuations.pending.remove(state));
+        continuations.expired.insert(state.to_owned());
+        return Retry::Expired;
+    }
+    if pending.fingerprint != fingerprint {
+        return Retry::Mismatch;
+    }
+    let pending = continuations
+        .pending
+        .remove(state)
+        .expect("the state is still pending");
+    continuations.consumed.insert(state.to_owned());
+    Retry::Take {
+        op: pending.op,
+        client: pending.client,
+        action: pending.action,
+        choices: pending.choices,
+        fallback: pending.fallback,
+    }
+}
+
+fn sweep_expired(continuations: &mut Continuations, now: Instant) {
+    let expired: Vec<String> = continuations
+        .pending
+        .iter()
+        .filter(|(_, pending)| now >= pending.expires)
+        .map(|(state, _)| state.clone())
+        .collect();
+    for state in expired {
+        if let Some(pending) = continuations.pending.remove(&state) {
+            drop(pending);
+            continuations.expired.insert(state);
+        }
+    }
+}
+
+/// Per-request context of one tool call.
+struct CallContext {
+    id: Value,
+    modern: bool,
+    elicitation: bool,
+    progress_token: Option<Value>,
+    answers: Option<Value>,
+}
+
+/// The workspace as a path and its wire form.
+struct Site {
+    path: PathBuf,
+    text: String,
+}
+
+struct Server {
+    workspace: Result<PathBuf, String>,
+    socket: PathBuf,
+    client: Mutex<Option<Arc<Client>>>,
+    out: io::Stdout,
+    inflight: AtomicUsize,
+    next_live: AtomicU64,
+    next_elicitation: AtomicU64,
+    live: Mutex<HashMap<u64, LiveOp>>,
+    continuations: Mutex<Continuations>,
+    /// JSON-RPC ids cancelled before their operation registered, keyed
+    /// by the compact JSON of the id; bounded and evicted like
+    /// tombstones, so a late registration still loses its reply.
+    cancelled: Mutex<Tombstones>,
+    provisional: Mutex<HashMap<String, PathBuf>>,
+    legacy: Mutex<Legacy>,
+    elicitations: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    disconnected: AtomicBool,
+}
+
+pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
+    if !args.is_empty() {
+        return Err((2, USAGE.to_string()));
+    }
+    let workspace = match env::current_dir() {
+        Ok(dir) => Ok(dir),
+        Err(error) => Err(format!("cannot read the working directory: {error}")),
+    };
+    let socket =
+        endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
+    let server = Arc::new(Server {
+        workspace,
+        socket,
+        client: Mutex::new(None),
+        out: io::stdout(),
+        inflight: AtomicUsize::new(0),
+        next_live: AtomicU64::new(0),
+        next_elicitation: AtomicU64::new(0),
+        live: Mutex::new(HashMap::new()),
+        continuations: Mutex::new(Continuations::default()),
+        cancelled: Mutex::new(Tombstones::default()),
+        provisional: Mutex::new(HashMap::new()),
+        legacy: Mutex::new(Legacy::default()),
+        elicitations: Mutex::new(HashMap::new()),
+        disconnected: AtomicBool::new(false),
+    });
+    spawn_sweeper(&server);
+    serve(&server)
+}
+
+#[derive(Debug, PartialEq)]
+enum Inbound {
+    Eof,
+    Rejected,
+    Text(String),
+}
+
+/// One bounded read step over the stdin buffer.
+enum Step {
+    /// A complete line was appended; consume this many bytes.
+    Done(usize),
+    /// The line ran past the budget; consume and skip the rest.
+    Reject(usize),
+    /// A partial line was appended; consume and continue.
+    Keep(usize),
+}
+
+/// Reads one newline-terminated line within `MAX_LINE`: chunks arrive
+/// through `fill_buf`, an oversized line is dropped whole and the
+/// reader is left positioned after its newline.
+fn read_line(reader: &mut impl BufRead) -> Inbound {
+    let mut bytes = Vec::new();
+    loop {
+        let step = {
+            let chunk = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(chunk) => chunk,
+                Err(_) => return Inbound::Eof,
+            };
+            match chunk.iter().position(|byte| *byte == b'\n') {
+                Some(newline) => {
+                    bytes.extend_from_slice(&chunk[..newline]);
+                    Step::Done(newline + 1)
+                }
+                None if bytes.len() + chunk.len() > MAX_LINE => Step::Reject(chunk.len()),
+                None => {
+                    bytes.extend_from_slice(chunk);
+                    Step::Keep(chunk.len())
+                }
+            }
+        };
+        match step {
+            Step::Done(consumed) => {
+                reader.consume(consumed);
+                return decode_line(bytes);
+            }
+            Step::Reject(consumed) => {
+                reader.consume(consumed);
+                skip_line(reader);
+                return Inbound::Rejected;
+            }
+            Step::Keep(consumed) => reader.consume(consumed),
+        }
+    }
+    if bytes.is_empty() {
+        return Inbound::Eof;
+    }
+    decode_line(bytes)
+}
+
+/// Discards bytes through the next newline, so a rejected line cannot
+/// resurface as follow-up messages.
+fn skip_line(reader: &mut impl BufRead) {
+    loop {
+        let (consumed, complete) = {
+            let chunk = match reader.fill_buf() {
+                Ok([]) | Err(_) => return,
+                Ok(chunk) => chunk,
+            };
+            match chunk.iter().position(|byte| *byte == b'\n') {
+                Some(newline) => (newline + 1, true),
+                None => (chunk.len(), false),
+            }
+        };
+        reader.consume(consumed);
+        if complete {
+            return;
+        }
+    }
+}
+
+fn decode_line(bytes: Vec<u8>) -> Inbound {
+    if bytes.len() > MAX_LINE {
+        return Inbound::Rejected;
+    }
+    match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            while text.ends_with('\n') || text.ends_with('\r') {
+                text.pop();
+            }
+            Inbound::Text(text)
+        }
+        Err(_) => Inbound::Rejected,
+    }
+}
+
+/// Reads stdin until EOF; every tool call runs on its own thread. The
+/// process ends through `fail_disconnect`, never by returning.
+fn serve(server: &Arc<Server>) -> ! {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    loop {
+        match read_line(&mut reader) {
+            Inbound::Eof => fail_disconnect(server, 0),
+            Inbound::Rejected => {
+                let error = McpError {
+                    code: -32600,
+                    message: "Invalid Request: message too large or not UTF-8".to_owned(),
+                    data: None,
+                };
+                if !emit(server, &error.reply(&Value::Null)) {
+                    fail_disconnect(server, 1);
+                }
+            }
+            Inbound::Text(text) => handle_text(server, &text),
+        }
+    }
+}
+
+fn handle_text(server: &Arc<Server>, text: &str) {
+    let Ok(message) = serde_json::from_str::<Value>(text) else {
+        let error = McpError {
+            code: -32700,
+            message: "Parse error".to_owned(),
+            data: None,
+        };
+        reply(server, &error.reply(&Value::Null));
+        return;
+    };
+    match classify(&message) {
+        Parsed::Invalid { id } => {
+            let error = McpError {
+                code: -32600,
+                message: "Invalid Request".to_owned(),
+                data: None,
+            };
+            reply(server, &error.reply(&id));
+        }
+        Parsed::Request { id, method, params } => route_request(server, id, &method, &params),
+        Parsed::Notification { method, params } => handle_notification(server, &method, &params),
+        Parsed::Response { id, message } => route_response(server, &id, message),
+    }
+}
+
+/// One JSON-RPC result or error, or a reply the tool-call thread owns.
+enum Outcome {
+    Result(Value),
+    Error(McpError),
+    Deferred,
+}
+
+fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value) {
+    let modern = params
+        .get("_meta")
+        .and_then(Value::as_object)
+        .is_some_and(|meta| meta.contains_key(MODERN_META));
+    let outcome = if modern {
+        modern_request(server, &id, method, params)
+    } else {
+        legacy_request(server, &id, method, params)
+    };
+    match outcome {
+        Outcome::Result(result) => reply(
+            server,
+            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        ),
+        Outcome::Error(error) => reply(server, &error.reply(&id)),
+        Outcome::Deferred => {}
+    }
+}
+
+fn modern_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value) -> Outcome {
+    if let Err(error) = modern_guard(params) {
+        return Outcome::Error(error);
+    }
+    match method {
+        "ping" => Outcome::Result(json!({"resultType": "complete"})),
+        "server/discover" => {
+            let mut meta = Map::new();
+            meta.insert(SERVER_INFO_META.to_string(), server_info());
+            Outcome::Result(json!({
+                "resultType": "complete",
+                "supportedVersions": [MODERN],
+                "capabilities": {"tools": {}},
+                "_meta": Value::Object(meta),
+                "instructions": INSTRUCTIONS,
+                "ttlMs": 3_600_000i64,
+                "cacheScope": "public",
+            }))
+        }
+        "tools/list" => {
+            if params.get("cursor").is_some() {
+                return Outcome::Error(McpError::invalid_params("cursor is not supported"));
+            }
+            Outcome::Result(json!({
+                "resultType": "complete",
+                "tools": tools_value(),
+                "ttlMs": 3_600_000i64,
+                "cacheScope": "public",
+            }))
+        }
+        "tools/call" => start_tool_call(server, id.clone(), params.clone()),
+        other => Outcome::Error(McpError::method_not_found(format!(
+            "Method not found: {other}; this server supports {MODERN} without a handshake"
+        ))),
+    }
+}
+
+fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value) -> Outcome {
+    match method {
+        "initialize" => {
+            let mut legacy = server.legacy.lock().unwrap();
+            match legacy_initialize(&mut legacy, params) {
+                Ok(result) => Outcome::Result(result),
+                Err(error) => Outcome::Error(error),
+            }
+        }
+        "ping" => Outcome::Result(json!({})),
+        "tools/list" => {
+            if !ready(server) {
+                return Outcome::Error(not_initialized());
+            }
+            Outcome::Result(json!({"tools": tools_value()}))
+        }
+        "tools/call" => {
+            if !ready(server) {
+                return Outcome::Error(not_initialized());
+            }
+            start_tool_call(server, id.clone(), params.clone())
+        }
+        other => Outcome::Error(McpError::method_not_found(format!(
+            "Method not found: {other}"
+        ))),
+    }
+}
+
+fn ready(server: &Server) -> bool {
+    server.legacy.lock().unwrap().state == LegacyState::Ready
+}
+
+fn not_initialized() -> McpError {
+    McpError {
+        code: -32000,
+        message: "Server not initialized".to_owned(),
+        data: None,
+    }
+}
+
+fn handle_notification(server: &Arc<Server>, method: &str, params: &Value) {
+    match method {
+        "notifications/initialized" => {
+            let mut legacy = server.legacy.lock().unwrap();
+            if legacy.state == LegacyState::Initializing {
+                legacy.state = LegacyState::Ready;
+            }
+        }
+        "notifications/cancelled" => {
+            let Some(request_id) = params.get("requestId") else {
+                return;
+            };
+            let stopped = {
+                let mut live = server.live.lock().unwrap();
+                server
+                    .cancelled
+                    .lock()
+                    .unwrap()
+                    .insert(request_id.to_string());
+                let found = live
+                    .values_mut()
+                    .find(|live| live.mcp_id.as_ref() == Some(request_id));
+                found.map(|live| {
+                    live.gate.lock().unwrap().cancelled = true;
+                    (Arc::clone(&live.op), Arc::clone(&live.gate))
+                })
+            };
+            if let Some((op, gate)) = stopped {
+                stop_turn(server, &op, &gate);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn route_response(server: &Arc<Server>, id: &Value, message: Value) {
+    let Some(elicitation_id) = id.as_str().map(str::to_owned) else {
+        return;
+    };
+    let sender = server.elicitations.lock().unwrap().remove(&elicitation_id);
+    if let Some(sender) = sender {
+        let _ = sender.send(message);
+    }
+}
+
+/// Bounds concurrent tool calls and hands each one its own thread; the
+/// thread owns the JSON-RPC reply.
+fn start_tool_call(server: &Arc<Server>, id: Value, params: Value) -> Outcome {
+    if server.inflight.load(Ordering::Acquire) >= MAX_INFLIGHT {
+        return Outcome::Error(McpError {
+            code: 100,
+            message: "too many in-flight requests".to_owned(),
+            data: None,
+        });
+    }
+    server.inflight.fetch_add(1, Ordering::AcqRel);
+    let server = Arc::clone(server);
+    thread::spawn(move || {
+        tool_call(&server, &id, &params);
+        server.inflight.fetch_sub(1, Ordering::AcqRel);
+    });
+    Outcome::Deferred
+}
+
+fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
+    let modern = params
+        .get("_meta")
+        .and_then(Value::as_object)
+        .is_some_and(|meta| meta.contains_key(MODERN_META));
+    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+        return tool_error(server, id, &McpError::invalid_params("name is required"));
+    };
+    let arguments = match params.get("arguments") {
+        None => Map::new(),
+        Some(Value::Object(arguments)) => arguments.clone(),
+        Some(_) => {
+            return tool_error(
+                server,
+                id,
+                &McpError::invalid_params("arguments must be an object"),
+            );
+        }
+    };
+    let Some(tool) = find_tool(tool_name) else {
+        return tool_error(
+            server,
+            id,
+            &McpError::invalid_params(format!("Unknown tool: {tool_name}")),
+        );
+    };
+    if let Err(message) = validate_arguments(tool, &arguments) {
+        return tool_failure(server, id, modern, "invalid_arguments", &message);
+    }
+    if params
+        .get("requestState")
+        .is_some_and(|state| !state.is_string())
+    {
+        return tool_error(
+            server,
+            id,
+            &McpError::invalid_params("requestState must be a string"),
+        );
+    }
+    if matches!(tool.name, "acp_close" | "acp_status") && params.get("requestState").is_some() {
+        return tool_error(
+            server,
+            id,
+            &McpError::invalid_params(format!("requestState is not valid for {}", tool.name)),
+        );
+    }
+    let site = match &server.workspace {
+        Ok(dir) => Site {
+            text: dir.to_string_lossy().into_owned(),
+            path: dir.clone(),
+        },
+        Err(message) => {
+            return tool_failure(server, id, modern, "invalid_workspace", message);
+        }
+    };
+    // A handle the host names now is the host's responsibility, even if
+    // this call fails: the bridge never closes it behind the host's back.
+    if let Some(handle) = arguments.get("handle").and_then(Value::as_str) {
+        server.provisional.lock().unwrap().remove(handle);
+    }
+    let context = CallContext {
+        id: id.clone(),
+        modern,
+        elicitation: elicitation_capable(server, params, modern),
+        progress_token: params
+            .get("_meta")
+            .and_then(|meta| meta.get("progressToken"))
+            .filter(|token| token.is_string() || token.is_number())
+            .cloned(),
+        answers: params.get("inputResponses").cloned(),
+    };
+    let state = params.get("requestState").and_then(Value::as_str);
+    match (tool.name, state) {
+        ("acp_spawn" | "acp_send", Some(state)) => {
+            retry_call(server, id, tool, &arguments, state, context, &site)
+        }
+        ("acp_spawn", None) => turn_call(
+            server,
+            id,
+            tool,
+            &arguments,
+            context,
+            &site,
+            Request::Spawn {
+                cwd: site.text.clone(),
+                source: arguments["source"].as_str().expect("validated").to_owned(),
+                prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
+            },
+        ),
+        ("acp_send", None) => turn_call(
+            server,
+            id,
+            tool,
+            &arguments,
+            context,
+            &site,
+            Request::Send {
+                cwd: site.text.clone(),
+                handle: arguments["handle"].as_str().expect("validated").to_owned(),
+                prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
+            },
+        ),
+        ("acp_close", None) => simple_call(
+            server,
+            id,
+            modern,
+            Request::Close {
+                cwd: site.text.clone(),
+                handle: arguments["handle"].as_str().expect("validated").to_owned(),
+            },
+        ),
+        ("acp_status", None) => simple_call(
+            server,
+            id,
+            modern,
+            Request::Status {
+                cwd: site.text.clone(),
+                handle: arguments
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+        ),
+        _ => unreachable!("validated tool and request state"),
+    }
+}
+
+/// Schema validation of one call's arguments; failures are tool
+/// execution errors, not protocol errors.
+fn validate_arguments(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), String> {
+    for field in tool.fields {
+        match arguments.get(*field) {
+            None => {
+                if tool.required.contains(field) {
+                    return Err(format!("{}: `{field}` is required", tool.name));
+                }
+            }
+            Some(value) => {
+                if value.as_str().is_none_or(str::is_empty) {
+                    return Err(format!(
+                        "{}: `{field}` must be a non-empty string",
+                        tool.name
+                    ));
+                }
+            }
+        }
+    }
+    for key in arguments.keys() {
+        if !tool.fields.contains(&key.as_str()) {
+            return Err(format!("{}: unknown argument `{key}`", tool.name));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a client `elicitation` capability declares form mode: an
+/// empty object is form-only, a capability naming url mode without form
+/// is url-only and cannot answer the form schema this bridge sends.
+fn form_elicitation(capability: &Value) -> bool {
+    let Some(object) = capability.as_object() else {
+        return false;
+    };
+    if object.is_empty() {
+        return true;
+    }
+    if object.contains_key("url") {
+        return object.contains_key("form");
+    }
+    true
+}
+
+fn elicitation_capable(server: &Arc<Server>, params: &Value, modern: bool) -> bool {
+    if modern {
+        return params
+            .get("_meta")
+            .and_then(|meta| meta.get(CLIENT_CAPABILITIES))
+            .and_then(|caps| caps.get("elicitation"))
+            .is_some_and(form_elicitation);
+    }
+    server.legacy.lock().unwrap().elicitation
+}
+
+fn tool_error(server: &Arc<Server>, id: &Value, error: &McpError) {
+    reply(server, &error.reply(id));
+}
+
+fn tool_failure(server: &Arc<Server>, id: &Value, modern: bool, code: &str, message: &str) {
+    let value = json!({"code": code, "message": message});
+    reply(
+        server,
+        &json!({"jsonrpc": "2.0", "id": id, "result": envelope(modern, &value, true)}),
+    );
+}
+
+fn tool_success(server: &Arc<Server>, id: &Value, modern: bool, ok: &Value) {
+    reply(
+        server,
+        &json!({"jsonrpc": "2.0", "id": id, "result": envelope(modern, ok, false)}),
+    );
+}
+
+fn envelope(modern: bool, structured: &Value, error: bool) -> Value {
+    let text = serde_json::to_string(structured).expect("tool values are valid JSON");
+    let mut result = json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": error,
+    });
+    if modern {
+        let mut meta = Map::new();
+        meta.insert(SERVER_INFO_META.to_string(), server_info());
+        result["resultType"] = json!("complete");
+        result["_meta"] = Value::Object(meta);
+    }
+    result
+}
+
+fn simple_call(server: &Arc<Server>, id: &Value, modern: bool, request: Request) {
+    let client = match connected(server) {
+        Ok(client) => client,
+        Err(message) => return tool_failure(server, id, modern, "daemon_unavailable", &message),
+    };
+    match client.call(request, client::CALL) {
+        Ok(ok) => tool_success(server, id, modern, &ok),
+        Err(CallError::Fault { code, message }) => {
+            tool_failure(server, id, modern, &code, &message)
+        }
+        Err(CallError::Timeout) => {
+            tool_failure(server, id, modern, "daemon_timeout", TIMEOUT_MESSAGE)
+        }
+        Err(CallError::Closed) => {
+            tool_failure(server, id, modern, "daemon_unavailable", CLOSED_MESSAGE)
+        }
+        Err(CallError::Io(error)) => {
+            tool_failure(server, id, modern, "daemon_unavailable", &error.to_string())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn turn_call(
+    server: &Arc<Server>,
+    id: &Value,
+    tool: &'static Tool,
+    arguments: &Map<String, Value>,
+    context: CallContext,
+    site: &Site,
+    request: Request,
+) {
+    let client = match connected(server) {
+        Ok(client) => client,
+        Err(message) => {
+            return tool_failure(server, id, context.modern, "daemon_unavailable", &message);
+        }
+    };
+    let op = match client.request(request) {
+        Ok(op) => Arc::new(op),
+        Err(failure) => {
+            return tool_failure(
+                server,
+                id,
+                context.modern,
+                &daemon_code(&failure),
+                &daemon_message(&failure),
+            );
+        }
+    };
+    let (key, gate) = register_live(server, &op, id);
+    let outcome = drive(server, &op, &client, &context, tool.name, arguments, &gate);
+    conclude(server, id, key, tool, outcome, &context, site, client);
+}
+
+fn retry_call(
+    server: &Arc<Server>,
+    id: &Value,
+    tool: &'static Tool,
+    arguments: &Map<String, Value>,
+    state: &str,
+    context: CallContext,
+    site: &Site,
+) {
+    let fingerprint_value = fingerprint(tool.name, arguments);
+    let taken = {
+        let mut continuations = server.continuations.lock().unwrap();
+        retry_outcome(
+            &mut continuations,
+            state,
+            &fingerprint_value,
+            Instant::now(),
+        )
+    };
+    let (op, client, action, choices, fallback) = match taken {
+        Retry::Take {
+            op,
+            client,
+            action,
+            choices,
+            fallback,
+        } => (op, client, action, choices, fallback),
+        Retry::Consumed => {
+            return tool_failure(
+                server,
+                id,
+                context.modern,
+                "consumed_decision",
+                "the request state was already used",
+            );
+        }
+        Retry::Expired => {
+            return tool_failure(
+                server,
+                id,
+                context.modern,
+                "expired_decision",
+                "the request state expired",
+            );
+        }
+        Retry::Unknown => {
+            return tool_failure(
+                server,
+                id,
+                context.modern,
+                "unknown_decision",
+                "unknown or foreign request state",
+            );
+        }
+        Retry::Mismatch => {
+            return tool_error(
+                server,
+                id,
+                &McpError::invalid_params("requestState does not belong to these arguments"),
+            );
+        }
+    };
+    // A retry only ever presents a choice to a modern client that
+    // negotiated form elicitation; every other context gets the
+    // non-permissive fallback, so an ineligible host cannot select an
+    // option. Registration precedes the decision, and the gate keeps
+    // the decision frame behind any cancellation the bridge records.
+    let decision = retry_decision(
+        context.modern && context.elicitation,
+        context.answers.as_ref(),
+        &choices,
+        &fallback,
+    );
+    let (key, gate) = register_live(server, &op, id);
+    let submitted = {
+        let gate = gate.lock().unwrap();
+        if gate.cancelled {
+            // An observed cancellation is never followed by a decision;
+            // the gate already asked the daemon to end this turn.
+            Ok(())
+        } else {
+            op.decide(&action, &decision)
+                .map_err(|failure| (daemon_code(&failure), daemon_message(&failure)))
+        }
+    };
+    // A rejection means the daemon no longer holds the action; nothing
+    // re-grants it, so driving on can only end in the daemon's decline.
+    let outcome = match submitted {
+        Err((code, message)) => Drive::Fault { code, message },
+        Ok(()) => drive(server, &op, &client, &context, tool.name, arguments, &gate),
+    };
+    conclude(server, id, key, tool, outcome, &context, site, client);
+}
+
+/// The decision a retry submits. Only a modern call that negotiated
+/// form elicitation may present a choice; any other context keeps the
+/// non-permissive fallback.
+fn retry_decision(
+    eligible: bool,
+    answers: Option<&Value>,
+    choices: &[(String, String)],
+    fallback: &Decision,
+) -> Decision {
+    if !eligible {
+        return fallback.clone();
+    }
+    match answers.and_then(|answers| answers.get("permission")) {
+        Some(answer) => decision_from_answer(answer, choices, fallback),
+        None => fallback.clone(),
+    }
+}
+
+fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Mutex<Gate>>) {
+    let key = server.next_live.fetch_add(1, Ordering::Relaxed) + 1;
+    let gate = Arc::new(Mutex::new(Gate { cancelled: false }));
+    let cancelled = {
+        let mut live = server.live.lock().unwrap();
+        let cancelled = server.cancelled.lock().unwrap().remove(&id.to_string());
+        live.insert(
+            key,
+            LiveOp {
+                op: Arc::clone(op),
+                gate: Arc::clone(&gate),
+                mcp_id: Some(id.clone()),
+            },
+        );
+        cancelled
+    };
+    if cancelled {
+        // The cancellation arrived before registration; the reply is
+        // lost and the turn stops here.
+        stop_turn(server, op, &gate);
+    }
+    (key, gate)
+}
+
+/// Removes the live entry and reports whether the host cancelled the
+/// JSON-RPC request; a cancelled call loses its reply.
+fn finish_live(server: &Arc<Server>, key: u64) -> bool {
+    match server.live.lock().unwrap().remove(&key) {
+        Some(live) => live.gate.lock().unwrap().cancelled,
+        None => false,
+    }
+}
+
+/// Cancels the turn on the daemon and retires every continuation record
+/// that would still drive it: a stopped request neither keeps live
+/// state nor grants a decision after the fact. The cancel frame goes
+/// out under the gate, so a decision submitted after this call observes
+/// the cancellation.
+fn stop_turn(server: &Arc<Server>, op: &Arc<Op>, gate: &Mutex<Gate>) {
+    {
+        let mut gate = gate.lock().unwrap();
+        gate.cancelled = true;
+        let _ = op.cancel();
+    }
+    let mut continuations = server.continuations.lock().unwrap();
+    let stopped: Vec<String> = continuations
+        .pending
+        .iter()
+        .filter(|(_, pending)| Arc::ptr_eq(&pending.op, op))
+        .map(|(state, _)| state.clone())
+        .collect();
+    for state in stopped {
+        if let Some(pending) = continuations.pending.remove(&state) {
+            drop(pending);
+            continuations.consumed.insert(state);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conclude(
+    server: &Arc<Server>,
+    id: &Value,
+    key: u64,
+    tool: &'static Tool,
+    outcome: Drive,
+    context: &CallContext,
+    site: &Site,
+    client: Arc<Client>,
+) {
+    let cancelled = finish_live(server, key);
+    server.cancelled.lock().unwrap().remove(&id.to_string());
+    if cancelled {
+        // The host cancelled this request; it gets no reply and no
+        // continuation record survives to grant anything later.
+        return;
+    }
+    match outcome {
+        Drive::Ok(value) => {
+            if tool.name == "acp_spawn" {
+                claim_spawn(server, id, client, &value, site, context.modern);
+            } else {
+                tool_success(server, id, context.modern, &value);
+            }
+        }
+        Drive::Fault { code, message } => tool_failure(server, id, context.modern, &code, &message),
+        Drive::InputRequired(result) => {
+            reply(
+                server,
+                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            );
+        }
+    }
+}
+
+/// Takes ownership of a spawned session for the host. Provisional
+/// ownership is registered before the claim, so a disconnect always
+/// sees the handle, and the claim uses the client that carried the
+/// turn. A claim that lands after disconnect cleanup closes what it
+/// revived and follows the shutdown: the host never sees a session the
+/// bridge cannot vouch for.
+fn claim_spawn(
+    server: &Arc<Server>,
+    id: &Value,
+    client: Arc<Client>,
+    value: &Value,
+    site: &Site,
+    modern: bool,
+) {
+    let Some(handle) = value
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        tool_success(server, id, modern, value);
+        return;
+    };
+    server
+        .provisional
+        .lock()
+        .unwrap()
+        .insert(handle.clone(), site.path.clone());
+    if client.claim(&site.text, &handle).is_err() {
+        let _ = client.call(
+            Request::Close {
+                cwd: site.text.clone(),
+                handle: handle.clone(),
+            },
+            client::CALL,
+        );
+        fail_disconnect(server, 1);
+    }
+    if server.disconnected.load(Ordering::Acquire) {
+        // Disconnect cleanup ran while the claim was in flight and may
+        // have missed this handle; close it here without waiting.
+        let _ = client.call(
+            Request::Close {
+                cwd: site.text.clone(),
+                handle,
+            },
+            client::CALL,
+        );
+        fail_disconnect(server, 1);
+    }
+    tool_success(server, id, modern, value);
+}
+
+enum Drive {
+    Ok(Value),
+    Fault { code: String, message: String },
+    InputRequired(Value),
+}
+
+enum PermissionStep {
+    Continue,
+    InputRequired(Value),
+    Terminal(Frame),
+    Fault { code: String, message: String },
+}
+
+fn drive(
+    server: &Arc<Server>,
+    op: &Arc<Op>,
+    client: &Arc<Client>,
+    context: &CallContext,
+    tool_name: &'static str,
+    arguments: &Map<String, Value>,
+    gate: &Mutex<Gate>,
+) -> Drive {
+    let end = Instant::now() + client::TURN;
+    let mut inbox: VecDeque<Frame> = VecDeque::new();
+    let mut progress = 0u64;
+    loop {
+        let frame = match inbox.pop_front() {
+            Some(frame) => frame,
+            None => {
+                let now = Instant::now();
+                if now >= end {
+                    return Drive::Fault {
+                        code: "daemon_timeout".to_owned(),
+                        message: TIMEOUT_MESSAGE.to_owned(),
+                    };
+                }
+                match op.next(end - now) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => continue,
+                    Err(failure) => {
+                        return Drive::Fault {
+                            code: daemon_code(&failure),
+                            message: daemon_message(&failure),
+                        };
+                    }
+                }
+            }
+        };
+        match frame {
+            Frame::Update(update) => {
+                progress += 1;
+                emit_progress(server, context, progress, &update);
+            }
+            Frame::Permission {
+                action,
+                request,
+                expires_in,
+            } => {
+                let step = if !context.elicitation {
+                    match op.decide(&action, &request.decline()) {
+                        Ok(()) => PermissionStep::Continue,
+                        Err(failure) => PermissionStep::Fault {
+                            code: daemon_code(&failure),
+                            message: daemon_message(&failure),
+                        },
+                    }
+                } else if context.modern {
+                    input_required(
+                        server, op, client, &action, tool_name, arguments, &request, expires_in,
+                    )
+                } else {
+                    legacy_elicitation(server, op, &action, &request, expires_in, &mut inbox, gate)
+                };
+                match step {
+                    PermissionStep::Continue => {}
+                    PermissionStep::InputRequired(result) => {
+                        return Drive::InputRequired(result);
+                    }
+                    PermissionStep::Terminal(frame) => return terminal(frame),
+                    PermissionStep::Fault { code, message } => {
+                        return Drive::Fault { code, message };
+                    }
+                }
+            }
+            // A decision acceptance is bookkeeping; a rejection means the
+            // daemon no longer holds the action and has declined or will
+            // decline at its deadline, so nothing is granted either way.
+            Frame::Accepted(_) | Frame::Rejected { .. } => {}
+            Frame::Ok(value) => return Drive::Ok(value),
+            Frame::Error { code, message } => return Drive::Fault { code, message },
+        }
+    }
+}
+
+fn terminal(frame: Frame) -> Drive {
+    match frame {
+        Frame::Ok(value) => Drive::Ok(value),
+        Frame::Error { code, message } => Drive::Fault { code, message },
+        _ => unreachable!("only terminal frames are passed here"),
+    }
+}
+
+/// Defers one permission as `input_required`. Without capacity or a
+/// request state the permission is declined: a deferred decision is a
+/// tracked resource, never an implied grant.
+#[allow(clippy::too_many_arguments)]
+fn input_required(
+    server: &Arc<Server>,
+    op: &Arc<Op>,
+    client: &Arc<Client>,
+    action: &str,
+    tool_name: &'static str,
+    arguments: &Map<String, Value>,
+    request: &Permission,
+    expires_in: Duration,
+) -> PermissionStep {
+    let fallback = request.decline();
+    let Some(state) = random_hex(32) else {
+        let _ = op.decide(action, &fallback);
+        return PermissionStep::Continue;
+    };
+    let choices: Vec<(String, String)> = labels(&request.options)
+        .into_iter()
+        .zip(request.options.iter().map(|option| option.id.clone()))
+        .collect();
+    {
+        let mut continuations = server.continuations.lock().unwrap();
+        sweep_expired(&mut continuations, Instant::now());
+        if continuations.pending.len() >= PENDING_CAP {
+            drop(continuations);
+            let _ = op.decide(action, &fallback);
+            return PermissionStep::Continue;
+        }
+        continuations.pending.insert(
+            state.clone(),
+            Pending {
+                op: Arc::clone(op),
+                client: Arc::clone(client),
+                action: action.to_owned(),
+                fingerprint: fingerprint(tool_name, arguments),
+                expires: Instant::now() + expires_in,
+                choices,
+                fallback: fallback.clone(),
+            },
+        );
+    }
+    let mut params = Map::new();
+    params.insert(
+        "message".to_owned(),
+        json!(format!("{}: choose a permission option", request.title)),
+    );
+    params.insert(
+        "requestedSchema".to_owned(),
+        requested_schema(&labels(&request.options)),
+    );
+    PermissionStep::InputRequired(json!({
+        "resultType": "input_required",
+        "inputRequests": {
+            "permission": {"method": "elicitation/create", "params": Value::Object(params)},
+        },
+        "requestState": state,
+    }))
+}
+
+/// Asks on the legacy elicitation channel and waits for the answer,
+/// watching the operation for a terminal frame so a cancelled turn never
+/// blocks on a host that stopped reading.
+fn legacy_elicitation(
+    server: &Arc<Server>,
+    op: &Arc<Op>,
+    action: &str,
+    request: &Permission,
+    expires_in: Duration,
+    inbox: &mut VecDeque<Frame>,
+    gate: &Mutex<Gate>,
+) -> PermissionStep {
+    let schema_labels = labels(&request.options);
+    let choices: Vec<(String, String)> = schema_labels
+        .iter()
+        .cloned()
+        .zip(request.options.iter().map(|option| option.id.clone()))
+        .collect();
+    let fallback = request.decline();
+    let serial = server.next_elicitation.fetch_add(1, Ordering::Relaxed) + 1;
+    let elicitation_id = format!("acporter-{serial}");
+    let (sender, receiver) = mpsc::channel::<Value>();
+    server
+        .elicitations
+        .lock()
+        .unwrap()
+        .insert(elicitation_id.clone(), sender);
+    let message = json!({
+        "jsonrpc": "2.0",
+        "id": elicitation_id,
+        "method": "elicitation/create",
+        "params": {
+            "message": format!("{}: choose a permission option", request.title),
+            "requestedSchema": requested_schema(&schema_labels),
+        },
+    });
+    if !emit(server, &message) {
+        server.elicitations.lock().unwrap().remove(&elicitation_id);
+        fail_disconnect(server, 1);
+    }
+    enum Waited {
+        Decision(Decision),
+        Terminal(Frame),
+        Lost(Failure),
+    }
+    let end = Instant::now() + expires_in;
+    let waited = loop {
+        match receiver.recv_timeout(POLL) {
+            Ok(response) => {
+                break Waited::Decision(decision_from_response(&response, &choices, &fallback));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Waited::Decision(fallback.clone()),
+        }
+        match op.next(Duration::ZERO) {
+            Ok(Some(frame @ (Frame::Ok(_) | Frame::Error { .. }))) => {
+                break Waited::Terminal(frame);
+            }
+            Ok(Some(frame)) => inbox.push_back(frame),
+            Ok(None) => {}
+            Err(failure) => break Waited::Lost(failure),
+        }
+        if Instant::now() >= end {
+            break Waited::Decision(fallback.clone());
+        }
+    };
+    server.elicitations.lock().unwrap().remove(&elicitation_id);
+    match waited {
+        Waited::Decision(decision) => {
+            // An observed cancellation is never followed by a decision;
+            // the gate already asked the daemon to end this turn.
+            let gate = gate.lock().unwrap();
+            if gate.cancelled {
+                PermissionStep::Continue
+            } else if let Err(failure) = op.decide(action, &decision) {
+                PermissionStep::Fault {
+                    code: daemon_code(&failure),
+                    message: daemon_message(&failure),
+                }
+            } else {
+                PermissionStep::Continue
+            }
+        }
+        Waited::Terminal(frame) => PermissionStep::Terminal(frame),
+        Waited::Lost(failure) => PermissionStep::Fault {
+            code: daemon_code(&failure),
+            message: daemon_message(&failure),
+        },
+    }
+}
+
+fn requested_schema(labels: &[String]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "choice": {"type": "string", "title": "Permission choice", "enum": labels},
+        },
+        "required": ["choice"],
+    })
+}
+
+/// Option labels for the elicitation enum: plain names while they are
+/// distinct, disambiguated with kind and position otherwise.
+fn labels(options: &[PermissionOption]) -> Vec<String> {
+    let distinct = options
+        .iter()
+        .map(|option| &option.name)
+        .collect::<HashSet<_>>()
+        .len()
+        == options.len();
+    options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            if distinct {
+                option.name.clone()
+            } else {
+                format!("{} ({}) #{}", option.name, option.kind, index + 1)
+            }
+        })
+        .collect()
+}
+
+/// Maps an elicitation answer to a decision. Anything that is not an
+/// explicit accept of a listed choice declines.
+fn decision_from_answer(
+    answer: &Value,
+    choices: &[(String, String)],
+    fallback: &Decision,
+) -> Decision {
+    match answer.get("action").and_then(Value::as_str) {
+        Some("accept") => match answer
+            .get("content")
+            .and_then(|content| content.get("choice"))
+            .and_then(Value::as_str)
+            .and_then(|choice| choices.iter().find(|(label, _)| label.as_str() == choice))
+        {
+            Some((_, option_id)) => Decision::Select(option_id.clone()),
+            None => fallback.clone(),
+        },
+        Some("decline") => fallback.clone(),
+        Some("cancel") => Decision::Cancel,
+        _ => fallback.clone(),
+    }
+}
+
+fn decision_from_response(
+    response: &Value,
+    choices: &[(String, String)],
+    fallback: &Decision,
+) -> Decision {
+    match response.get("result") {
+        Some(result) if result.is_object() => decision_from_answer(result, choices, fallback),
+        _ => fallback.clone(),
+    }
+}
+
+fn fingerprint(tool: &str, arguments: &Map<String, Value>) -> String {
+    serde_json::to_string(&json!({
+        "name": tool,
+        "arguments": Value::Object(arguments.clone()),
+    }))
+    .expect("fingerprints are valid JSON")
+}
+
+fn progress_text(update: &Value) -> Option<String> {
+    match update.get("kind").and_then(Value::as_str)? {
+        "thought" => Some(
+            update
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        "tool_call" => {
+            let label = update
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| update.get("toolCallId").and_then(Value::as_str))
+                .unwrap_or_default();
+            Some(match update.get("status").and_then(Value::as_str) {
+                Some(status) => format!("{label} {status}"),
+                None => label.to_owned(),
+            })
+        }
+        "other" => update
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn emit_progress(server: &Arc<Server>, context: &CallContext, progress: u64, update: &Value) {
+    let Some(token) = &context.progress_token else {
+        return;
+    };
+    if server
+        .cancelled
+        .lock()
+        .unwrap()
+        .contains(&context.id.to_string())
+    {
+        return;
+    }
+    let Some(text) = progress_text(update) else {
+        return;
+    };
+    let message = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"progressToken": token, "progress": progress, "message": text},
+    });
+    if !emit(server, &message) {
+        fail_disconnect(server, 1);
+    }
+}
+
+fn daemon_code(failure: &Failure) -> String {
+    match failure {
+        Failure::Closed | Failure::Io(_) => "daemon_unavailable".to_owned(),
+    }
+}
+
+fn daemon_message(failure: &Failure) -> String {
+    match failure {
+        Failure::Closed => CLOSED_MESSAGE.to_owned(),
+        Failure::Io(error) => error.to_string(),
+    }
+}
+
+/// The live client, reconnecting after a daemon restart. Nothing in
+/// flight is ever resubmitted to the fresh connection.
+fn connected(server: &Server) -> Result<Arc<Client>, String> {
+    connected_within(server, client::CALL)
+}
+
+/// Like `connected`, but never waits on another thread's acquisition:
+/// cleanup takes this path so it cannot block on a busy handshake.
+fn connected_within(server: &Server, budget: Duration) -> Result<Arc<Client>, String> {
+    let Ok(mut guard) = server.client.try_lock() else {
+        return Err("the daemon connection is busy".to_owned());
+    };
+    if let Some(client) = guard.as_ref().filter(|client| client.is_alive()) {
+        return Ok(Arc::clone(client));
+    }
+    let client =
+        Arc::new(Client::connect(&server.socket, budget).map_err(|error| error.to_string())?);
+    *guard = Some(Arc::clone(&client));
+    Ok(client)
+}
+
+/// Writes one JSON-RPC message; `false` means stdout is gone.
+fn emit(server: &Server, message: &Value) -> bool {
+    if server.disconnected.load(Ordering::Acquire) {
+        return true;
+    }
+    let line = serde_json::to_string(message).expect("messages are valid JSON");
+    let mut out = server.out.lock();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+fn reply(server: &Server, message: &Value) {
+    if !emit(server, message) {
+        fail_disconnect(server, 1);
+    }
+}
+
+/// Tears the bridge down after stdin EOF or a failed stdout write: marks
+/// the server disconnected, cancels every live and continuation
+/// operation and closes handles the host never claimed, all inside one
+/// `SWEEP` budget, then exits. Anything the budget skips is reclaimed by
+/// the daemon once this process drops its sockets.
+fn fail_disconnect(server: &Server, code: i32) -> ! {
+    if server.disconnected.swap(true, Ordering::AcqRel) {
+        // The first arriving failure performs the cleanup and exits.
+        loop {
+            thread::park();
+        }
+    }
+    let end = Instant::now() + SWEEP;
+    let mut ops: Vec<Arc<Op>> = server
+        .live
+        .lock()
+        .unwrap()
+        .values()
+        .map(|live| Arc::clone(&live.op))
+        .collect();
+    ops.extend(
+        server
+            .continuations
+            .lock()
+            .unwrap()
+            .pending
+            .values()
+            .map(|pending| Arc::clone(&pending.op)),
+    );
+    for op in ops {
+        if Instant::now() + WRITE >= end {
+            break;
+        }
+        let _ = op.cancel();
+    }
+    close_provisional(server, end);
+    process::exit(code);
+}
+
+fn close_provisional(server: &Server, end: Instant) {
+    let handles: Vec<(String, PathBuf)> = server.provisional.lock().unwrap().drain().collect();
+    for (handle, workspace) in handles {
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        let Ok(client) = connected_within(server, end - now) else {
+            break;
+        };
+        let _ = client.call(
+            Request::Close {
+                cwd: workspace.to_string_lossy().into_owned(),
+                handle,
+            },
+            (end - now).min(client::CALL),
+        );
+    }
+}
+
+/// Retires expired continuation records while the bridge is idle, so a
+/// suspended permission never outlives its deadline unobserved.
+fn spawn_sweeper(server: &Arc<Server>) {
+    thread::spawn({
+        let server = Arc::clone(server);
+        move || loop {
+            thread::sleep(EXPIRY_TICK);
+            sweep_expired(&mut server.continuations.lock().unwrap(), Instant::now());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read as _};
+    use std::os::unix::net::UnixListener;
+
+    fn request(method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": "r", "method": method, "params": params})
+    }
+
+    fn response(id: Value, result: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": result})
+    }
+
+    fn option(id: &str, name: &str, kind: &str) -> PermissionOption {
+        PermissionOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+        }
+    }
+
+    fn permission(options: Vec<PermissionOption>) -> Permission {
+        Permission::new("call_2".to_owned(), "Run tests".to_owned(), options)
+    }
+
+    fn spawn_tool() -> &'static Tool {
+        find_tool("acp_spawn").expect("the spawn tool exists")
+    }
+
+    #[test]
+    fn classification_sorts_the_envelope() {
+        let parsed = classify(&request("ping", json!({})));
+        let Parsed::Request { id, method, params } = parsed else {
+            panic!("a request is classified as a request");
+        };
+        assert_eq!(id, json!("r"));
+        assert_eq!(method, "ping");
+        assert_eq!(params, json!({}));
+
+        let Parsed::Notification { method, params } =
+            classify(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        else {
+            panic!("a method without id is a notification");
+        };
+        assert_eq!(method, "notifications/initialized");
+        assert_eq!(params, json!({}));
+
+        let Parsed::Response { id, .. } = classify(&response(json!("r"), json!({}))) else {
+            panic!("a result is classified as a response");
+        };
+        assert_eq!(id, json!("r"));
+
+        let Parsed::Response { .. } = classify(&json!(
+            {"jsonrpc": "2.0", "id": 7, "error": {"code": -1, "message": "x"}}
+        )) else {
+            panic!("an error reply is classified as a response");
+        };
+
+        for (message, expected_id) in [
+            (json!([1]), Value::Null),
+            (json!({"method": "ping"}), Value::Null),
+            (
+                json!({"jsonrpc": "1.0", "id": "r", "method": "ping"}),
+                json!("r"),
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+                Value::Null,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": "r", "method": "ping", "params": 5}),
+                json!("r"),
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+                Value::Null,
+            ),
+            (json!({"jsonrpc": "2.0", "id": "r"}), json!("r")),
+        ] {
+            let Parsed::Invalid { id } = classify(&message) else {
+                panic!("{message} is invalid");
+            };
+            assert_eq!(id, expected_id, "id recovery for {message}");
+        }
+    }
+
+    #[test]
+    fn modern_requests_name_capabilities_and_version() {
+        let error = modern_guard(&json!({"_meta": {MODERN_META: MODERN}}))
+            .expect_err("capabilities are required");
+        assert_eq!(error.code, -32602);
+        assert_eq!(
+            error.message,
+            "_meta.io.modelcontextprotocol/clientCapabilities is required"
+        );
+
+        let error = modern_guard(&json!({
+            "_meta": {MODERN_META: "1999-01-01", CLIENT_CAPABILITIES: {}}
+        }))
+        .expect_err("only the supported version passes");
+        assert_eq!(error.code, -32022);
+        assert_eq!(error.message, "Unsupported protocol version");
+        assert_eq!(
+            error.data,
+            Some(json!({"supported": [MODERN], "requested": "1999-01-01"}))
+        );
+
+        modern_guard(&json!({
+            "_meta": {MODERN_META: MODERN, CLIENT_CAPABILITIES: {"roots": {}}}
+        }))
+        .expect("the supported version with capabilities passes");
+    }
+
+    #[test]
+    fn modern_discovery_and_tools_shapes() {
+        let server = test_server();
+        let meta = json!({"_meta": {MODERN_META: MODERN, CLIENT_CAPABILITIES: {}}});
+        let Outcome::Result(discover) =
+            modern_request(&server, &json!("d"), "server/discover", &meta)
+        else {
+            panic!("discovery answers");
+        };
+        assert_eq!(discover["resultType"], "complete");
+        assert_eq!(discover["supportedVersions"], json!([MODERN]));
+        assert_eq!(discover["capabilities"]["tools"], json!({}));
+        assert_eq!(discover["cacheScope"], "public");
+        assert_eq!(discover["ttlMs"], 3_600_000i64);
+        assert_eq!(
+            discover["_meta"][SERVER_INFO_META],
+            json!({"name": "acporter", "version": crate::ipc::BUILD})
+        );
+        assert_eq!(discover["instructions"], INSTRUCTIONS);
+
+        let Outcome::Result(listed) = modern_request(&server, &json!("l"), "tools/list", &meta)
+        else {
+            panic!("tools/list answers");
+        };
+        assert_eq!(listed["resultType"], "complete");
+        assert_eq!(listed["ttlMs"], 3_600_000i64);
+        assert_eq!(listed["cacheScope"], "public");
+        let tools = listed["tools"].as_array().expect("the tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+
+        let Outcome::Result(ping) = modern_request(&server, &json!("p"), "ping", &meta) else {
+            panic!("ping answers");
+        };
+        assert_eq!(ping, json!({"resultType": "complete"}));
+
+        let Outcome::Error(error) = modern_request(&server, &json!("i"), "initialize", &meta)
+        else {
+            panic!("modern initialize is refused");
+        };
+        assert_eq!(error.code, -32601);
+        assert!(
+            error.message.contains(MODERN),
+            "the refusal names the supported version: {}",
+            error.message
+        );
+
+        let Outcome::Error(error) = modern_request(&server, &json!("x"), "nope/method", &meta)
+        else {
+            panic!("unknown methods are refused");
+        };
+        assert_eq!(error.code, -32601);
+
+        let Outcome::Error(error) = modern_request(
+            &server,
+            &json!("c"),
+            "tools/list",
+            &json!({
+                "_meta": {MODERN_META: MODERN, CLIENT_CAPABILITIES: {}},
+                "cursor": "more",
+            }),
+        ) else {
+            panic!("cursors are refused");
+        };
+        assert_eq!(error.code, -32602);
+    }
+
+    #[test]
+    fn legacy_handshake_table() {
+        let mut legacy = Legacy::default();
+        let error =
+            legacy_initialize(&mut legacy, &json!({"protocolVersion": 1})).expect_err("string");
+        assert_eq!(error.code, -32602);
+
+        let init = legacy_initialize(&mut legacy, &json!({"protocolVersion": PROTOCOL}))
+            .expect("the first initialize passes");
+        assert_eq!(init["protocolVersion"], PROTOCOL);
+        assert_eq!(init["capabilities"]["tools"], json!({}));
+        assert_eq!(init["serverInfo"]["name"], "acporter");
+        assert_eq!(init["instructions"], INSTRUCTIONS);
+        assert!(!legacy.elicitation, "no elicitation was negotiated");
+
+        let error = legacy_initialize(&mut legacy, &json!({"protocolVersion": PROTOCOL}))
+            .expect_err("the second initialize fails");
+        assert_eq!(error.code, -32600);
+        assert_eq!(error.message, "Invalid Request: already initialized");
+
+        let mut eliciting = Legacy::default();
+        legacy_initialize(
+            &mut eliciting,
+            &json!({"protocolVersion": PROTOCOL, "capabilities": {"elicitation": {}}}),
+        )
+        .expect("the first initialize passes");
+        assert!(eliciting.elicitation, "elicitation is negotiated");
+
+        let mut url_only = Legacy::default();
+        legacy_initialize(
+            &mut url_only,
+            &json!({"protocolVersion": PROTOCOL, "capabilities": {"elicitation": {"url": {}}}}),
+        )
+        .expect("the first initialize passes");
+        assert!(
+            !url_only.elicitation,
+            "url-only capability is not form mode"
+        );
+    }
+
+    #[test]
+    fn legacy_gates_requests_on_the_handshake() {
+        let server = test_server();
+        let Outcome::Error(error) = legacy_request(&server, &json!("l"), "tools/list", &json!({}))
+        else {
+            panic!("tools/list is refused before initialize");
+        };
+        assert_eq!(error.code, -32000);
+        assert_eq!(error.message, "Server not initialized");
+
+        let Outcome::Result(_) = legacy_request(&server, &json!("p"), "ping", &json!({})) else {
+            panic!("ping answers at any time");
+        };
+
+        legacy_request(
+            &server,
+            &json!("i"),
+            "initialize",
+            &json!({"protocolVersion": PROTOCOL}),
+        );
+        let Outcome::Error(error) = legacy_request(
+            &server,
+            &json!("c"),
+            "tools/call",
+            &json!({
+                "name": "acp_status", "arguments": {}
+            }),
+        ) else {
+            panic!("tools/call waits for notifications/initialized");
+        };
+        assert_eq!(error.code, -32000);
+
+        handle_notification(&server, "notifications/initialized", &json!({}));
+        let Outcome::Result(listed) =
+            legacy_request(&server, &json!("l"), "tools/list", &json!({}))
+        else {
+            panic!("tools/list answers after the handshake");
+        };
+        assert_eq!(
+            listed["tools"].as_array().expect("tools").len(),
+            TOOLS.len()
+        );
+
+        let Outcome::Error(error) =
+            legacy_request(&server, &json!("b"), "bogus/method", &json!({}))
+        else {
+            panic!("unknown methods are refused");
+        };
+        assert_eq!(error.code, -32601);
+    }
+
+    #[test]
+    fn tool_arguments_are_validated() {
+        let spawn = spawn_tool();
+        let error = validate_arguments(spawn, &Map::new()).expect_err("source is required");
+        assert_eq!(error, "acp_spawn: `source` is required");
+
+        let error = validate_arguments(
+            spawn,
+            &json!({"source": "", "prompt": "x"})
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect_err("empty source");
+        assert_eq!(error, "acp_spawn: `source` must be a non-empty string");
+
+        let error = validate_arguments(
+            spawn,
+            &json!({"source": 5, "prompt": "x"})
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect_err("numeric source");
+        assert_eq!(error, "acp_spawn: `source` must be a non-empty string");
+
+        let error = validate_arguments(
+            spawn,
+            &json!({"source": "peer", "prompt": "x", "x": 1})
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect_err("unknown key");
+        assert_eq!(error, "acp_spawn: unknown argument `x`");
+
+        validate_arguments(
+            spawn,
+            &json!({"source": "peer", "prompt": "x"})
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect("valid spawn arguments");
+
+        let status = find_tool("acp_status").expect("the status tool exists");
+        validate_arguments(status, &Map::new()).expect("status without a handle");
+        validate_arguments(
+            status,
+            &json!({"handle": "ab"}).as_object().expect("object").clone(),
+        )
+        .expect("status with a handle");
+        let error = validate_arguments(
+            status,
+            &json!({"handle": ""}).as_object().expect("object").clone(),
+        )
+        .expect_err("empty optional handle");
+        assert_eq!(error, "acp_status: `handle` must be a non-empty string");
+    }
+
+    #[test]
+    fn labels_disambiguate_only_duplicates() {
+        let distinct = labels(&[
+            option("allow", "Allow", "allow_once"),
+            option("reject", "Reject", "reject_once"),
+        ]);
+        assert_eq!(distinct, ["Allow", "Reject"]);
+
+        let duplicated = labels(&[
+            option("a", "Allow", "allow_once"),
+            option("b", "Allow", "allow_always"),
+        ]);
+        assert_eq!(
+            duplicated,
+            ["Allow (allow_once) #1", "Allow (allow_always) #2"]
+        );
+    }
+
+    #[test]
+    fn elicitation_answers_map_closed() {
+        let request = permission(vec![
+            option("allow", "Allow", "allow_once"),
+            option("reject", "Reject", "reject_once"),
+        ]);
+        let fallback = request.decline();
+        assert_eq!(fallback, Decision::Select("reject".to_owned()));
+        let choices = vec![
+            ("Allow".to_owned(), "allow".to_owned()),
+            ("Reject".to_owned(), "reject".to_owned()),
+        ];
+
+        let accept = json!({"action": "accept", "content": {"choice": "Allow"}});
+        assert_eq!(
+            decision_from_answer(&accept, &choices, &fallback),
+            Decision::Select("allow".to_owned())
+        );
+        let unknown = json!({"action": "accept", "content": {"choice": "Maybe"}});
+        assert_eq!(
+            decision_from_answer(&unknown, &choices, &fallback),
+            fallback
+        );
+        let missing = json!({"action": "accept"});
+        assert_eq!(
+            decision_from_answer(&missing, &choices, &fallback),
+            fallback
+        );
+        let decline = json!({"action": "decline"});
+        assert_eq!(
+            decision_from_answer(&decline, &choices, &fallback),
+            fallback
+        );
+        let cancel = json!({"action": "cancel"});
+        assert_eq!(
+            decision_from_answer(&cancel, &choices, &fallback),
+            Decision::Cancel
+        );
+        let nonsense = json!({"action": "hover"});
+        assert_eq!(
+            decision_from_answer(&nonsense, &choices, &fallback),
+            fallback
+        );
+
+        let good = response(json!("acporter-1"), accept);
+        assert_eq!(
+            decision_from_response(&good, &choices, &fallback),
+            Decision::Select("allow".to_owned())
+        );
+        let bad =
+            json!({"jsonrpc": "2.0", "id": "acporter-1", "error": {"code": -1, "message": "x"}});
+        assert_eq!(decision_from_response(&bad, &choices, &fallback), fallback);
+    }
+
+    fn pending_table(offset_secs: i64) -> (Arc<Client>, Continuations, String, String) {
+        let permission = permission(vec![option("reject", "Reject", "reject_once")]);
+        let (client, op) = test_op();
+        let client = Arc::new(client);
+        let expires = if offset_secs >= 0 {
+            Instant::now() + Duration::from_secs(offset_secs.unsigned_abs())
+        } else {
+            Instant::now() - Duration::from_secs(offset_secs.unsigned_abs())
+        };
+        let pending = Pending {
+            op,
+            client: Arc::clone(&client),
+            action: "abc123".to_owned(),
+            fingerprint: "{\"name\":\"acp_spawn\",\"arguments\":{\"prompt\":\"permission\",\"source\":\"peer\"}}"
+                .to_owned(),
+            expires,
+            choices: Vec::new(),
+            fallback: permission.decline(),
+        };
+        let state = "deadbeef".to_owned();
+        let mut continuations = Continuations::default();
+        continuations.pending.insert(state.clone(), pending);
+        let fingerprint = continuations.pending[&state].fingerprint.clone();
+        (client, continuations, state, fingerprint)
+    }
+
+    #[test]
+    fn continuation_table_is_atomic_and_bounded() {
+        let now = Instant::now();
+        let (_client, continuations, state, fingerprint) = pending_table(60);
+        let mut continuations = continuations;
+
+        match retry_outcome(&mut continuations, &state, &fingerprint, now) {
+            Retry::Take { action, .. } => assert_eq!(action, "abc123"),
+            _ => panic!("a live state is taken"),
+        }
+        assert_eq!(continuations.pending.len(), 0);
+        assert!(
+            matches!(
+                retry_outcome(&mut continuations, &state, &fingerprint, now),
+                Retry::Consumed
+            ),
+            "the second replay is consumed"
+        );
+        assert!(
+            matches!(
+                retry_outcome(&mut continuations, &state, "{\"name\":\"acp_spawn\"}", now),
+                Retry::Consumed
+            ),
+            "consumed wins over a mismatch"
+        );
+
+        let (_client, continuations, state, fingerprint) = pending_table(60);
+        let mut continuations = continuations;
+        assert!(
+            matches!(
+                retry_outcome(&mut continuations, &state, "{\"name\":\"acp_send\"}", now),
+                Retry::Mismatch
+            ),
+            "a different tool mismatches"
+        );
+        assert_eq!(continuations.pending.len(), 1, "the record stays");
+        assert!(
+            matches!(
+                retry_outcome(&mut continuations, "other", &fingerprint, now),
+                Retry::Unknown
+            ),
+            "foreign states are unknown"
+        );
+
+        let (_client, continuations, state, fingerprint) = pending_table(0);
+        let mut continuations = continuations;
+        assert!(
+            matches!(
+                retry_outcome(
+                    &mut continuations,
+                    &state,
+                    &fingerprint,
+                    now + Duration::from_secs(1)
+                ),
+                Retry::Expired
+            ),
+            "a past deadline expires"
+        );
+        assert!(
+            matches!(
+                retry_outcome(&mut continuations, &state, &fingerprint, now),
+                Retry::Expired
+            ),
+            "the expired tombstone answers again"
+        );
+
+        let (_client, continuations, state, fingerprint) = pending_table(-1);
+        let mut continuations = continuations;
+        sweep_expired(&mut continuations, now);
+        assert_eq!(continuations.pending.len(), 0, "the sweep drains");
+        assert!(
+            matches!(
+                retry_outcome(&mut continuations, &state, &fingerprint, now),
+                Retry::Expired
+            ),
+            "the sweep leaves a tombstone"
+        );
+
+        let mut continuations = Continuations::default();
+        for index in 0..=TOMBSTONE_CAP {
+            continuations.consumed.insert(format!("{index:04}"));
+        }
+        assert_eq!(continuations.consumed.set.len(), TOMBSTONE_CAP);
+        assert!(
+            !continuations.consumed.contains("0000"),
+            "the oldest tombstone is evicted"
+        );
+        assert!(
+            continuations
+                .consumed
+                .contains(&format!("{TOMBSTONE_CAP:04}"))
+        );
+    }
+
+    #[test]
+    fn progress_text_follows_the_update_kind() {
+        assert_eq!(
+            progress_text(&json!({"kind": "thought", "text": "thinking"})),
+            Some("thinking".to_owned())
+        );
+        assert_eq!(
+            progress_text(&json!({
+                "kind": "tool_call",
+                "toolCallId": "call_1",
+                "title": "Run tests",
+                "status": "completed",
+            })),
+            Some("Run tests completed".to_owned())
+        );
+        assert_eq!(
+            progress_text(&json!({"kind": "tool_call", "toolCallId": "call_1"})),
+            Some("call_1".to_owned())
+        );
+        assert_eq!(
+            progress_text(&json!({"kind": "other", "name": "plan_update"})),
+            Some("plan_update".to_owned())
+        );
+        assert_eq!(progress_text(&json!({"kind": "other"})), None);
+    }
+
+    #[test]
+    fn line_reading_bounds_and_splits() {
+        let mut reader = Cursor::new(b"{}\n[1]\nno newline end".to_vec());
+        assert_eq!(read_line(&mut reader), Inbound::Text("{}".to_owned()));
+        assert_eq!(read_line(&mut reader), Inbound::Text("[1]".to_owned()));
+        assert_eq!(
+            read_line(&mut reader),
+            Inbound::Text("no newline end".to_owned())
+        );
+        assert_eq!(read_line(&mut reader), Inbound::Eof);
+
+        let long = vec![b'x'; MAX_LINE + 2];
+        let mut reader = Cursor::new(long);
+        assert_eq!(read_line(&mut reader), Inbound::Rejected);
+        assert_eq!(read_line(&mut reader), Inbound::Eof);
+
+        let mut reader = Cursor::new(vec![0xff, 0xfe, b'\n']);
+        assert_eq!(read_line(&mut reader), Inbound::Rejected);
+    }
+
+    /// A reader that hands out at most `cap` bytes per `fill_buf`, so
+    /// lines arrive in many chunks like a real pipe.
+    struct Chunked<'a> {
+        data: &'a [u8],
+        cursor: usize,
+        cap: usize,
+    }
+
+    impl<'a> Chunked<'a> {
+        fn new(data: &'a [u8], cap: usize) -> Self {
+            Self {
+                data,
+                cursor: 0,
+                cap,
+            }
+        }
+    }
+
+    impl std::io::Read for Chunked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let end = (self.cursor + self.cap)
+                .min(self.data.len())
+                .min(self.cursor + buf.len());
+            let taken = end - self.cursor;
+            buf[..taken].copy_from_slice(&self.data[self.cursor..end]);
+            self.cursor = end;
+            Ok(taken)
+        }
+    }
+
+    impl std::io::BufRead for Chunked<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let end = (self.cursor + self.cap).min(self.data.len());
+            Ok(&self.data[self.cursor..end])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.cursor = (self.cursor + amount).min(self.data.len());
+        }
+    }
+
+    #[test]
+    fn oversized_line_resyncs_to_the_next_message() {
+        let mut data = vec![b'x'; MAX_LINE + 5];
+        data.push(b'\n');
+        data.extend_from_slice(b"{\"jsonrpc\": \"2.0\"}\n");
+        let mut reader = Chunked::new(&data, 4096);
+        assert_eq!(read_line(&mut reader), Inbound::Rejected);
+        assert_eq!(
+            read_line(&mut reader),
+            Inbound::Text("{\"jsonrpc\": \"2.0\"}".to_owned())
+        );
+        assert_eq!(read_line(&mut reader), Inbound::Eof);
+
+        let mut boundary = vec![b'y'; MAX_LINE];
+        boundary.push(b'\n');
+        let mut reader = Chunked::new(&boundary, 8192);
+        assert_eq!(
+            read_line(&mut reader),
+            Inbound::Text("y".repeat(MAX_LINE)),
+            "a line of exactly the budget stays"
+        );
+    }
+
+    #[test]
+    fn elicitation_capability_declares_form_mode() {
+        assert!(form_elicitation(&json!({})));
+        assert!(form_elicitation(&json!({"form": {}})));
+        assert!(form_elicitation(&json!({"roots": {}})));
+        assert!(!form_elicitation(&json!({"url": {}})));
+        assert!(form_elicitation(&json!({"url": {}, "form": {}})));
+        assert!(!form_elicitation(&Value::Null));
+        assert!(!form_elicitation(&json!("form")));
+    }
+
+    #[test]
+    fn idle_expiry_retires_pending_records() {
+        let server = test_server();
+        spawn_sweeper(&server);
+        let (client, op) = test_op();
+        let client = Arc::new(client);
+        server.continuations.lock().unwrap().pending.insert(
+            "idlestate".to_owned(),
+            Pending {
+                op,
+                client: Arc::clone(&client),
+                action: "abc123".to_owned(),
+                fingerprint: "f".to_owned(),
+                expires: Instant::now() + Duration::from_millis(300),
+                choices: Vec::new(),
+                fallback: Decision::Cancel,
+            },
+        );
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let continuations = server.continuations.lock().unwrap();
+            if continuations.pending.is_empty() && continuations.expired.contains("idlestate") {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "the idle sweeper never retired the record"
+            );
+            drop(continuations);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn cancelled_turns_retire_their_continuations() {
+        let server = test_server();
+        let (client, op) = test_op();
+        let client = Arc::new(client);
+        let suspend = |state: &str| {
+            server.continuations.lock().unwrap().pending.insert(
+                state.to_owned(),
+                Pending {
+                    op: Arc::clone(&op),
+                    client: Arc::clone(&client),
+                    action: "abc123".to_owned(),
+                    fingerprint: "f".to_owned(),
+                    expires: Instant::now() + Duration::from_secs(60),
+                    choices: Vec::new(),
+                    fallback: Decision::Cancel,
+                },
+            );
+        };
+
+        suspend("live-stop");
+        let (key, _) = register_live(&server, &op, &json!("t9"));
+        handle_notification(
+            &server,
+            "notifications/cancelled",
+            &json!({"requestId": "t9"}),
+        );
+        assert!(
+            server.live.lock().unwrap()[&key]
+                .gate
+                .lock()
+                .unwrap()
+                .cancelled,
+            "the live entry is cancelled"
+        );
+        {
+            let continuations = server.continuations.lock().unwrap();
+            assert!(
+                continuations.pending.is_empty(),
+                "the stopped record is retired"
+            );
+            assert!(
+                continuations.consumed.contains("live-stop"),
+                "a retry after cancellation cannot grant"
+            );
+        }
+        assert!(matches!(
+            retry_outcome(
+                &mut server.continuations.lock().unwrap(),
+                "live-stop",
+                "f",
+                Instant::now()
+            ),
+            Retry::Consumed
+        ));
+
+        suspend("pre-reg");
+        handle_notification(
+            &server,
+            "notifications/cancelled",
+            &json!({"requestId": "t10"}),
+        );
+        let (key, _) = register_live(&server, &op, &json!("t10"));
+        assert!(
+            server.live.lock().unwrap()[&key]
+                .gate
+                .lock()
+                .unwrap()
+                .cancelled,
+            "a cancellation before registration still lands"
+        );
+        let continuations = server.continuations.lock().unwrap();
+        assert!(
+            continuations.pending.is_empty(),
+            "the pre-registration record is retired"
+        );
+        assert!(continuations.consumed.contains("pre-reg"));
+    }
+
+    #[test]
+    fn retry_decisions_require_modern_form_elicitation() {
+        let choices = vec![
+            ("Allow".to_owned(), "allow".to_owned()),
+            ("Reject".to_owned(), "reject".to_owned()),
+        ];
+        let accept = json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+        let fallback = Decision::Cancel;
+
+        assert_eq!(
+            retry_decision(true, Some(&accept), &choices, &fallback),
+            Decision::Select("allow".to_owned())
+        );
+        // Without the negotiation the host keeps no vote: the fallback
+        // closes the action, never a listed option.
+        assert_eq!(
+            retry_decision(false, Some(&accept), &choices, &fallback),
+            fallback
+        );
+        assert_eq!(retry_decision(false, None, &choices, &fallback), fallback);
+        assert_eq!(retry_decision(true, None, &choices, &fallback), fallback);
+        assert_eq!(
+            retry_decision(
+                true,
+                Some(&json!({"action": "decline"})),
+                &choices,
+                &fallback
+            ),
+            fallback
+        );
+        assert_eq!(
+            retry_decision(
+                true,
+                Some(&json!({"action": "accept", "content": {"choice": "Maybe"}})),
+                &choices,
+                &fallback
+            ),
+            fallback
+        );
+        assert_eq!(
+            retry_decision(
+                true,
+                Some(&json!({"action": "cancel"})),
+                &choices,
+                &fallback
+            ),
+            Decision::Cancel
+        );
+    }
+
+    /// A real operation over a throwaway daemon peer: the continuation
+    /// table stores `Arc<Op>`, and the handshake is the only way to make
+    /// one.
+    fn test_op() -> (Client, Arc<Op>) {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let dir = tempfile::tempdir().expect("the temp directory");
+        let path = dir.path().join("client.sock");
+        let listener = UnixListener::bind(&path).expect("the listener binds");
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = dir.keep();
+            stream
+                .set_write_timeout(Some(TIMEOUT))
+                .expect("the write timeout");
+            stream
+                .write_all(
+                    format!(
+                        "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+                        crate::ipc::REVISION
+                    )
+                    .as_bytes(),
+                )
+                .expect("the hello reply");
+            stream
+                .set_read_timeout(Some(TIMEOUT))
+                .expect("the read timeout");
+            let mut junk = [0u8; 1024];
+            loop {
+                match (&stream).read(&mut junk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let client = Client::connect(&path, TIMEOUT).expect("the client connects");
+        let op = client
+            .request(Request::Status {
+                cwd: "/".to_owned(),
+                handle: None,
+            })
+            .expect("the request goes out");
+        (client, Arc::new(op))
+    }
+
+    /// A server for the pure request tables; nothing here touches the
+    /// socket and the tests never write to its stdout.
+    fn test_server() -> Arc<Server> {
+        Arc::new(Server {
+            workspace: Ok(PathBuf::from("/tmp")),
+            socket: PathBuf::from("/tmp/acporter-test.sock"),
+            client: Mutex::new(None),
+            out: io::stdout(),
+            inflight: AtomicUsize::new(0),
+            next_live: AtomicU64::new(0),
+            next_elicitation: AtomicU64::new(0),
+            live: Mutex::new(HashMap::new()),
+            continuations: Mutex::new(Continuations::default()),
+            cancelled: Mutex::new(Tombstones::default()),
+            provisional: Mutex::new(HashMap::new()),
+            legacy: Mutex::new(Legacy::default()),
+            elicitations: Mutex::new(HashMap::new()),
+            disconnected: AtomicBool::new(false),
+        })
+    }
+}

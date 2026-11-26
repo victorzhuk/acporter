@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter mcp | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_acporter"))
@@ -10,6 +10,21 @@ fn run(args: &[&str]) -> Output {
         .env_clear()
         .output()
         .unwrap()
+}
+
+fn assert_usage(args: &[&str]) {
+    let output = run(args);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "args {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("acporter: {USAGE}\n"),
+        "args {args:?}"
+    );
 }
 
 #[test]
@@ -20,21 +35,20 @@ fn daemon_argument_grammar() {
         vec!["daemon", "--memory-max-mib", "+16"],
         vec!["daemon", "--memory-max-mib", "16x"],
         vec!["daemon", "--memory-max-mib", "16", "--memory-max-mib", "32"],
+        vec!["daemon", "--permission-timeout-secs", "0"],
+        vec!["daemon", "--permission-timeout-secs", "3601"],
+        vec!["daemon", "--permission-timeout-secs", "x"],
+        vec![
+            "daemon",
+            "--permission-timeout-secs",
+            "300",
+            "--permission-timeout-secs",
+            "900",
+        ],
         vec![],
         vec!["bogus"],
     ] {
-        let output = run(&args);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "args {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!("acporter: {USAGE}\n"),
-            "args {args:?}"
-        );
+        assert_usage(&args);
     }
 
     let output = run(&["daemon", "--memory-max-mib", "16"]);
@@ -43,6 +57,41 @@ fn daemon_argument_grammar() {
         String::from_utf8_lossy(&output.stderr),
         "acporter: XDG_RUNTIME_DIR is not set; a shared fallback is refused\n"
     );
+}
+
+#[test]
+fn cli_argument_grammar() {
+    for args in [
+        vec!["spawn"],
+        vec!["spawn", "peer"],
+        vec!["spawn", "peer", "hi", "extra"],
+        vec!["send"],
+        vec!["send", "handle"],
+        vec!["send", "handle", "hi", "extra"],
+        vec!["close"],
+        vec!["close", "handle", "extra"],
+        vec!["status", "handle", "extra"],
+        vec!["mcp", "x"],
+    ] {
+        assert_usage(&args);
+    }
+}
+
+#[test]
+fn spawn_without_runtime_dir_is_one_line() {
+    let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .args(["spawn", "peer", "hi"])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("acporter: cannot connect to the daemon: "),
+        "stderr: {stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1);
 }
 
 #[test]

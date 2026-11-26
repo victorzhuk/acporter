@@ -111,6 +111,87 @@ fn prompt_turn(
         }
         return Ok(Some("end_turn"));
     }
+    if let Some(rest) = text.strip_prefix("reply ") {
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": format!("echo: {rest}")}},
+                },
+            }),
+        )?;
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": rest}},
+                },
+            }),
+        )?;
+        return Ok(Some("end_turn"));
+    }
+    if let Some(rest) = text.strip_prefix("flood ") {
+        if let Ok(count) = rest.trim().parse::<usize>() {
+            let chunk = "t".repeat(240);
+            for _ in 0..count {
+                emit(
+                    out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": chunk}},
+                        },
+                    }),
+                )?;
+            }
+        }
+        return Ok(Some("end_turn"));
+    }
+    if let Some(rest) = text.strip_prefix("answer ") {
+        if let Ok(target) = rest.trim().parse::<usize>() {
+            let chunk = "a".repeat(64 * 1024);
+            let mut written = 0usize;
+            while written < target {
+                emit(
+                    out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}},
+                        },
+                    }),
+                )?;
+                written += chunk.len();
+            }
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "await-cancel" {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(None);
+            }
+            let Ok(Value::Object(message)) = serde_json::from_str(line.trim()) else {
+                continue;
+            };
+            if message.get("method").and_then(Value::as_str) == Some("session/cancel")
+                && message["params"]["sessionId"].as_str() == Some(session_id)
+            {
+                return Ok(Some("cancelled"));
+            }
+        }
+    }
     if text == "permission" {
         emit(
             out,
@@ -129,14 +210,24 @@ fn prompt_turn(
             }),
         )?;
         if let Some((_, answer)) = await_reply(reader, "perm-1")? {
+            let outcome = &answer["result"]["outcome"];
+            let chosen = outcome["outcome"].as_str().unwrap_or("");
+            let option = outcome["optionId"].as_str().unwrap_or("");
             if let Some(home) = env::var_os("ACP_PEER_HOME") {
-                let outcome = &answer["result"]["outcome"];
-                let chosen = outcome["outcome"].as_str().unwrap_or("");
-                let option = outcome["optionId"].as_str().unwrap_or("");
                 File::create(Path::new(&home).join("permission.txt"))
                     .and_then(|mut file| writeln!(file, "{chosen}:{option}"))?;
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(Path::new(&home).join("decisions.log"))
+                    .and_then(|mut file| writeln!(file, "call_2 {chosen}:{option}"))?;
             }
-            return Ok(Some("end_turn"));
+            let stop = if chosen == "cancelled" {
+                "cancelled"
+            } else {
+                "end_turn"
+            };
+            return Ok(Some(stop));
         }
         return Ok(None);
     }
@@ -232,6 +323,24 @@ fn prompt_turn(
     if text == "hog" {
         if cgroup_memory_max().as_deref() != Some("67108864") {
             process::exit(1);
+        }
+        // The turn stays busy until the harness drops hog.release next to
+        // this state dir, so the busy phase stays observable before the
+        // allocation runs. The wait is bounded so a lost release ends the
+        // turn instead of hanging the harness.
+        let gate = env::var_os("ACP_PEER_HOME").map(|home| Path::new(&home).join("hog.release"));
+        if let Some(gate) = &gate {
+            let mut released = gate.exists();
+            for _ in 0..1500 {
+                if released {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+                released = gate.exists();
+            }
+            if !released {
+                return Ok(Some("end_turn"));
+            }
         }
         let mut blocks = Vec::new();
         for _ in 0..8 {

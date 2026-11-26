@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use session::acp::{AcpError, Agent, Decision, PermissionOption, TurnSink, Update};
@@ -40,9 +41,11 @@ impl Peer {
     }
 
     fn session(&self) -> String {
-        self.agent.initialize(LIMIT).expect("initialize");
+        self.agent.initialize(LIMIT, &|| false).expect("initialize");
         let cwd = self.home().to_path_buf();
-        self.agent.new_session(&cwd, LIMIT).expect("session/new")
+        self.agent
+            .new_session(&cwd, LIMIT, &|| false)
+            .expect("session/new")
     }
 }
 
@@ -65,7 +68,11 @@ impl TurnSink for Record {
         self.updates.push(update);
     }
 
-    fn permission(&mut self, request: session::acp::Permission) -> Decision {
+    fn permission(
+        &mut self,
+        request: session::acp::Permission,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Decision {
         self.permissions.push(request);
         self.decide.clone().unwrap_or(Decision::Cancel)
     }
@@ -83,9 +90,15 @@ fn prompt(
 #[test]
 fn two_turns_reach_one_worker() {
     let peer = Peer::start(true);
-    assert_eq!(peer.agent.initialize(LIMIT).expect("initialize"), 1);
+    assert_eq!(
+        peer.agent.initialize(LIMIT, &|| false).expect("initialize"),
+        1
+    );
     let cwd = peer.home().to_path_buf();
-    let session_id = peer.agent.new_session(&cwd, LIMIT).expect("session/new");
+    let session_id = peer
+        .agent
+        .new_session(&cwd, LIMIT, &|| false)
+        .expect("session/new");
     assert!(
         session_id.starts_with("peer-"),
         "unexpected session id {session_id}"
@@ -174,7 +187,7 @@ fn permission_defaults_to_cancel() {
     let session_id = peer.session();
     let mut sink = Record::default();
     let stop = prompt(&peer.agent, &session_id, "permission", &mut sink).expect("permission turn");
-    assert_eq!(stop, "end_turn");
+    assert_eq!(stop, "cancelled");
     let written = fs::read_to_string(peer.home().join("permission.txt")).expect("permission.txt");
     assert_eq!(written, "cancelled:\n");
 }
@@ -210,10 +223,10 @@ fn worker_stderr_does_not_block_the_turn() {
 fn worker_error_is_typed() {
     let peer = Peer::start(false);
     peer.agent
-        .initialize(LIMIT)
+        .initialize(LIMIT, &|| false)
         .expect("initialize without a token");
     let cwd = peer.home().to_path_buf();
-    match peer.agent.new_session(&cwd, LIMIT) {
+    match peer.agent.new_session(&cwd, LIMIT, &|| false) {
         Err(AcpError::Rpc { code, .. }) => assert_eq!(code, -32000),
         other => panic!("expected Rpc, got {other:?}"),
     }
@@ -258,7 +271,7 @@ fn dropping_the_agent_closes_the_worker_input() {
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("spawn acp_peer");
     let agent = Agent::from_child(&mut child).expect("agent over the peer pipes");
-    assert_eq!(agent.initialize(LIMIT).expect("initialize"), 1);
+    assert_eq!(agent.initialize(LIMIT, &|| false).expect("initialize"), 1);
     drop(agent);
     let deadline = Instant::now() + Duration::from_secs(5);
     let exited = loop {
@@ -275,9 +288,15 @@ fn dropping_the_agent_closes_the_worker_input() {
 #[test]
 fn a_blocked_write_ends_at_the_deadline() {
     let peer = Peer::start(true);
-    assert_eq!(peer.agent.initialize(LIMIT).expect("initialize"), 1);
+    assert_eq!(
+        peer.agent.initialize(LIMIT, &|| false).expect("initialize"),
+        1
+    );
     let cwd = peer.home().to_path_buf();
-    let session_id = peer.agent.new_session(&cwd, LIMIT).expect("session/new");
+    let session_id = peer
+        .agent
+        .new_session(&cwd, LIMIT, &|| false)
+        .expect("session/new");
 
     let slow = {
         let agent = Arc::clone(&peer.agent);
@@ -427,7 +446,11 @@ struct BlockingSink {
 }
 
 impl TurnSink for BlockingSink {
-    fn permission(&mut self, _request: session::acp::Permission) -> Decision {
+    fn permission(
+        &mut self,
+        _request: session::acp::Permission,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Decision {
         // The blocked callback pins the first call inside `serve`, which
         // proves it still holds the receive queue.
         let _ = self.asked.send(());
@@ -462,7 +485,7 @@ fn a_second_call_times_out_while_the_first_holds_the_worker() {
     asked_recv
         .recv_timeout(Duration::from_secs(5))
         .expect("the first turn reached the permission request");
-    let second = peer.agent.initialize(Duration::from_millis(200));
+    let second = peer.agent.initialize(Duration::from_millis(200), &|| false);
     assert!(
         matches!(second, Err(AcpError::Timeout)),
         "expected Timeout, got {second:?}"
@@ -479,5 +502,80 @@ fn a_second_call_times_out_while_the_first_holds_the_worker() {
             Err(AcpError::Io { source }) if source.kind() == ErrorKind::BrokenPipe
         ),
         "expected BrokenPipe, got {finished:?}"
+    );
+}
+
+struct CancelledSink {
+    seen: std::sync::mpsc::Sender<()>,
+}
+
+impl TurnSink for CancelledSink {
+    fn permission(
+        &mut self,
+        _request: session::acp::Permission,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Decision {
+        let _ = self.seen.send(());
+        while !cancelled() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Decision::Cancel
+    }
+}
+
+#[test]
+fn permission_wait_stops_once_cancelled() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let (seen, seen_recv) = std::sync::mpsc::channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    let turn = {
+        let agent = Arc::clone(&peer.agent);
+        let session_id = session_id.clone();
+        let flag = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            let mut sink = CancelledSink { seen };
+            agent.prompt(&session_id, "permission", &mut sink, LIMIT, &|| {
+                flag.load(Ordering::Acquire)
+            })
+        })
+    };
+    seen_recv
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the permission request reached the sink");
+    flag.store(true, Ordering::Release);
+    let closed = turn.join().expect("turn thread");
+    assert!(
+        matches!(closed, Err(AcpError::Closed)),
+        "expected Closed, got {closed:?}"
+    );
+    let mut written = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while written != "cancelled:\n" && Instant::now() < deadline {
+        written = fs::read_to_string(peer.home().join("permission.txt")).unwrap_or_default();
+        if written != "cancelled:\n" {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(written, "cancelled:\n");
+}
+
+#[test]
+fn user_chunks_are_not_answer_text() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let stop = prompt(&peer.agent, &session_id, "reply hi", &mut sink).expect("reply turn");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(
+        sink.updates,
+        vec![
+            Update::Other {
+                kind: "user_message_chunk".to_string(),
+            },
+            Update::Message {
+                text: "hi".to_string(),
+            },
+        ]
     );
 }

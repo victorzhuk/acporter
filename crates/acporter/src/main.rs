@@ -1,11 +1,14 @@
+mod cli;
+mod client;
 mod daemon;
 mod endpoint;
 mod gate;
 mod ipc;
+mod mcp;
 
 use std::{env, ffi::OsString, process::ExitCode};
 
-pub(crate) const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+pub(crate) const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter mcp | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let Some((command, rest)) = args.split_first() else {
@@ -14,6 +17,17 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     match command.to_str() {
         Some("daemon") => daemon::run(rest),
         Some("gate") => gate::run(rest),
+        Some("mcp") => mcp::run(rest),
+        Some(name @ ("spawn" | "send" | "close" | "status")) => {
+            let Some(rest) = rest
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Err((2, USAGE.to_string()));
+            };
+            cli::run(name, &rest)
+        }
         _ => Err((2, USAGE.to_string())),
     }
 }

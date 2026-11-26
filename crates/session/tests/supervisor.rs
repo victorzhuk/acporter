@@ -8,7 +8,7 @@
 #[path = "../../acporter/src/gate.rs"]
 mod gate;
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter mcp | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -21,15 +21,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use session::acp::TurnSink;
+use session::acp::{Decision, Permission, TurnSink};
 use session::manager::Manager;
 use session::registry::Registry;
-use session::supervisor::{Config, Fault, Limits, Supervisor};
+use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Supervisor, TurnToken};
 use tempfile::TempDir;
 
 struct Quiet;
 
 impl TurnSink for Quiet {}
+
+fn token() -> Arc<TurnToken> {
+    Arc::new(TurnToken::new())
+}
 
 struct Bench {
     supervisor: Arc<Supervisor>,
@@ -130,7 +134,7 @@ fn idle_session_closes_after_its_ttl() {
     let ws = tempfile::tempdir().unwrap();
     let turn = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo")
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
         .expect("spawn");
     assert_eq!(turn.stop_reason, "end_turn");
     assert!(turn.handle.is_some());
@@ -168,7 +172,7 @@ fn start_deadline_fails_and_reclaims() {
     let began = Instant::now();
     let error = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo")
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
         .unwrap_err();
     assert!(
         began.elapsed() < Duration::from_secs(5),
@@ -208,14 +212,16 @@ fn busy_and_capacity_with_small_limits() {
     let ws = tempfile::tempdir().unwrap();
     let first = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo")
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
         .expect("spawn");
     let handle = first.handle.expect("handle");
     let worker = {
         let supervisor = bench.supervisor.clone();
         let handle = handle.clone();
         let workspace = ws.path().to_path_buf();
-        thread::spawn(move || supervisor.send(&mut Quiet, &handle, &workspace, "slow 3000"))
+        thread::spawn(move || {
+            supervisor.send(&mut Quiet, &handle, &workspace, "slow 3000", &|| false)
+        })
     };
     assert!(
         wait_until(Duration::from_secs(20), || bench
@@ -229,7 +235,7 @@ fn busy_and_capacity_with_small_limits() {
         matches!(
             bench
                 .supervisor
-                .send(&mut Quiet, &handle, ws.path(), "echo"),
+                .send(&mut Quiet, &handle, ws.path(), "echo", &|| false),
             Err(Fault::Busy)
         ),
         "expected Busy"
@@ -238,7 +244,7 @@ fn busy_and_capacity_with_small_limits() {
         matches!(
             bench
                 .supervisor
-                .spawn(&mut Quiet, "peer", ws.path(), "echo"),
+                .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false),
             Err(Fault::Capacity)
         ),
         "expected Capacity"
@@ -247,10 +253,271 @@ fn busy_and_capacity_with_small_limits() {
     assert_eq!(turn.stop_reason, "end_turn");
     let again = bench
         .supervisor
-        .send(&mut Quiet, &handle, ws.path(), "echo")
+        .send(&mut Quiet, &handle, ws.path(), "echo", &|| false)
         .expect("send after the turn");
     assert_eq!(again.stop_reason, "end_turn");
     bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+struct GateSink {
+    asked: std::sync::mpsc::Sender<()>,
+}
+
+impl TurnSink for GateSink {
+    fn permission(&mut self, _request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
+        let _ = self.asked.send(());
+        while !cancelled() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Decision::Cancel
+    }
+}
+
+fn only_state_dir(bench: &Bench) -> PathBuf {
+    let mut entries = fs::read_dir(bench.state.path()).unwrap();
+    let entry = entries.next().expect("one worker state directory").unwrap();
+    assert!(
+        entries.next().is_none(),
+        "one worker state directory expected"
+    );
+    entry.path()
+}
+
+fn cancel_races_and_reclaims() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+
+    // A cancel during a permission wait declines the request in flight.
+    let (asked, asked_recv) = std::sync::mpsc::channel();
+    let permission_turn = {
+        let supervisor = bench.supervisor.clone();
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            let mut sink = GateSink { asked };
+            supervisor.send(&mut sink, &handle, &workspace, "permission", &|| false)
+        })
+    };
+    asked_recv
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the permission request reached the sink");
+    bench.supervisor.cancel(&handle, ws.path()).expect("cancel");
+    let turn = permission_turn
+        .join()
+        .expect("permission turn thread")
+        .expect("the cancelled permission turn");
+    assert_eq!(turn.stop_reason, "cancelled");
+    let written = fs::read_to_string(only_state_dir(&bench).join("permission.txt")).unwrap();
+    assert_eq!(written, "cancelled:\n");
+    let status = bench.supervisor.status(ws.path(), Some(&handle)).unwrap();
+    assert_eq!(status[0].state, "idle");
+
+    // Without an answer the cancel releases the session after the grace.
+    let linger_turn = {
+        let supervisor = bench.supervisor.clone();
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || supervisor.send(&mut Quiet, &handle, &workspace, "linger", &|| false))
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the linger turn never started"
+    );
+    bench.supervisor.cancel(&handle, ws.path()).expect("cancel");
+    let linger = linger_turn.join().expect("linger turn thread");
+    assert!(
+        matches!(linger, Err(Fault::Cancelled)),
+        "expected Cancelled, got {linger:?}"
+    );
+    let unit = started_unit(&bench.log);
+    assert!(
+        wait_until(Duration::from_secs(10), || bench
+            .supervisor
+            .status(ws.path(), None)
+            .unwrap()
+            .is_empty()),
+        "the cancelled session stayed listed"
+    );
+    let info = bench.manager.show(&unit).unwrap();
+    assert_eq!(info.active, "inactive");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+
+    // A cancel the worker acknowledges leaves the session idle.
+    let spawned = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .expect("respawn");
+    let handle = spawned.handle.expect("handle");
+    let await_turn = {
+        let supervisor = bench.supervisor.clone();
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.send(&mut Quiet, &handle, &workspace, "await-cancel", &|| false)
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the await-cancel turn never started"
+    );
+    bench.supervisor.cancel(&handle, ws.path()).expect("cancel");
+    let turn = await_turn
+        .join()
+        .expect("await-cancel turn thread")
+        .expect("the acknowledged cancel");
+    assert_eq!(turn.stop_reason, "cancelled");
+    let status = bench.supervisor.status(ws.path(), Some(&handle)).unwrap();
+    assert_eq!(status[0].state, "idle");
+
+    // The acknowledged cancel leaves no residue: a cancel on the idle
+    // session is a no-op and the next turn runs to its own end instead of
+    // inheriting the previous deadline.
+    bench.supervisor.cancel(&handle, ws.path()).expect("cancel");
+    let next = bench
+        .supervisor
+        .send(
+            &mut Quiet,
+            &handle,
+            ws.path(),
+            "reply after-cancel",
+            &|| false,
+        )
+        .expect("the turn after an acknowledged cancel");
+    assert_eq!(next.stop_reason, "end_turn");
+    assert_eq!(next.answer, "after-cancel");
+    let status = bench.supervisor.status(ws.path(), Some(&handle)).unwrap();
+    assert_eq!(status[0].state, "idle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+/// Cancellation ownership is decided at admission, under the phase lock: a
+/// token cancelled before admission is refused without starting a turn, a
+/// foreign token never reaches the running turn, and the next turn runs on
+/// its own token instead of inheriting a cancelled one.
+fn cancel_binds_to_the_admitted_token() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let state_dir = only_state_dir(&bench);
+
+    let queued = token();
+    queued.cancel();
+    let refused = bench
+        .supervisor
+        .send_with_token(&mut Quiet, &handle, ws.path(), "echo", &queued, &|| false)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Fault::Cancelled),
+        "expected Cancelled, got {refused}"
+    );
+    let prompts = fs::read_to_string(state_dir.join("prompts.log")).unwrap();
+    assert_eq!(
+        prompts.lines().count(),
+        1,
+        "the refused turn reached the worker: {prompts:?}"
+    );
+    let status = bench.supervisor.status(ws.path(), Some(&handle)).unwrap();
+    assert_eq!(status[0].state, "idle");
+
+    let owner = token();
+    let owner_turn = {
+        let supervisor = bench.supervisor.clone();
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        let owner = Arc::clone(&owner);
+        thread::spawn(move || {
+            supervisor.send_with_token(
+                &mut Quiet,
+                &handle,
+                &workspace,
+                "slow 3000",
+                &owner,
+                &|| false,
+            )
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the owner turn never turned busy"
+    );
+    bench
+        .supervisor
+        .cancel_with_token(&handle, ws.path(), &token())
+        .expect("the foreign cancel is accepted");
+    let turn = owner_turn
+        .join()
+        .expect("owner turn thread")
+        .expect("the owner turn survives a foreign cancel");
+    assert_eq!(turn.stop_reason, "end_turn");
+
+    let refused = bench
+        .supervisor
+        .send_with_token(&mut Quiet, &handle, ws.path(), "echo", &queued, &|| false)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Fault::Cancelled),
+        "the stale token lost its cancel: {refused:?}"
+    );
+    let next = bench
+        .supervisor
+        .send_with_token(&mut Quiet, &handle, ws.path(), "echo", &token(), &|| false)
+        .expect("the turn after the cancels");
+    assert_eq!(next.stop_reason, "end_turn");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn answer_budget_terminates_the_turn() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let at_limit = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "answer 131072", &|| false)
+        .expect("spawn at the budget");
+    assert_eq!(at_limit.stop_reason, "end_turn");
+    assert_eq!(at_limit.answer.len(), MAX_ANSWER);
+    let handle = at_limit.handle.expect("handle");
+    let status = bench.supervisor.status(ws.path(), Some(&handle)).unwrap();
+    assert_eq!(status[0].state, "idle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    let error = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "answer 1048576", &|| false)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::OutputLimit),
+        "expected OutputLimit, got {error}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || bench
+            .supervisor
+            .status(ws.path(), None)
+            .unwrap()
+            .is_empty()),
+        "the over-budget session stayed listed"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
 fn main() {
@@ -277,11 +544,20 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 3] = [
+    let scenarios: [(&str, fn()); 6] = [
+        (
+            "answer_budget_terminates_the_turn",
+            answer_budget_terminates_the_turn,
+        ),
         (
             "busy_and_capacity_with_small_limits",
             busy_and_capacity_with_small_limits,
         ),
+        (
+            "cancel_binds_to_the_admitted_token",
+            cancel_binds_to_the_admitted_token,
+        ),
+        ("cancel_races_and_reclaims", cancel_races_and_reclaims),
         (
             "idle_session_closes_after_its_ttl",
             idle_session_closes_after_its_ttl,

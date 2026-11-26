@@ -54,6 +54,29 @@ pub struct Permission {
     pub options: Vec<PermissionOption>,
 }
 
+impl Permission {
+    /// Builds a request; the struct stays `#[non_exhaustive]` for callers
+    /// outside this crate.
+    pub fn new(tool_call_id: String, title: String, options: Vec<PermissionOption>) -> Self {
+        Self {
+            tool_call_id,
+            title,
+            options,
+        }
+    }
+
+    /// Declines with the first `reject_once`, else the first `reject_always`,
+    /// else cancels the request.
+    pub fn decline(&self) -> Decision {
+        for kind in ["reject_once", "reject_always"] {
+            if let Some(option) = self.options.iter().find(|option| option.kind == kind) {
+                return Decision::Select(option.id.clone());
+            }
+        }
+        Decision::Cancel
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Decision {
@@ -65,7 +88,7 @@ pub trait TurnSink {
     #[allow(unused_variables)]
     fn update(&mut self, update: Update) {}
     #[allow(unused_variables)]
-    fn permission(&mut self, request: Permission) -> Decision {
+    fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
         Decision::Cancel
     }
 }
@@ -204,13 +227,17 @@ impl Agent {
         })
     }
 
-    pub fn initialize(&self, timeout: Duration) -> Result<u64, AcpError> {
+    pub fn initialize(
+        &self,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, AcpError> {
         let params = json!({
             "protocolVersion": 1,
             "clientCapabilities": {},
             "clientInfo": {"name": "acporter", "version": env!("CARGO_PKG_VERSION")},
         });
-        let result = self.exchange("initialize", params, &mut PassSink, timeout, &|| false)?;
+        let result = self.exchange("initialize", params, &mut PassSink, timeout, cancelled)?;
         if result["protocolVersion"].as_u64() == Some(1) {
             Ok(1)
         } else {
@@ -220,12 +247,17 @@ impl Agent {
         }
     }
 
-    pub fn new_session(&self, cwd: &Path, timeout: Duration) -> Result<String, AcpError> {
+    pub fn new_session(
+        &self,
+        cwd: &Path,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, AcpError> {
         let params = json!({
             "cwd": cwd.to_string_lossy(),
             "mcpServers": [],
         });
-        let result = self.exchange("session/new", params, &mut PassSink, timeout, &|| false)?;
+        let result = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
         match result["sessionId"].as_str() {
             Some(id) if !id.is_empty() => Ok(id.to_string()),
             _ => Err(AcpError::Protocol {
@@ -412,7 +444,9 @@ impl Agent {
             match rx.recv_timeout(TICK.min(remaining)) {
                 Ok(event) => {
                     Self::gate(deadline, cancelled)?;
-                    if let Handled::Done(result) = self.serve(Some(id), event, sink, deadline) {
+                    if let Handled::Done(result) =
+                        self.serve(Some(id), event, sink, deadline, cancelled)
+                    {
                         Self::gate(deadline, cancelled)?;
                         return result;
                     }
@@ -467,7 +501,7 @@ impl Agent {
             }
             match rx.try_recv() {
                 Ok(Event::Request { id, method, params }) => {
-                    self.answer(&id, &method, params, sink, deadline)?;
+                    self.answer(&id, &method, params, sink, deadline, cancelled)?;
                 }
                 Ok(Event::Notification { .. }) | Ok(Event::Response { .. }) => {}
                 Err(TryRecvError::Empty) => return Ok(()),
@@ -508,7 +542,9 @@ impl Agent {
             match rx.try_recv() {
                 Ok(event) => {
                     Self::gate(deadline, cancelled)?;
-                    if let Handled::Done(result) = self.serve(Some(id), event, sink, deadline) {
+                    if let Handled::Done(result) =
+                        self.serve(Some(id), event, sink, deadline, cancelled)
+                    {
                         Self::gate(deadline, cancelled)?;
                         return result;
                     }
@@ -526,6 +562,7 @@ impl Agent {
         event: Event,
         sink: &mut dyn TurnSink,
         deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
     ) -> Handled {
         match event {
             Event::Response { id, result } if Some(id) == expected => Handled::Done(match result {
@@ -534,7 +571,7 @@ impl Agent {
             }),
             Event::Response { .. } => Handled::Continue,
             Event::Request { id, method, params } => {
-                match self.answer(&id, &method, params, sink, deadline) {
+                match self.answer(&id, &method, params, sink, deadline, cancelled) {
                     Ok(()) => Handled::Continue,
                     Err(error) => Handled::Done(Err(error)),
                 }
@@ -553,6 +590,7 @@ impl Agent {
         params: Value,
         sink: &mut dyn TurnSink,
         deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), AcpError> {
         let reply = if method == "session/request_permission" {
             let call = &params["toolCall"];
@@ -579,7 +617,7 @@ impl Agent {
                 title: text_at(call, "title"),
                 options,
             };
-            let outcome = match sink.permission(request) {
+            let outcome = match sink.permission(request, cancelled) {
                 Decision::Select(option) => json!({"outcome": "selected", "optionId": option}),
                 Decision::Cancel => json!({"outcome": "cancelled"}),
             };
@@ -603,30 +641,31 @@ impl Agent {
         }
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str().unwrap_or("");
-        let mapped =
-            match kind {
-                "agent_message_chunk" | "user_message_chunk" => update["content"]["text"]
+        let mapped = match kind {
+            "agent_message_chunk" => {
+                update["content"]["text"]
                     .as_str()
                     .map(|text| Update::Message {
                         text: text.to_string(),
-                    }),
-                "agent_thought_chunk" => {
-                    update["content"]["text"]
-                        .as_str()
-                        .map(|text| Update::Thought {
-                            text: text.to_string(),
-                        })
-                }
-                "tool_call" | "tool_call_update" => Some(Update::ToolCall {
-                    id: text_at(update, "toolCallId"),
-                    title: update["title"].as_str().map(str::to_string),
-                    kind: update["kind"].as_str().map(str::to_string),
-                    status: update["status"].as_str().map(str::to_string),
-                }),
-                _ => Some(Update::Other {
-                    kind: kind.to_string(),
-                }),
-            };
+                    })
+            }
+            "agent_thought_chunk" => {
+                update["content"]["text"]
+                    .as_str()
+                    .map(|text| Update::Thought {
+                        text: text.to_string(),
+                    })
+            }
+            "tool_call" | "tool_call_update" => Some(Update::ToolCall {
+                id: text_at(update, "toolCallId"),
+                title: update["title"].as_str().map(str::to_string),
+                kind: update["kind"].as_str().map(str::to_string),
+                status: update["status"].as_str().map(str::to_string),
+            }),
+            _ => Some(Update::Other {
+                kind: kind.to_string(),
+            }),
+        };
         if let Some(update) = mapped {
             sink.update(update);
         }
@@ -756,4 +795,42 @@ fn spawn_stderr_reader(shared: Arc<Shared>, stderr: ChildStderr) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decline_prefers_reject_options() {
+        let request = |kinds: &[&str]| {
+            Permission::new(
+                "call".into(),
+                "Hold".into(),
+                kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(index, kind)| PermissionOption {
+                        id: format!("option-{index}"),
+                        name: format!("Option {index}"),
+                        kind: (*kind).to_string(),
+                    })
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            request(&["allow_once", "reject_once", "reject_always"]).decline(),
+            Decision::Select("option-1".into())
+        );
+        assert_eq!(
+            request(&["reject_always", "allow_once"]).decline(),
+            Decision::Select("option-0".into())
+        );
+        assert_eq!(
+            request(&["allow_once", "reject_always"]).decline(),
+            Decision::Select("option-1".into())
+        );
+        assert_eq!(request(&["allow_once"]).decline(), Decision::Cancel);
+        assert_eq!(request(&[]).decline(), Decision::Cancel);
+    }
 }

@@ -54,21 +54,32 @@ pub fn current_uid() -> io::Result<u32> {
     peer::uid(&mine)
 }
 
+/// `$XDG_RUNTIME_DIR/acporter.sock`, refusing an unset or relative runtime
+/// directory before any filesystem access.
+pub fn socket_path(get: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, EndpointError> {
+    let Some(runtime) =
+        get("XDG_RUNTIME_DIR").filter(|runtime| !runtime.as_encoded_bytes().is_empty())
+    else {
+        return Err(EndpointError::NoRuntimeDir);
+    };
+    let dir = PathBuf::from(runtime);
+    if !dir.is_absolute() {
+        return Err(EndpointError::RelativeRuntimeDir);
+    }
+    Ok(dir.join("acporter.sock"))
+}
+
 impl Endpoint {
     pub fn bind(get: impl Fn(&str) -> Option<OsString>) -> Result<Endpoint, EndpointError> {
         let uid = current_uid().map_err(|source| EndpointError::Io {
             path: PathBuf::from("the user identity"),
             source,
         })?;
-        let Some(runtime) =
-            get("XDG_RUNTIME_DIR").filter(|runtime| !runtime.as_encoded_bytes().is_empty())
-        else {
-            return Err(EndpointError::NoRuntimeDir);
-        };
-        let dir = PathBuf::from(runtime);
-        if !dir.is_absolute() {
-            return Err(EndpointError::RelativeRuntimeDir);
-        }
+        let socket = socket_path(get)?;
+        let dir = socket
+            .parent()
+            .expect("socket_path always names the socket inside its runtime directory")
+            .to_path_buf();
         let metadata = match fs::metadata(&dir) {
             Ok(metadata) => metadata,
             Err(_) => {
@@ -96,7 +107,6 @@ impl Endpoint {
                 reason: "mode must be 0700",
             });
         }
-        let socket = dir.join("acporter.sock");
         if socket.as_os_str().as_encoded_bytes().len() > 107 {
             return Err(EndpointError::SocketPathTooLong { path: socket });
         }
@@ -488,5 +498,32 @@ mod tests {
         let endpoint = Endpoint::bind(|name| map.get(name).cloned()).unwrap();
         let client = UnixStream::connect(&endpoint.socket).unwrap();
         assert!(endpoint.admits(&client));
+    }
+
+    #[test]
+    fn socket_path_needs_an_absolute_runtime_directory() {
+        let map: HashMap<&str, OsString> = HashMap::new();
+        assert!(matches!(
+            socket_path(|name| map.get(name).cloned()),
+            Err(EndpointError::NoRuntimeDir)
+        ));
+
+        let map = environment(&[("XDG_RUNTIME_DIR", "")]);
+        assert!(matches!(
+            socket_path(|name| map.get(name).cloned()),
+            Err(EndpointError::NoRuntimeDir)
+        ));
+
+        let map = environment(&[("XDG_RUNTIME_DIR", "relative/dir")]);
+        assert!(matches!(
+            socket_path(|name| map.get(name).cloned()),
+            Err(EndpointError::RelativeRuntimeDir)
+        ));
+
+        let map = environment(&[("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        assert_eq!(
+            socket_path(|name| map.get(name).cloned()).unwrap(),
+            PathBuf::from("/run/user/1000/acporter.sock")
+        );
     }
 }

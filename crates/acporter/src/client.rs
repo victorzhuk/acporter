@@ -1,0 +1,669 @@
+//! One client connection to the daemon socket: hello handshake, request
+//! submission, and per-operation demux of update, permission and terminal
+//! frames.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use session::acp::{Decision, Permission};
+
+use crate::ipc::{self, FrameReader, Request};
+
+/// Budget of the handshake, `status`, `close` and `claim`.
+pub const CALL: Duration = Duration::from_secs(60);
+
+/// Budget of one `spawn` or `send` turn.
+pub const TURN: Duration = Duration::from_secs(32 * 60);
+
+const READ_TICK: Duration = Duration::from_secs(1);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Queued updates past this bound are dropped, so a stalled reader of a
+/// live turn cannot grow the queue without end. Control frames always
+/// enter.
+const UPDATE_QUEUE_CAP: usize = 256;
+
+/// Why the daemon refused or dropped the handshake.
+#[derive(Debug)]
+pub enum ConnectError {
+    Refused {
+        // Typed contract; the CLI reports the refusal code.
+        #[allow(dead_code)]
+        code: String,
+        message: String,
+    },
+    Closed,
+    Io(io::Error),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { message, .. } => {
+                write!(f, "the daemon refused the connection: {message}")
+            }
+            Self::Closed => write!(f, "the daemon closed the connection during the handshake"),
+            Self::Io(error) => write!(f, "cannot connect to the daemon: {error}"),
+        }
+    }
+}
+
+/// A connection-level failure that ends every in-flight operation.
+#[derive(Debug)]
+pub enum Failure {
+    Closed,
+    Io(io::Error),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => write!(f, "the daemon closed the connection"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Why a `call` did not return the terminal frame.
+#[derive(Debug)]
+pub enum CallError {
+    Fault { code: String, message: String },
+    Closed,
+    Timeout,
+    Io(io::Error),
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fault { message, .. } => write!(f, "{message}"),
+            Self::Closed => write!(f, "the daemon closed the connection"),
+            Self::Timeout => write!(f, "the daemon did not answer in time"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// One daemon frame routed to its operation.
+#[derive(Debug)]
+pub enum Frame {
+    Update(Value),
+    Permission {
+        action: String,
+        request: Permission,
+        expires_in: Duration,
+    },
+    // Typed contract; the payload names the acknowledged action.
+    #[allow(dead_code)]
+    Accepted(String),
+    // Typed contract; the CLI surfaces the rejection.
+    #[allow(dead_code)]
+    Rejected {
+        action: String,
+        code: String,
+        message: String,
+    },
+    Ok(Value),
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+struct Inner {
+    stream: Mutex<UnixStream>,
+    ops: Mutex<HashMap<u64, Arc<OpShared>>>,
+    next_id: AtomicU64,
+    dead: AtomicBool,
+    /// Set when the client drops; the demux thread then exits.
+    shutdown: AtomicBool,
+}
+
+impl Inner {
+    fn write(&self, frame: &str) -> Result<(), Failure> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err(Failure::Closed);
+        }
+        let stream = self.stream.lock().unwrap();
+        match ipc::write_frame(&stream, frame) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                drop(stream);
+                self.fail_all();
+                Err(Failure::Io(error))
+            }
+        }
+    }
+
+    /// Marks the connection dead and closes both socket halves, so the
+    /// daemon and the demux thread see the end at once.
+    fn sever(&self) {
+        self.dead.store(true, Ordering::Release);
+        let stream = self.stream.lock().unwrap();
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    /// Ends every operation: the connection stopped delivering frames.
+    fn fail_all(&self) {
+        self.sever();
+        let ops = self.ops.lock().unwrap();
+        for shared in ops.values() {
+            shared.close();
+        }
+    }
+
+    /// Drops one operation's slot. The owner's `Op` keeps its own handle
+    /// on the shared state, so queued frames survive the removal.
+    fn retire(&self, id: u64) {
+        self.ops.lock().unwrap().remove(&id);
+    }
+
+    #[cfg(test)]
+    fn op_count(&self) -> usize {
+        self.ops.lock().unwrap().len()
+    }
+}
+
+/// A connection to the daemon: one handshake, many operations.
+pub struct Client {
+    inner: Arc<Inner>,
+    // Typed contract; read by build() for CLI and bridge callers.
+    #[allow(dead_code)]
+    build: String,
+}
+
+impl Client {
+    /// Connects, speaks the hello handshake, and starts the demux thread.
+    pub fn connect(socket: &Path, timeout: Duration) -> Result<Client, ConnectError> {
+        let stream = UnixStream::connect(socket).map_err(ConnectError::Io)?;
+        Self::from_stream(stream, timeout)
+    }
+
+    /// Handshakes an already connected socket. `UnixStream::pair` keeps
+    /// the demux tests off the filesystem.
+    fn from_stream(stream: UnixStream, timeout: Duration) -> Result<Client, ConnectError> {
+        stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(ConnectError::Io)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(ConnectError::Io)?;
+        ipc::write_frame(&stream, &ipc::hello(&[ipc::REVISION])).map_err(ConnectError::Io)?;
+        let mut reader = FrameReader::new(&stream).map_err(ConnectError::Io)?;
+        let reply = match reader.read_frame() {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err(ConnectError::Closed),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(ConnectError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the handshake did not complete in time",
+                )));
+            }
+            Err(error) => return Err(ConnectError::Io(error)),
+        };
+        let value = serde_json::from_str::<Value>(&reply).map_err(|_| ConnectError::Closed)?;
+        let Some(ok) = value.get("ok") else {
+            return match value.get("error") {
+                Some(error) => Err(ConnectError::Refused {
+                    code: error["code"].as_str().unwrap_or_default().to_owned(),
+                    message: error["message"].as_str().unwrap_or_default().to_owned(),
+                }),
+                None => Err(ConnectError::Closed),
+            };
+        };
+        if ok.get("revision").and_then(Value::as_u64) != Some(ipc::REVISION) {
+            return Err(ConnectError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the daemon reports IPC revision {:?}, expected {}",
+                    ok.get("revision").and_then(Value::as_u64),
+                    ipc::REVISION
+                ),
+            )));
+        }
+        let build = match ok.get("build").and_then(Value::as_str) {
+            Some(build) if !build.is_empty() => build.to_owned(),
+            _ => {
+                return Err(ConnectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the daemon reports no build identity",
+                )));
+            }
+        };
+        stream
+            .set_read_timeout(Some(READ_TICK))
+            .map_err(ConnectError::Io)?;
+        let inner = Arc::new(Inner {
+            stream: Mutex::new(stream),
+            ops: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            dead: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+        });
+        let demux_inner = Arc::clone(&inner);
+        thread::spawn(move || demux(reader, demux_inner));
+        Ok(Client { inner, build })
+    }
+
+    /// The daemon build identity from the hello reply.
+    #[allow(dead_code)]
+    pub fn build(&self) -> &str {
+        &self.build
+    }
+
+    /// False once the connection failed or the client dropped.
+    pub fn is_alive(&self) -> bool {
+        !self.inner.dead.load(Ordering::Acquire)
+    }
+
+    /// Registers a new operation and writes its request frame.
+    pub fn request(&self, request: Request) -> Result<Op, Failure> {
+        self.submit(|id| request.frame(id))
+    }
+
+    /// One `status` or `close` round trip.
+    pub fn call(&self, request: Request, timeout: Duration) -> Result<Value, CallError> {
+        self.roundtrip(|id| request.frame(id), timeout)
+    }
+
+    /// Takes ownership of a spawned session in the workspace.
+    pub fn claim(&self, workspace: &str, handle: &str) -> Result<Value, CallError> {
+        self.roundtrip(|id| ipc::claim_frame(id, workspace, handle), CALL)
+    }
+
+    fn submit(&self, frame: impl FnOnce(u64) -> String) -> Result<Op, Failure> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(OpShared::default());
+        self.inner
+            .ops
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&shared));
+        match self.inner.write(&frame(id)) {
+            Ok(()) => Ok(Op {
+                id,
+                inner: Arc::clone(&self.inner),
+                shared,
+            }),
+            Err(failure) => {
+                self.inner.ops.lock().unwrap().remove(&id);
+                shared.close();
+                Err(failure)
+            }
+        }
+    }
+
+    fn roundtrip(
+        &self,
+        frame: impl FnOnce(u64) -> String,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
+        let op = self.submit(frame).map_err(CallError::from)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(CallError::Timeout);
+            }
+            match op.next(deadline - now).map_err(CallError::from)? {
+                Some(Frame::Ok(value)) => return Ok(value),
+                Some(Frame::Error { code, message }) => {
+                    return Err(CallError::Fault { code, message });
+                }
+                Some(_) => {}
+                None => return Err(CallError::Timeout),
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.sever();
+    }
+}
+
+impl From<Failure> for CallError {
+    fn from(failure: Failure) -> CallError {
+        match failure {
+            Failure::Closed => CallError::Closed,
+            Failure::Io(error) => CallError::Io(error),
+        }
+    }
+}
+
+/// One in-flight operation: its frames queue until the owner reads them.
+pub struct Op {
+    id: u64,
+    inner: Arc<Inner>,
+    shared: Arc<OpShared>,
+}
+
+#[derive(Default)]
+struct OpState {
+    frames: VecDeque<Frame>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct OpShared {
+    state: Mutex<OpState>,
+    ready: Condvar,
+}
+
+impl OpShared {
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+}
+
+impl Op {
+    /// Waits for the next frame of this operation. `Ok(None)` means the
+    /// timeout passed with nothing queued; a connection-level failure is
+    /// `Err`.
+    pub fn next(&self, timeout: Duration) -> Result<Option<Frame>, Failure> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap();
+        loop {
+            if let Some(frame) = state.frames.pop_front() {
+                return Ok(Some(frame));
+            }
+            if state.closed {
+                return Err(Failure::Closed);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let (guard, _) = self
+                .shared
+                .ready
+                .wait_timeout(state, deadline - now)
+                .unwrap();
+            state = guard;
+        }
+    }
+
+    /// Answers a pending permission request.
+    pub fn decide(&self, action: &str, decision: &Decision) -> Result<(), Failure> {
+        self.inner
+            .write(&ipc::decision_frame(self.id, action, decision))
+    }
+
+    /// The connection-local id of this operation, stable for its
+    /// lifetime.
+    #[allow(dead_code)]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Asks the daemon to end this operation's turn.
+    pub fn cancel(&self) -> Result<(), Failure> {
+        self.inner.write(&ipc::cancel_frame(self.id))
+    }
+}
+
+impl Drop for Op {
+    fn drop(&mut self) {
+        self.inner.retire(self.id);
+    }
+}
+
+fn demux(mut reader: FrameReader, inner: Arc<Inner>) {
+    loop {
+        if inner.dead.load(Ordering::Acquire) || inner.shutdown.load(Ordering::Acquire) {
+            inner.fail_all();
+            return;
+        }
+        match reader.read_frame() {
+            Ok(Some(line)) => route(&inner, &line),
+            Ok(None) => {
+                inner.fail_all();
+                return;
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => {
+                inner.fail_all();
+                return;
+            }
+        }
+    }
+}
+
+fn route(inner: &Inner, line: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        inner.fail_all();
+        return;
+    };
+    let id = value.get("id").and_then(Value::as_u64);
+    if value.get("accepted").and_then(Value::as_bool) == Some(true) {
+        let Some(action) = value.get("action").and_then(Value::as_str) else {
+            inner.fail_all();
+            return;
+        };
+        deliver(inner, id, Frame::Accepted(action.to_owned()));
+        return;
+    }
+    if let Some(error) = value.get("error") {
+        let code = error["code"].as_str().unwrap_or_default().to_owned();
+        let message = error["message"].as_str().unwrap_or_default().to_owned();
+        if let Some(action) = value.get("action").and_then(Value::as_str) {
+            deliver(
+                inner,
+                id,
+                Frame::Rejected {
+                    action: action.to_owned(),
+                    code,
+                    message,
+                },
+            );
+        } else if id.is_some() {
+            // A terminal fault concerns one operation only.
+            deliver(inner, id, Frame::Error { code, message });
+        } else {
+            // A refusal carries no operation id and ends the connection.
+            inner.fail_all();
+        }
+        return;
+    }
+    if let Some(ok) = value.get("ok") {
+        deliver(inner, id, Frame::Ok(ok.clone()));
+        return;
+    }
+    if let Some(update) = value.get("update") {
+        deliver(inner, id, Frame::Update(update.clone()));
+        return;
+    }
+    if value.get("permission").is_some() {
+        match ipc::parse_permission(&value) {
+            Some((action, request, expires_in)) => {
+                deliver(
+                    inner,
+                    id,
+                    Frame::Permission {
+                        action,
+                        request,
+                        expires_in,
+                    },
+                );
+            }
+            None => inner.fail_all(),
+        }
+    }
+}
+
+fn deliver(inner: &Inner, id: Option<u64>, frame: Frame) {
+    let Some(id) = id else { return };
+    let terminal = matches!(frame, Frame::Ok(_) | Frame::Error { .. });
+    let shared = inner.ops.lock().unwrap().get(&id).cloned();
+    let Some(shared) = shared else { return };
+    let queued_update = matches!(frame, Frame::Update(_));
+    let mut state = shared.state.lock().unwrap();
+    if state.closed || (queued_update && state.frames.len() >= UPDATE_QUEUE_CAP) {
+        return;
+    }
+    state.frames.push_back(frame);
+    drop(state);
+    if terminal {
+        inner.retire(id);
+    }
+    shared.ready.notify_one();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::thread;
+    use std::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Runs a scripted daemon peer on one half of a socket pair: the
+    /// hello reply goes out first, then the scenario drives the frames.
+    fn peer(
+        mut stream: UnixStream,
+        script: impl FnOnce(&mut BufReader<UnixStream>) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+                        ipc::REVISION
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut hello = String::new();
+            reader.read_line(&mut hello).expect("the hello arrives");
+            script(&mut reader);
+        })
+    }
+
+    fn read_request(reader: &mut BufReader<UnixStream>) -> u64 {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).expect("the request is JSON")["id"]
+            .as_u64()
+            .expect("the request carries an id")
+    }
+
+    fn status_request() -> Request {
+        Request::Status {
+            cwd: "/".to_owned(),
+            handle: None,
+        }
+    }
+
+    #[test]
+    fn a_terminal_error_stays_local() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let peer = peer(theirs, |reader| {
+            let first = read_request(reader);
+            let second = read_request(reader);
+            let stream = reader.get_mut();
+            stream
+                .write_all(ipc::error(Some(first), "boom", "first failed").as_bytes())
+                .unwrap();
+            stream
+                .write_all(ipc::ok(second, serde_json::json!({"sessions": []})).as_bytes())
+                .unwrap();
+            read_request(reader);
+        });
+        let client = Client::from_stream(mine, TIMEOUT).expect("the handshake succeeds");
+        let first = client
+            .request(status_request())
+            .expect("the request goes out");
+        let second = client
+            .request(status_request())
+            .expect("the request goes out");
+        assert_eq!(second.id(), first.id() + 1, "ids are stable");
+        assert!(matches!(
+            first.next(TIMEOUT).expect("the queue survives"),
+            Some(Frame::Error { ref code, .. }) if code == "boom"
+        ));
+        assert!(matches!(
+            second.next(TIMEOUT).expect("the queue survives"),
+            Some(Frame::Ok(_))
+        ));
+        assert!(
+            client.is_alive(),
+            "one operation's fault kills nothing else"
+        );
+        let third = client
+            .request(status_request())
+            .expect("the connection outlives one operation's fault");
+        drop(third);
+        assert_eq!(
+            client.inner.op_count(),
+            0,
+            "terminal operations leave the demux map"
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn abandoned_ops_retire_and_drop_closes_the_socket() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let peer = peer(theirs, |reader| {
+            let start = Instant::now();
+            let mut rest = String::new();
+            reader
+                .read_to_string(&mut rest)
+                .expect("the socket ends promptly");
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "EOF took {:?}; the drop did not close the socket",
+                start.elapsed()
+            );
+        });
+        let client = Client::from_stream(mine, TIMEOUT).expect("the handshake succeeds");
+        let op = client
+            .request(status_request())
+            .expect("the request goes out");
+        assert_eq!(client.inner.op_count(), 1);
+        drop(op);
+        assert_eq!(client.inner.op_count(), 0, "abandoned operations retire");
+        drop(client);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn the_hello_reply_must_match_revision_and_build() {
+        for (reply, good) in [
+            ("{\"ok\":{\"revision\":2,\"build\":\"test\"}}", false),
+            ("{\"ok\":{\"revision\":1,\"build\":\"\"}}", false),
+            ("{\"ok\":{\"revision\":1,\"build\":\"0.9.0\"}}", true),
+        ] {
+            let (mine, mut theirs) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                theirs.set_write_timeout(Some(TIMEOUT)).unwrap();
+                theirs.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            });
+            let client = Client::from_stream(mine, TIMEOUT);
+            assert_eq!(client.is_ok(), good, "reply: {reply}");
+            if let Ok(client) = &client {
+                assert_eq!(client.build(), "0.9.0");
+            }
+            drop(client);
+            peer.join().unwrap();
+        }
+    }
+}

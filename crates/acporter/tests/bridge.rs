@@ -1,0 +1,1205 @@
+//! MCP bridge scenarios: the legacy handshake and tool calls, the modern
+//! per-request protocol, elicitation, continuations, cancellation and
+//! disconnect cleanup. Every test needs a user manager and runs
+//! `#[ignore]d`, serially, behind the disposable manager wrapper.
+
+mod support;
+
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    os::unix::process::ExitStatusExt as _,
+    path::Path,
+    process::{Child, ChildStdin, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+use support::{Daemon, Reply, private_dir, status_of, wait_until};
+
+const AWAIT: Duration = Duration::from_secs(30);
+const PROTOCOL: &str = "2025-11-25";
+const MODERN: &str = "2026-07-28";
+
+/// Manager-tier scenarios assert their prerequisites instead of skipping.
+fn require_prerequisites() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for tool in ["systemd-run", "script", "setsid"] {
+        let found = std::env::split_paths(&path).any(|dir| dir.join(tool).is_file());
+        assert!(found, "missing prerequisite: {tool} must be on PATH");
+    }
+}
+
+/// One `acporter mcp` process over piped stdio; inbound messages queue in
+/// arrival order so tests can pull responses by id and requests by method.
+struct Bridge {
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    inbox: Arc<Mutex<VecDeque<Value>>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Bridge {
+    fn start(daemon: &Daemon, workspace: &Path) -> Bridge {
+        let mut command = daemon.command(&["mcp"]);
+        command.current_dir(workspace);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("the bridge process starts");
+        let stdin = child.stdin.take().expect("bridge stdin is piped");
+        let stdout = child.stdout.take().expect("bridge stdout is piped");
+        let stderr = child.stderr.take().expect("bridge stderr is piped");
+        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let sink = Arc::clone(&inbox);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(message) = serde_json::from_str::<Value>(line.trim()) {
+                            sink.lock().expect("the inbox lock").push_back(message);
+                        }
+                    }
+                }
+            }
+        });
+        let log = Arc::new(Mutex::new(String::new()));
+        let errors = Arc::clone(&log);
+        thread::spawn(move || {
+            let mut pipe = stderr;
+            let mut chunk = [0u8; 4096];
+            while let Ok(read) = pipe.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                if let Ok(mut text) = errors.lock() {
+                    text.push_str(&String::from_utf8_lossy(&chunk[..read]));
+                }
+            }
+        });
+        Bridge {
+            child: Mutex::new(child),
+            stdin: Mutex::new(Some(stdin)),
+            inbox,
+            stderr: log,
+        }
+    }
+
+    fn send(&self, message: &Value) {
+        self.send_raw(&format!("{message}"));
+    }
+
+    fn send_raw(&self, line: &str) {
+        let mut guard = self.stdin.lock().expect("the stdin lock");
+        let Some(stdin) = guard.as_mut() else {
+            panic!("the bridge stdin is already closed");
+        };
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| stdin.flush())
+            .expect("the bridge accepts input");
+    }
+
+    fn request(&self, id: &str, method: &str, params: Value) -> Value {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.wait_response(id, AWAIT)
+    }
+
+    fn wait_response(&self, id: &str, timeout: Duration) -> Value {
+        self.wait_message(timeout, |message| is_response_for(message, id))
+    }
+
+    fn wait_elicitation(&self, timeout: Duration) -> Value {
+        self.wait_message(timeout, |message| {
+            message.get("method").and_then(Value::as_str) == Some("elicitation/create")
+        })
+    }
+
+    /// Removes and returns the first message matching `want`, polling
+    /// until the timeout passes.
+    fn wait_message(&self, timeout: Duration, mut want: impl FnMut(&Value) -> bool) -> Value {
+        let end = Instant::now() + timeout;
+        loop {
+            {
+                let mut inbox = self.inbox.lock().expect("the inbox lock");
+                if let Some(index) = inbox.iter().position(&mut want) {
+                    return inbox.remove(index).expect("the position is live");
+                }
+            }
+            if Instant::now() >= end {
+                panic!("no matching message within {timeout:?}: {}", self.dump());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Asserts for `duration` that no response for this id shows up: the
+    /// shape a cancelled call must keep.
+    fn assert_silent_for(&self, id: &str, duration: Duration) {
+        let end = Instant::now() + duration;
+        while Instant::now() < end {
+            let found = self
+                .inbox
+                .lock()
+                .expect("the inbox lock")
+                .iter()
+                .any(|message| is_response_for(message, id));
+            assert!(
+                !found,
+                "the cancelled call {id} produced a response: {}",
+                self.dump()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A snapshot of the inbound queue in arrival order.
+    fn messages(&self) -> Vec<Value> {
+        self.inbox
+            .lock()
+            .expect("the inbox lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn close_stdin(&self) {
+        *self.stdin.lock().expect("the stdin lock") = None;
+    }
+
+    fn wait_exit(&self, deadline: Duration) -> i32 {
+        let end = Instant::now() + deadline;
+        loop {
+            {
+                let mut child = self.child.lock().expect("the child lock");
+                if let Some(status) = child.try_wait().expect("the bridge is polled") {
+                    return status
+                        .code()
+                        .unwrap_or_else(|| -status.signal().unwrap_or(0));
+                }
+            }
+            if Instant::now() >= end {
+                panic!(
+                    "the bridge did not exit within {deadline:?}: {}",
+                    self.dump()
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn dump(&self) -> String {
+        format!(
+            "stderr: {}\ninbox: {:?}",
+            self.stderr.lock().expect("the stderr lock"),
+            self.messages()
+        )
+    }
+}
+
+fn is_response_for(message: &Value, id: &str) -> bool {
+    message.get("method").is_none()
+        && message.get("id").and_then(Value::as_str) == Some(id)
+        && (message.get("result").is_some() || message.get("error").is_some())
+}
+
+fn modern_meta(elicitation: bool) -> Value {
+    let mut caps = json!({});
+    if elicitation {
+        caps["elicitation"] = json!({});
+    }
+    json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientCapabilities": caps,
+    })
+}
+
+fn call(name: &str, arguments: Value, meta: Value) -> Value {
+    json!({"name": name, "arguments": arguments, "_meta": meta})
+}
+
+fn is_handle(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|handle| handle.len() == 64 && handle.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// How many state directories carry this exact file content.
+fn state_count(daemon: &Daemon, suffix: &str, text: &str) -> usize {
+    daemon
+        .state_dirs()
+        .into_iter()
+        .filter(|dir| {
+            fs::read_to_string(daemon.runtime.join("acporter").join(dir).join(suffix))
+                .map(|content| content == text)
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Every line of this log across all state directories, sorted.
+fn log_lines(daemon: &Daemon, suffix: &str) -> Vec<String> {
+    let mut lines: Vec<String> = daemon
+        .state_dirs()
+        .into_iter()
+        .flat_map(|dir| {
+            fs::read_to_string(daemon.runtime.join("acporter").join(dir).join(suffix))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn answer_elicitation(bridge: &Bridge, message: &Value, answer: Value) {
+    let id = message["id"].as_str().expect("the elicitation id");
+    bridge.send(&json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+}
+
+fn progress_count(bridge: &Bridge, token: &str) -> usize {
+    bridge
+        .messages()
+        .iter()
+        .filter(|message| {
+            message.get("method").and_then(Value::as_str) == Some("notifications/progress")
+                && message["params"]["progressToken"].as_str() == Some(token)
+        })
+        .count()
+}
+
+#[ignore]
+#[test]
+fn legacy_handshake_lists_tools_and_calls() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let init = bridge.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
+    assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "acporter");
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let listed = bridge.request("l", "tools/list", json!({}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("the tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("the name"))
+        .collect();
+    assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+
+    let status = bridge.request("s", "tools/call", call("acp_status", json!({}), json!({})));
+    assert_eq!(status["result"]["isError"], false);
+    assert_eq!(status["result"]["content"][0]["text"], "{\"sessions\":[]}");
+    assert_eq!(
+        status["result"]["structuredContent"],
+        json!({"sessions": []})
+    );
+
+    let spawn = bridge.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            json!({}),
+        ),
+    );
+    assert_eq!(spawn["result"]["isError"], false);
+    let spawned = &spawn["result"]["structuredContent"];
+    assert_eq!(spawned["answer"], "hello world");
+    assert_eq!(spawned["stopReason"], "end_turn");
+    assert!(is_handle(&spawned["handle"]), "{spawned}");
+    let handle = spawned["handle"].as_str().expect("the handle").to_owned();
+
+    let sent = bridge.request(
+        "s2",
+        "tools/call",
+        call(
+            "acp_send",
+            json!({"handle": handle, "prompt": "reply hi"}),
+            json!({}),
+        ),
+    );
+    assert_eq!(sent["result"]["structuredContent"]["answer"], "hi");
+    assert_eq!(
+        sent["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+
+    let closed = bridge.request(
+        "c",
+        "tools/call",
+        call("acp_close", json!({"handle": handle}), json!({})),
+    );
+    assert_eq!(closed["result"]["isError"], false);
+    assert_eq!(closed["result"]["structuredContent"], json!({}));
+}
+
+#[ignore]
+#[test]
+fn protocol_errors_match_the_revision() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let early = bridge.request("early", "tools/list", json!({}));
+    assert_eq!(early["error"]["code"], -32000);
+    assert_eq!(early["error"]["message"], "Server not initialized");
+
+    bridge.send_raw("{not json");
+    let parse = bridge.wait_message(AWAIT, |message| {
+        message
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+            == Some(-32700)
+    });
+    assert_eq!(parse["id"], Value::Null);
+
+    bridge.send_raw("[1]");
+    let array = bridge.wait_message(AWAIT, |message| {
+        message
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+            == Some(-32600)
+    });
+    assert_eq!(array["id"], Value::Null);
+
+    bridge.send_raw("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}");
+    let null_id = bridge.wait_message(AWAIT, |message| {
+        message
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+            == Some(-32600)
+    });
+    assert_eq!(null_id["id"], Value::Null);
+
+    let init = bridge.request(
+        "i",
+        "initialize",
+        json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let bogus = bridge.request("bogus", "bogus/method", json!({}));
+    assert_eq!(bogus["error"]["code"], -32601);
+    assert_eq!(bogus["id"], json!("bogus"));
+
+    let unknown_tool = bridge.request("u", "tools/call", json!({"name": "nope", "arguments": {}}));
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+    assert_eq!(unknown_tool["error"]["message"], "Unknown tool: nope");
+
+    let numeric = bridge.request(
+        "n",
+        "tools/call",
+        json!({"name": "acp_spawn", "arguments": {"source": 5, "prompt": "x"}}),
+    );
+    assert_eq!(numeric["result"]["isError"], true);
+    assert_eq!(
+        numeric["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+
+    let unknown_key = bridge.request(
+        "k",
+        "tools/call",
+        json!({"name": "acp_spawn", "arguments": {"x": 1}}),
+    );
+    assert_eq!(
+        unknown_key["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+
+    let discover = bridge.request("d", "server/discover", json!({"_meta": modern_meta(false)}));
+    assert_eq!(discover["result"]["resultType"], "complete");
+    assert_eq!(discover["result"]["supportedVersions"], json!([MODERN]));
+    assert_eq!(discover["result"]["ttlMs"], json!(3_600_000u64));
+    assert_eq!(discover["result"]["cacheScope"], "public");
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(listed["result"]["resultType"], "complete");
+
+    let status = bridge.request(
+        "s",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    assert_eq!(status["result"]["resultType"], "complete");
+
+    let old = bridge.request(
+        "v",
+        "ping",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01", "io.modelcontextprotocol/clientCapabilities": {}}}),
+    );
+    assert_eq!(old["error"]["code"], -32022);
+    assert_eq!(old["error"]["data"]["supported"], json!([MODERN]));
+    assert_eq!(old["error"]["data"]["requested"], "1999-01-01");
+
+    let no_caps = bridge.request(
+        "c",
+        "ping",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": MODERN}}),
+    );
+    assert_eq!(no_caps["error"]["code"], -32602);
+
+    let modern_init = bridge.request(
+        "mi",
+        "initialize",
+        json!({"protocolVersion": PROTOCOL, "_meta": modern_meta(false)}),
+    );
+    assert_eq!(modern_init["error"]["code"], -32601);
+    assert!(
+        modern_init["error"]["message"]
+            .as_str()
+            .expect("the message")
+            .contains(MODERN),
+        "{}",
+        modern_init["error"]["message"]
+    );
+
+    let unknown_modern = bridge.request("um", "nope/method", json!({"_meta": modern_meta(false)}));
+    assert_eq!(unknown_modern["error"]["code"], -32601);
+}
+
+#[ignore]
+#[test]
+fn legacy_elicitation_relays_choices() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+    bridge.request(
+        "i",
+        "initialize",
+        json!({"protocolVersion": PROTOCOL, "capabilities": {"elicitation": {}}}),
+    );
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let spawn = |bridge: &Bridge, id: &str| {
+        bridge.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "acp_spawn", "arguments": {"source": "peer", "prompt": "permission"}},
+        }));
+    };
+
+    spawn(&bridge, "c1");
+    let asked = bridge.wait_elicitation(AWAIT);
+    assert_eq!(
+        asked["params"]["requestedSchema"]["properties"]["choice"]["enum"],
+        json!(["Allow", "Reject"])
+    );
+    assert_eq!(
+        asked["params"]["requestedSchema"]["required"],
+        json!(["choice"])
+    );
+    answer_elicitation(
+        &bridge,
+        &asked,
+        json!({"action": "accept", "content": {"choice": "Allow"}}),
+    );
+    let done = bridge.wait_response("c1", AWAIT);
+    assert_eq!(done["result"]["isError"], false);
+    assert_eq!(
+        done["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(
+        state_count(&daemon, "permission.txt", "selected:allow\n"),
+        1
+    );
+
+    spawn(&bridge, "c2");
+    answer_elicitation(
+        &bridge,
+        &bridge.wait_elicitation(AWAIT),
+        json!({"action": "decline"}),
+    );
+    let done = bridge.wait_response("c2", AWAIT);
+    assert_eq!(
+        done["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(
+        state_count(&daemon, "permission.txt", "selected:reject\n"),
+        1
+    );
+
+    spawn(&bridge, "c3");
+    answer_elicitation(
+        &bridge,
+        &bridge.wait_elicitation(AWAIT),
+        json!({"action": "cancel"}),
+    );
+    let done = bridge.wait_response("c3", AWAIT);
+    assert_eq!(
+        done["result"]["structuredContent"]["stopReason"],
+        "cancelled"
+    );
+    assert_eq!(state_count(&daemon, "permission.txt", "cancelled:\n"), 1);
+
+    let quiet = Bridge::start(&daemon, ws.path());
+    quiet.request(
+        "i",
+        "initialize",
+        json!({"protocolVersion": PROTOCOL, "capabilities": {}}),
+    );
+    quiet.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let spawn = quiet.request(
+        "q",
+        "tools/call",
+        json!({"name": "acp_spawn", "arguments": {"source": "peer", "prompt": "permission"}}),
+    );
+    assert_eq!(
+        spawn["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+    assert!(
+        quiet
+            .messages()
+            .iter()
+            .all(|message| message.get("method").and_then(Value::as_str)
+                != Some("elicitation/create")),
+        "no elicitation without the capability"
+    );
+    assert_eq!(
+        state_count(&daemon, "permission.txt", "selected:reject\n"),
+        2
+    );
+}
+
+#[ignore]
+#[test]
+fn modern_continuation_is_atomic() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let mut params = call(
+        "acp_spawn",
+        json!({"source": "peer", "prompt": "permission"}),
+        modern_meta(true),
+    );
+    let suspended = bridge.request("r1", "tools/call", params.clone());
+    assert_eq!(suspended["result"]["resultType"], "input_required");
+    assert_eq!(
+        suspended["result"]["inputRequests"]["permission"]["method"],
+        "elicitation/create"
+    );
+    let state = suspended["result"]["requestState"]
+        .as_str()
+        .expect("the request state")
+        .to_owned();
+    assert!(!state.is_empty());
+
+    params["requestState"] = json!(state.clone());
+    params["inputResponses"] =
+        json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+    let done = bridge.request("r2", "tools/call", params.clone());
+    assert_eq!(
+        done["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(
+        state_count(&daemon, "permission.txt", "selected:allow\n"),
+        1
+    );
+    assert_eq!(log_lines(&daemon, "prompts.log").len(), 1);
+    let decisions = log_lines(&daemon, "decisions.log");
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert!(decisions[0].ends_with("selected:allow"), "{decisions:?}");
+
+    let replayed = bridge.request("r3", "tools/call", params.clone());
+    assert_eq!(replayed["result"]["isError"], true);
+    assert_eq!(
+        replayed["result"]["structuredContent"]["code"],
+        "consumed_decision"
+    );
+
+    // Two concurrent retries: exactly one drives the turn, one tombstones.
+    let mut fresh = call(
+        "acp_spawn",
+        json!({"source": "peer", "prompt": "permission"}),
+        modern_meta(true),
+    );
+    let suspended = bridge.request("r4", "tools/call", fresh.clone());
+    let state2 = suspended["result"]["requestState"]
+        .as_str()
+        .expect("the request state")
+        .to_owned();
+    fresh["requestState"] = json!(state2);
+    fresh["inputResponses"] =
+        json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+    let shared = Arc::new(bridge);
+    let racers: Vec<_> = (0..2)
+        .map(|index| {
+            let bridge = Arc::clone(&shared);
+            let retry = fresh.clone();
+            let id = format!("race{index}");
+            thread::spawn(move || bridge.request(&id, "tools/call", retry))
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for racer in racers {
+        outcomes.push(racer.join().expect("the retry finishes"));
+    }
+    let mut consumed = 0;
+    let mut completed = 0;
+    for outcome in &outcomes {
+        if outcome["result"]["structuredContent"]["code"] == "consumed_decision" {
+            consumed += 1;
+        } else if outcome["result"]["structuredContent"]["stopReason"] == "end_turn" {
+            completed += 1;
+        }
+    }
+    assert_eq!((completed, consumed), (1, 1), "{outcomes:?}");
+
+    // Different arguments under the same state are refused, record kept.
+    let mut changed = call(
+        "acp_spawn",
+        json!({"source": "peer", "prompt": "permission"}),
+        modern_meta(true),
+    );
+    let suspended = shared.request("r5", "tools/call", changed.clone());
+    let state3 = suspended["result"]["requestState"]
+        .as_str()
+        .expect("the request state")
+        .to_owned();
+    changed["requestState"] = json!(state3.clone());
+    changed["arguments"]["prompt"] = json!("permission too");
+    let mismatch = shared.request("r6", "tools/call", changed);
+    assert_eq!(mismatch["error"]["code"], -32602);
+    assert_eq!(
+        mismatch["error"]["message"],
+        "requestState does not belong to these arguments"
+    );
+
+    // Another bridge process presenting this state knows nothing of it,
+    // and the first bridge still completes it afterwards.
+    let mut foreign = call(
+        "acp_spawn",
+        json!({"source": "peer", "prompt": "permission"}),
+        modern_meta(true),
+    );
+    foreign["requestState"] = json!(state3.clone());
+    foreign["inputResponses"] =
+        json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+    let other = Bridge::start(&daemon, ws.path());
+    let unknown = other.request("r7", "tools/call", foreign);
+    assert_eq!(unknown["result"]["isError"], true);
+    assert_eq!(
+        unknown["result"]["structuredContent"]["code"],
+        "unknown_decision"
+    );
+    drop(other);
+    let finish = shared.request("r8", "tools/call", {
+        let mut retry = call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "permission"}),
+            modern_meta(true),
+        );
+        retry["requestState"] = json!(state3);
+        retry["inputResponses"] =
+            json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+        retry
+    });
+    assert_eq!(
+        finish["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+}
+
+#[ignore]
+#[test]
+fn expired_continuation_grants_nothing() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &["daemon", "--permission-timeout-secs", "1"]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let mut params = call(
+        "acp_spawn",
+        json!({"source": "peer", "prompt": "permission"}),
+        modern_meta(true),
+    );
+    let suspended = bridge.request("r1", "tools/call", params.clone());
+    assert_eq!(suspended["result"]["resultType"], "input_required");
+    let state = suspended["result"]["requestState"]
+        .as_str()
+        .expect("the request state")
+        .to_owned();
+
+    thread::sleep(Duration::from_secs(2));
+    params["requestState"] = json!(state);
+    params["inputResponses"] =
+        json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+    let expired = bridge.request("r2", "tools/call", params);
+    assert_eq!(expired["result"]["isError"], true);
+    assert_eq!(
+        expired["result"]["structuredContent"]["code"],
+        "expired_decision"
+    );
+    assert!(wait_until(Duration::from_secs(10), || state_count(
+        &daemon,
+        "permission.txt",
+        "selected:reject\n"
+    ) == 1));
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+
+    let plain = bridge.request(
+        "r3",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "permission"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(
+        plain["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+    // The expired spawn's state directory was reclaimed before this one,
+    // so exactly one directory holds a rejected permission now.
+    assert_eq!(
+        state_count(&daemon, "permission.txt", "selected:reject\n"),
+        1
+    );
+}
+
+#[ignore]
+#[test]
+fn host_disconnect_reclaims_work() {
+    require_prerequisites();
+    let daemon = Daemon::start(
+        &["ACP_PEER_START_DELAY_MS"],
+        &[("ACP_PEER_START_DELAY_MS", "4000")],
+        &[],
+    );
+    let ws = private_dir();
+
+    let bridge = Bridge::start(&daemon, ws.path());
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "a", "method": "tools/call",
+        "params": call("acp_spawn", json!({"source": "peer", "prompt": "notify"}), modern_meta(false)),
+    }));
+    bridge.close_stdin();
+    assert_eq!(
+        bridge.wait_exit(Duration::from_secs(10)),
+        0,
+        "{}",
+        bridge.dump()
+    );
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+    drop(bridge);
+
+    let eliciting = Bridge::start(&daemon, ws.path());
+    eliciting.request(
+        "i",
+        "initialize",
+        json!({"protocolVersion": PROTOCOL, "capabilities": {"elicitation": {}}}),
+    );
+    eliciting.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    eliciting.send(&json!({
+        "jsonrpc": "2.0", "id": "b", "method": "tools/call",
+        "params": {"name": "acp_spawn", "arguments": {"source": "peer", "prompt": "permission"}},
+    }));
+    eliciting.wait_elicitation(AWAIT);
+    eliciting.close_stdin();
+    eliciting.wait_exit(Duration::from_secs(10));
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+    drop(eliciting);
+
+    let claiming = Bridge::start(&daemon, ws.path());
+    let spawned = claiming.request(
+        "c",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert!(is_handle(&spawned["result"]["structuredContent"]["handle"]));
+    claiming.close_stdin();
+    assert_eq!(claiming.wait_exit(Duration::from_secs(10)), 0);
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+}
+
+#[ignore]
+#[test]
+fn cancelled_notification_stops_the_turn() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let spawned = bridge.request(
+        "s",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "t", "method": "tools/call",
+        "params": call("acp_send", json!({"handle": handle, "prompt": "linger"}), modern_meta(false)),
+    }));
+    thread::sleep(Duration::from_millis(300));
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "t"},
+    }));
+    bridge.assert_silent_for("t", Duration::from_secs(5));
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+
+    let spawned = bridge.request(
+        "s2",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "t2", "method": "tools/call",
+        "params": call("acp_send", json!({"handle": handle, "prompt": "await-cancel"}), modern_meta(false)),
+    }));
+    thread::sleep(Duration::from_millis(300));
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "t2"},
+    }));
+    bridge.assert_silent_for("t2", Duration::from_secs(5));
+    let mut client = daemon.client();
+    let listed = client.call(status_of(ws.path(), &handle), Duration::from_secs(10));
+    let Reply::Ok(listed) = listed else {
+        panic!("the status call answers");
+    };
+    assert_eq!(listed["sessions"][0]["state"], "idle");
+}
+
+#[ignore]
+#[test]
+fn daemon_death_fails_the_caller_without_retry() {
+    require_prerequisites();
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch(&[], &[], &["daemon"], &[], Some(runtime.path()));
+    daemon.await_ready();
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let spawned = bridge.request(
+        "s",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "t", "method": "tools/call",
+        "params": call("acp_send", json!({"handle": handle, "prompt": "slow 10000"}), modern_meta(false)),
+    }));
+    thread::sleep(Duration::from_millis(300));
+    daemon.stop();
+    let failed = bridge.wait_response("t", Duration::from_secs(5));
+    assert_eq!(failed["result"]["isError"], true);
+    assert_eq!(
+        failed["result"]["structuredContent"]["code"],
+        "daemon_unavailable"
+    );
+
+    let mut revived = Daemon::launch(&[], &[], &["daemon"], &[], Some(runtime.path()));
+    revived.await_ready();
+    thread::sleep(Duration::from_secs(2));
+    let status = bridge.request(
+        "s2",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    assert_eq!(
+        status["result"]["structuredContent"],
+        json!({"sessions": []})
+    );
+}
+
+/// A streamed line past the budget is refused once and the reader is
+/// left positioned after its newline, so the next request is served.
+#[ignore]
+#[test]
+fn oversized_line_resyncs_and_the_next_request_is_served() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    bridge.send_raw(&"x".repeat((1 << 20) + 16));
+    let rejected = bridge.wait_message(AWAIT, |message| {
+        message
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+            == Some(-32600)
+    });
+    assert_eq!(rejected["id"], Value::Null);
+    assert_eq!(
+        rejected["error"]["message"],
+        "Invalid Request: message too large or not UTF-8"
+    );
+    // The refusal was consumed above; a quiet window proves the rest of
+    // the line never resurfaces as follow-up messages.
+    thread::sleep(Duration::from_secs(1));
+    let refusals = bridge
+        .messages()
+        .iter()
+        .filter(|message| {
+            message
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_i64)
+                == Some(-32600)
+        })
+        .count();
+    assert_eq!(
+        refusals,
+        0,
+        "the oversized line resurfaced: {}",
+        bridge.dump()
+    );
+
+    let early = bridge.request("after", "tools/list", json!({}));
+    assert_eq!(early["error"]["code"], -32000);
+    assert_eq!(early["error"]["message"], "Server not initialized");
+}
+
+/// A cancellation written before its request still suppresses the reply
+/// through the pre-registration tombstone, and progress for a cancelled
+/// request stops once the cancellation is processed.
+#[ignore]
+#[test]
+fn cancellation_before_registration_stays_silent() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let spawned = bridge.request(
+        "s",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "t"},
+    }));
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "t", "method": "tools/call",
+        "params": call("acp_send", json!({"handle": handle, "prompt": "linger"}), modern_meta(false)),
+    }));
+    bridge.assert_silent_for("t", Duration::from_secs(5));
+    // The tombstoned cancel reaches the daemon before the send turn is
+    // busy, where cancel is a no-op; the close preempts the running
+    // linger turn, so the reclaim stays deterministic.
+    let closed = bridge.request(
+        "c1",
+        "tools/call",
+        call("acp_close", json!({"handle": handle}), modern_meta(false)),
+    );
+    assert_eq!(closed["result"]["isError"], false);
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+
+    let spawned = bridge.request(
+        "s2",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+    let mut params = call(
+        "acp_send",
+        json!({"handle": handle, "prompt": "flood 20000"}),
+        modern_meta(false),
+    );
+    params["_meta"]["progressToken"] = json!("pt");
+    bridge.send(&json!({"jsonrpc": "2.0", "id": "t2", "method": "tools/call", "params": params}));
+    bridge.wait_message(AWAIT, |message| {
+        message.get("method").and_then(Value::as_str) == Some("notifications/progress")
+            && message["params"]["progressToken"].as_str() == Some("pt")
+    });
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "t2"},
+    }));
+    thread::sleep(Duration::from_millis(500));
+    let before = progress_count(&bridge, "pt");
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        progress_count(&bridge, "pt"),
+        before,
+        "progress continued after cancellation: {}",
+        bridge.dump()
+    );
+    bridge.assert_silent_for("t2", Duration::from_secs(2));
+    let closed = bridge.request(
+        "c2",
+        "tools/call",
+        call("acp_close", json!({"handle": handle}), modern_meta(false)),
+    );
+    assert_eq!(closed["result"]["isError"], false);
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+}
+
+/// A retry whose cancellation the bridge processed first must never
+/// grant the choice: registration consumes the tombstone before any
+/// decision is submitted, so the daemon only ever sees the cancel.
+/// Deterministic: the notification and the retry share one stdin stream
+/// the bridge handles in order.
+#[ignore]
+#[test]
+fn cancelled_retry_never_grants_a_choice() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let spawned = bridge.request(
+        "s",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "echo"}),
+            modern_meta(false),
+        ),
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+
+    let mut retry = call(
+        "acp_send",
+        json!({"handle": handle, "prompt": "permission"}),
+        modern_meta(true),
+    );
+    let suspended = bridge.request("r1", "tools/call", retry.clone());
+    assert_eq!(suspended["result"]["resultType"], "input_required");
+    let state = suspended["result"]["requestState"]
+        .as_str()
+        .expect("the request state")
+        .to_owned();
+
+    retry["requestState"] = json!(state);
+    retry["inputResponses"] =
+        json!({"permission": {"action": "accept", "content": {"choice": "Allow"}}});
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "r2"},
+    }));
+    bridge.send(&json!({"jsonrpc": "2.0", "id": "r2", "method": "tools/call", "params": retry}));
+
+    bridge.assert_silent_for("r2", Duration::from_secs(3));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let decisions = log_lines(&daemon, "decisions.log");
+            decisions
+                .iter()
+                .all(|line| !line.contains("selected:allow"))
+                && state_count(&daemon, "permission.txt", "cancelled:\n") == 1
+        }),
+        "the cancelled retry granted a choice: {:?}",
+        log_lines(&daemon, "decisions.log")
+    );
+    let status = bridge.request(
+        "st",
+        "tools/call",
+        call("acp_status", json!({"handle": handle}), modern_meta(false)),
+    );
+    assert_eq!(
+        status["result"]["structuredContent"]["sessions"][0]["state"],
+        "idle"
+    );
+
+    let closed = bridge.request(
+        "c1",
+        "tools/call",
+        call("acp_close", json!({"handle": handle}), modern_meta(false)),
+    );
+    assert_eq!(closed["result"]["isError"], false);
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+}
