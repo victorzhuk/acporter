@@ -16,12 +16,14 @@ Expose `acporter setup <host>` and `--dry-run`. Resolve the active host profile 
 
 | Host | Registration and verification |
 | --- | --- |
-| Pi | Use native pi mcp registration, then verify the active runtime discovers the tools. Its built-in MCP integration can be replaced by an extension. |
-| Codex | Use codex mcp add with separate command and arguments. Check effective registration and tool discovery. |
-| omp | Resolve the active profile’s native mcp.json and imported configs before merging one mcpServers entry. |
-| dsh | Register a trusted stdio client row through the selected profile’s supported patch layer. Read back the composed profile and verify discovery. |
+| Pi | Update `<agent dir>/mcp.json`. Verify its entry and session tools with `pi mcp list --json`. |
+| Codex | Append the registration to `config.toml` or `<profile>.config.toml` under the Codex home. Verify it with `codex mcp get acporter --json` using the same profile selection. List the bridge tools independently. |
+| omp | Update the selected profile's `mcp.json` unless a matching entry is already effective, including a Codex import. Read back the effective registration and list the bridge tools independently. |
+| dsh | Insert a stdio MCP client row in the selected profile's `cordis.patch.yml`. Read back the composed profile with `dsh --profile <name> --dump-config` and list the bridge tools independently. |
 
-Use the host’s native writer only where preservation and concurrent-write safety are established. Otherwise stage a format-preserving update under a supported exclusive writer lock. Verify a private backup of the exact previous bytes, permissions and existence first. Check for changes while holding exclusion, install atomically, then verify effective discovery. Atomic rename alone cannot prevent a lost update. If the host provides no safe write path, stop with the preview and a conflict diagnostic. Restore only while the candidate identity and contents still match. [Pi MCP](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) · [omp profile discovery](https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md) · [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
+Stage a guarded update for all four hosts. Verify a private backup of the previous bytes, permissions and existence before replacing the file. Install atomically, then verify effective discovery. Restore only while the candidate identity and contents still match. `acporter setup` serializes its own runs with one exclusive setup lock and re-checks identity and bytes immediately before the atomic rename; host writer locks are not shared because omp uses open-file-description locks and dsh locks a different file. The check cannot eliminate the interval between inspection and rename for writers that do not share the lock.
+
+[Pi MCP](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) · [omp profile discovery](https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md) · [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ## Risks / Trade-offs
 
