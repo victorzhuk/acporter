@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -35,12 +35,20 @@ pub enum Export {
     Otlp,
 }
 
+/// One `[[telemetry.detector]]` registration: a trusted local executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detector {
+    pub name: String,
+    pub argv: Vec<String>,
+}
+
 /// The `[telemetry]` table of the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telemetry {
     pub export: Export,
     pub endpoint: Option<String>,
     pub interval_secs: u64,
+    pub detectors: Vec<Detector>,
 }
 
 impl Default for Telemetry {
@@ -49,6 +57,7 @@ impl Default for Telemetry {
             export: Export::Noop,
             endpoint: None,
             interval_secs: 60,
+            detectors: Vec::new(),
         }
     }
 }
@@ -289,10 +298,20 @@ fn valid_name(name: &str) -> bool {
 const EXPORT_SHAPE: &str = "\"noop\" or \"otlp\"";
 const ENDPOINT_SHAPE: &str = "a non-empty URL";
 const INTERVAL_SHAPE: &str = "an integer from 1 to 3600";
+const DETECTOR_CAP: usize = 16;
+const DETECTOR_ARGV_CAP: usize = 16;
+const BUILT_IN: [&str; 3] = ["collector", "runtime", "retry"];
+const DETECTORS_SHAPE: &str = "an array of at most 16 tables with the keys `name` and `argv`";
+const DETECTOR_NAME_SHAPE: &str = "1 to 32 characters of lowercase letters, digits, `-` or `_`, starting with a letter, that no built-in detector or earlier registration uses";
+const DETECTOR_ARGV_SHAPE: &str =
+    "an array of 1 to 16 strings without NUL that starts with an absolute path";
 
 fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
     for key in table.keys() {
-        if !matches!(key.as_str(), "export" | "endpoint" | "interval_secs") {
+        if !matches!(
+            key.as_str(),
+            "export" | "endpoint" | "interval_secs" | "detector"
+        ) {
             return Err(Invalid::Setting {
                 key: format!("telemetry.{key}"),
             });
@@ -333,7 +352,96 @@ fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
             }
         };
     }
+    if let Some(value) = table.get("detector") {
+        telemetry.detectors = detectors(value)?;
+    }
     Ok(telemetry)
+}
+
+fn invalid_shape(subject: &str, expected: &'static str) -> Invalid {
+    Invalid::Shape {
+        subject: subject.to_owned(),
+        expected,
+    }
+}
+
+fn valid_detector_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    if !matches!(chars.next(), Some(first) if first.is_ascii_lowercase()) {
+        return false;
+    }
+    name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn detector_argv(value: &toml::Value) -> Option<Vec<String>> {
+    let list = value.as_array()?;
+    if list.is_empty() || list.len() > DETECTOR_ARGV_CAP {
+        return None;
+    }
+    let mut argv = Vec::with_capacity(list.len());
+    for (index, item) in list.iter().enumerate() {
+        let text = item.as_str()?;
+        if text.contains('\0') || (index == 0 && !text.starts_with('/')) {
+            return None;
+        }
+        argv.push(text.to_owned());
+    }
+    Some(argv)
+}
+
+fn detectors(value: &toml::Value) -> Result<Vec<Detector>, Invalid> {
+    let list = value
+        .as_array()
+        .filter(|list| list.len() <= DETECTOR_CAP && list.iter().all(|v| v.is_table()))
+        .ok_or_else(|| invalid_shape("`telemetry.detector`", DETECTORS_SHAPE))?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(list.len());
+    for table in list {
+        let table = table.as_table().expect("checked above");
+        let mut name = None;
+        let mut argv = None;
+        for key in table.keys() {
+            match key.as_str() {
+                "name" => name = table.get("name"),
+                "argv" => argv = table.get("argv"),
+                other => {
+                    return Err(Invalid::Setting {
+                        key: format!("telemetry.detector.{other}"),
+                    });
+                }
+            }
+        }
+        let Some(name) = name.and_then(toml::Value::as_str) else {
+            return Err(invalid_shape(
+                "`telemetry.detector.name`",
+                DETECTOR_NAME_SHAPE,
+            ));
+        };
+        if !valid_detector_name(name) || BUILT_IN.contains(&name) || !seen.insert(name.to_owned()) {
+            return Err(invalid_shape(
+                "`telemetry.detector.name`",
+                DETECTOR_NAME_SHAPE,
+            ));
+        }
+        let Some(argv) = argv else {
+            return Err(invalid_shape(
+                "`telemetry.detector.argv`",
+                DETECTOR_ARGV_SHAPE,
+            ));
+        };
+        let Some(argv) = detector_argv(argv) else {
+            return Err(invalid_shape(
+                "`telemetry.detector.argv`",
+                DETECTOR_ARGV_SHAPE,
+            ));
+        };
+        out.push(Detector {
+            name: name.to_owned(),
+            argv,
+        });
+    }
+    Ok(out)
 }
 
 fn valid_endpoint(url: &str) -> bool {

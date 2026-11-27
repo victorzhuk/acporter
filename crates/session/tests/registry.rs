@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use session::registry::{Export, Invalid, Registry, RegistryError, Source, Telemetry, Untrusted};
+use session::registry::{
+    Detector, Export, Invalid, Registry, RegistryError, Source, Telemetry, Untrusted,
+};
 use support::{owner_of, registry_path};
 
 type Rejected = Box<dyn Fn(&Invalid) -> bool>;
@@ -358,6 +360,7 @@ fn telemetry_defaults_to_noop() {
         export: Export::Noop,
         endpoint: None,
         interval_secs: 60,
+        detectors: Vec::new(),
     };
     assert_eq!(packaged().telemetry(), &expected);
     let (_, registry) = user("[sources.dsh]\ncommand = \"dsh\"\n");
@@ -375,12 +378,143 @@ fn telemetry_table_parses() {
             export: Export::Otlp,
             endpoint: Some("http://127.0.0.1:4318/v1/metrics".to_owned()),
             interval_secs: 5,
+            detectors: Vec::new(),
         }
     );
     assert!(
         registry.names().any(|name| name == "peer"),
         "the registry must list the defined peer source: {:?}",
         registry.names().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn detectors_parse_in_order() {
+    let (_, registry) = user(
+        "[sources.peer]\ncommand = \"peer\"\n\n[[telemetry.detector]]\nname = \"watch\"\nargv = [\"/bin/watch\", \"--window\", \"120\"]\n\n[[telemetry.detector]]\nname = \"second\"\nargv = [\"/bin/second\"]\n",
+    );
+    assert_eq!(
+        registry.telemetry().detectors,
+        vec![
+            Detector {
+                name: "watch".to_owned(),
+                argv: vec![
+                    "/bin/watch".to_owned(),
+                    "--window".to_owned(),
+                    "120".to_owned()
+                ],
+            },
+            Detector {
+                name: "second".to_owned(),
+                argv: vec!["/bin/second".to_owned()],
+            },
+        ]
+    );
+    assert!(packaged().telemetry().detectors.is_empty());
+    let (_, registry) =
+        user("[sources.dsh]\ncommand = \"dsh\"\n\n[telemetry]\nexport = \"noop\"\n");
+    assert!(registry.telemetry().detectors.is_empty());
+}
+
+#[test]
+fn detectors_reject_bad_shapes() {
+    let detectors_shape = "an array of at most 16 tables with the keys `name` and `argv`";
+    let name_shape = "1 to 32 characters of lowercase letters, digits, `-` or `_`, starting with a letter, that no built-in detector or earlier registration uses";
+    let argv_shape = "an array of 1 to 16 strings without NUL that starts with an absolute path";
+    let header = "[sources.peer]\ncommand = \"peer\"\n\n";
+    let many = |count: usize| {
+        let mut text = String::from(header);
+        for index in 0..count {
+            text.push_str(&format!(
+                "[[telemetry.detector]]\nname = \"watch{index}\"\nargv = [\"/bin/x\"]\n\n"
+            ));
+        }
+        text
+    };
+    let long_name = "a".repeat(33);
+    let cases: Vec<(String, Rejected)> = vec![
+        (
+            format!("{header}[telemetry]\ndetector = 1\n"),
+            shaped("`telemetry.detector`", detectors_shape),
+        ),
+        (many(17), shaped("`telemetry.detector`", detectors_shape)),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"watch\"\n"),
+            shaped("`telemetry.detector.argv`", argv_shape),
+        ),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"watch\"\nargv = []\n"),
+            shaped("`telemetry.detector.argv`", argv_shape),
+        ),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"watch\"\nargv = [\"peer\"]\n"),
+            shaped("`telemetry.detector.argv`", argv_shape),
+        ),
+        (
+            format!(
+                "{header}[[telemetry.detector]]\nname = \"watch\"\nargv = [{}]\n",
+                (0..17)
+                    .map(|index| format!("\"/bin/{index}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            shaped("`telemetry.detector.argv`", argv_shape),
+        ),
+        (
+            format!(
+                "{header}[[telemetry.detector]]\nname = \"watch\"\nargv = [\"/bin/\\u0000\"]\n"
+            ),
+            shaped("`telemetry.detector.argv`", argv_shape),
+        ),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"\"\nargv = [\"/bin/x\"]\n"),
+            shaped("`telemetry.detector.name`", name_shape),
+        ),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"Bad\"\nargv = [\"/bin/x\"]\n"),
+            shaped("`telemetry.detector.name`", name_shape),
+        ),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"1watch\"\nargv = [\"/bin/x\"]\n"),
+            shaped("`telemetry.detector.name`", name_shape),
+        ),
+        (
+            format!(
+                "{header}[[telemetry.detector]]\nname = \"{long_name}\"\nargv = [\"/bin/x\"]\n"
+            ),
+            shaped("`telemetry.detector.name`", name_shape),
+        ),
+        (
+            format!("{header}[[telemetry.detector]]\nname = \"runtime\"\nargv = [\"/bin/x\"]\n"),
+            shaped("`telemetry.detector.name`", name_shape),
+        ),
+        (
+            format!(
+                "{header}[[telemetry.detector]]\nname = \"watch\"\nargv = [\"/bin/x\"]\n\n[[telemetry.detector]]\nname = \"watch\"\nargv = [\"/bin/y\"]\n"
+            ),
+            shaped("`telemetry.detector.name`", name_shape),
+        ),
+    ];
+    for (text, rejected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = registry_path(dir.path(), &text);
+        let reason = match load(&path, owner_of(dir.path())) {
+            Err(RegistryError::Invalid { reason, .. }) => reason,
+            other => panic!("{text:?}: {other:?}"),
+        };
+        assert!(rejected(&reason), "{text:?}: {reason}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "{header}[[telemetry.detector]]\nname = \"watch\"\nargv = [\"/bin/x\"]\nbogus = 1\n"
+    );
+    let reason = match load(&registry_path(dir.path(), &text), owner_of(dir.path())) {
+        Err(RegistryError::Invalid { reason, .. }) => reason,
+        other => panic!("{text:?}: {other:?}"),
+    };
+    assert!(
+        matches!(&reason, Invalid::Setting { key } if key == "telemetry.detector.bogus"),
+        "{reason}"
     );
 }
 
