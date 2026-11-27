@@ -88,6 +88,26 @@ pub fn discard_transfers() -> TransferSink {
     Arc::new(|_: Transfer| {})
 }
 
+/// How a worker's unit ended, from the manager's record of that unit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Exit {
+    /// `ExecMainCode`: 1 exited, 2 killed, 3 core-dumped.
+    pub code: Option<u64>,
+    /// `ExecMainStatus`: the exit status, or the number of the signal.
+    pub status: Option<u64>,
+    /// The manager attributed the end to the kernel OOM killer from the
+    /// unit cgroup's own OOM event. A signal alone never sets it.
+    pub oom: bool,
+}
+
+/// The deadline that expired for one worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlinePhase {
+    Startup,
+    Turn,
+    Permission,
+}
+
 /// One content-free fact about a supervised session. No fact carries a
 /// handle, a tool call id, a title, a prompt, an answer or stop reason
 /// text.
@@ -123,8 +143,16 @@ pub enum Fact {
         worker: WorkerId,
         elapsed: Duration,
     },
+    /// Emitted before the terminal fact of the expired phase.
+    Deadline {
+        worker: WorkerId,
+        phase: DeadlinePhase,
+        elapsed: Duration,
+    },
     ToolCall {
         worker: WorkerId,
+        /// 0 when the turn already tracks 256 distinct calls: the call has
+        /// no identity.
         key: u32,
         kind: ToolKind,
         status: ToolStatus,
@@ -144,6 +172,7 @@ pub enum Fact {
     Closed {
         worker: WorkerId,
         expected: bool,
+        exit: Exit,
     },
     Transfer {
         worker: WorkerId,

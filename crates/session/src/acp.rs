@@ -93,6 +93,11 @@ pub trait TurnSink {
     fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
         Decision::Cancel
     }
+    /// Whether the last `permission` call ended at its deadline instead of a
+    /// decision or a cancel. The default reports no deadline.
+    fn permission_expired(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

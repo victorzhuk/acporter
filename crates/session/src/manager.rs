@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::observe::Exit;
 use crate::peer;
 
 pub const UNIT_PREFIX: &str = "acporter-w-";
@@ -112,6 +113,21 @@ pub(crate) fn unit_outcome(info: &UnitInfo) -> String {
         info.result.clone()
     } else {
         format!("exit {}", info.exec_main_status)
+    }
+}
+
+/// The exit record of one ended unit, for `Fact::Closed`.
+pub(crate) fn unit_exit(info: &UnitInfo) -> Exit {
+    let code = match info.exec_main_code.trim() {
+        "1" | "exited" => Some(1),
+        "2" | "killed" => Some(2),
+        "3" | "core-dumped" => Some(3),
+        _ => None,
+    };
+    Exit {
+        code,
+        status: info.exec_main_status.trim().parse::<u64>().ok(),
+        oom: info.result == "oom-kill",
     }
 }
 

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use session::acp::{Decision, Permission, TurnSink};
 use session::manager::Manager;
-use session::observe::{self, Fact, Outcome, ToolKind, ToolStatus};
+use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, ToolKind, ToolStatus};
 use session::registry::Registry;
 use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Supervisor, TurnToken};
 use tempfile::TempDir;
@@ -556,6 +556,19 @@ impl TurnSink for AllowSink {
     }
 }
 
+struct ExpireSink(bool);
+
+impl TurnSink for ExpireSink {
+    fn permission(&mut self, _request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+        thread::sleep(Duration::from_millis(50));
+        Decision::Select("allow".to_string())
+    }
+
+    fn permission_expired(&self) -> bool {
+        self.0
+    }
+}
+
 fn lifecycle(facts: &Mutex<Vec<Fact>>, from: usize) -> Vec<Fact> {
     facts.lock().unwrap()[from..]
         .iter()
@@ -702,7 +715,18 @@ fn facts_follow_one_turn() {
     let close_facts = lifecycle(&facts, close_mark);
     assert_eq!(close_facts.len(), 1, "the close emitted {close_facts:?}");
     assert!(
-        matches!(close_facts[0], Fact::Closed { expected: true, .. }),
+        matches!(
+            close_facts[0],
+            Fact::Closed {
+                expected: true,
+                exit: Exit {
+                    code: None,
+                    status: Some(0),
+                    oom: false,
+                },
+                ..
+            }
+        ),
         "{:?}",
         close_facts[0]
     );
@@ -719,6 +743,216 @@ fn facts_follow_one_turn() {
             assert!(!text.contains(marker), "a fact leaked {marker:?}: {text}");
         }
     }
+}
+
+fn deadlines_report_their_phase() {
+    let (bench, facts) = setup_observed(
+        Limits {
+            start_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        &[("ACP_PEER_START_DELAY_MS", "1500")],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "notify", &|| false)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::Timeout),
+        "expected Timeout, got {error}"
+    );
+    let events = lifecycle(&facts, 0);
+    let mut steps = events.iter();
+    assert!(
+        matches!(steps.next(), Some(Fact::Starting { source, .. }) if source == "peer"),
+        "unexpected startup facts: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::Deadline {
+                phase: DeadlinePhase::Startup,
+                elapsed,
+                ..
+            }) if *elapsed >= Duration::from_millis(300)
+        ),
+        "unexpected startup deadline: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::Closed { expected: false, exit, .. }) if !exit.oom
+        ),
+        "unexpected close: {events:?}"
+    );
+    assert!(steps.next().is_none(), "unexpected extra facts: {events:?}");
+
+    let (bench, facts) = setup_observed(
+        Limits {
+            turn_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        &[],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let mark = facts.lock().unwrap().len();
+    let error = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "slow 3000", &|| false)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::Timeout),
+        "expected Timeout, got {error}"
+    );
+    let events = lifecycle(&facts, mark);
+    let mut steps = events.iter();
+    assert!(
+        matches!(steps.next(), Some(Fact::TurnBegan { warm: true, .. })),
+        "unexpected turn facts: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::Deadline {
+                phase: DeadlinePhase::Turn,
+                elapsed,
+                ..
+            }) if *elapsed >= Duration::from_millis(300)
+        ),
+        "unexpected turn facts: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::TurnEnded {
+                outcome: Outcome::Timeout,
+                ..
+            })
+        ),
+        "unexpected turn end: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::Closed {
+                expected: false,
+                ..
+            })
+        ),
+        "unexpected close: {events:?}"
+    );
+    assert!(steps.next().is_none(), "unexpected extra facts: {events:?}");
+
+    let (bench, facts) = setup_observed(
+        Limits {
+            permission_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        &[],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(
+            &mut ExpireSink(false),
+            &handle,
+            ws.path(),
+            "permission",
+            &|| false,
+        )
+        .expect("permission turn");
+    let events = lifecycle(&facts, mark);
+    assert_eq!(events.len(), 4, "the permission turn emitted {events:?}");
+    assert!(
+        matches!(events[0], Fact::TurnBegan { warm: true, .. }),
+        "{:?}",
+        events[0]
+    );
+    assert!(
+        matches!(events[1], Fact::PermissionBegan { .. }),
+        "{:?}",
+        events[1]
+    );
+    assert!(
+        matches!(events[2], Fact::PermissionEnded { .. }),
+        "{:?}",
+        events[2]
+    );
+    assert!(
+        matches!(
+            events[3],
+            Fact::TurnEnded {
+                outcome: Outcome::EndTurn,
+                ..
+            }
+        ),
+        "{:?}",
+        events[3]
+    );
+
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(
+            &mut ExpireSink(true),
+            &handle,
+            ws.path(),
+            "permission",
+            &|| false,
+        )
+        .expect("permission turn");
+    let events = lifecycle(&facts, mark);
+    assert_eq!(events.len(), 5, "the permission turn emitted {events:?}");
+    assert!(
+        matches!(events[0], Fact::TurnBegan { warm: true, .. }),
+        "{:?}",
+        events[0]
+    );
+    assert!(
+        matches!(events[1], Fact::PermissionBegan { .. }),
+        "{:?}",
+        events[1]
+    );
+    assert!(
+        matches!(
+            &events[2],
+            Fact::Deadline {
+                phase: DeadlinePhase::Permission,
+                elapsed,
+                ..
+            } if *elapsed >= Duration::from_millis(50)
+        ),
+        "{:?}",
+        events[2]
+    );
+    assert!(
+        matches!(events[3], Fact::PermissionEnded { .. }),
+        "{:?}",
+        events[3]
+    );
+    assert!(
+        matches!(
+            events[4],
+            Fact::TurnEnded {
+                outcome: Outcome::EndTurn,
+                ..
+            }
+        ),
+        "{:?}",
+        events[4]
+    );
 }
 
 fn main() {
@@ -745,7 +979,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 7] = [
+    let scenarios: [(&str, fn()); 8] = [
         (
             "answer_budget_terminates_the_turn",
             answer_budget_terminates_the_turn,
@@ -768,6 +1002,7 @@ fn main() {
             "start_deadline_fails_and_reclaims",
             start_deadline_fails_and_reclaims,
         ),
+        ("deadlines_report_their_phase", deadlines_report_their_phase),
     ];
     if !ignored {
         println!("running 0 tests");

@@ -172,6 +172,67 @@ fn prompt_turn(
         }
         return Ok(Some("end_turn"));
     }
+    if let Some(rest) = text
+        .strip_prefix("retry-break ")
+        .or_else(|| text.strip_prefix("retry "))
+    {
+        if let Ok(count) = rest.trim().parse::<u64>()
+            && count <= 1000
+        {
+            let breaking = text.starts_with("retry-break ");
+            for index in 0..count {
+                let id = format!("retry_{index}");
+                let status = if breaking && index == count / 2 {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                emit(
+                    out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"sessionId": session_id, "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": id,
+                            "title": "Retry",
+                            "kind": "execute",
+                            "status": "pending",
+                        }},
+                    }),
+                )?;
+                for _ in 0..10 {
+                    emit(
+                        out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {"sessionId": session_id, "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": id,
+                                "status": "in_progress",
+                            }},
+                        }),
+                    )?;
+                }
+                for _ in 0..2 {
+                    emit(
+                        out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {"sessionId": session_id, "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": id,
+                                "status": status,
+                            }},
+                        }),
+                    )?;
+                }
+            }
+        }
+        return Ok(Some("end_turn"));
+    }
     if text == "bridge" {
         let answer = bridge_call();
         emit(

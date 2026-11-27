@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 use crate::acp::{AcpError, Agent, Decision, Permission, TurnSink, Update};
 use crate::launch::{self, LaunchError};
 use crate::manager::{
-    Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitPlan,
-    read_limit_value, unit_outcome,
+    Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitInfo, UnitPlan,
+    read_limit_value, unit_exit, unit_outcome,
 };
-use crate::observe::{self, Direction, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId};
+use crate::observe::{
+    self, DeadlinePhase, Direction, Exit, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId,
+};
 use crate::random_hex;
 use crate::registry::{Registry, RegistryError};
 
@@ -85,6 +87,8 @@ pub struct Status {
 
 /// The answer budget every turn enforces before its answer reaches a caller.
 pub const MAX_ANSWER: usize = 128 * 1024;
+
+const TOOL_CAP: usize = 256;
 
 /// `wait_active` is polled in slices of at most this long so spawn can react
 /// to cancellation between slices.
@@ -232,6 +236,29 @@ impl Session {
     }
 }
 
+/// One tracked tool call of the current turn; `kind` is the first kind the
+/// call reported.
+#[derive(Debug, Clone, Copy)]
+struct Tool {
+    key: u32,
+    kind: Option<ToolKind>,
+}
+
+/// The outcome and exit record of one authoritative stop.
+struct UnitExit {
+    outcome: String,
+    exit: Exit,
+}
+
+impl UnitExit {
+    fn of(info: &UnitInfo) -> Self {
+        Self {
+            outcome: unit_outcome(info),
+            exit: unit_exit(info),
+        }
+    }
+}
+
 struct Control {
     agent: Agent,
     acp_session: Mutex<Option<String>>,
@@ -244,7 +271,7 @@ struct Control {
     began: Mutex<Option<Instant>>,
     first_answer: AtomicBool,
     permission_total: Mutex<Duration>,
-    tool_keys: Mutex<HashMap<String, u32>>,
+    tool_keys: Mutex<HashMap<String, Tool>>,
 }
 
 impl Control {
@@ -325,26 +352,33 @@ impl TurnSink for Assembler<'_> {
             id, kind, status, ..
         } = &update
         {
-            let key = {
+            let (key, remembered) = {
                 let mut keys = lock(&self.control.tool_keys);
-                match keys.get(id) {
-                    Some(&key) => key,
-                    None if keys.len() >= 256 => 0,
+                match keys.get_mut(id) {
+                    Some(tool) => {
+                        if tool.kind.is_none() && kind.is_some() {
+                            tool.kind = Some(ToolKind::of(kind.as_deref()));
+                        }
+                        (tool.key, tool.kind)
+                    }
                     None => {
-                        let key = keys.len() as u32 + 1;
-                        keys.insert(id.clone(), key);
-                        key
+                        if keys.len() >= TOOL_CAP {
+                            (0, None)
+                        } else {
+                            let key = keys.len() as u32 + 1;
+                            let kind = kind.as_deref().map(|name| ToolKind::of(Some(name)));
+                            keys.insert(id.clone(), Tool { key, kind });
+                            (key, kind)
+                        }
                     }
                 }
             };
-            if key != 0 {
-                self.observer.fact(Fact::ToolCall {
-                    worker: self.worker,
-                    key,
-                    kind: ToolKind::of(kind.as_deref()),
-                    status: ToolStatus::of(status.as_deref()),
-                });
-            }
+            self.observer.fact(Fact::ToolCall {
+                worker: self.worker,
+                key,
+                kind: remembered.unwrap_or(ToolKind::Unknown),
+                status: ToolStatus::of(status.as_deref()),
+            });
         }
         self.inner.update(update);
     }
@@ -363,6 +397,13 @@ impl TurnSink for Assembler<'_> {
             .permission(request, &|| cancelled() || control.cancel_requested());
         let elapsed = began.elapsed();
         *lock(&control.permission_total) += elapsed;
+        if self.inner.permission_expired() {
+            self.observer.fact(Fact::Deadline {
+                worker: self.worker,
+                phase: DeadlinePhase::Permission,
+                elapsed,
+            });
+        }
         self.observer.fact(Fact::PermissionEnded {
             worker: self.worker,
             elapsed,
@@ -837,6 +878,7 @@ impl Supervisor {
                         return Err(Fault::Cancelled);
                     }
                     if Instant::now() >= start_deadline {
+                        self.startup_deadline(worker, launched);
                         reap_child(&mut child);
                         let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
                         self.release(&session, false);
@@ -913,6 +955,9 @@ impl Supervisor {
                 self.release(&session, true);
                 return Err(Fault::Cancelled);
             }
+            if matches!(error, AcpError::Timeout) {
+                self.startup_deadline(worker, launched);
+            }
             self.release(&session, false);
             return Err(start_fault(error));
         }
@@ -928,6 +973,9 @@ impl Supervisor {
                 if abort() && matches!(error, AcpError::Closed) {
                     self.release(&session, true);
                     return Err(Fault::Cancelled);
+                }
+                if matches!(error, AcpError::Timeout) {
+                    self.startup_deadline(worker, launched);
                 }
                 self.release(&session, false);
                 return Err(start_fault(error));
@@ -1168,13 +1216,14 @@ impl Supervisor {
         };
         // Teardown writes the final cancel request, so the worker stays
         // attributed until the stop completes.
-        let result = self
-            .shutdown(&session, control.as_deref())
-            .map(|_| ())
-            .map_err(Fault::Manager);
+        let (exit, result) = match self.shutdown(&session, control.as_deref()) {
+            Ok(ended) => (ended.exit, Ok(())),
+            Err(error) => (Exit::default(), Err(Fault::Manager(error))),
+        };
         self.observer.fact(Fact::Closed {
             worker: session.worker,
             expected: true,
+            exit,
         });
         result
     }
@@ -1249,10 +1298,14 @@ impl Supervisor {
             due
         };
         for (session, control) in due {
-            let _ = self.shutdown(&session, control.as_deref());
+            let exit = match self.shutdown(&session, control.as_deref()) {
+                Ok(ended) => ended.exit,
+                Err(_) => Exit::default(),
+            };
             self.observer.fact(Fact::Closed {
                 worker: session.worker,
                 expected: true,
+                exit,
             });
         }
     }
@@ -1290,6 +1343,13 @@ impl Supervisor {
         let answer = assembler.answer;
         // Classify before the match consumes the result.
         let outcome = outcome_of(&result, control, &abort);
+        if matches!(&result, Err(AcpError::Timeout)) {
+            self.observer.fact(Fact::Deadline {
+                worker: control.worker,
+                phase: DeadlinePhase::Turn,
+                elapsed: turn_elapsed(control),
+            });
+        }
         self.observer.fact(Fact::TurnEnded {
             worker: control.worker,
             elapsed: turn_elapsed(control),
@@ -1376,6 +1436,15 @@ impl Supervisor {
             .collect()
     }
 
+    /// Reports one expired startup deadline.
+    fn startup_deadline(&self, worker: WorkerId, launched: Instant) {
+        self.observer.fact(Fact::Deadline {
+            worker,
+            phase: DeadlinePhase::Startup,
+            elapsed: launched.elapsed(),
+        });
+    }
+
     /// Claims cleanup under the session map lock and returns the outcome the
     /// one authoritative stop captured. A caller that lost the claim to a
     /// concurrent close reports the unit state without stopping it.
@@ -1395,24 +1464,28 @@ impl Supervisor {
         };
         if !claimed {
             let info = self.manager.show(&session.unit).unwrap_or_default();
-            return unit_outcome(&info);
+            return UnitExit::of(&info).outcome;
         }
-        let outcome = match self.shutdown(session, control.as_deref()) {
-            Ok(outcome) => outcome,
-            Err(error) => error.to_string(),
+        let ended = match self.shutdown(session, control.as_deref()) {
+            Ok(ended) => ended,
+            Err(error) => UnitExit {
+                outcome: error.to_string(),
+                exit: Exit::default(),
+            },
         };
         self.observer.fact(Fact::Closed {
             worker: session.worker,
             expected,
+            exit: ended.exit,
         });
-        outcome
+        ended.outcome
     }
 
     fn shutdown(
         &self,
         session: &Session,
         control: Option<&Control>,
-    ) -> Result<String, ManagerError> {
+    ) -> Result<UnitExit, ManagerError> {
         if let Some(control) = control {
             control.closing.store(true, Ordering::Release);
             let session_id = lock(&control.acp_session).clone();
@@ -1443,7 +1516,10 @@ impl Supervisor {
         }
         let _ = fs::remove_dir_all(&session.state_dir);
         stopped?;
-        Ok(outcome)
+        Ok(UnitExit {
+            outcome,
+            exit: unit_exit(&info),
+        })
     }
 
     fn log_stop_failure(&self, unit: &str, result: Result<(), ManagerError>) {

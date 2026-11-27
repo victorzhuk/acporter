@@ -1884,7 +1884,11 @@ impl Observer for Collector {
                     value["outcome"] = json!(outcome_name(outcome));
                     observation = Some((value, key));
                 }
-                Fact::Closed { worker, expected } => {
+                Fact::Closed {
+                    worker,
+                    expected,
+                    exit: _,
+                } => {
                     let context = state
                         .workers
                         .remove(&worker)
@@ -1900,6 +1904,7 @@ impl Observer for Collector {
                     value["measure"] = json!({ "expected": expected });
                     observation = Some((value, key));
                 }
+                Fact::Deadline { .. } => {}
                 Fact::Transfer {
                     worker,
                     direction,
@@ -2121,6 +2126,7 @@ mod tests {
         collector.fact(Fact::Closed {
             worker: 1,
             expected: true,
+            exit: session::observe::Exit::default(),
         });
         let snapshot = collector.snapshot(&scope);
         assert_eq!(snapshot["slots"]["used"], json!(0));
@@ -2303,6 +2309,7 @@ mod tests {
         collector.fact(Fact::Closed {
             worker: 1,
             expected: true,
+            exit: session::observe::Exit::default(),
         });
         collector.rejection(Rejection::Connections);
         let batch = collector.export_batch(SystemTime::now());
