@@ -138,6 +138,37 @@ fn history_of(client: &mut Client, frame: Value) -> Result<Value, (String, Strin
     }
 }
 
+/// A paged history request keyed by workspace, without a path.
+fn keyed_history(
+    key: Option<&str>,
+    source: Option<&str>,
+    from: Option<u64>,
+    to: Option<u64>,
+    cursor: Option<&str>,
+    limit: Option<u64>,
+) -> Value {
+    let mut frame = json!({"id": 0, "op": "history"});
+    if let Some(key) = key {
+        frame["workspace"] = json!(key);
+    }
+    if let Some(source) = source {
+        frame["source"] = json!(source);
+    }
+    if let Some(from) = from {
+        frame["from"] = json!(from);
+    }
+    if let Some(to) = to {
+        frame["to"] = json!(to);
+    }
+    if let Some(cursor) = cursor {
+        frame["cursor"] = json!(cursor);
+    }
+    if let Some(limit) = limit {
+        frame["limit"] = json!(limit);
+    }
+    frame
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1289,10 +1320,67 @@ fn snapshot_scopes_split_workspaces_and_report_samples() {
             "workspace workers: {snap}"
         );
     }
+    for (snap, _) in [(&snap_a, &a), (&snap_b, &b)] {
+        let worker = snap["workers"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .expect("the workspace worker is listed");
+        assert_eq!(
+            worker["workspace"], snap["scope"]["workspace"],
+            "worker key: {snap}"
+        );
+    }
     assert_eq!(
         snap_all["workers"].as_array().map(Vec::len),
         Some(2),
         "daemon workers: {snap_all}"
+    );
+    let workers = snap_all["workers"]
+        .as_array()
+        .expect("the daemon workers are listed");
+    let keys: std::collections::BTreeSet<&str> = workers
+        .iter()
+        .filter_map(|worker| worker["workspace"].as_str())
+        .collect();
+    assert_eq!(keys.len(), 2, "daemon workers carry both keys: {snap_all}");
+    for (snap, _) in [(&snap_a, &a), (&snap_b, &b)] {
+        let key = snap["scope"]["workspace"].as_str().expect("the scope key");
+        let worker = workers
+            .iter()
+            .find(|worker| worker["workspace"].as_str() == Some(key))
+            .expect("the worker pair is listed");
+        assert_eq!(
+            worker["label"], snap["scope"]["label"],
+            "worker label: {snap_all}"
+        );
+    }
+    let listed: Vec<&str> = snap_all["workspaces"]
+        .as_array()
+        .expect("the daemon workspaces are listed")
+        .iter()
+        .map(|entry| entry["key"].as_str().expect("the workspace key"))
+        .collect();
+    let mut expected: Vec<&str> = keys.into_iter().collect();
+    expected.sort_unstable();
+    for key in &expected {
+        assert!(
+            listed.contains(key),
+            "daemon workspaces hold {key}: {snap_all}"
+        );
+    }
+    assert!(
+        listed.windows(2).all(|pair| pair[0] < pair[1]),
+        "daemon workspaces sort by key: {snap_all}"
+    );
+    assert_eq!(
+        snap_all["sources"],
+        json!(["agy", "dsh", "omp", "peer"]),
+        "daemon sources: {snap_all}"
+    );
+    assert_eq!(
+        snap_a["sources"],
+        json!(["agy", "dsh", "omp", "peer"]),
+        "workspace sources: {snap_a}"
     );
     assert_eq!(
         snap_all["turns"]["completed"].as_u64(),
@@ -1555,7 +1643,7 @@ fn history_cursor_is_bound_to_scope_filter_and_instance() {
         .as_str()
         .expect("workspace a key")
         .to_owned();
-    let _key_b = snapshot_of(&mut reader, Some(&b))["scope"]["workspace"]
+    let key_b = snapshot_of(&mut reader, Some(&b))["scope"]["workspace"]
         .as_str()
         .expect("workspace b key")
         .to_owned();
@@ -1638,6 +1726,79 @@ fn history_cursor_is_bound_to_scope_filter_and_instance() {
     .expect_err("a foreign workspace must not continue the cursor");
     assert_eq!(code, "foreign_cursor", "foreign cursor: {message}");
 
+    // The workspace key names the same partition without a path.
+    let keyed = history_of(
+        &mut client,
+        keyed_history(
+            Some(&key_a),
+            None,
+            Some(now - 140),
+            Some(now - 80),
+            None,
+            Some(30),
+        ),
+    )
+    .expect("the keyed page answers");
+    assert_eq!(
+        keyed["workspace"]["key"],
+        json!(key_a),
+        "keyed page: {keyed}"
+    );
+    assert_eq!(keyed["from"], first["from"], "keyed window: {keyed}");
+    assert_eq!(keyed["to"], first["to"], "keyed window: {keyed}");
+    assert_eq!(page_rows(&keyed), page_rows(&first), "keyed rows: {keyed}");
+
+    // A different key is a different partition.
+    let other = history_of(
+        &mut client,
+        keyed_history(
+            Some(&key_b),
+            None,
+            Some(now - 140),
+            Some(now - 80),
+            None,
+            Some(30),
+        ),
+    )
+    .expect("the other keyed page answers");
+    assert_eq!(
+        other["workspace"]["key"],
+        json!(key_b),
+        "other key: {other}"
+    );
+
+    // An unknown key is refused.
+    let (code, _) = history_of(
+        &mut client,
+        keyed_history(
+            Some("0123456789abcdef0123456789abcdef"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .expect_err("an unknown key must not answer");
+    assert_eq!(code, "invalid_workspace");
+
+    // Both selectors together are a grammar error that closes the wire.
+    let mut raw = raw_client(&daemon);
+    let both = json!({
+        "id": 21,
+        "op": "history",
+        "cwd": a.to_string_lossy(),
+        "workspace": key_a.clone(),
+    });
+    raw.send_raw(format!("{both}\n").as_bytes());
+    let (line, reply) = frame_line_of(&mut raw, CALL);
+    assert_eq!(reply["id"], Value::Null, "refusal id: {line}");
+    assert_eq!(
+        reply["error"]["code"],
+        json!("invalid_request"),
+        "refusal: {line}"
+    );
+
     let second = history_of(
         &mut client,
         history(Some(&a), None, None, None, Some(&cursor), None),
@@ -1673,6 +1834,38 @@ fn history_cursor_is_bound_to_scope_filter_and_instance() {
         }
     }
     assert!(second["cursor"].is_null(), "the last page issues no cursor");
+
+    // The cursor continues under its workspace key.
+    let keyed_cursor = keyed["cursor"]
+        .as_str()
+        .expect("the keyed page issues a cursor");
+    let keyed_second = history_of(
+        &mut client,
+        keyed_history(Some(&key_a), None, None, None, Some(keyed_cursor), None),
+    )
+    .expect("the keyed continuation answers");
+    assert_eq!(keyed_second["workspace"]["key"], json!(key_a));
+    assert_eq!(
+        page_rows(&keyed_second),
+        page_rows(&second),
+        "keyed continuation rows: {keyed_second}"
+    );
+
+    // A foreign key must not continue the cursor.
+    let (code, _) = history_of(
+        &mut client,
+        keyed_history(Some(&key_b), None, None, None, Some(&cursor), None),
+    )
+    .expect_err("a foreign key must not continue the cursor");
+    assert_eq!(code, "foreign_cursor");
+
+    // The daemon scope must not continue a workspace cursor either.
+    let (code, _) = history_of(
+        &mut client,
+        keyed_history(None, None, None, None, Some(&cursor), None),
+    )
+    .expect_err("the daemon scope must not continue the cursor");
+    assert_eq!(code, "foreign_cursor");
 
     // The cursor is bound to its source filter.
     let filtered = history_of(

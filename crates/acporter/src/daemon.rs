@@ -715,31 +715,40 @@ impl Connection {
             }
             Request::History {
                 cwd,
+                workspace,
                 source,
                 from,
                 to,
                 cursor,
                 limit,
             } => {
-                let scope = match self.shared.collector.scope(cwd.as_deref()) {
-                    Ok(scope) => scope,
-                    Err(()) => {
-                        let _ = self.write(&invalid_workspace(id), Class::Observation);
-                        return;
+                let key = match workspace.as_deref() {
+                    Some(key) => {
+                        if !self.shared.collector.known_workspace(key) {
+                            let _ = self.write(&unknown_workspace(id), Class::Observation);
+                            return;
+                        }
+                        Some(key.to_owned())
                     }
+                    None => match self.shared.collector.scope(cwd.as_deref()) {
+                        Ok(Scope::Workspace { key, .. }) => Some(key),
+                        Ok(Scope::Daemon) => None,
+                        Err(()) => {
+                            let _ = self.write(&invalid_workspace(id), Class::Observation);
+                            return;
+                        }
+                    },
                 };
                 let query = match cursor {
                     Some(cursor) => history::Query::Next {
                         cursor,
-                        cwd_key: self.workspace_key_of(cwd.as_deref()),
+                        cwd_key: key.clone(),
                         source,
                     },
                     None => history::Query::First {
-                        partition: match &scope {
-                            Scope::Workspace { key, .. } => {
-                                history::Partition::Workspace(key.clone())
-                            }
-                            Scope::Daemon => history::Partition::Daemon,
+                        partition: match key {
+                            Some(key) => history::Partition::Workspace(key),
+                            None => history::Partition::Daemon,
                         },
                         source,
                         from,
@@ -1231,6 +1240,15 @@ fn invalid_workspace(id: u64) -> String {
         Some(id),
         "invalid_workspace",
         "the workspace must be an existing directory named by an absolute path",
+    )
+}
+
+/// A history request named a workspace key the daemon does not know.
+fn unknown_workspace(id: u64) -> String {
+    ipc::error(
+        Some(id),
+        "invalid_workspace",
+        "the workspace must name a known workspace key",
     )
 }
 

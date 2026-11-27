@@ -407,6 +407,7 @@ fn update_resources(
 struct Worker {
     key: Option<String>,
     source: Option<String>,
+    label: Option<String>,
     warm: bool,
     state: WorkerState,
     op: Operation,
@@ -560,6 +561,12 @@ impl Collector {
             self.history.register(&key, &canonical, &label);
         }
         Ok(Scope::Workspace { key, label })
+    }
+
+    /// True when the history workspace table knows the key.
+    pub(crate) fn known_workspace(&self, key: &str) -> bool {
+        let workspaces = self.history.workspaces();
+        lock(&workspaces).contains_key(key)
     }
 
     /// Registers an observation stream. `None` receives every observation;
@@ -912,6 +919,8 @@ impl Collector {
                 json!({
                     "id": id,
                     "source": worker.source,
+                    "workspace": worker.key,
+                    "label": worker.label,
                     "state": worker.state.as_str(),
                     "turnAgeMs": worker.began.map(|at| elapsed_ms(at.elapsed())),
                     "permissionWaitMs": worker.permission_since.map(|at| elapsed_ms(at.elapsed())),
@@ -1025,6 +1034,33 @@ impl Collector {
                 "sequence": self.seq.load(Ordering::SeqCst),
             }),
         );
+        object.insert(
+            "sources".into(),
+            json!(self.known_sources.iter().collect::<Vec<_>>()),
+        );
+        if key_filter.is_none() {
+            let table_lock = self.history.workspaces();
+            let table = lock(&table_lock);
+            let mut merged: BTreeMap<String, Value> = BTreeMap::new();
+            for (key, (_, label)) in table.iter() {
+                merged.insert(key.clone(), Value::String(label.clone()));
+            }
+            for worker in state.workers.values() {
+                let Some(key) = worker.key.as_ref() else {
+                    continue;
+                };
+                let label = match worker.label.as_ref() {
+                    Some(label) => Value::String(label.clone()),
+                    None => merged.get(key).cloned().unwrap_or(Value::Null),
+                };
+                merged.insert(key.clone(), label);
+            }
+            let workspaces: Vec<Value> = merged
+                .into_iter()
+                .map(|(key, label)| json!({ "key": key, "label": label }))
+                .collect();
+            object.insert("workspaces".into(), Value::Array(workspaces));
+        }
         object
     }
 
@@ -1743,6 +1779,7 @@ impl Observer for Collector {
                         worker,
                         Worker {
                             key: key.clone(),
+                            label: key.as_ref().map(|_| workspace_label(&canonical)),
                             source: source.clone(),
                             warm: false,
                             state: WorkerState::Starting,
@@ -2236,6 +2273,37 @@ mod tests {
         assert_eq!(snapshot["slots"]["used"], json!(1));
         assert_eq!(snapshot["workers"].as_array().map(Vec::len), Some(1));
         assert_eq!(snapshot["rejections"]["busy"], json!(0));
+        let worker_row = snapshot["workers"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .expect("the worker is listed");
+        assert_eq!(
+            worker_row["workspace"],
+            json!(key),
+            "worker key: {snapshot}"
+        );
+        assert_eq!(
+            worker_row["label"],
+            json!(workspace_label(&canonical)),
+            "worker label: {snapshot}"
+        );
+        assert_eq!(snapshot["sources"], json!(["peer"]), "sources: {snapshot}");
+        assert!(
+            snapshot.get("workspaces").is_none(),
+            "workspace scope lists no workspaces: {snapshot}"
+        );
+        let daemon_scope = collector.scope(None).expect("the daemon scope resolves");
+        let all_snapshot = collector.snapshot(&daemon_scope);
+        assert_eq!(
+            all_snapshot["sources"],
+            json!(["peer"]),
+            "daemon sources: {all_snapshot}"
+        );
+        assert_eq!(
+            all_snapshot["workspaces"],
+            json!([{ "key": key, "label": workspace_label(&canonical) }]),
+            "daemon workspaces: {all_snapshot}"
+        );
         collector.fact(Fact::Closed {
             worker: 1,
             expected: true,

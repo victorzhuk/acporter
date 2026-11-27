@@ -67,6 +67,7 @@ pub enum Request {
     },
     History {
         cwd: Option<String>,
+        workspace: Option<String>,
         source: Option<String>,
         from: Option<u64>,
         to: Option<u64>,
@@ -109,10 +110,17 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             if cursor.is_some() && (from.is_some() || to.is_some() || limit.is_some()) {
                 return Err("a cursor page carries no from, to or limit");
             }
+            let cwd = optional_cwd(object)?;
+            let workspace =
+                optional_string(object, "workspace", "workspace must be a non-empty string")?;
+            if cwd.is_some() && workspace.is_some() {
+                return Err("a history request takes cwd or workspace, not both");
+            }
             Ok(Input::Request(
                 id,
                 Request::History {
-                    cwd: optional_cwd(object)?,
+                    cwd,
+                    workspace,
                     source: optional_string(object, "source", "source must be a non-empty string")?,
                     from,
                     to,
@@ -301,6 +309,7 @@ impl Request {
             }
             Request::History {
                 cwd,
+                workspace,
                 source,
                 from,
                 to,
@@ -310,6 +319,9 @@ impl Request {
                 let mut frame = json!({ "id": id, "op": "history" });
                 if let Some(cwd) = cwd {
                     frame["cwd"] = json!(cwd);
+                }
+                if let Some(workspace) = workspace {
+                    frame["workspace"] = json!(workspace);
                 }
                 if let Some(source) = source {
                     frame["source"] = json!(source);
@@ -643,6 +655,7 @@ mod tests {
                 15,
                 Request::History {
                     cwd: Some("/ws".into()),
+                    workspace: None,
                     source: Some("peer".into()),
                     from: Some(1),
                     to: Some(2),
@@ -657,11 +670,27 @@ mod tests {
                 16,
                 Request::History {
                     cwd: None,
+                    workspace: None,
                     source: None,
                     from: None,
                     to: None,
                     cursor: Some("ab".into()),
                     limit: None,
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":17,"op":"history","workspace":"k","limit":60})),
+            Ok(Input::Request(
+                17,
+                Request::History {
+                    cwd: None,
+                    workspace: Some("k".into()),
+                    source: None,
+                    from: None,
+                    to: None,
+                    cursor: None,
+                    limit: Some(60),
                 }
             ))
         );
@@ -701,6 +730,18 @@ mod tests {
             (
                 json!({"id":8,"op":"history","cursor":"ab","limit":1}),
                 "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":10,"op":"history","workspace":""}),
+                "workspace must be a non-empty string",
+            ),
+            (
+                json!({"id":11,"op":"history","workspace":5}),
+                "workspace must be a non-empty string",
+            ),
+            (
+                json!({"id":12,"op":"history","cwd":"/ws","workspace":"k"}),
+                "a history request takes cwd or workspace, not both",
             ),
             (json!({"id":9,"op":"frobnicate"}), OP_MESSAGE),
         ] {
