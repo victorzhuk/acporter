@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use session::registry::{Invalid, Registry, RegistryError, Source, Untrusted};
+use session::registry::{Export, Invalid, Registry, RegistryError, Source, Telemetry, Untrusted};
 use support::{owner_of, registry_path};
 
 type Rejected = Box<dyn Fn(&Invalid) -> bool>;
@@ -350,4 +350,95 @@ fn load_user_reads_the_user_registry() {
     .unwrap();
     assert_eq!(registry.source("dsh").unwrap().command, "wrapped-dsh");
     registry.source("omp").unwrap();
+}
+
+#[test]
+fn telemetry_defaults_to_noop() {
+    let expected = Telemetry {
+        export: Export::Noop,
+        endpoint: None,
+        interval_secs: 60,
+    };
+    assert_eq!(packaged().telemetry(), &expected);
+    let (_, registry) = user("[sources.dsh]\ncommand = \"dsh\"\n");
+    assert_eq!(registry.telemetry(), &expected);
+}
+
+#[test]
+fn telemetry_table_parses() {
+    let (_, registry) = user(
+        "[sources.peer]\ncommand = \"peer\"\n\n[telemetry]\nexport = \"otlp\"\nendpoint = \"http://127.0.0.1:4318/v1/metrics\"\ninterval_secs = 5\n",
+    );
+    assert_eq!(
+        registry.telemetry(),
+        &Telemetry {
+            export: Export::Otlp,
+            endpoint: Some("http://127.0.0.1:4318/v1/metrics".to_owned()),
+            interval_secs: 5,
+        }
+    );
+    assert!(
+        registry.names().any(|name| name == "peer"),
+        "the registry must list the defined peer source: {:?}",
+        registry.names().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn telemetry_rejects_unknown_keys_without_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path(), "[telemetry]\nbogus = \"sk-live-SECRETVALUE\"\n");
+    let message = load(&path, owner_of(dir.path())).unwrap_err();
+    assert!(
+        matches!(
+            &message,
+            RegistryError::Invalid {
+                reason: Invalid::Setting { key },
+                ..
+            } if key == "telemetry.bogus"
+        ),
+        "{message}"
+    );
+    assert!(!message.to_string().contains("SECRETVALUE"));
+}
+
+#[test]
+fn telemetry_rejects_bad_shapes() {
+    let cases: Vec<(&str, Rejected)> = vec![
+        (
+            "export = \"csv\"",
+            shaped("`telemetry.export`", "\"noop\" or \"otlp\""),
+        ),
+        (
+            "endpoint = \"\"",
+            shaped("`telemetry.endpoint`", "a non-empty URL"),
+        ),
+        (
+            "interval_secs = 0",
+            shaped("`telemetry.interval_secs`", "an integer from 1 to 3600"),
+        ),
+        (
+            "interval_secs = 3601",
+            shaped("`telemetry.interval_secs`", "an integer from 1 to 3600"),
+        ),
+    ];
+    for (entry, rejected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("[telemetry]\n{entry}\n");
+        let path = registry_path(dir.path(), &text);
+        let reason = match load(&path, owner_of(dir.path())) {
+            Err(RegistryError::Invalid { reason, .. }) => reason,
+            other => panic!("{text:?}: {other:?}"),
+        };
+        assert!(rejected(&reason), "{text:?}: {reason}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path(), "telemetry = \"fast\"\n");
+    assert!(matches!(
+        load(&path, owner_of(dir.path())),
+        Err(RegistryError::Invalid {
+            reason: Invalid::Shape { subject, expected },
+            ..
+        }) if subject == "`telemetry`" && expected == "a table"
+    ));
 }

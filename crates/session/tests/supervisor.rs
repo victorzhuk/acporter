@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use session::acp::{Decision, Permission, TurnSink};
 use session::manager::Manager;
+use session::observe::{self, Fact, Outcome, ToolKind, ToolStatus};
 use session::registry::Registry;
 use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Supervisor, TurnToken};
 use tempfile::TempDir;
@@ -52,6 +53,32 @@ fn write_registry(path: &Path) {
 }
 
 fn setup(limits: Limits, vars: &[(&str, &str)]) -> Bench {
+    setup_with(limits, vars, observe::discard())
+}
+
+struct Recorder {
+    facts: Arc<Mutex<Vec<Fact>>>,
+}
+
+impl observe::Observer for Recorder {
+    fn fact(&self, fact: Fact) {
+        self.facts.lock().unwrap().push(fact);
+    }
+}
+
+fn setup_observed(limits: Limits, vars: &[(&str, &str)]) -> (Bench, Arc<Mutex<Vec<Fact>>>) {
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let observer = Arc::new(Recorder {
+        facts: Arc::clone(&facts),
+    });
+    (setup_with(limits, vars, observer), facts)
+}
+
+fn setup_with(
+    limits: Limits,
+    vars: &[(&str, &str)],
+    observer: Arc<dyn observe::Observer>,
+) -> Bench {
     let connect =
         || Manager::connect(|name| std::env::var_os(name)).expect("reachable user manager");
     let control = connect();
@@ -85,6 +112,7 @@ fn setup(limits: Limits, vars: &[(&str, &str)]) -> Bench {
             search_path: std::env::var_os("PATH").unwrap_or_default(),
             inherited,
             log: sink,
+            observer,
         },
     )
     .expect("supervisor");
@@ -520,6 +548,179 @@ fn answer_budget_terminates_the_turn() {
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
+struct AllowSink;
+
+impl TurnSink for AllowSink {
+    fn permission(&mut self, _request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+        Decision::Select("allow".to_string())
+    }
+}
+
+fn lifecycle(facts: &Mutex<Vec<Fact>>, from: usize) -> Vec<Fact> {
+    facts.lock().unwrap()[from..]
+        .iter()
+        .filter(|fact| {
+            !matches!(
+                fact,
+                Fact::Transfer { .. } | Fact::Backpressure { .. } | Fact::Activity { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn facts_follow_one_turn() {
+    let (bench, facts) = setup_observed(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let canonical = ws.path().canonicalize().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(&mut Quiet, "peer", ws.path(), "notify", &|| false)
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let cold = lifecycle(&facts, 0);
+    let mut steps = cold.iter();
+    assert!(
+        matches!(steps.next(), Some(Fact::Starting { source, workspace, .. }) if source == "peer" && workspace == &canonical),
+        "unexpected Starting: {cold:?}"
+    );
+    let ready = steps.next();
+    assert!(
+        matches!(ready, Some(Fact::Ready { elapsed, .. }) if *elapsed <= Duration::from_secs(20)),
+        "unexpected Ready: {cold:?}"
+    );
+    assert!(
+        matches!(steps.next(), Some(Fact::TurnBegan { warm: false, .. })),
+        "expected a cold TurnBegan"
+    );
+    assert!(
+        matches!(steps.next(), Some(Fact::FirstAnswer { elapsed, .. }) if !elapsed.is_zero()),
+        "expected FirstAnswer"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::ToolCall {
+                key: 1,
+                kind: ToolKind::Execute,
+                status: ToolStatus::Pending,
+                ..
+            })
+        ),
+        "expected the pending tool call"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::ToolCall {
+                key: 1,
+                status: ToolStatus::Completed,
+                ..
+            })
+        ),
+        "expected the completed tool call: {cold:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::TurnEnded {
+                outcome: Outcome::EndTurn,
+                ..
+            })
+        ),
+        "expected TurnEnded EndTurn"
+    );
+    assert!(steps.next().is_none(), "unexpected extra facts: {cold:?}");
+
+    let warm = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "slow 50", &|| false)
+        .expect("slow turn");
+    let warm_facts = lifecycle(&facts, warm);
+    assert_eq!(warm_facts.len(), 2, "the warm turn emitted {warm_facts:?}");
+    assert!(
+        matches!(warm_facts[0], Fact::TurnBegan { warm: true, .. }),
+        "{:?}",
+        warm_facts[0]
+    );
+    assert!(
+        !warm_facts[1..]
+            .iter()
+            .any(|fact| matches!(fact, Fact::FirstAnswer { .. })),
+        "a warm slow turn reported a first answer"
+    );
+    let Fact::TurnEnded {
+        elapsed,
+        outcome: Outcome::EndTurn,
+        ..
+    } = &warm_facts[1]
+    else {
+        panic!("expected TurnEnded, got {:?}", warm_facts[1]);
+    };
+    assert!(
+        *elapsed >= Duration::from_millis(50),
+        "turn elapsed {elapsed:?}"
+    );
+
+    let permission_mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut AllowSink, &handle, ws.path(), "permission", &|| false)
+        .expect("permission turn");
+    let permission_facts = lifecycle(&facts, permission_mark);
+    assert_eq!(
+        permission_facts.len(),
+        4,
+        "the permission turn emitted {permission_facts:?}"
+    );
+    assert!(
+        matches!(permission_facts[0], Fact::TurnBegan { warm: true, .. }),
+        "{:?}",
+        permission_facts[0]
+    );
+    assert!(
+        matches!(permission_facts[1], Fact::PermissionBegan { .. }),
+        "{:?}",
+        permission_facts[1]
+    );
+    let Fact::PermissionEnded { elapsed, .. } = &permission_facts[2] else {
+        panic!("expected PermissionEnded, got {:?}", permission_facts[2]);
+    };
+    let Fact::TurnEnded {
+        permissions,
+        outcome: Outcome::EndTurn,
+        ..
+    } = &permission_facts[3]
+    else {
+        panic!("expected TurnEnded, got {:?}", permission_facts[3]);
+    };
+    assert!(*permissions >= *elapsed, "{permissions:?} < {elapsed:?}");
+
+    let close_mark = facts.lock().unwrap().len();
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+    let close_facts = lifecycle(&facts, close_mark);
+    assert_eq!(close_facts.len(), 1, "the close emitted {close_facts:?}");
+    assert!(
+        matches!(close_facts[0], Fact::Closed { expected: true, .. }),
+        "{:?}",
+        close_facts[0]
+    );
+
+    let rendered: Vec<String> = facts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|fact| format!("{fact:?}"))
+        .collect();
+    for text in &rendered {
+        assert!(!text.contains(&handle), "a fact leaked the handle: {text}");
+        for marker in ["call_1", "call_2", "List files", "Run tests"] {
+            assert!(!text.contains(marker), "a fact leaked {marker:?}: {text}");
+        }
+    }
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -544,7 +745,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 6] = [
+    let scenarios: [(&str, fn()); 7] = [
         (
             "answer_budget_terminates_the_turn",
             answer_budget_terminates_the_turn,
@@ -558,6 +759,7 @@ fn main() {
             cancel_binds_to_the_admitted_token,
         ),
         ("cancel_races_and_reclaims", cancel_races_and_reclaims),
+        ("facts_follow_one_turn", facts_follow_one_turn),
         (
             "idle_session_closes_after_its_ttl",
             idle_session_closes_after_its_ttl,

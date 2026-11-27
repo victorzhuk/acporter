@@ -1,0 +1,170 @@
+//! Typed, content-free lifecycle facts of supervised sessions.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Identifies one supervised worker within a daemon lifetime.
+pub type WorkerId = u64;
+
+/// How a turn ended, from the supervisor's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    EndTurn,
+    Cancelled,
+    Other,
+    Timeout,
+    OutputLimit,
+    WorkerError,
+    Protocol,
+    Failed,
+}
+
+/// The allowlisted class of a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Execute,
+    Other,
+    Unknown,
+}
+
+impl ToolKind {
+    /// Maps an ACP tool kind string; unknown values stay unclassified.
+    pub fn of(kind: Option<&str>) -> Self {
+        match kind {
+            Some("read") => Self::Read,
+            Some("edit") => Self::Edit,
+            Some("execute") => Self::Execute,
+            Some(_) => Self::Other,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// The allowlisted phase of a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    Completed,
+    Failed,
+    Other,
+}
+
+impl ToolStatus {
+    /// Maps an ACP tool status string; unknown values stay unclassified.
+    pub fn of(status: Option<&str>) -> Self {
+        match status {
+            Some("pending") => Self::Pending,
+            Some("completed") => Self::Completed,
+            Some("failed") => Self::Failed,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Direction of a wire transfer, from the daemon's perspective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    In,
+    Out,
+}
+
+/// Lengths of one wire transfer; the payload itself never travels with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transfer {
+    pub direction: Direction,
+    pub bytes: u64,
+    pub frames: u64,
+    pub retries: u32,
+}
+
+/// Receives transfer lengths from the ACP wire.
+pub type TransferSink = Arc<dyn Fn(Transfer) + Send + Sync>;
+
+/// A transfer sink that accepts and drops every transfer.
+pub fn discard_transfers() -> TransferSink {
+    Arc::new(|_: Transfer| {})
+}
+
+/// One content-free fact about a supervised session. No fact carries a
+/// handle, a tool call id, a title, a prompt, an answer or stop reason
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fact {
+    Capacity {
+        workspace: PathBuf,
+    },
+    Busy {
+        worker: WorkerId,
+    },
+    Starting {
+        worker: WorkerId,
+        source: String,
+        workspace: PathBuf,
+    },
+    Ready {
+        worker: WorkerId,
+        elapsed: Duration,
+    },
+    TurnBegan {
+        worker: WorkerId,
+        warm: bool,
+    },
+    FirstAnswer {
+        worker: WorkerId,
+        elapsed: Duration,
+    },
+    PermissionBegan {
+        worker: WorkerId,
+    },
+    PermissionEnded {
+        worker: WorkerId,
+        elapsed: Duration,
+    },
+    ToolCall {
+        worker: WorkerId,
+        key: u32,
+        kind: ToolKind,
+        status: ToolStatus,
+    },
+    Activity {
+        worker: WorkerId,
+    },
+    Backpressure {
+        worker: WorkerId,
+    },
+    TurnEnded {
+        worker: WorkerId,
+        elapsed: Duration,
+        permissions: Duration,
+        outcome: Outcome,
+    },
+    Closed {
+        worker: WorkerId,
+        expected: bool,
+    },
+    Transfer {
+        worker: WorkerId,
+        direction: Direction,
+        bytes: u64,
+        frames: u64,
+    },
+}
+
+/// Receives the facts of supervised sessions.
+pub trait Observer: Send + Sync {
+    fn fact(&self, fact: Fact);
+}
+
+/// An observer that accepts and drops every fact.
+pub fn discard() -> Arc<dyn Observer> {
+    Arc::new(Discard)
+}
+
+struct Discard;
+
+impl Observer for Discard {
+    fn fact(&self, _fact: Fact) {}
+}

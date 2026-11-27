@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use crate::manager::{
     Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitPlan,
     read_limit_value, unit_outcome,
 };
+use crate::observe::{self, Direction, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId};
 use crate::random_hex;
 use crate::registry::{Registry, RegistryError};
 
@@ -71,6 +72,7 @@ pub struct Config {
     pub search_path: OsString,
     pub inherited: Inherited,
     pub log: Log,
+    pub observer: Arc<dyn Observer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +218,7 @@ struct Session {
     workspace: PathBuf,
     state_dir: PathBuf,
     cgroup: OnceLock<PathBuf>,
+    worker: WorkerId,
     phase: Mutex<Phase>,
     control: Mutex<Option<Arc<Control>>>,
     /// The token whose turn is current. Written only under the phase lock
@@ -237,6 +240,11 @@ struct Control {
     /// Deadline by which a requested turn cancel must have produced an answer.
     cancel: Mutex<Option<Instant>>,
     overflow: AtomicBool,
+    worker: WorkerId,
+    began: Mutex<Option<Instant>>,
+    first_answer: AtomicBool,
+    permission_total: Mutex<Duration>,
+    tool_keys: Mutex<HashMap<String, u32>>,
 }
 
 impl Control {
@@ -276,6 +284,10 @@ impl Control {
     fn begin_turn(&self) {
         *lock(&self.cancel) = None;
         self.overflow.store(false, Ordering::Release);
+        *lock(&self.began) = Some(Instant::now());
+        self.first_answer.store(false, Ordering::Release);
+        *lock(&self.permission_total) = Duration::ZERO;
+        lock(&self.tool_keys).clear();
     }
 }
 
@@ -284,17 +296,54 @@ impl Control {
 struct Assembler<'a> {
     inner: &'a mut dyn TurnSink,
     control: &'a Control,
+    observer: Arc<dyn Observer>,
+    worker: WorkerId,
     answer: String,
 }
 
 impl TurnSink for Assembler<'_> {
     fn update(&mut self, update: Update) {
+        self.observer.fact(Fact::Activity {
+            worker: self.worker,
+        });
         if let Update::Message { text } = &update {
+            if !self.control.first_answer.swap(true, Ordering::AcqRel) {
+                let elapsed = turn_elapsed(self.control);
+                self.observer.fact(Fact::FirstAnswer {
+                    worker: self.worker,
+                    elapsed,
+                });
+            }
             if self.answer.len() + text.len() > MAX_ANSWER {
                 self.control.overflow.store(true, Ordering::Release);
                 self.control.request_cancel(Duration::ZERO);
             } else {
                 self.answer.push_str(text);
+            }
+        }
+        if let Update::ToolCall {
+            id, kind, status, ..
+        } = &update
+        {
+            let key = {
+                let mut keys = lock(&self.control.tool_keys);
+                match keys.get(id) {
+                    Some(&key) => key,
+                    None if keys.len() >= 256 => 0,
+                    None => {
+                        let key = keys.len() as u32 + 1;
+                        keys.insert(id.clone(), key);
+                        key
+                    }
+                }
+            };
+            if key != 0 {
+                self.observer.fact(Fact::ToolCall {
+                    worker: self.worker,
+                    key,
+                    kind: ToolKind::of(kind.as_deref()),
+                    status: ToolStatus::of(status.as_deref()),
+                });
             }
         }
         self.inner.update(update);
@@ -304,9 +353,21 @@ impl TurnSink for Assembler<'_> {
         if self.control.overflow.load(Ordering::Acquire) || self.control.cancel_requested() {
             return Decision::Cancel;
         }
+        self.observer.fact(Fact::PermissionBegan {
+            worker: self.worker,
+        });
+        let began = Instant::now();
         let control = self.control;
-        self.inner
-            .permission(request, &|| cancelled() || control.cancel_requested())
+        let decision = self
+            .inner
+            .permission(request, &|| cancelled() || control.cancel_requested());
+        let elapsed = began.elapsed();
+        *lock(&control.permission_total) += elapsed;
+        self.observer.fact(Fact::PermissionEnded {
+            worker: self.worker,
+            elapsed,
+        });
+        decision
     }
 }
 
@@ -318,11 +379,20 @@ pub struct Supervisor {
     search_path: OsString,
     inherited: Inherited,
     log: Log,
+    observer: Arc<dyn Observer>,
+    next_worker: AtomicU64,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn turn_elapsed(control: &Control) -> Duration {
+    match lock(&control.began).as_ref() {
+        Some(began) => began.elapsed(),
+        None => Duration::ZERO,
+    }
 }
 
 fn canonical_dir(path: &Path) -> Result<PathBuf, Fault> {
@@ -419,6 +489,39 @@ fn start_fault(error: AcpError) -> Fault {
     }
 }
 
+/// Classifies a finished turn without touching any lock its callers hold.
+fn outcome_of(
+    result: &Result<String, AcpError>,
+    control: &Control,
+    abort: &dyn Fn() -> bool,
+) -> Outcome {
+    if control.overflow.load(Ordering::Acquire) {
+        return Outcome::OutputLimit;
+    }
+    match result {
+        Ok(stop_reason) => {
+            if abort() {
+                return Outcome::Cancelled;
+            }
+            match stop_reason.as_str() {
+                "end_turn" => Outcome::EndTurn,
+                "cancelled" => Outcome::Cancelled,
+                _ => Outcome::Other,
+            }
+        }
+        Err(AcpError::Timeout) => Outcome::Timeout,
+        Err(AcpError::Closed | AcpError::Io { .. }) => {
+            if control.closing.load(Ordering::Acquire) || control.cancel_requested() || abort() {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            }
+        }
+        Err(AcpError::Rpc { .. }) => Outcome::WorkerError,
+        Err(AcpError::Protocol { .. }) => Outcome::Protocol,
+    }
+}
+
 fn read_u64(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -465,6 +568,7 @@ impl Supervisor {
             search_path,
             inherited,
             log,
+            observer,
         } = config;
         let uid = manager.uid();
         match fs::symlink_metadata(&state_root) {
@@ -539,6 +643,8 @@ impl Supervisor {
             search_path,
             inherited,
             log,
+            observer,
+            next_worker: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
         })
     }
@@ -576,14 +682,21 @@ impl Supervisor {
         abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
+        let mut rejected = false;
         {
             let sessions = lock(&self.sessions);
             let starting = sessions.values().filter(|s| s.is_starting()).count();
             if starting >= self.limits.max_pending_starts
                 || sessions.len() >= self.limits.max_sessions
             {
-                return Err(Fault::Capacity);
+                rejected = true;
             }
+        }
+        if rejected {
+            self.observer.fact(Fact::Capacity {
+                workspace: workspace.clone(),
+            });
+            return Err(Fault::Capacity);
         }
         let exe = std::env::current_exe().map_err(|_| Fault::StartFailed {
             reason: "cannot locate the daemon executable".into(),
@@ -638,6 +751,7 @@ impl Supervisor {
             bind_to: self.manager.daemon_unit().map(str::to_string),
             workspace: workspace.clone(),
         };
+        let worker = self.next_worker.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
             handle: handle.clone(),
             unit: unit.clone(),
@@ -645,6 +759,7 @@ impl Supervisor {
             workspace: workspace.clone(),
             state_dir: state_dir.clone(),
             cgroup: OnceLock::new(),
+            worker,
             phase: Mutex::new(Phase::Starting),
             control: Mutex::new(None),
             admitted: Mutex::new(None),
@@ -665,12 +780,21 @@ impl Supervisor {
         }
         if capacity {
             let _ = fs::remove_dir_all(&state_dir);
+            self.observer.fact(Fact::Capacity {
+                workspace: workspace.clone(),
+            });
             return Err(Fault::Capacity);
         }
+        let launched = Instant::now();
+        self.observer.fact(Fact::Starting {
+            worker,
+            source: source.to_string(),
+            workspace: workspace.clone(),
+        });
         let mut child = match self.manager.start(&unit, &gate_argv, &env, &plan) {
             Ok(child) => child,
             Err(error) => {
-                self.release(&session);
+                self.release(&session, false);
                 return Err(Fault::StartFailed {
                     reason: format!("cannot start {unit}: {error}"),
                 });
@@ -678,7 +802,7 @@ impl Supervisor {
         };
         if abort() {
             reap_child(&mut child);
-            self.release(&session);
+            self.release(&session, true);
             return Err(Fault::Cancelled);
         }
         let start_deadline = Instant::now() + self.limits.start_timeout;
@@ -692,7 +816,7 @@ impl Supervisor {
                     let info = self.manager.show(&unit).unwrap_or_default();
                     reap_child(&mut child);
                     let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
-                    self.release(&session);
+                    self.release(&session, false);
                     let mut detail = format!(
                         "worker {unit} start failed (unit {}/{} result {})",
                         info.load, info.active, info.result
@@ -709,13 +833,13 @@ impl Supervisor {
                 Err(UnitEvent::Timeout) => {
                     if abort() {
                         reap_child(&mut child);
-                        self.release(&session);
+                        self.release(&session, true);
                         return Err(Fault::Cancelled);
                     }
                     if Instant::now() >= start_deadline {
                         reap_child(&mut child);
                         let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
-                        self.release(&session);
+                        self.release(&session, false);
                         if !diagnostic.is_empty() {
                             (self.log)(&format!("worker {unit} start timed out: {diagnostic}"));
                         }
@@ -726,7 +850,7 @@ impl Supervisor {
         };
         let cgroup_dir = self.manager.cgroup_path(cgroup.to_string_lossy().as_ref());
         if let Err(reason) = verify_limits(&cgroup_dir, &self.limits) {
-            self.release(&session);
+            self.release(&session, false);
             reap_child(&mut child);
             return Err(Fault::Isolation {
                 prerequisite: reason,
@@ -735,20 +859,34 @@ impl Supervisor {
         let _ = session.cgroup.set(cgroup_dir);
         if abort() {
             reap_child(&mut child);
-            self.release(&session);
+            self.release(&session, true);
             return Err(Fault::Cancelled);
         }
         if write_release(&mut child).is_err() {
-            self.release(&session);
+            self.release(&session, false);
             reap_child(&mut child);
             return Err(Fault::StartFailed {
                 reason: "cannot release the worker gate".into(),
             });
         }
-        let agent = match Agent::from_child(&mut child) {
+        let transfers: observe::TransferSink = {
+            let observer = Arc::clone(&self.observer);
+            Arc::new(move |transfer: observe::Transfer| {
+                if transfer.direction == Direction::Out && transfer.retries > 0 {
+                    observer.fact(Fact::Backpressure { worker });
+                }
+                observer.fact(Fact::Transfer {
+                    worker,
+                    direction: transfer.direction,
+                    bytes: transfer.bytes,
+                    frames: transfer.frames,
+                });
+            })
+        };
+        let agent = match Agent::from_child(&mut child, transfers) {
             Ok(agent) => agent,
             Err(error) => {
-                self.release(&session);
+                self.release(&session, false);
                 reap_child(&mut child);
                 return Err(Fault::StartFailed {
                     reason: format!("cannot connect to the worker: {error}"),
@@ -762,23 +900,36 @@ impl Supervisor {
             closing: AtomicBool::new(false),
             cancel: Mutex::new(None),
             overflow: AtomicBool::new(false),
+            worker,
+            began: Mutex::new(None),
+            first_answer: AtomicBool::new(false),
+            permission_total: Mutex::new(Duration::ZERO),
+            tool_keys: Mutex::new(HashMap::new()),
         });
         *lock(&session.control) = Some(control.clone());
         let remaining = || start_deadline.saturating_duration_since(Instant::now());
         if let Err(error) = control.agent.initialize(remaining(), &abort) {
-            self.release(&session);
             if abort() && matches!(error, AcpError::Closed) {
+                self.release(&session, true);
                 return Err(Fault::Cancelled);
             }
+            self.release(&session, false);
             return Err(start_fault(error));
         }
         match control.agent.new_session(&workspace, remaining(), &abort) {
-            Ok(session_id) => *lock(&control.acp_session) = Some(session_id),
+            Ok(session_id) => {
+                *lock(&control.acp_session) = Some(session_id);
+                self.observer.fact(Fact::Ready {
+                    worker,
+                    elapsed: launched.elapsed(),
+                });
+            }
             Err(error) => {
-                self.release(&session);
                 if abort() && matches!(error, AcpError::Closed) {
+                    self.release(&session, true);
                     return Err(Fault::Cancelled);
                 }
+                self.release(&session, false);
                 return Err(start_fault(error));
             }
         }
@@ -790,12 +941,16 @@ impl Supervisor {
             let mut phase = lock(&session.phase);
             if abort() {
                 drop(phase);
-                self.release(&session);
+                self.release(&session, true);
                 return Err(Fault::Cancelled);
             }
             control.begin_turn();
             *phase = Phase::Busy;
         }
+        self.observer.fact(Fact::TurnBegan {
+            worker,
+            warm: false,
+        });
         match self.run_turn(&control, prompt, sink, &abort) {
             Ok(done) => {
                 self.set_idle(&session);
@@ -810,10 +965,10 @@ impl Supervisor {
                 Err(Fault::Cancelled)
             }
             Err(TurnError::Ended) => Err(Fault::WorkerFailed {
-                reason: self.release(&session),
+                reason: self.release(&session, false),
             }),
             Err(TurnError::Fault(error)) => {
-                self.release(&session);
+                self.release(&session, matches!(error, Fault::Cancelled));
                 Err(error)
             }
         }
@@ -859,7 +1014,7 @@ impl Supervisor {
         abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
-        let (session, control) = {
+        let (session, control, busy) = {
             let sessions = lock(&self.sessions);
             let session = sessions
                 .get(handle)
@@ -867,6 +1022,7 @@ impl Supervisor {
                 .cloned()
                 .ok_or(Fault::UnknownHandle)?;
             let control = lock(&session.control).clone().ok_or(Fault::UnknownHandle)?;
+            let mut busy = None;
             {
                 let mut phase = lock(&session.phase);
                 match &*phase {
@@ -885,12 +1041,20 @@ impl Supervisor {
                         *lock(&session.admitted) = token.cloned();
                         *phase = Phase::Busy;
                     }
-                    Phase::Busy => return Err(Fault::Busy),
+                    Phase::Busy => busy = Some(session.worker),
                     Phase::Starting | Phase::Closing => return Err(Fault::UnknownHandle),
                 }
             }
-            (session, control)
+            (session, control, busy)
         };
+        if let Some(worker) = busy {
+            self.observer.fact(Fact::Busy { worker });
+            return Err(Fault::Busy);
+        }
+        self.observer.fact(Fact::TurnBegan {
+            worker: control.worker,
+            warm: true,
+        });
         match self.run_turn(&control, prompt, sink, &abort) {
             Ok(done) => {
                 self.set_idle(&session);
@@ -909,10 +1073,10 @@ impl Supervisor {
                 Err(error)
             }
             Err(TurnError::Ended) => Err(Fault::WorkerFailed {
-                reason: self.release(&session),
+                reason: self.release(&session, false),
             }),
             Err(TurnError::Fault(error)) => {
-                self.release(&session);
+                self.release(&session, matches!(error, Fault::Cancelled));
                 Err(error)
             }
         }
@@ -1002,6 +1166,10 @@ impl Supervisor {
             sessions.remove(&session.handle);
             (session, control)
         };
+        self.observer.fact(Fact::Closed {
+            worker: session.worker,
+            expected: true,
+        });
         self.shutdown(&session, control.as_deref())
             .map(|_| ())
             .map_err(Fault::Manager)
@@ -1076,6 +1244,12 @@ impl Supervisor {
             }
             due
         };
+        for (session, _) in &due {
+            self.observer.fact(Fact::Closed {
+                worker: session.worker,
+                expected: true,
+            });
+        }
         for (session, control) in due {
             let _ = self.shutdown(&session, control.as_deref());
         }
@@ -1097,6 +1271,8 @@ impl Supervisor {
         let mut assembler = Assembler {
             inner: sink,
             control,
+            observer: Arc::clone(&self.observer),
+            worker: control.worker,
             answer: String::new(),
         };
         let ended = || {
@@ -1110,20 +1286,28 @@ impl Supervisor {
             &ended,
         );
         let answer = assembler.answer;
+        // Classify before the match consumes the result.
+        let outcome = outcome_of(&result, control, &abort);
+        self.observer.fact(Fact::TurnEnded {
+            worker: control.worker,
+            elapsed: turn_elapsed(control),
+            permissions: *lock(&control.permission_total),
+            outcome,
+        });
         match result {
             Ok(stop_reason) => {
                 // A recorded overflow or an observed abort outranks the
                 // worker's terminal response.
                 if control.overflow.load(Ordering::Acquire) {
-                    return Err(TurnError::Fault(Fault::OutputLimit));
+                    Err(TurnError::Fault(Fault::OutputLimit))
+                } else if abort() {
+                    Err(TurnError::Fault(Fault::Cancelled))
+                } else {
+                    Ok(TurnDone {
+                        stop_reason,
+                        answer,
+                    })
                 }
-                if abort() {
-                    return Err(TurnError::Fault(Fault::Cancelled));
-                }
-                Ok(TurnDone {
-                    stop_reason,
-                    answer,
-                })
             }
             Err(AcpError::Timeout) => Err(TurnError::Fault(Fault::Timeout)),
             Err(AcpError::Closed | AcpError::Io { .. })
@@ -1148,7 +1332,7 @@ impl Supervisor {
                 Err(TurnError::Fault(Fault::WorkerRpc { code, message }))
             }
             Err(AcpError::Protocol { reason }) => Err(TurnError::Fault(Fault::Protocol { reason })),
-            Err(AcpError::Io { source }) => Err(TurnError::Fault(Fault::WorkerFailed {
+            Err(AcpError::Io { ref source }) => Err(TurnError::Fault(Fault::WorkerFailed {
                 reason: source.to_string(),
             })),
         }
@@ -1163,10 +1347,37 @@ impl Supervisor {
         }
     }
 
+    /// Reads one memory and CPU sample for every worker with a known
+    /// control group. A failed read is `None`, never a zero.
+    pub fn sample(&self) -> Vec<(WorkerId, Option<u64>, Option<u64>)> {
+        let targets: Vec<(WorkerId, PathBuf)> = {
+            let sessions = lock(&self.sessions);
+            sessions
+                .values()
+                .filter_map(|session| {
+                    session
+                        .cgroup
+                        .get()
+                        .map(|dir| (session.worker, dir.clone()))
+                })
+                .collect()
+        };
+        targets
+            .into_iter()
+            .map(|(worker, dir)| {
+                (
+                    worker,
+                    read_u64(&dir.join("memory.current")),
+                    cpu_usage(&dir),
+                )
+            })
+            .collect()
+    }
+
     /// Claims cleanup under the session map lock and returns the outcome the
     /// one authoritative stop captured. A caller that lost the claim to a
     /// concurrent close reports the unit state without stopping it.
-    fn release(&self, session: &Arc<Session>) -> String {
+    fn release(&self, session: &Arc<Session>, expected: bool) -> String {
         let (claimed, control) = {
             let mut sessions = lock(&self.sessions);
             if sessions.remove(&session.handle).is_none() {
@@ -1184,6 +1395,10 @@ impl Supervisor {
             let info = self.manager.show(&session.unit).unwrap_or_default();
             return unit_outcome(&info);
         }
+        self.observer.fact(Fact::Closed {
+            worker: session.worker,
+            expected,
+        });
         match self.shutdown(session, control.as_deref()) {
             Ok(outcome) => outcome,
             Err(error) => error.to_string(),

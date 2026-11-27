@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::observe::{Direction, Transfer, TransferSink};
+
 pub(crate) const MAX_LINE: usize = 1 << 20;
 const QUEUE: usize = 16;
 const DIAGNOSTIC_BYTES: usize = 4096;
@@ -191,10 +193,11 @@ pub struct Agent {
     desynced: AtomicBool,
     rx: Mutex<Receiver<Event>>,
     next_id: AtomicU64,
+    transfers: TransferSink,
 }
 
 impl Agent {
-    pub fn from_child(child: &mut Child) -> io::Result<Agent> {
+    pub fn from_child(child: &mut Child, transfers: TransferSink) -> io::Result<Agent> {
         let piped = child.stdin.is_some() && child.stdout.is_some() && child.stderr.is_some();
         if !piped {
             return Err(io::Error::new(
@@ -215,7 +218,7 @@ impl Agent {
             end_signal: Condvar::new(),
             diagnostics: Mutex::new(Vec::new()),
         });
-        spawn_reader(sender, shared.clone(), stdout);
+        spawn_reader(sender, shared.clone(), stdout, transfers.clone());
         spawn_stderr_reader(shared.clone(), stderr);
         Ok(Agent {
             shared,
@@ -224,6 +227,7 @@ impl Agent {
             desynced: AtomicBool::new(false),
             rx: Mutex::new(receiver),
             next_id: AtomicU64::new(1),
+            transfers,
         })
     }
 
@@ -342,7 +346,14 @@ impl Agent {
             return Err(out_of_sync());
         }
         let mut written = 0;
-        let result = self.write_frame(&line, &mut written, deadline);
+        let mut retries = 0;
+        let result = self.write_frame(&line, &mut written, &mut retries, deadline);
+        (self.transfers)(Transfer {
+            direction: Direction::Out,
+            bytes: written as u64,
+            frames: u64::from(result.is_ok()),
+            retries,
+        });
         if result.is_err() && written > 0 {
             self.desynced.store(true, Ordering::Release);
         }
@@ -375,6 +386,7 @@ impl Agent {
         &self,
         line: &[u8],
         written: &mut usize,
+        retries: &mut u32,
         deadline: Instant,
     ) -> Result<(), AcpError> {
         while *written < line.len() {
@@ -407,6 +419,7 @@ impl Agent {
                 }
                 Ok(n) => *written += n,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    *retries += 1;
                     std::thread::sleep(WRITE_RETRY);
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -728,7 +741,12 @@ fn parse_line(line: &str) -> Option<Event> {
     }
 }
 
-fn spawn_reader(sender: SyncSender<Event>, shared: Arc<Shared>, stdout: ChildStdout) {
+fn spawn_reader(
+    sender: SyncSender<Event>,
+    shared: Arc<Shared>,
+    stdout: ChildStdout,
+    transfers: TransferSink,
+) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -760,22 +778,46 @@ fn spawn_reader(sender: SyncSender<Event>, shared: Arc<Shared>, stdout: ChildStd
                 }
             };
             match outcome {
-                Outcome::Line(line) => match std::str::from_utf8(&line) {
-                    Ok(text) => {
-                        if parse_line(text).is_some_and(|event| sender.send(event).is_err()) {
+                Outcome::Line(line) => {
+                    (transfers)(Transfer {
+                        direction: Direction::In,
+                        bytes: line.len() as u64 + 1,
+                        frames: 1,
+                        retries: 0,
+                    });
+                    match std::str::from_utf8(&line) {
+                        Ok(text) => {
+                            if parse_line(text).is_some_and(|event| sender.send(event).is_err()) {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            shared.mark_ended(Some("a line is not UTF-8"));
                             break;
                         }
                     }
-                    Err(_) => {
-                        shared.mark_ended(Some("a line is not UTF-8"));
-                        break;
-                    }
-                },
+                }
                 Outcome::Overflow => {
+                    (transfers)(Transfer {
+                        direction: Direction::In,
+                        bytes: line.len() as u64,
+                        frames: 0,
+                        retries: 0,
+                    });
                     shared.mark_ended(Some("a line exceeds 1 MiB"));
                     break;
                 }
-                Outcome::Eof => break,
+                Outcome::Eof => {
+                    if !line.is_empty() {
+                        (transfers)(Transfer {
+                            direction: Direction::In,
+                            bytes: line.len() as u64,
+                            frames: 0,
+                            retries: 0,
+                        });
+                    }
+                    break;
+                }
             }
         }
         shared.mark_ended(None);

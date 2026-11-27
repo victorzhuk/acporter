@@ -28,9 +28,35 @@ pub struct Source {
     pub env: Vec<String>,
 }
 
+/// Where cumulative telemetry metrics go, and how often.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Export {
+    Noop,
+    Otlp,
+}
+
+/// The `[telemetry]` table of the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Telemetry {
+    pub export: Export,
+    pub endpoint: Option<String>,
+    pub interval_secs: u64,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            export: Export::Noop,
+            endpoint: None,
+            interval_secs: 60,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registry {
     sources: BTreeMap<String, Source>,
+    telemetry: Telemetry,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,16 +131,19 @@ impl Registry {
     /// Packaged profiles, then the user registry at `path` when the file exists.
     pub fn load(path: &Path, owner: u32) -> Result<Registry, RegistryError> {
         let mut sources = packaged()?;
+        let mut telemetry = Telemetry::default();
         if let Some(real) = trust(path, owner)? {
             let text = fs::read_to_string(&real).map_err(|source| RegistryError::Io {
                 path: real.clone(),
                 source,
             })?;
-            for (name, source) in parse(&text, &real)? {
-                sources.insert(name, source);
+            let (parsed, parsed_telemetry) = parse(&text, &real)?;
+            sources.extend(parsed);
+            if let Some(parsed_telemetry) = parsed_telemetry {
+                telemetry = parsed_telemetry;
             }
         }
-        Ok(Registry { sources })
+        Ok(Registry { sources, telemetry })
     }
 
     /// Same, with the path from `user_path`.
@@ -147,6 +176,16 @@ impl Registry {
             .get(name)
             .ok_or_else(|| RegistryError::UnknownSource(shorten(name)))
     }
+
+    /// The `[telemetry]` settings this registry resolves to.
+    pub fn telemetry(&self) -> &Telemetry {
+        &self.telemetry
+    }
+
+    /// The registered source names.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.sources.keys().map(String::as_str)
+    }
 }
 
 fn shorten(name: &str) -> String {
@@ -161,12 +200,17 @@ fn packaged() -> Result<BTreeMap<String, Source>, RegistryError> {
     let mut sources = BTreeMap::new();
     for (name, text) in PACKAGED {
         let path = PathBuf::from(format!("crates/session/profiles/{name}.toml"));
-        sources.extend(parse(text, &path)?);
+        let (parsed, telemetry) = parse(text, &path)?;
+        debug_assert!(telemetry.is_none(), "a packaged profile sets telemetry");
+        sources.extend(parsed);
     }
     Ok(sources)
 }
 
-fn parse(text: &str, path: &Path) -> Result<BTreeMap<String, Source>, RegistryError> {
+fn parse(
+    text: &str,
+    path: &Path,
+) -> Result<(BTreeMap<String, Source>, Option<Telemetry>), RegistryError> {
     let invalid = |reason| RegistryError::Invalid {
         path: path.to_path_buf(),
         reason,
@@ -183,12 +227,22 @@ fn parse(text: &str, path: &Path) -> Result<BTreeMap<String, Source>, RegistryEr
         }
     };
     for key in table.keys() {
-        if key != "sources" {
+        if key != "sources" && key != "telemetry" {
             return Err(invalid(Invalid::Setting { key: key.clone() }));
         }
     }
+    let telemetry = match table.get("telemetry") {
+        None => None,
+        Some(toml::Value::Table(entries)) => Some(telemetry_table(entries).map_err(invalid)?),
+        Some(_) => {
+            return Err(invalid(Invalid::Shape {
+                subject: "`telemetry`".to_owned(),
+                expected: "a table",
+            }));
+        }
+    };
     let sources = match table.get("sources") {
-        None => return Ok(BTreeMap::new()),
+        None => return Ok((BTreeMap::new(), telemetry)),
         Some(toml::Value::Table(sources)) => sources,
         Some(_) => {
             return Err(invalid(Invalid::Shape {
@@ -214,7 +268,7 @@ fn parse(text: &str, path: &Path) -> Result<BTreeMap<String, Source>, RegistryEr
         let source = record(name, record_table).map_err(invalid)?;
         records.insert(name.clone(), source);
     }
-    Ok(records)
+    Ok((records, telemetry))
 }
 
 fn line_column(text: &str, offset: usize) -> (usize, usize) {
@@ -230,6 +284,60 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\0', '='])
+}
+
+const EXPORT_SHAPE: &str = "\"noop\" or \"otlp\"";
+const ENDPOINT_SHAPE: &str = "a non-empty URL";
+const INTERVAL_SHAPE: &str = "an integer from 1 to 3600";
+
+fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
+    for key in table.keys() {
+        if !matches!(key.as_str(), "export" | "endpoint" | "interval_secs") {
+            return Err(Invalid::Setting {
+                key: format!("telemetry.{key}"),
+            });
+        }
+    }
+    let mut telemetry = Telemetry::default();
+    if let Some(value) = table.get("export") {
+        telemetry.export = match value.as_str() {
+            Some("noop") => Export::Noop,
+            Some("otlp") => Export::Otlp,
+            _ => {
+                return Err(Invalid::Shape {
+                    subject: "`telemetry.export`".to_owned(),
+                    expected: EXPORT_SHAPE,
+                });
+            }
+        };
+    }
+    if let Some(value) = table.get("endpoint") {
+        telemetry.endpoint = match value.as_str() {
+            Some(url) if valid_endpoint(url) => Some(url.to_owned()),
+            _ => {
+                return Err(Invalid::Shape {
+                    subject: "`telemetry.endpoint`".to_owned(),
+                    expected: ENDPOINT_SHAPE,
+                });
+            }
+        };
+    }
+    if let Some(value) = table.get("interval_secs") {
+        telemetry.interval_secs = match value.as_integer() {
+            Some(secs) if (1..=3600).contains(&secs) => secs as u64,
+            _ => {
+                return Err(Invalid::Shape {
+                    subject: "`telemetry.interval_secs`".to_owned(),
+                    expected: INTERVAL_SHAPE,
+                });
+            }
+        };
+    }
+    Ok(telemetry)
+}
+
+fn valid_endpoint(url: &str) -> bool {
+    !url.is_empty() && url.chars().count() <= 2083 && !url.chars().any(char::is_control)
 }
 
 fn shape(name: &str, key: &str, expected: &'static str) -> Invalid {

@@ -20,6 +20,10 @@ struct Peer {
 
 impl Peer {
     fn start(token: bool) -> Peer {
+        Self::start_with_transfers(token, session::observe::discard_transfers())
+    }
+
+    fn start_with_transfers(token: bool, transfers: session::observe::TransferSink) -> Peer {
         let home = tempfile::tempdir().expect("peer home tempdir");
         let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
         command
@@ -31,8 +35,10 @@ impl Peer {
             command.env("ACP_PEER_TOKEN", "t");
         }
         command.env("ACP_PEER_HOME", home.path());
+        command.env("ACP_PEER_WIRE", home.path().join("wire.log"));
         let mut child = command.spawn().expect("spawn acp_peer");
-        let agent = Arc::new(Agent::from_child(&mut child).expect("agent over the peer pipes"));
+        let agent =
+            Arc::new(Agent::from_child(&mut child, transfers).expect("agent over the peer pipes"));
         Peer { home, child, agent }
     }
 
@@ -270,7 +276,8 @@ fn dropping_the_agent_closes_the_worker_input() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("spawn acp_peer");
-    let agent = Agent::from_child(&mut child).expect("agent over the peer pipes");
+    let agent = Agent::from_child(&mut child, session::observe::discard_transfers())
+        .expect("agent over the peer pipes");
     assert_eq!(agent.initialize(LIMIT, &|| false).expect("initialize"), 1);
     drop(agent);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -356,7 +363,7 @@ fn from_child_requires_piped_stdio_before_taking_any_pipe() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("spawn acp_peer");
-    let error = match Agent::from_child(&mut child) {
+    let error = match Agent::from_child(&mut child, session::observe::discard_transfers()) {
         Err(error) => error,
         Ok(_) => panic!("a null stdin was accepted"),
     };
@@ -578,4 +585,154 @@ fn user_chunks_are_not_answer_text() {
             },
         ]
     );
+}
+
+fn transfer_recorder() -> (
+    session::observe::TransferSink,
+    Arc<std::sync::Mutex<Vec<session::observe::Transfer>>>,
+) {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = {
+        let log = Arc::clone(&log);
+        Arc::new(move |transfer: session::observe::Transfer| log.lock().unwrap().push(transfer))
+            as session::observe::TransferSink
+    };
+    (sink, log)
+}
+
+fn wire_totals(text: &str) -> (u64, u64, u64, u64) {
+    let mut totals = (0u64, 0u64, 0u64, 0u64);
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let parsed = (words.next(), words.next(), words.next(), words.next());
+        let (Some(direction), Some(bytes), Some(frames), None) = parsed else {
+            panic!("malformed wire log line {line:?}");
+        };
+        let (Ok(bytes), Ok(frames)) = (bytes.parse::<u64>(), frames.parse::<u64>()) else {
+            panic!("malformed wire log line {line:?}");
+        };
+        match direction {
+            "in" => {
+                totals.0 += bytes;
+                totals.1 += frames;
+            }
+            "out" => {
+                totals.2 += bytes;
+                totals.3 += frames;
+            }
+            other => panic!("unknown wire direction {other:?}"),
+        }
+    }
+    totals
+}
+
+fn transfer_totals(
+    entries: &[session::observe::Transfer],
+    direction: session::observe::Direction,
+) -> (u64, u64) {
+    entries
+        .iter()
+        .filter(|transfer| transfer.direction == direction)
+        .fold((0u64, 0u64), |(bytes, frames), transfer| {
+            (bytes + transfer.bytes, frames + transfer.frames)
+        })
+}
+
+#[test]
+fn transfers_match_the_peer_wire_log() {
+    let (transfers, log) = transfer_recorder();
+    let peer = Peer::start_with_transfers(true, transfers);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "notify", &mut sink).expect("notify turn");
+    prompt(&peer.agent, &session_id, "split", &mut sink).expect("split turn");
+    prompt(&peer.agent, &session_id, "reply x", &mut sink).expect("reply turn");
+    let wire = fs::read_to_string(peer.home().join("wire.log")).expect("wire log");
+    let (in_bytes, in_frames, out_bytes, out_frames) = wire_totals(&wire);
+    let entries = log.lock().unwrap().clone();
+    let (agent_in_bytes, agent_in_frames) =
+        transfer_totals(&entries, session::observe::Direction::In);
+    let (agent_out_bytes, agent_out_frames) =
+        transfer_totals(&entries, session::observe::Direction::Out);
+    assert_eq!(
+        agent_in_bytes, out_bytes,
+        "in bytes must match the wire out bytes"
+    );
+    assert_eq!(
+        agent_in_frames, out_frames,
+        "in frames must match the wire out frames"
+    );
+    assert_eq!(
+        agent_out_bytes, in_bytes,
+        "out bytes must match the wire in bytes"
+    );
+    assert_eq!(
+        agent_out_frames, in_frames,
+        "out frames must match the wire in frames"
+    );
+    assert!(
+        entries.iter().all(|transfer| transfer.retries == 0),
+        "an uncontended wire recorded retries: {entries:?}"
+    );
+}
+
+#[test]
+fn split_frames_count_once_and_partial_frames_count_bytes_only() {
+    let (transfers, log) = transfer_recorder();
+    let peer = Peer::start_with_transfers(true, transfers);
+    let session_id = peer.session();
+    let seen_split = Arc::new(std::sync::Mutex::new(None));
+    let mut sink = SplitProbe {
+        log: Arc::clone(&log),
+        seen: Arc::clone(&seen_split),
+    };
+    let baseline = log.lock().unwrap().len();
+    prompt(&peer.agent, &session_id, "split", &mut sink).expect("split turn");
+    let seen = seen_split
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the split text reached the sink");
+    let at_split: Vec<_> = seen[baseline..]
+        .iter()
+        .filter(|transfer| transfer.direction == session::observe::Direction::In)
+        .collect();
+    assert_eq!(
+        at_split.len(),
+        1,
+        "the three split pieces must travel as one transfer: {at_split:?}"
+    );
+    assert_eq!(at_split[0].frames, 1, "a complete line is one frame");
+
+    let baseline = log.lock().unwrap().len();
+    let overflow = prompt(&peer.agent, &session_id, "oversize", &mut sink);
+    match overflow {
+        Err(AcpError::Protocol { reason }) => assert_eq!(reason, "a line exceeds 1 MiB"),
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+    let entries = log.lock().unwrap()[baseline..].to_vec();
+    let (bytes, frames) = transfer_totals(&entries, session::observe::Direction::In);
+    assert_eq!(
+        frames, 0,
+        "an unterminated payload carries no frame: {entries:?}"
+    );
+    assert!(
+        (1048576 - 8191..=1048576).contains(&bytes),
+        "overflow bytes {bytes} outside the partial line window"
+    );
+}
+
+struct SplitProbe {
+    log: Arc<std::sync::Mutex<Vec<session::observe::Transfer>>>,
+    seen: Arc<std::sync::Mutex<Option<Vec<session::observe::Transfer>>>>,
+}
+
+impl TurnSink for SplitProbe {
+    fn update(&mut self, update: Update) {
+        if let Update::Message { text } = &update
+            && text == "split"
+        {
+            *self.seen.lock().unwrap() = Some(self.log.lock().unwrap().clone());
+        }
+    }
 }

@@ -51,6 +51,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             search_path,
             inherited: Arc::new(|name| std::env::var_os(name)),
             log: Arc::new(|line| eprintln!("acporter: {line}")),
+            observer: session::observe::discard(),
         },
     )
     .map_err(|error| (1, error.to_string()))?;

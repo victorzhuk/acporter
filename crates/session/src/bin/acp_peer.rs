@@ -12,6 +12,17 @@ use std::{
 
 use serde_json::{Value, json};
 
+/// Appends one lengths-only wire line when `ACP_PEER_WIRE` names a file.
+fn wire(direction: &str, bytes: usize, frames: u64) {
+    let Some(path) = env::var_os("ACP_PEER_WIRE") else {
+        return;
+    };
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(file, "{direction} {bytes} {frames}");
+}
+
 fn main() {
     if run().is_err() {
         process::exit(1);
@@ -33,6 +44,7 @@ fn run() -> io::Result<()> {
         if reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
+        wire("in", line.len(), 1);
         let Ok(Value::Object(request)) = serde_json::from_str(line.trim()) else {
             continue;
         };
@@ -77,6 +89,7 @@ fn run() -> io::Result<()> {
             }
             _ => failure(id, (-32601, "Method not found")),
         };
+        wire("out", response.to_string().len() + 1, 1);
         writeln!(out, "{response}")?;
         out.flush()?;
     }
@@ -109,6 +122,53 @@ fn prompt_turn(
                     "params": {"sessionId": session_id, "update": update},
                 }),
             )?;
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "split" {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "split"}},
+            },
+        });
+        let mut line = notification.to_string().into_bytes();
+        line.push(b'\n');
+        wire("out", line.len(), 1);
+        let (middle, tail) = line.split_at(line.len() - 5);
+        let (head, middle) = middle.split_at(8);
+        for piece in [head, middle, tail] {
+            out.write_all(piece)?;
+            out.flush()?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        return Ok(Some("end_turn"));
+    }
+    if let Some(rest) = text.strip_prefix("tools ") {
+        if let Ok(count) = rest.trim().parse::<u64>()
+            && count <= 100_000
+        {
+            for index in 0..count {
+                emit(
+                    out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": format!("call_{}", index % 4),
+                                "title": "Tool",
+                                "kind": "execute",
+                                "status": if index % 2 == 0 { "completed" } else { "pending" },
+                            },
+                        },
+                    }),
+                )?;
+            }
         }
         return Ok(Some("end_turn"));
     }
@@ -198,6 +258,7 @@ fn prompt_turn(
             if reader.read_line(&mut line)? == 0 {
                 return Ok(None);
             }
+            wire("in", line.len(), 1);
             let Ok(Value::Object(message)) = serde_json::from_str(line.trim()) else {
                 continue;
             };
@@ -274,6 +335,7 @@ fn prompt_turn(
     }
     if text == "oversize" {
         let payload = vec![b'x'; (1 << 20) + 1];
+        wire("out", payload.len(), 0);
         out.write_all(&payload)?;
         out.flush()?;
         thread::sleep(Duration::from_secs(600));
@@ -388,6 +450,7 @@ fn prompt_turn(
 }
 
 fn emit(out: &mut StdoutLock<'_>, value: &Value) -> io::Result<()> {
+    wire("out", value.to_string().len() + 1, 1);
     writeln!(out, "{value}")?;
     out.flush()
 }
@@ -398,6 +461,7 @@ fn await_reply(reader: &mut StdinLock<'_>, id: &str) -> io::Result<Option<(Strin
         if reader.read_line(&mut line)? == 0 {
             return Ok(None);
         }
+        wire("in", line.len(), 1);
         let Ok(Value::Object(answer)) = serde_json::from_str(line.trim()) else {
             continue;
         };
