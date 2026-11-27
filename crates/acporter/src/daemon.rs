@@ -1033,6 +1033,7 @@ impl Connection {
             connection: Arc::clone(&self),
             op: Arc::clone(&op),
             id,
+            deadline_passed: false,
         };
         let outcome = if op.abort.load(Ordering::Acquire) {
             Terminal::Fault(Fault::Cancelled)
@@ -1272,6 +1273,7 @@ struct IpcSink {
     connection: Arc<Connection>,
     op: Arc<Op>,
     id: u64,
+    deadline_passed: bool,
 }
 
 impl TurnSink for IpcSink {
@@ -1284,6 +1286,10 @@ impl TurnSink for IpcSink {
     fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
         self.decide(request, cancelled)
     }
+
+    fn permission_expired(&self) -> bool {
+        self.deadline_passed
+    }
 }
 
 impl IpcSink {
@@ -1291,6 +1297,7 @@ impl IpcSink {
     /// cancelled turn, a dead connection, or the deadline. Whichever fires
     /// first is recorded as the action's outcome.
     fn decide(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
+        self.deadline_passed = false;
         let Some(action) = session::random_hex(16) else {
             return request.decline();
         };
@@ -1323,6 +1330,7 @@ impl IpcSink {
                         break Decision::Cancel;
                     }
                     if Instant::now() >= deadline {
+                        self.deadline_passed = true;
                         let decision = request.decline();
                         pending.decision = Some(decision.clone());
                         break decision;

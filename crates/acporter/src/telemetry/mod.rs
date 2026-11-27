@@ -16,10 +16,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use session::observe::{Direction, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId};
+use session::observe::{
+    DeadlinePhase, Direction, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId,
+};
 use session::registry::{Export, Telemetry};
 use session::supervisor::{Limits, Supervisor};
 
+pub(crate) mod detect;
 pub(crate) mod export;
 pub(crate) mod history;
 
@@ -445,6 +448,7 @@ struct State {
     open_minute: Option<u64>,
     last_sample: Option<(Instant, SystemTime)>,
     loss: Vec<LossRange>,
+    loops: detect::Loops,
 }
 
 struct Subscriber {
@@ -705,6 +709,29 @@ impl Collector {
         }
     }
 
+    /// Keeps one validated finding through the history; the caller holds
+    /// the state lock so the loss bookkeeping stays ordered.
+    fn retain_finding(
+        &self,
+        state: &mut State,
+        key: &Option<String>,
+        source: Option<String>,
+        detection: detect::Detection,
+    ) {
+        let record = history::Record::Finding {
+            at: SystemTime::now(),
+            partition: partition_of(key),
+            finding: history::Finding {
+                detector: detection.detector.to_owned(),
+                rule: detection.rule,
+                severity: detection.severity,
+                source,
+                evidence: detection.evidence,
+            },
+        };
+        self.submit_record(state, record);
+    }
+
     fn flush_loss(&self, state: &mut State) {
         if state.loss.is_empty() {
             return;
@@ -825,6 +852,7 @@ impl Collector {
         object.extend(members);
         object.insert("history".into(), history);
         object.insert("exporter".into(), exporter);
+        object.insert("engines".into(), Value::Array(Vec::new()));
         Value::Object(object)
     }
 
@@ -1631,6 +1659,7 @@ fn group_update(
 impl Observer for Collector {
     fn fact(&self, fact: Fact) {
         let mut observation: Option<(Value, Option<String>)> = None;
+        let mut detections: Vec<(detect::Detection, Option<String>, Option<String>)> = Vec::new();
         {
             let mut state = lock(&self.state);
             match fact {
@@ -1736,6 +1765,7 @@ impl Observer for Collector {
                             Operation::Spawn
                         };
                     }
+                    state.loops.turn_began(worker);
                     let (key, source) = context.unwrap_or((None, None));
                     let mut value = observation_base(
                         "turn_started",
@@ -1825,6 +1855,13 @@ impl Observer for Collector {
                         "kind": tool_kind_name(kind),
                         "status": tool_status_name(status),
                     });
+                    if let Some(detection) =
+                        state
+                            .loops
+                            .tool_call(worker, key, kind, status, Instant::now())
+                    {
+                        detections.push((detection, workspace.clone(), source.clone()));
+                    }
                     observation = Some((value, workspace));
                 }
                 Fact::Activity { worker } => {
@@ -1856,6 +1893,7 @@ impl Observer for Collector {
                     permissions,
                     outcome,
                 } => {
+                    state.loops.turn_ended(worker);
                     let context = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
                     if let Some((key, source)) = &context {
@@ -1887,8 +1925,9 @@ impl Observer for Collector {
                 Fact::Closed {
                     worker,
                     expected,
-                    exit: _,
+                    exit,
                 } => {
+                    state.loops.turn_ended(worker);
                     let context = state
                         .workers
                         .remove(&worker)
@@ -1901,10 +1940,47 @@ impl Observer for Collector {
                         source.as_deref(),
                         Some(worker),
                     );
-                    value["measure"] = json!({ "expected": expected });
+                    value["measure"] = json!({
+                        "expected": expected,
+                        "oom": exit.oom,
+                        "exitCode": exit.code,
+                        "exitStatus": exit.status,
+                    });
+                    if let Some(detection) = detect::exit(expected, exit, worker) {
+                        detections.push((detection, key.clone(), source.clone()));
+                    }
                     observation = Some((value, key));
                 }
-                Fact::Deadline { .. } => {}
+                Fact::Deadline {
+                    worker,
+                    phase,
+                    elapsed,
+                } => {
+                    let context = worker_context(&state, worker);
+                    let (key, source) = context.unwrap_or((None, None));
+                    let limit = match phase {
+                        DeadlinePhase::Startup => self.limits.start_timeout,
+                        DeadlinePhase::Turn => self.limits.turn_timeout,
+                        DeadlinePhase::Permission => self.limits.permission_timeout,
+                    };
+                    detections.push((
+                        detect::deadline(phase, elapsed, &self.limits, worker),
+                        key.clone(),
+                        source.clone(),
+                    ));
+                    let mut value = observation_base(
+                        "deadline_expired",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({
+                        "elapsedMs": elapsed_ms(elapsed),
+                        "limitMs": elapsed_ms(limit),
+                    });
+                    value["outcome"] = json!(detect::phase_name(phase));
+                    observation = Some((value, key));
+                }
                 Fact::Transfer {
                     worker,
                     direction,
@@ -1937,6 +2013,9 @@ impl Observer for Collector {
                         minute.frames += amount.frames;
                     }
                 }
+            }
+            for (detection, key, source) in detections {
+                self.retain_finding(&mut state, &key, source, detection);
             }
         }
         if let Some((mut value, key)) = observation {
@@ -2430,5 +2509,129 @@ mod tests {
             Some(3),
             "the heartbeat sums attributed and unattributed turns"
         );
+    }
+
+    /// A collector over a real history directory; the uid follows
+    /// `history.rs`'s `temp_history`, so the writer accepts the records.
+    fn history_collector() -> (tempfile::TempDir, Arc<Collector>) {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("the history directory is created");
+        let history = history::History::spawn(
+            Some(dir.path().join("telemetry")),
+            std::fs::metadata(dir.path())
+                .expect("the directory is stated")
+                .uid(),
+        );
+        let collector = Collector::start(
+            Telemetry::default(),
+            Limits::default(),
+            history,
+            BTreeSet::from(["peer".to_owned()]),
+        )
+        .expect("the collector starts");
+        (dir, collector)
+    }
+
+    fn findings_of(collector: &Collector, key: &str) -> Vec<Value> {
+        // The page excludes the current minute, so the ceiling reaches one
+        // minute ahead and the freshly retained findings fall inside.
+        let to = system_time_seconds(SystemTime::now()) / 60 + 1;
+        let reply = collector
+            .history(history::Query::First {
+                partition: history::Partition::Workspace(key.to_owned()),
+                source: None,
+                from: None,
+                to: Some(to),
+                limit: None,
+            })
+            .expect("the history answers");
+        reply["findings"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn closed_and_deadline_facts_become_retained_findings() {
+        let (_dir, collector) = history_collector();
+        let (ws, key) = workspace_dir();
+        let canonical = ws.path().canonicalize().expect("the path is canonical");
+        let _scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            warm: false,
+        });
+        collector.fact(Fact::Deadline {
+            worker: 1,
+            phase: session::observe::DeadlinePhase::Turn,
+            elapsed: Duration::from_secs(5),
+        });
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            elapsed: Duration::from_secs(5),
+            permissions: Duration::ZERO,
+            outcome: Outcome::Timeout,
+        });
+        collector.fact(Fact::Closed {
+            worker: 1,
+            expected: false,
+            exit: session::observe::Exit {
+                code: Some(1),
+                status: Some(7),
+                oom: false,
+            },
+        });
+        let findings = findings_of(&collector, &key);
+        assert_eq!(findings.len(), 2);
+        let deadline = findings
+            .iter()
+            .find(|finding| finding["rule"] == "turn_deadline")
+            .expect("the deadline finding is retained");
+        assert_eq!(deadline["detector"], json!("runtime"));
+        assert_eq!(deadline["severity"], json!("warning"));
+        assert_eq!(deadline["source"], json!("peer"));
+        assert_eq!(deadline["workspace"], json!(key));
+        let closed = findings
+            .iter()
+            .find(|finding| finding["rule"] == "unexpected_exit")
+            .expect("the exit finding is retained");
+        assert_eq!(closed["severity"], json!("warning"));
+        assert_eq!(closed["source"], json!("peer"));
+        collector.fact(Fact::Starting {
+            worker: 2,
+            source: "peer".into(),
+            workspace: canonical,
+        });
+        collector.fact(Fact::Closed {
+            worker: 2,
+            expected: true,
+            exit: session::observe::Exit::default(),
+        });
+        assert_eq!(findings_of(&collector, &key).len(), 2, "a close adds none");
+        let daemon = collector.scope(None).expect("the daemon scope resolves");
+        let snapshot = collector.snapshot(&daemon);
+        assert_eq!(snapshot["engines"], json!([]));
+    }
+
+    #[test]
+    fn deadline_facts_publish_one_observation() {
+        let collector = noop_collector();
+        let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
+        collector.fact(Fact::Deadline {
+            worker: 3,
+            phase: session::observe::DeadlinePhase::Permission,
+            elapsed: Duration::from_millis(3210),
+        });
+        let observation = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the deadline observation arrives");
+        assert_eq!(observation["kind"], json!("deadline_expired"));
+        assert_eq!(observation["outcome"], json!("permission"));
+        assert_eq!(observation["measure"]["elapsedMs"], json!(3210));
+        assert_eq!(observation["measure"]["limitMs"], json!(300000));
     }
 }
