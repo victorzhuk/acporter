@@ -6,12 +6,12 @@ Snapshots include worker state, resource samples, rejection and backpressure cou
 
 ## Private IPC reads
 
-Use the same-user daemon socket after the normal handshake. All three operations accept optional `cwd`. It must resolve to an existing absolute directory. Omit it for daemon scope. An invalid directory returns `invalid_workspace`.
+Use the same-user daemon socket after the normal handshake. All three operations accept optional `cwd`. It must resolve to an existing absolute directory. An invalid directory returns `invalid_workspace`. To read daemon scope, omit `cwd` and, for `history`, omit `workspace`.
 
 | `op` | Request and result |
 |---|---|
-| `snapshot` | `cwd` only. Returns the versioned current view with daemon instance, counters, timing distributions, workers, coverage, and history and export health. |
-| `history` | First page: optional `source`, `from`, `to`, `limit`. Bounds are Unix minutes, with `to` exclusive. Rows are newest first. The default page size is 60 and the maximum is 360. Next page: send `cursor` with the same `cwd` and `source` and no window fields. A cursor from another scope, filter, or instance returns `foreign_cursor`. If pruning removed the next page, `expired_cursor` means start again. Storage failure can return `history_unavailable`. |
+| `snapshot` | `cwd` only. Returns the versioned current view with daemon instance, counters, timing distributions, workers, coverage, and history and export health. Each worker names its workspace key and label; the reply lists the configured sources and, at daemon scope, the known workspaces. |
+| `history` | Select a workspace by `cwd` or a known `workspace` key, not both. Omit both for daemon scope. First page: optional `source`, `from`, `to`, `limit`. Bounds are Unix minutes, with `to` exclusive. Rows are newest first. The default page size is 60 and the maximum is 360. Next page: send `cursor` with the same effective workspace and `source` and no window fields. A cursor from another scope, filter, or instance returns `foreign_cursor`. If pruning removed the next page, `expired_cursor` means start again. Storage failure can return `history_unavailable`. |
 | `observe` | `cwd` only. Streams `observation` frames under the request ID. Each event carries `seq`, `kind`, `at`, `workspace`, `source`, `worker`, `measure`, `outcome`, and `tool`. A full observer table returns `busy`. Slow observers can lose events. Gap events identify dropped coverage without changing workload counters. |
 
 Live delivery allows 64 subscribers and 256 queued observations per subscriber. History keeps at most 256 active cursors.
