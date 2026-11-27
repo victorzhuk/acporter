@@ -77,6 +77,19 @@ impl Daemon {
         prefix: &[&str],
         runtime: Option<&Path>,
     ) -> Daemon {
+        Self::launch_with_config(env_names, env, args, prefix, runtime, "")
+    }
+
+    /// `launch` with registry text appended after the `[sources.peer]`
+    /// table, so a scenario can add a `[telemetry]` section.
+    pub fn launch_with_config(
+        env_names: &[&str],
+        env: &[(&str, &str)],
+        args: &[&str],
+        prefix: &[&str],
+        runtime: Option<&Path>,
+        extra_toml: &str,
+    ) -> Daemon {
         let (dir, owner) = match runtime {
             Some(path) => (path.to_path_buf(), None),
             None => {
@@ -91,7 +104,7 @@ impl Daemon {
             "the peer fixture is missing at {}; build the workspace first",
             peer.display()
         );
-        write_registry(&dir, env_names);
+        write_registry(&dir, env_names, extra_toml);
         link_manager_socket(&dir);
 
         let mut command = match prefix.first() {
@@ -143,6 +156,16 @@ impl Daemon {
             cleanup_units: Mutex::new(Vec::new()),
             env: env_pairs,
         }
+    }
+
+    /// The XDG state directory the daemon resolves under this runtime.
+    pub fn state_dir(&self) -> PathBuf {
+        self.runtime.join("state")
+    }
+
+    /// The telemetry history directory under the state directory.
+    pub fn telemetry_dir(&self) -> PathBuf {
+        self.state_dir().join("acporter/telemetry")
     }
 
     /// Builds `acporter <args...>` with the environment the daemon runs
@@ -305,6 +328,7 @@ fn apply_env(command: &mut Command, dir: &Path, with_runtime: bool, env: &[(Stri
         command.env("XDG_RUNTIME_DIR", dir);
     }
     command.env("XDG_CONFIG_HOME", dir.join("xdg"));
+    command.env("XDG_STATE_HOME", dir.join("state"));
     command.env("DBUS_SESSION_BUS_ADDRESS", session_bus());
     command.env("ACP_PEER_TOKEN", "s3cret");
     for (name, value) in env {
@@ -382,6 +406,7 @@ impl Client {
                     if value.get("update").is_some()
                         || value.get("permission").is_some()
                         || value.get("action").is_some()
+                        || value.get("observation").is_some()
                     {
                         continue;
                     }
@@ -437,7 +462,10 @@ impl Client {
                     let Ok(value) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
-                    if value.get("update").is_some() || value.get("permission").is_some() {
+                    if value.get("update").is_some()
+                        || value.get("permission").is_some()
+                        || value.get("observation").is_some()
+                    {
                         continue;
                     }
                     if value.get("id").and_then(Value::as_u64) == Some(id) {
@@ -528,6 +556,57 @@ pub fn decision(id: u64, action: &str, option: Option<&str>) -> Value {
 /// `{"id":N,"op":"cancel"}`; the daemon never answers this frame.
 pub fn cancel_op(id: u64) -> Value {
     json!({"id": id, "op": "cancel"})
+}
+
+/// A snapshot request over the whole daemon or one workspace.
+pub fn snapshot(cwd: Option<&Path>) -> Value {
+    let mut frame = json!({"id": 0, "op": "snapshot"});
+    if let Some(cwd) = cwd {
+        frame["cwd"] = json!(cwd.to_string_lossy());
+    }
+    frame
+}
+
+/// An observation stream request; the daemon answers with observation
+/// frames and never a terminal one.
+pub fn observe(cwd: Option<&Path>) -> Value {
+    let mut frame = json!({"id": 0, "op": "observe"});
+    if let Some(cwd) = cwd {
+        frame["cwd"] = json!(cwd.to_string_lossy());
+    }
+    frame
+}
+
+/// A paged history request; `cursor` continues a previous page and refuses
+/// any window field.
+pub fn history(
+    cwd: Option<&Path>,
+    source: Option<&str>,
+    from: Option<u64>,
+    to: Option<u64>,
+    cursor: Option<&str>,
+    limit: Option<u64>,
+) -> Value {
+    let mut frame = json!({"id": 0, "op": "history"});
+    if let Some(cwd) = cwd {
+        frame["cwd"] = json!(cwd.to_string_lossy());
+    }
+    if let Some(source) = source {
+        frame["source"] = json!(source);
+    }
+    if let Some(from) = from {
+        frame["from"] = json!(from);
+    }
+    if let Some(to) = to {
+        frame["to"] = json!(to);
+    }
+    if let Some(cursor) = cursor {
+        frame["cursor"] = json!(cursor);
+    }
+    if let Some(limit) = limit {
+        frame["limit"] = json!(limit);
+    }
+    frame
 }
 
 /// `systemctl --user show` of one unit as `Key=Value` pairs.
@@ -754,7 +833,7 @@ fn link_manager_socket(runtime: &Path) {
     }
 }
 
-fn write_registry(runtime: &Path, env_names: &[&str]) {
+fn write_registry(runtime: &Path, env_names: &[&str], extra_toml: &str) {
     let xdg = runtime.join("xdg");
     let config_dir = xdg.join("acporter");
     fs::create_dir_all(&xdg).expect("the config directory is created");
@@ -769,11 +848,12 @@ fn write_registry(runtime: &Path, env_names: &[&str]) {
         .map(|name| format!("{name:?}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let config = format!(
+    let mut config = format!(
         "[sources.peer]\ncommand = {:?}\nargs = [{:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [{env}]\n",
         peer.to_string_lossy(),
         PEER_ARG,
     );
+    config.push_str(extra_toml);
     let path = config_dir.join("config.toml");
     fs::write(&path, config).expect("the registry config is written");
     set_mode(&path, 0o600);

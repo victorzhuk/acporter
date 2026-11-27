@@ -6,6 +6,7 @@ mod gate;
 mod ipc;
 mod mcp;
 mod setup;
+mod telemetry;
 
 use std::{env, ffi::OsString, process::ExitCode};
 

@@ -1,0 +1,2427 @@
+//! Content-free workload telemetry: the fact collector, the private minute
+//! history and OTLP/HTTP export.
+//!
+//! The collector turns supervised-session facts into workspace-scoped
+//! counters and histograms, serves scoped snapshots and paged history over
+//! the private socket, and exports cumulative metrics to a loopback
+//! Collector. No payload, path, prompt, answer or handle enters a record:
+//! workspaces are named by a one-way key derived from the canonical path.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value, json};
+use session::observe::{Direction, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId};
+use session::registry::{Export, Telemetry};
+use session::supervisor::{Limits, Supervisor};
+
+pub(crate) mod export;
+pub(crate) mod history;
+
+pub(crate) use history::BOUNDS as HISTOGRAM_BOUNDS;
+
+/// Queued observations per subscriber; further ones are dropped and later
+/// reported as a gap.
+pub(crate) const QUEUE_CAP: usize = 256;
+/// Observation subscribers the daemon serves.
+pub(crate) const OBSERVER_CAP: usize = 64;
+/// Distinct workspace keys; further workloads stay unattributed.
+pub(crate) const GROUP_CAP: usize = 1024;
+
+const HISTORY_LOST_RULE: &str = "history_lost";
+const ERROR_TEXT_CAP: usize = 200;
+
+/// The IPC operation a counted frame belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Operation {
+    Spawn,
+    Send,
+    Close,
+    Status,
+    Claim,
+    Unclassified,
+}
+
+impl Operation {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::Send => "send",
+            Self::Close => "close",
+            Self::Status => "status",
+            Self::Claim => "claim",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
+
+/// The wire a transfer moved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Link {
+    Ipc,
+    Acp,
+}
+
+impl Link {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipc => "ipc",
+            Self::Acp => "acp",
+        }
+    }
+}
+
+/// Direction of a counted transfer, from the daemon's perspective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Way {
+    In,
+    Out,
+}
+
+impl Way {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+}
+
+/// A refused request the daemon counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rejection {
+    Capacity,
+    Busy,
+    Connections,
+    InFlight,
+}
+
+impl Rejection {
+    fn index(self) -> usize {
+        match self {
+            Self::Capacity => 0,
+            Self::Busy => 1,
+            Self::Connections => 2,
+            Self::InFlight => 3,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Capacity => "capacity",
+            Self::Busy => "busy",
+            Self::Connections => "connections",
+            Self::InFlight => "in_flight",
+        }
+    }
+}
+
+/// Lengths counted for one traffic key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Traffic {
+    pub bytes: u64,
+    pub frames: u64,
+}
+
+/// The scope a read operation addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Workspace { key: String, label: String },
+    Daemon,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::EndTurn => "end_turn",
+        Outcome::Cancelled => "cancelled",
+        Outcome::Other => "other",
+        Outcome::Timeout => "timeout",
+        Outcome::OutputLimit => "output_limit",
+        Outcome::WorkerError => "worker_error",
+        Outcome::Protocol => "protocol",
+        Outcome::Failed => "failed",
+    }
+}
+
+fn tool_kind_name(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "read",
+        ToolKind::Edit => "edit",
+        ToolKind::Execute => "execute",
+        ToolKind::Other => "other",
+        ToolKind::Unknown => "unknown",
+    }
+}
+
+fn tool_status_name(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Pending => "pending",
+        ToolStatus::Completed => "completed",
+        ToolStatus::Failed => "failed",
+        ToolStatus::Other => "other",
+    }
+}
+
+/// One-way 32-hex workspace name: two FNV-1a 64 hashes over the canonical
+/// path bytes, the second over the reversed byte order.
+pub(crate) fn workspace_key(canonical: &Path) -> String {
+    let text = canonical.to_string_lossy();
+    let bytes = text.as_bytes();
+    let forward = fnv1a(bytes);
+    let mut reversed = bytes.to_vec();
+    reversed.reverse();
+    format!("{forward:016x}{:016x}", fnv1a(&reversed))
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1_099_511_628_211);
+    }
+    hash
+}
+
+/// The last two path components, or the single component at the root.
+pub(crate) fn workspace_label(canonical: &Path) -> String {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    match canonical.parent() {
+        Some(parent) if parent != Path::new("/") => match (name(parent), name(canonical)) {
+            (Some(parent_name), Some(name)) => format!("{parent_name}/{name}"),
+            _ => name(canonical).unwrap_or_else(|| "/".to_owned()),
+        },
+        _ => name(canonical).unwrap_or_else(|| "/".to_owned()),
+    }
+}
+
+/// UTC RFC 3339 with milliseconds and a `Z` suffix.
+pub(crate) fn rfc3339(unix_millis: u128) -> String {
+    let secs = u64::try_from(unix_millis / 1000).unwrap_or(u64::MAX);
+    let millis = (unix_millis % 1000) as u32;
+    let (year, month, day, hour, minute, second) = civil_from_unix(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// UTC RFC 3339 at second precision.
+fn rfc3339_secs(unix_secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix(unix_secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn system_time_millis(at: SystemTime) -> u128 {
+    at.duration_since(UNIX_EPOCH)
+        .map(|delta| delta.as_millis())
+        .unwrap_or(0)
+}
+
+fn unix_minute_of(at: SystemTime) -> u64 {
+    (system_time_millis(at) / 1000 / 60) as u64
+}
+
+fn now_rfc3339() -> String {
+    rfc3339(system_time_millis(SystemTime::now()))
+}
+
+/// Days-from-civil inverse (Howard Hinnant's algorithm).
+fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (
+        year,
+        month,
+        day,
+        (rest / 3600) as u32,
+        ((rest % 3600) / 60) as u32,
+        (rest % 60) as u32,
+    )
+}
+
+/// Records one sample into the fixed [`HISTOGRAM_BOUNDS`] buckets: bucket
+/// `i` holds values in `(bounds[i-1], bounds[i]]`, the last bucket holds
+/// the overflow.
+fn record_hist(hist: &mut history::Hist, ms: f64) {
+    hist.count += 1;
+    hist.sum_ms += ms;
+    let slot = HISTOGRAM_BOUNDS.iter().filter(|&&bound| bound < ms).count();
+    hist.buckets[slot] += 1;
+}
+
+fn elapsed_ms(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn truncate_text(text: &str) -> String {
+    text.chars().take(ERROR_TEXT_CAP).collect()
+}
+
+/// A workspace a fact or transfer belongs to, once group capacity is
+/// respected: past [`GROUP_CAP`] distinct keys new workloads stay
+/// unattributed and coverage records the overflow.
+fn attribute(state: &mut State, key: Option<String>) -> Option<String> {
+    match key {
+        Some(key) if state.known_keys.contains(&key) => Some(key),
+        Some(key) if state.known_keys.len() < GROUP_CAP => {
+            state.known_keys.insert(key.clone());
+            Some(key)
+        }
+        Some(_) => {
+            state.coverage.overflow += 1;
+            None
+        }
+        None => None,
+    }
+}
+
+type GroupKey = (Option<String>, Option<String>);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TrafficKey {
+    key: Option<String>,
+    source: Option<String>,
+    op: Operation,
+    link: Link,
+    way: Way,
+}
+
+#[derive(Default)]
+struct Aggregate {
+    turns: u64,
+    outcomes: BTreeMap<&'static str, u64>,
+    cold: history::Hist,
+    first_answer: history::Hist,
+    turn: history::Hist,
+    permission: history::Hist,
+    rejections: [u64; 4],
+    backpressure: [u64; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerState {
+    Starting,
+    Idle,
+    Busy,
+}
+
+impl WorkerState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+/// The last resource sample of one worker. A failed read keeps the last
+/// good values and marks the state unavailable; it never fabricates a zero.
+/// The state starts unavailable, and a partial read keeps the sample age
+/// of the last complete read.
+#[derive(Debug)]
+struct ResourceState {
+    memory: Option<u64>,
+    cpu: Option<u64>,
+    cpu_util: Option<f64>,
+    unavailable: bool,
+    sampled: Option<Instant>,
+    previous: Option<(Instant, u64)>,
+}
+
+impl Default for ResourceState {
+    fn default() -> Self {
+        Self {
+            memory: None,
+            cpu: None,
+            cpu_util: None,
+            unavailable: true,
+            sampled: None,
+            previous: None,
+        }
+    }
+}
+
+fn update_resources(
+    resource: &mut ResourceState,
+    memory: Option<u64>,
+    cpu: Option<u64>,
+    now: Instant,
+) {
+    match (memory, cpu) {
+        (Some(memory), Some(cpu)) => {
+            resource.cpu_util = match resource.previous {
+                Some((at, previous_cpu)) => {
+                    let elapsed_us = now.saturating_duration_since(at).as_micros();
+                    if elapsed_us > 0 && cpu >= previous_cpu {
+                        Some((cpu - previous_cpu) as f64 / elapsed_us as f64)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            resource.memory = Some(memory);
+            resource.cpu = Some(cpu);
+            resource.previous = Some((now, cpu));
+            resource.unavailable = false;
+            resource.sampled = Some(now);
+        }
+        (memory, cpu) => {
+            if let Some(memory) = memory {
+                resource.memory = Some(memory);
+            }
+            if let Some(cpu) = cpu {
+                resource.cpu = Some(cpu);
+                resource.previous = Some((now, cpu));
+            }
+            resource.cpu_util = None;
+            resource.unavailable = true;
+        }
+    }
+}
+
+struct Worker {
+    key: Option<String>,
+    source: Option<String>,
+    warm: bool,
+    state: WorkerState,
+    op: Operation,
+    began: Option<Instant>,
+    permission_since: Option<Instant>,
+    last_activity: Option<Instant>,
+    last_outcome: Option<&'static str>,
+    resource: ResourceState,
+}
+
+#[derive(Debug, Default)]
+struct Coverage {
+    lost: u64,
+    overflow: u64,
+}
+
+/// Minutes of one workspace partition whose records the history refused,
+/// reported as a storage gap plus a finding once writes work again.
+/// Adjacent and overlapping refused minutes join one range; a range whose
+/// extent changes rewrites its gap.
+const LOSS_RANGE_CAP: usize = 8;
+
+struct LossRange {
+    partition: history::Partition,
+    from: u64,
+    to: u64,
+    records: u64,
+    gap_written: bool,
+}
+
+#[derive(Default)]
+struct State {
+    workers: HashMap<WorkerId, Worker>,
+    known_keys: BTreeSet<String>,
+    groups: BTreeMap<GroupKey, Aggregate>,
+    minute_groups: BTreeMap<GroupKey, Aggregate>,
+    traffic: BTreeMap<TrafficKey, Traffic>,
+    minute_traffic: BTreeMap<TrafficKey, Traffic>,
+    coverage: Coverage,
+    open_minute: Option<u64>,
+    last_sample: Option<(Instant, SystemTime)>,
+    loss: Vec<LossRange>,
+}
+
+struct Subscriber {
+    id: u64,
+    key: Option<String>,
+    sender: SyncSender<Value>,
+    last_seq: u64,
+    lost: u64,
+}
+
+#[derive(Debug, Default)]
+struct ExportHealth {
+    attempted: u64,
+    succeeded: u64,
+    failed: u64,
+    rejected: u64,
+    partial: u64,
+    last_success: Option<SystemTime>,
+    last_error: Option<String>,
+}
+
+pub(crate) struct Collector {
+    state: Mutex<State>,
+    publish: Mutex<()>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    next_subscriber: AtomicU64,
+    seq: AtomicU64,
+    history: Arc<history::History>,
+    limits: Limits,
+    instance: String,
+    started: SystemTime,
+    settings: Telemetry,
+    export: Mutex<ExportHealth>,
+    known_sources: BTreeSet<String>,
+}
+
+impl Collector {
+    /// Starts the collector. An `Otlp` export with an unusable endpoint is
+    /// a configuration error; `Noop` starts no exporter thread.
+    pub(crate) fn start(
+        settings: Telemetry,
+        limits: Limits,
+        history: Arc<history::History>,
+        known_sources: BTreeSet<String>,
+    ) -> Result<Arc<Collector>, String> {
+        let endpoint = match settings.export {
+            Export::Noop => None,
+            Export::Otlp => {
+                let url = settings.endpoint.as_deref().unwrap_or_default();
+                Some(
+                    export::parse_endpoint(url)
+                        .map_err(|reason| format!("telemetry.endpoint {url}: {reason}"))?,
+                )
+            }
+        };
+        let collector = Arc::new(Self {
+            state: Mutex::new(State::default()),
+            publish: Mutex::new(()),
+            subscribers: Mutex::new(Vec::new()),
+            next_subscriber: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            history,
+            limits,
+            instance: session::random_hex(16)
+                .unwrap_or_else(|| format!("{:032x}", system_time_millis(SystemTime::now()))),
+            started: SystemTime::now(),
+            settings,
+            export: Mutex::new(ExportHealth::default()),
+            known_sources,
+        });
+        if let Some(endpoint) = endpoint {
+            let exporter = Arc::clone(&collector);
+            let _ = thread::Builder::new()
+                .name("telemetry-export".into())
+                .spawn(move || exporter.export_loop(endpoint));
+        }
+        Ok(collector)
+    }
+
+    /// Resolves a read scope. `None` is the daemon scope; a workspace must
+    /// be an existing directory named by an absolute path.
+    pub(crate) fn scope(&self, cwd: Option<&str>) -> Result<Scope, ()> {
+        let Some(cwd) = cwd else {
+            return Ok(Scope::Daemon);
+        };
+        let path = Path::new(cwd);
+        if !path.is_absolute() {
+            return Err(());
+        }
+        let canonical = path.canonicalize().map_err(|_| ())?;
+        if !canonical.is_dir() {
+            return Err(());
+        }
+        let key = workspace_key(&canonical);
+        let label = workspace_label(&canonical);
+        let workspaces = self.history.workspaces();
+        let known = {
+            let table = lock(&workspaces);
+            table.contains_key(&key)
+        };
+        if !known {
+            self.history.register(&key, &canonical, &label);
+        }
+        Ok(Scope::Workspace { key, label })
+    }
+
+    /// Registers an observation stream. `None` receives every observation;
+    /// `Some(key)` receives that workspace and unattributed ones.
+    pub(crate) fn subscribe(&self, key: Option<String>) -> Result<(u64, Receiver<Value>), ()> {
+        let (sender, receiver) = sync_channel(QUEUE_CAP);
+        let mut subscribers = lock(&self.subscribers);
+        if subscribers.len() >= OBSERVER_CAP {
+            return Err(());
+        }
+        let id = self.next_subscriber.fetch_add(1, Ordering::SeqCst) + 1;
+        subscribers.push(Subscriber {
+            id,
+            key,
+            sender,
+            last_seq: self.seq.load(Ordering::SeqCst),
+            lost: 0,
+        });
+        Ok((id, receiver))
+    }
+
+    pub(crate) fn unsubscribe(&self, id: u64) {
+        lock(&self.subscribers).retain(|subscriber| subscriber.id != id);
+    }
+
+    /// The last history writer error, for the unavailable reply.
+    pub(crate) fn history_last_error(&self) -> Option<String> {
+        self.history.health().last_error
+    }
+
+    /// Counts one wire transfer of lengths only.
+    pub(crate) fn traffic(
+        &self,
+        link: Link,
+        way: Way,
+        op: Operation,
+        key: Option<&str>,
+        source: Option<&str>,
+        amount: Traffic,
+    ) {
+        let mut state = lock(&self.state);
+        let key = attribute(&mut state, key.map(str::to_owned));
+        let traffic_key = TrafficKey {
+            key,
+            source: source.map(str::to_owned),
+            op,
+            link,
+            way,
+        };
+        let cumulative = state.traffic.entry(traffic_key.clone()).or_default();
+        cumulative.bytes += amount.bytes;
+        cumulative.frames += amount.frames;
+        let minute = state.minute_traffic.entry(traffic_key).or_default();
+        minute.bytes += amount.bytes;
+        minute.frames += amount.frames;
+    }
+
+    /// Counts a refused request at the daemon boundary.
+    pub(crate) fn rejection(&self, rejection: Rejection) {
+        let mut state = lock(&self.state);
+        let index = rejection.index();
+        group_update(&mut state, &None, &None, |group| {
+            group.rejections[index] += 1;
+        });
+    }
+
+    /// Counts a write that blocked on a stalled reader.
+    pub(crate) fn backpressure(&self, link: Link) {
+        let index = match link {
+            Link::Ipc => 0,
+            Link::Acp => 1,
+        };
+        let mut state = lock(&self.state);
+        group_update(&mut state, &None, &None, |group| {
+            group.backpressure[index] += 1;
+        });
+    }
+
+    /// Reads one resource sample for every worker and closes the minute
+    /// that ended, if any.
+    pub(crate) fn sample(&self, supervisor: &Supervisor, now: SystemTime) {
+        let samples = supervisor.sample();
+        let sampled = Instant::now();
+        let minute = unix_minute_of(now);
+        let mut closed = false;
+        let mut records: Vec<history::Record> = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            for (worker, memory, cpu) in samples {
+                if let Some(entry) = state.workers.get_mut(&worker) {
+                    update_resources(&mut entry.resource, memory, cpu, sampled);
+                }
+            }
+            state.last_sample = Some((sampled, now));
+            match state.open_minute {
+                None => state.open_minute = Some(minute),
+                Some(open) if open < minute => {
+                    records = close_minute(&mut state, open);
+                    state.open_minute = Some(minute);
+                    closed = true;
+                }
+                Some(_) => {}
+            }
+            for record in records.drain(..) {
+                self.submit_record(&mut state, record);
+            }
+        }
+        if closed {
+            self.history.prune();
+        }
+    }
+
+    /// Submits a minute or finding record, first reporting any pending
+    /// write loss; a refused record joins the loss range instead.
+    fn submit_record(&self, state: &mut State, record: history::Record) {
+        let target = match &record {
+            history::Record::Minute {
+                minute, partition, ..
+            } => Some((partition.clone(), *minute)),
+            history::Record::Finding { at, partition, .. } => {
+                Some((partition.clone(), unix_minute_of(*at)))
+            }
+            _ => None,
+        };
+        if target.is_some() {
+            self.flush_loss(state);
+        }
+        if self.history.submit(record) {
+            return;
+        }
+        if let Some((partition, minute)) = target {
+            let joined = state
+                .loss
+                .iter_mut()
+                .find(|loss| loss.partition == partition && loss.to >= minute)
+                .map(|loss| {
+                    loss.from = loss.from.min(minute);
+                    if loss.to <= minute {
+                        loss.gap_written = false;
+                        loss.to = minute + 1;
+                    }
+                    loss.records += 1;
+                });
+            if joined.is_none() {
+                state.loss.push(LossRange {
+                    partition: partition.clone(),
+                    from: minute,
+                    to: minute + 1,
+                    records: 1,
+                    gap_written: false,
+                });
+                Self::bound_loss(&mut state.loss, &partition);
+            }
+        }
+    }
+
+    fn flush_loss(&self, state: &mut State) {
+        if state.loss.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for mut loss in std::mem::take(&mut state.loss) {
+            let gap_ok = loss.gap_written
+                || self.history.submit(history::Record::Gap {
+                    from: loss.from,
+                    to: loss.to,
+                    partition: loss.partition.clone(),
+                    reason: "storage",
+                });
+            loss.gap_written = gap_ok;
+            let mut evidence = BTreeMap::new();
+            evidence.insert("records".to_owned(), loss.records as i64);
+            evidence.insert("minutes".to_owned(), (loss.to - loss.from) as i64);
+            let finding = history::Finding {
+                detector: "collector".to_owned(),
+                rule: HISTORY_LOST_RULE.to_owned(),
+                severity: "warning",
+                source: None,
+                evidence,
+            };
+            let finding_ok = self.history.submit(history::Record::Finding {
+                at: SystemTime::now(),
+                partition: loss.partition.clone(),
+                finding,
+            });
+            if !(gap_ok && finding_ok) {
+                remaining.push(loss);
+            }
+        }
+        state.loss = remaining;
+    }
+
+    /// Keeps the pending loss of one partition bounded: once its ranges
+    /// exceed the cap they merge into one spanning range, so the gap that
+    /// finally gets written covers every lost minute.
+    fn bound_loss(ranges: &mut Vec<LossRange>, partition: &history::Partition) {
+        let count = ranges
+            .iter()
+            .filter(|range| &range.partition == partition)
+            .count();
+        if count <= LOSS_RANGE_CAP {
+            return;
+        }
+        let mut merged: Option<LossRange> = None;
+        ranges.retain_mut(|range| {
+            if &range.partition != partition {
+                return true;
+            }
+            match &mut merged {
+                Some(merged) => {
+                    merged.from = merged.from.min(range.from);
+                    merged.to = merged.to.max(range.to);
+                    merged.records += range.records;
+                    merged.gap_written = false;
+                    false
+                }
+                merged @ None => {
+                    *merged = Some(LossRange {
+                        partition: range.partition.clone(),
+                        from: range.from,
+                        to: range.to,
+                        records: range.records,
+                        gap_written: false,
+                    });
+                    false
+                }
+            }
+        });
+        if let Some(merged) = merged {
+            ranges.push(merged);
+        }
+    }
+
+    /// The scoped snapshot of every counter, histogram and worker.
+    pub(crate) fn snapshot(&self, scope: &Scope) -> Value {
+        let (key_filter, scope_json) = match scope {
+            Scope::Workspace { key, label } => (
+                Some(key.clone()),
+                json!({ "workspace": key, "label": label }),
+            ),
+            Scope::Daemon => (None, json!({ "workspace": Value::Null, "label": "*" })),
+        };
+        let health = self.history.health();
+        let history = json!({
+            "state": health.state,
+            "retainedBytes": health.retained_bytes,
+            "lastError": health.last_error,
+        });
+        let exporter = self.export_health_json();
+        let (sample_age, sampled_at, members) = {
+            let state = lock(&self.state);
+            let members = self.snapshot_state(&state, key_filter.as_deref());
+            let sample_age = state
+                .last_sample
+                .as_ref()
+                .map(|(at, _)| Value::from(elapsed_ms(at.elapsed())));
+            let sampled_at = state
+                .last_sample
+                .as_ref()
+                .map(|(_, at)| Value::String(rfc3339(system_time_millis(*at))));
+            (sample_age, sampled_at, members)
+        };
+        let mut object = Map::new();
+        object.insert("v".into(), json!(1));
+        object.insert("instance".into(), json!(self.instance));
+        object.insert(
+            "startedAt".into(),
+            json!(rfc3339_secs(system_time_seconds(self.started))),
+        );
+        object.insert("sampledAt".into(), sampled_at.unwrap_or(Value::Null));
+        object.insert("sampleAgeMs".into(), sample_age.unwrap_or(Value::Null));
+        object.insert("scope".into(), scope_json);
+        object.insert("limits".into(), self.limits_json());
+        object.extend(members);
+        object.insert("history".into(), history);
+        object.insert("exporter".into(), exporter);
+        Value::Object(object)
+    }
+
+    /// The state-derived snapshot members, computed under one lock.
+    fn snapshot_state(&self, state: &State, key_filter: Option<&str>) -> Map<String, Value> {
+        let in_scope = |key: &Option<String>| match key_filter {
+            Some(wanted) => key.as_deref() == Some(wanted),
+            None => true,
+        };
+        let mut slots_used = 0u64;
+        let mut pending_starts = 0u64;
+        let mut workers: Vec<(&WorkerId, &Worker)> = state
+            .workers
+            .iter()
+            .filter(|(_, worker)| in_scope(&worker.key))
+            .collect();
+        workers.sort_by_key(|(id, _)| **id);
+        let worker_json: Vec<Value> = workers
+            .iter()
+            .map(|(id, worker)| {
+                slots_used += 1;
+                if worker.state == WorkerState::Starting {
+                    pending_starts += 1;
+                }
+                let resources = &worker.resource;
+                json!({
+                    "id": id,
+                    "source": worker.source,
+                    "state": worker.state.as_str(),
+                    "turnAgeMs": worker.began.map(|at| elapsed_ms(at.elapsed())),
+                    "permissionWaitMs": worker.permission_since.map(|at| elapsed_ms(at.elapsed())),
+                    "lastActivityMs": worker.last_activity.map(|at| elapsed_ms(at.elapsed())),
+                    "lastOutcome": worker.last_outcome,
+                    "resources": {
+                        "memoryBytes": resources.memory,
+                        "cpuUsec": resources.cpu,
+                        "cpuUtil": resources.cpu_util,
+                        "ageMs": resources.sampled.map(|at| elapsed_ms(at.elapsed())),
+                        "state": if resources.unavailable { "unavailable" } else { "ok" },
+                    },
+                })
+            })
+            .collect();
+        let mut traffic = history::TrafficBody::default();
+        for (entry, amount) in &state.traffic {
+            if !in_scope(&entry.key) {
+                continue;
+            }
+            let link = match entry.link {
+                Link::Ipc => &mut traffic.ipc,
+                Link::Acp => &mut traffic.acp,
+            };
+            let dir = match entry.way {
+                Way::In => &mut link.inbound,
+                Way::Out => &mut link.outbound,
+            };
+            dir.bytes += amount.bytes;
+            dir.frames += amount.frames;
+        }
+        let mut turns = 0u64;
+        let mut outcomes: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut cold = history::Hist::default();
+        let mut first_answer = history::Hist::default();
+        let mut turn = history::Hist::default();
+        let mut permission = history::Hist::default();
+        let mut rejections = [0u64; 4];
+        let mut backpressure = [0u64; 2];
+        for ((key, _), aggregate) in &state.groups {
+            if !in_scope(key) {
+                continue;
+            }
+            turns += aggregate.turns;
+            for (outcome, count) in &aggregate.outcomes {
+                *outcomes.entry(outcome).or_default() += count;
+            }
+            cold.merge(&aggregate.cold);
+            first_answer.merge(&aggregate.first_answer);
+            turn.merge(&aggregate.turn);
+            permission.merge(&aggregate.permission);
+            for (slot, entry) in rejections.iter_mut().zip(aggregate.rejections) {
+                *slot += entry;
+            }
+            for (slot, entry) in backpressure.iter_mut().zip(aggregate.backpressure) {
+                *slot += entry;
+            }
+        }
+        let mut rejections_json = Map::new();
+        rejections_json.insert("capacity".into(), json!(rejections[0]));
+        rejections_json.insert("busy".into(), json!(rejections[1]));
+        if key_filter.is_none() {
+            rejections_json.insert("connections".into(), json!(rejections[2]));
+            rejections_json.insert("inFlight".into(), json!(rejections[3]));
+        }
+        let mut object = Map::new();
+        object.insert(
+            "slots".into(),
+            json!({ "used": slots_used, "pendingStarts": pending_starts }),
+        );
+        object.insert("workers".into(), Value::Array(worker_json));
+        object.insert(
+            "traffic".into(),
+            json!({
+                "ipc": {
+                    "in": dir_json(traffic.ipc.inbound),
+                    "out": dir_json(traffic.ipc.outbound),
+                },
+                "acp": {
+                    "in": dir_json(traffic.acp.inbound),
+                    "out": dir_json(traffic.acp.outbound),
+                },
+            }),
+        );
+        object.insert(
+            "turns".into(),
+            json!({
+                "completed": turns,
+                "outcomes": outcomes,
+            }),
+        );
+        object.insert(
+            "histograms".into(),
+            json!({
+                "cold": cold.to_value(),
+                "firstAnswer": first_answer.to_value(),
+                "turn": turn.to_value(),
+                "permission": permission.to_value(),
+            }),
+        );
+        object.insert("rejections".into(), Value::Object(rejections_json));
+        object.insert(
+            "backpressure".into(),
+            json!({ "ipc": backpressure[0], "acp": backpressure[1] }),
+        );
+        object.insert(
+            "coverage".into(),
+            json!({
+                "lost": state.coverage.lost,
+                "overflow": state.coverage.overflow,
+                "sequence": self.seq.load(Ordering::SeqCst),
+            }),
+        );
+        object
+    }
+
+    fn limits_json(&self) -> Value {
+        json!({
+            "maxSessions": self.limits.max_sessions,
+            "maxPendingStarts": self.limits.max_pending_starts,
+            "maxConnections": self.limits.max_connections,
+            "memoryMax": self.limits.memory_max,
+            "memorySwapMax": self.limits.memory_swap_max,
+            "tasksMax": self.limits.tasks_max,
+            "startTimeoutMs": self.limits.start_timeout.as_millis() as u64,
+            "turnTimeoutMs": self.limits.turn_timeout.as_millis() as u64,
+            "permissionTimeoutMs": self.limits.permission_timeout.as_millis() as u64,
+        })
+    }
+
+    fn export_health_json(&self) -> Value {
+        let health = lock(&self.export);
+        let last_success = health
+            .last_success
+            .map(|at| Value::String(rfc3339(system_time_millis(at))))
+            .unwrap_or(Value::Null);
+        let last_error = health
+            .last_error
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        json!({
+            "mode": export_mode(self.settings.export),
+            "lastSuccess": last_success,
+            "attempted": health.attempted,
+            "succeeded": health.succeeded,
+            "failed": health.failed,
+            "rejected": health.rejected,
+            "partial": health.partial,
+            "lastError": last_error,
+        })
+    }
+
+    /// One history page as a reply value.
+    pub(crate) fn history(&self, query: history::Query) -> Result<Value, history::HistoryError> {
+        let page = self.history.query(query)?;
+        let workspace = match &page.key {
+            None => Value::Null,
+            Some(key) => json!({
+                "key": key,
+                "label": page.label.clone().unwrap_or_default(),
+            }),
+        };
+        let rows: Vec<Value> = page.rows.iter().map(row_json).collect();
+        let workspaces = self.history.workspaces();
+        let table = lock(&workspaces);
+        let findings: Vec<Value> = page
+            .findings
+            .iter()
+            .map(|entry| {
+                let label = entry
+                    .workspace
+                    .as_ref()
+                    .and_then(|key| table.get(key))
+                    .map(|(_, label)| label.clone());
+                json!({
+                    "at": entry.at,
+                    "detector": entry.finding.detector,
+                    "rule": entry.finding.rule,
+                    "severity": entry.finding.severity,
+                    "source": entry.finding.source,
+                    "workspace": entry.workspace,
+                    "label": label,
+                    "evidence": entry.finding.evidence,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "v": 1,
+            "workspace": workspace,
+            "from": page.from,
+            "to": page.to,
+            "rows": rows,
+            "findings": findings,
+            "cursor": page.cursor,
+        }))
+    }
+
+    /// Delivers one observation in publication order: sequence numbers are
+    /// assigned under the publish guard, so a subscriber never sees a later
+    /// observation before an earlier one.
+    fn publish(&self, observation: &mut Value, key: Option<String>) {
+        let _order = lock(&self.publish);
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        observation["seq"] = json!(seq);
+        let mut dropped = false;
+        let mut subscribers = lock(&self.subscribers);
+        subscribers.retain_mut(|subscriber| {
+            let relevant = subscriber.key.is_none() || subscriber.key == key || key.is_none();
+            if !relevant {
+                return true;
+            }
+            if subscriber.lost > 0 {
+                let gap = json!({
+                    "seq": seq - 1,
+                    "kind": "gap",
+                    "measure": {
+                        "afterSeq": subscriber.last_seq,
+                        "lost": subscriber.lost,
+                    },
+                });
+                match subscriber.sender.try_send(gap) {
+                    Ok(()) => subscriber.lost = 0,
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => return false,
+                }
+            }
+            match subscriber.sender.try_send(observation.clone()) {
+                Ok(()) => subscriber.last_seq = seq,
+                Err(TrySendError::Full(_)) => {
+                    subscriber.lost += 1;
+                    dropped = true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+            true
+        });
+        drop(subscribers);
+        if dropped {
+            lock(&self.state).coverage.lost += 1;
+        }
+    }
+
+    /// The cumulative metric batch of one export interval.
+    pub(crate) fn export_batch(&self, now: SystemTime) -> export::Batch {
+        let state = lock(&self.state);
+        let mut metrics = Vec::new();
+        let mut traffic_sums: BTreeMap<(Option<String>, Operation, Link, Way), Traffic> =
+            BTreeMap::new();
+        for (entry, amount) in &state.traffic {
+            let slot = traffic_sums
+                .entry((entry.source.clone(), entry.op, entry.link, entry.way))
+                .or_default();
+            slot.bytes += amount.bytes;
+            slot.frames += amount.frames;
+        }
+        let mut byte_points = Vec::new();
+        let mut frame_points = Vec::new();
+        for ((source, op, link, way), amount) in traffic_sums {
+            let mut attributes = vec![
+                ("link", link.as_str().to_owned()),
+                ("direction", way.as_str().to_owned()),
+                ("operation", op.as_str().to_owned()),
+            ];
+            if let Some(source) = source {
+                attributes.push(("source", source));
+            }
+            if amount.bytes > 0 {
+                byte_points.push(export::Point {
+                    attributes: attributes.clone(),
+                    value: export::PointValue::Int(amount.bytes as i64),
+                });
+            }
+            if amount.frames > 0 {
+                frame_points.push(export::Point {
+                    attributes,
+                    value: export::PointValue::Int(amount.frames as i64),
+                });
+            }
+        }
+        push_metric(
+            &mut metrics,
+            "acporter_traffic_bytes_total",
+            "Wire bytes the daemon moved",
+            "By",
+            export::MetricKind::Sum,
+            byte_points,
+        );
+        push_metric(
+            &mut metrics,
+            "acporter_frames_total",
+            "Wire frames the daemon moved",
+            "",
+            export::MetricKind::Sum,
+            frame_points,
+        );
+        let mut turn_sums: BTreeMap<(Option<String>, &'static str), u64> = BTreeMap::new();
+        let mut rejections = [0u64; 4];
+        let mut backpressure = [0u64; 2];
+        let mut cold: BTreeMap<Option<String>, history::Hist> = BTreeMap::new();
+        let mut first_answer: BTreeMap<Option<String>, history::Hist> = BTreeMap::new();
+        let mut turn: BTreeMap<Option<String>, history::Hist> = BTreeMap::new();
+        let mut permission: BTreeMap<Option<String>, history::Hist> = BTreeMap::new();
+        for ((_, source), aggregate) in &state.groups {
+            for (outcome, count) in &aggregate.outcomes {
+                *turn_sums.entry((source.clone(), outcome)).or_default() += count;
+            }
+            for (slot, entry) in rejections.iter_mut().zip(aggregate.rejections) {
+                *slot += entry;
+            }
+            for (slot, entry) in backpressure.iter_mut().zip(aggregate.backpressure) {
+                *slot += entry;
+            }
+            merge_hist(&mut cold, source, &aggregate.cold);
+            merge_hist(&mut first_answer, source, &aggregate.first_answer);
+            merge_hist(&mut turn, source, &aggregate.turn);
+            merge_hist(&mut permission, source, &aggregate.permission);
+        }
+        let turn_points = turn_sums
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|((source, outcome), count)| {
+                let mut attributes = vec![("outcome", outcome.to_owned())];
+                if let Some(source) = source {
+                    attributes.push(("source", source));
+                }
+                export::Point {
+                    attributes,
+                    value: export::PointValue::Int(count as i64),
+                }
+            })
+            .collect();
+        push_metric(
+            &mut metrics,
+            "acporter_turns_total",
+            "Completed turns",
+            "",
+            export::MetricKind::Sum,
+            turn_points,
+        );
+        let rejection_points = [
+            (Rejection::Capacity, 0usize),
+            (Rejection::Busy, 1),
+            (Rejection::Connections, 2),
+            (Rejection::InFlight, 3),
+        ]
+        .into_iter()
+        .filter(|(_, index)| rejections[*index] > 0)
+        .map(|(rejection, index)| export::Point {
+            attributes: vec![("reason", rejection.as_str().to_owned())],
+            value: export::PointValue::Int(rejections[index] as i64),
+        })
+        .collect();
+        push_metric(
+            &mut metrics,
+            "acporter_rejections_total",
+            "Requests the daemon refused",
+            "",
+            export::MetricKind::Sum,
+            rejection_points,
+        );
+        let backpressure_points = [(Link::Ipc, 0usize), (Link::Acp, 1)]
+            .into_iter()
+            .filter(|(_, index)| backpressure[*index] > 0)
+            .map(|(link, index)| export::Point {
+                attributes: vec![("link", link.as_str().to_owned())],
+                value: export::PointValue::Int(backpressure[index] as i64),
+            })
+            .collect();
+        push_metric(
+            &mut metrics,
+            "acporter_backpressure_total",
+            "Writes that blocked on a stalled reader",
+            "",
+            export::MetricKind::Sum,
+            backpressure_points,
+        );
+        let workers = state.workers.len() as u64;
+        let pending_starts = state
+            .workers
+            .values()
+            .filter(|worker| worker.state == WorkerState::Starting)
+            .count() as u64;
+        for (name, description, value) in [
+            ("acporter_workers", "Supervised workers", workers),
+            (
+                "acporter_session_slots_used",
+                "Session slots in use",
+                workers,
+            ),
+            (
+                "acporter_pending_starts",
+                "Worker starts in flight",
+                pending_starts,
+            ),
+        ] {
+            push_metric(
+                &mut metrics,
+                name,
+                description,
+                "",
+                export::MetricKind::Gauge,
+                vec![export::Point {
+                    attributes: Vec::new(),
+                    value: export::PointValue::Int(value as i64),
+                }],
+            );
+        }
+        histogram_metric(
+            &mut metrics,
+            "acporter_cold_readiness_ms",
+            "From start request to the first ready worker",
+            cold,
+        );
+        histogram_metric(
+            &mut metrics,
+            "acporter_first_answer_ms",
+            "Warm turn time to the first answer text",
+            first_answer,
+        );
+        histogram_metric(
+            &mut metrics,
+            "acporter_turn_duration_ms",
+            "Turn duration",
+            turn,
+        );
+        histogram_metric(
+            &mut metrics,
+            "acporter_permission_wait_ms",
+            "Permission wait duration",
+            permission,
+        );
+        export::Batch {
+            start_unix_nano: (system_time_millis(self.started) as u64) * 1_000_000,
+            time_unix_nano: (system_time_millis(now) as u64) * 1_000_000,
+            metrics,
+        }
+    }
+
+    /// The exporter thread: one batch per interval, up to three attempts on
+    /// the same body, bounded retry delays.
+    fn export_loop(self: Arc<Self>, endpoint: export::Endpoint) {
+        let interval = Duration::from_secs(self.settings.interval_secs.max(1));
+        loop {
+            thread::sleep(interval);
+            let now = SystemTime::now();
+            let batch = self.export_batch(now);
+            let body = export::encode(&batch);
+            let mut attempt = 0usize;
+            loop {
+                let response = export::post(
+                    &endpoint,
+                    &body,
+                    export::EXPORT_BUDGET,
+                    export::CONNECT_BUDGET,
+                );
+                self.record_export(&response);
+                match response {
+                    export::Response::Retryable { .. } if attempt < export::RETRY_DELAYS.len() => {
+                        thread::sleep(export::RETRY_DELAYS[attempt]);
+                        attempt += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    fn record_export(&self, response: &export::Response) {
+        let now = SystemTime::now();
+        let mut health = lock(&self.export);
+        health.attempted += 1;
+        match response {
+            export::Response::Success => {
+                health.succeeded += 1;
+                health.last_success = Some(now);
+                health.last_error = None;
+            }
+            export::Response::Partial { message } => {
+                health.partial += 1;
+                health.last_success = Some(now);
+                health.last_error = Some(truncate_text(message));
+            }
+            export::Response::Rejected { status } => {
+                health.rejected += 1;
+                health.last_error =
+                    Some(truncate_text(&format!("the collector answered {status}")));
+            }
+            export::Response::Retryable { detail } | export::Response::Failed { detail } => {
+                health.failed += 1;
+                health.last_error = Some(truncate_text(detail));
+            }
+        }
+    }
+}
+
+fn merge_hist(
+    sums: &mut BTreeMap<Option<String>, history::Hist>,
+    source: &Option<String>,
+    hist: &history::Hist,
+) {
+    if hist.count == 0 {
+        return;
+    }
+    sums.entry(source.clone()).or_default().merge(hist);
+}
+
+fn histogram_metric(
+    metrics: &mut Vec<export::Metric>,
+    name: &'static str,
+    description: &'static str,
+    sums: BTreeMap<Option<String>, history::Hist>,
+) {
+    let points: Vec<export::Point> = sums
+        .into_iter()
+        .map(|(source, hist)| {
+            let mut attributes = Vec::new();
+            if let Some(source) = source {
+                attributes.push(("source", source));
+            }
+            export::Point {
+                attributes,
+                value: export::PointValue::Histogram {
+                    count: hist.count,
+                    sum: hist.sum_ms,
+                    bucket_counts: hist.buckets.to_vec(),
+                    bounds: HISTOGRAM_BOUNDS.to_vec(),
+                },
+            }
+        })
+        .collect();
+    push_metric(
+        metrics,
+        name,
+        description,
+        "ms",
+        export::MetricKind::Histogram,
+        points,
+    );
+}
+
+fn push_metric(
+    metrics: &mut Vec<export::Metric>,
+    name: &'static str,
+    description: &'static str,
+    unit: &'static str,
+    kind: export::MetricKind,
+    points: Vec<export::Point>,
+) {
+    if points.is_empty() {
+        return;
+    }
+    metrics.push(export::Metric {
+        name,
+        description,
+        unit,
+        kind,
+        points,
+    });
+}
+
+fn export_mode(mode: Export) -> &'static str {
+    match mode {
+        Export::Noop => "noop",
+        Export::Otlp => "otlp",
+    }
+}
+
+fn system_time_seconds(at: SystemTime) -> u64 {
+    (system_time_millis(at) / 1000) as u64
+}
+
+fn dir_json(dir: history::Dir) -> Value {
+    json!({ "bytes": dir.bytes, "frames": dir.frames })
+}
+
+fn partition_of(key: &Option<String>) -> history::Partition {
+    match key {
+        Some(key) => history::Partition::Workspace(key.clone()),
+        None => history::Partition::Daemon,
+    }
+}
+
+/// The minute body of one group, with its traffic keys merged in.
+fn minute_body(
+    key: &Option<String>,
+    source: &Option<String>,
+    aggregate: Option<&Aggregate>,
+    traffic: &BTreeMap<TrafficKey, Traffic>,
+) -> history::MinuteBody {
+    let mut body = history::MinuteBody {
+        source: source.clone(),
+        ..Default::default()
+    };
+    if let Some(aggregate) = aggregate {
+        body.turns = aggregate.turns;
+        for (outcome, count) in &aggregate.outcomes {
+            body.outcomes.insert((*outcome).to_owned(), *count);
+        }
+        body.cold = aggregate.cold.clone();
+        body.first_answer = aggregate.first_answer.clone();
+        body.turn = aggregate.turn.clone();
+        body.permission = aggregate.permission.clone();
+        body.rejections = aggregate.rejections;
+        body.backpressure = aggregate.backpressure;
+    }
+    for (entry, amount) in traffic {
+        if entry.key != *key || entry.source != *source {
+            continue;
+        }
+        let link = match entry.link {
+            Link::Ipc => &mut body.traffic.ipc,
+            Link::Acp => &mut body.traffic.acp,
+        };
+        let dir = match entry.way {
+            Way::In => &mut link.inbound,
+            Way::Out => &mut link.outbound,
+        };
+        dir.bytes += amount.bytes;
+        dir.frames += amount.frames;
+    }
+    body
+}
+
+fn minute_body_is_zero(body: &history::MinuteBody) -> bool {
+    body.turns == 0
+        && body.outcomes.is_empty()
+        && body.traffic.ipc.inbound == history::Dir::default()
+        && body.traffic.ipc.outbound == history::Dir::default()
+        && body.traffic.acp.inbound == history::Dir::default()
+        && body.traffic.acp.outbound == history::Dir::default()
+        && body.cold.count == 0
+        && body.first_answer.count == 0
+        && body.turn.count == 0
+        && body.permission.count == 0
+        && body.rejections == [0; 4]
+        && body.backpressure == [0; 2]
+}
+
+/// Drains the minute copies of the minute that ended into one heartbeat
+/// record, the only record of the daemon partition, and one workspace
+/// record per attributed group with any non-zero counter.
+fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
+    let mut heartbeat = history::MinuteBody::default();
+    let mut records = Vec::new();
+    let mut covered: BTreeSet<GroupKey> = BTreeSet::new();
+    for (group_key, aggregate) in &state.minute_groups {
+        let body = minute_body(
+            &group_key.0,
+            &group_key.1,
+            Some(aggregate),
+            &state.minute_traffic,
+        );
+        covered.insert(group_key.clone());
+        heartbeat.merge(&body);
+        if group_key.0.is_some() && !minute_body_is_zero(&body) {
+            records.push(history::Record::Minute {
+                minute,
+                partition: partition_of(&group_key.0),
+                body: Box::new(body),
+            });
+        }
+    }
+    let traffic_pairs: BTreeSet<GroupKey> = state
+        .minute_traffic
+        .keys()
+        .map(|entry| (entry.key.clone(), entry.source.clone()))
+        .collect();
+    for pair in traffic_pairs {
+        if covered.contains(&pair) {
+            continue;
+        }
+        let body = minute_body(&pair.0, &pair.1, None, &state.minute_traffic);
+        heartbeat.merge(&body);
+        if pair.0.is_some() && !minute_body_is_zero(&body) {
+            records.push(history::Record::Minute {
+                minute,
+                partition: partition_of(&pair.0),
+                body: Box::new(body),
+            });
+        }
+    }
+    records.insert(
+        0,
+        history::Record::Minute {
+            minute,
+            partition: history::Partition::Daemon,
+            body: Box::new(heartbeat),
+        },
+    );
+    state.minute_groups.clear();
+    state.minute_traffic.clear();
+    records
+}
+
+/// One history row of a reply: data and zero rows carry the minute body,
+/// gap rows carry the reason.
+fn row_json(row: &history::Row) -> Value {
+    match row {
+        history::Row::Data {
+            minute,
+            source,
+            body,
+        } => {
+            let mut object = Map::new();
+            object.insert("at".into(), json!(minute * 60));
+            object.insert("state".into(), json!("data"));
+            object.insert(
+                "source".into(),
+                source.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            if let Value::Object(rest) = body.to_wire() {
+                object.extend(rest);
+            }
+            Value::Object(object)
+        }
+        history::Row::Zero { minute } => {
+            let mut object = Map::new();
+            object.insert("at".into(), json!(minute * 60));
+            object.insert("state".into(), json!("zero"));
+            object.insert("source".into(), Value::Null);
+            let body = history::MinuteBody::default();
+            if let Value::Object(rest) = body.to_wire() {
+                object.extend(rest);
+            }
+            Value::Object(object)
+        }
+        history::Row::Gap { minute, reason } => json!({
+            "at": minute * 60,
+            "state": "gap",
+            "reason": reason,
+        }),
+    }
+}
+
+fn observation_base(
+    kind: &'static str,
+    workspace: Option<&str>,
+    source: Option<&str>,
+    worker: Option<WorkerId>,
+) -> Value {
+    json!({
+        "seq": 0,
+        "kind": kind,
+        "at": now_rfc3339(),
+        "workspace": workspace,
+        "source": source,
+        "worker": worker,
+        "measure": {},
+        "outcome": Value::Null,
+        "tool": Value::Null,
+    })
+}
+
+/// Updates one worker and its group aggregates under the state lock: the
+/// worker snapshot is taken first, so the aggregate maps never alias the
+/// worker entry.
+fn worker_context(state: &State, worker: WorkerId) -> Option<(Option<String>, Option<String>)> {
+    state
+        .workers
+        .get(&worker)
+        .map(|entry| (entry.key.clone(), entry.source.clone()))
+}
+
+fn group_update(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    update: impl Fn(&mut Aggregate),
+) {
+    let group_key = (key.clone(), source.clone());
+    update(state.groups.entry(group_key.clone()).or_default());
+    update(state.minute_groups.entry(group_key).or_default());
+}
+
+impl Observer for Collector {
+    fn fact(&self, fact: Fact) {
+        let mut observation: Option<(Value, Option<String>)> = None;
+        {
+            let mut state = lock(&self.state);
+            match fact {
+                Fact::Capacity { workspace } => {
+                    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+                    let key = attribute(&mut state, Some(workspace_key(&canonical)));
+                    let index = Rejection::Capacity.index();
+                    state
+                        .groups
+                        .entry((key.clone(), None))
+                        .or_default()
+                        .rejections[index] += 1;
+                    state
+                        .minute_groups
+                        .entry((key.clone(), None))
+                        .or_default()
+                        .rejections[index] += 1;
+                    observation = Some((
+                        observation_base("capacity", key.as_deref(), None, None),
+                        key,
+                    ));
+                }
+                Fact::Busy { worker } => {
+                    let context = worker_context(&state, worker);
+                    if let Some((key, source)) = &context {
+                        let index = Rejection::Busy.index();
+                        group_update(&mut state, key, source, |group| {
+                            group.rejections[index] += 1;
+                        });
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    observation = Some((
+                        observation_base("busy", key.as_deref(), source.as_deref(), Some(worker)),
+                        key,
+                    ));
+                }
+                Fact::Starting {
+                    worker,
+                    source,
+                    workspace,
+                } => {
+                    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+                    let key = attribute(&mut state, Some(workspace_key(&canonical)));
+                    let source = self
+                        .known_sources
+                        .contains(source.as_str())
+                        .then_some(source);
+                    state.workers.insert(
+                        worker,
+                        Worker {
+                            key: key.clone(),
+                            source: source.clone(),
+                            warm: false,
+                            state: WorkerState::Starting,
+                            op: Operation::Spawn,
+                            began: None,
+                            permission_since: None,
+                            last_activity: None,
+                            last_outcome: None,
+                            resource: ResourceState::default(),
+                        },
+                    );
+                    observation = Some((
+                        observation_base(
+                            "worker_started",
+                            key.as_deref(),
+                            source.as_deref(),
+                            Some(worker),
+                        ),
+                        key,
+                    ));
+                }
+                Fact::Ready { worker, elapsed } => {
+                    let context = worker_context(&state, worker);
+                    let ms = elapsed.as_secs_f64() * 1000.0;
+                    if let Some((key, source)) = &context {
+                        group_update(&mut state, key, source, |group| {
+                            record_hist(&mut group.cold, ms);
+                        });
+                    }
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        entry.state = WorkerState::Idle;
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    let mut value = observation_base(
+                        "worker_ready",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
+                    observation = Some((value, key));
+                }
+                Fact::TurnBegan { worker, warm } => {
+                    let context = worker_context(&state, worker);
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        entry.state = WorkerState::Busy;
+                        entry.warm = warm;
+                        entry.began = Some(Instant::now());
+                        entry.op = if warm {
+                            Operation::Send
+                        } else {
+                            Operation::Spawn
+                        };
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    let mut value = observation_base(
+                        "turn_started",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({ "warm": warm });
+                    observation = Some((value, key));
+                }
+                Fact::FirstAnswer { worker, elapsed } => {
+                    let warm = state
+                        .workers
+                        .get(&worker)
+                        .map(|entry| entry.warm)
+                        .unwrap_or(false);
+                    let context = worker_context(&state, worker);
+                    if warm && let Some((key, source)) = &context {
+                        let ms = elapsed.as_secs_f64() * 1000.0;
+                        group_update(&mut state, key, source, |group| {
+                            record_hist(&mut group.first_answer, ms);
+                        });
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    let mut value = observation_base(
+                        "first_answer",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
+                    observation = Some((value, key));
+                }
+                Fact::PermissionBegan { worker } => {
+                    let context = worker_context(&state, worker);
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        entry.permission_since = Some(Instant::now());
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    observation = Some((
+                        observation_base(
+                            "permission_wait",
+                            key.as_deref(),
+                            source.as_deref(),
+                            Some(worker),
+                        ),
+                        key,
+                    ));
+                }
+                Fact::PermissionEnded { worker, elapsed } => {
+                    let context = worker_context(&state, worker);
+                    let ms = elapsed.as_secs_f64() * 1000.0;
+                    if let Some((key, source)) = &context {
+                        group_update(&mut state, key, source, |group| {
+                            record_hist(&mut group.permission, ms);
+                        });
+                    }
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        entry.permission_since = None;
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    let mut value = observation_base(
+                        "permission_decided",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
+                    observation = Some((value, key));
+                }
+                Fact::ToolCall {
+                    worker,
+                    key,
+                    kind,
+                    status,
+                } => {
+                    let (workspace, source) =
+                        worker_context(&state, worker).unwrap_or((None, None));
+                    let mut value = observation_base(
+                        "tool_call",
+                        workspace.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["tool"] = json!({
+                        "key": key,
+                        "kind": tool_kind_name(kind),
+                        "status": tool_status_name(status),
+                    });
+                    observation = Some((value, workspace));
+                }
+                Fact::Activity { worker } => {
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        entry.last_activity = Some(Instant::now());
+                    }
+                }
+                Fact::Backpressure { worker } => {
+                    let context = worker_context(&state, worker);
+                    if let Some((key, source)) = &context {
+                        group_update(&mut state, key, source, |group| {
+                            group.backpressure[1] += 1;
+                        });
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    observation = Some((
+                        observation_base(
+                            "backpressure",
+                            key.as_deref(),
+                            source.as_deref(),
+                            Some(worker),
+                        ),
+                        key,
+                    ));
+                }
+                Fact::TurnEnded {
+                    worker,
+                    elapsed,
+                    permissions,
+                    outcome,
+                } => {
+                    let context = worker_context(&state, worker);
+                    let ms = elapsed.as_secs_f64() * 1000.0;
+                    if let Some((key, source)) = &context {
+                        group_update(&mut state, key, source, |group| {
+                            record_hist(&mut group.turn, ms);
+                            group.turns += 1;
+                            *group.outcomes.entry(outcome_name(outcome)).or_default() += 1;
+                        });
+                    }
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        entry.state = WorkerState::Idle;
+                        entry.began = None;
+                        entry.last_outcome = Some(outcome_name(outcome));
+                    }
+                    let (key, source) = context.unwrap_or((None, None));
+                    let mut value = observation_base(
+                        "turn_ended",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({
+                        "elapsedMs": elapsed_ms(elapsed),
+                        "permissionMs": elapsed_ms(permissions),
+                    });
+                    value["outcome"] = json!(outcome_name(outcome));
+                    observation = Some((value, key));
+                }
+                Fact::Closed { worker, expected } => {
+                    let context = state
+                        .workers
+                        .remove(&worker)
+                        .map(|entry| (entry.key, entry.source))
+                        .unwrap_or((None, None));
+                    let (key, source) = context;
+                    let mut value = observation_base(
+                        "worker_closed",
+                        key.as_deref(),
+                        source.as_deref(),
+                        Some(worker),
+                    );
+                    value["measure"] = json!({ "expected": expected });
+                    observation = Some((value, key));
+                }
+                Fact::Transfer {
+                    worker,
+                    direction,
+                    bytes,
+                    frames,
+                } => {
+                    let context = state
+                        .workers
+                        .get(&worker)
+                        .map(|entry| (entry.key.clone(), entry.source.clone(), entry.op));
+                    if let Some((key, source, op)) = context {
+                        let way = match direction {
+                            Direction::In => Way::In,
+                            Direction::Out => Way::Out,
+                        };
+                        let key = attribute(&mut state, key);
+                        let traffic_key = TrafficKey {
+                            key,
+                            source,
+                            op,
+                            link: Link::Acp,
+                            way,
+                        };
+                        let amount = Traffic { bytes, frames };
+                        let cumulative = state.traffic.entry(traffic_key.clone()).or_default();
+                        cumulative.bytes += amount.bytes;
+                        cumulative.frames += amount.frames;
+                        let minute = state.minute_traffic.entry(traffic_key).or_default();
+                        minute.bytes += amount.bytes;
+                        minute.frames += amount.frames;
+                    }
+                }
+            }
+        }
+        if let Some((mut value, key)) = observation {
+            self.publish(&mut value, key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn noop_collector() -> Arc<Collector> {
+        let history = history::History::spawn(None, 0);
+        Collector::start(
+            Telemetry::default(),
+            Limits::default(),
+            history,
+            BTreeSet::from(["peer".to_owned()]),
+        )
+        .expect("the collector starts")
+    }
+
+    fn workspace_dir() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("the workspace directory is created");
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        (dir, workspace_key(&canonical))
+    }
+
+    #[test]
+    fn histogram_buckets_follow_bounds_and_merge() {
+        let mut hist = history::Hist::default();
+        record_hist(&mut hist, 0.5);
+        record_hist(&mut hist, 1.0);
+        record_hist(&mut hist, 1.2);
+        record_hist(&mut hist, 1_000_000.0);
+        assert_eq!(hist.count, 4);
+        assert_eq!(hist.buckets[0], 2);
+        assert_eq!(hist.buckets[1], 1);
+        assert_eq!(hist.buckets[15], 1);
+        assert_eq!(hist.buckets[2], 0);
+        let mut merged = hist.clone();
+        merged.merge(&hist);
+        assert_eq!(merged.count, 8);
+        assert_eq!(merged.buckets[0], 4);
+        assert_eq!(merged.buckets[15], 2);
+    }
+
+    #[test]
+    fn workspace_key_is_stable_and_label_names_two_components() {
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        assert_eq!(key.len(), 32);
+        assert!(
+            key.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "the key is lowercase hex: {key}"
+        );
+        assert_eq!(workspace_key(&canonical), key);
+        let label = workspace_label(&canonical);
+        assert_eq!(label.matches('/').count(), 1, "the label names two parts");
+        let leaf = canonical.join("leaf");
+        std::fs::create_dir(&leaf).expect("the leaf directory is created");
+        let leaf = leaf.canonicalize().expect("the leaf path is canonical");
+        let expected = format!(
+            "{}/{}",
+            leaf.parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            leaf.file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(workspace_label(&leaf), expected);
+    }
+
+    #[test]
+    fn rfc3339_formats_utc_millis() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(rfc3339(1_764_200_060_123), "2025-11-26T23:34:20.123Z");
+    }
+
+    #[test]
+    fn resource_state_never_fabricates_zero() {
+        let mut resource = ResourceState::default();
+        assert!(resource.unavailable, "the state starts unavailable");
+        let first = Instant::now();
+        update_resources(&mut resource, None, None, first);
+        assert!(resource.unavailable);
+        assert_eq!(resource.memory, None);
+        assert_eq!(resource.cpu, None);
+        update_resources(
+            &mut resource,
+            Some(1000),
+            Some(5_000_000),
+            first + Duration::from_secs(1),
+        );
+        assert!(!resource.unavailable);
+        assert_eq!(resource.memory, Some(1000));
+        assert_eq!(resource.cpu_util, None);
+        update_resources(
+            &mut resource,
+            Some(1500),
+            Some(6_000_000),
+            first + Duration::from_secs(2),
+        );
+        assert_eq!(resource.cpu_util, Some(1.0));
+        let sampled_at = resource.sampled;
+        update_resources(
+            &mut resource,
+            Some(1800),
+            None,
+            first + Duration::from_secs(2) + Duration::from_millis(500),
+        );
+        assert!(resource.unavailable, "a partial read is unavailable");
+        assert_eq!(resource.memory, Some(1800));
+        assert_eq!(resource.cpu, Some(6_000_000), "the last good cpu stays");
+        assert_eq!(
+            resource.cpu_util, None,
+            "no utilization crosses a partial read"
+        );
+        assert_eq!(resource.sampled, sampled_at, "the sample age stays honest");
+        update_resources(&mut resource, None, None, first + Duration::from_secs(3));
+        assert!(resource.unavailable);
+        assert_eq!(resource.memory, Some(1800), "the last good memory stays");
+        assert_eq!(resource.cpu, Some(6_000_000));
+        update_resources(
+            &mut resource,
+            Some(2000),
+            Some(100),
+            first + Duration::from_secs(4),
+        );
+        assert_eq!(resource.cpu_util, None, "a backwards counter reads as none");
+    }
+
+    #[test]
+    fn facts_drive_scopes_slots_and_histograms() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+        });
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(500),
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            warm: false,
+        });
+        collector.fact(Fact::FirstAnswer {
+            worker: 1,
+            elapsed: Duration::from_millis(200),
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            key: 1,
+            kind: ToolKind::Execute,
+            status: ToolStatus::Pending,
+        });
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            elapsed: Duration::from_millis(1500),
+            permissions: Duration::from_millis(100),
+            outcome: Outcome::EndTurn,
+        });
+        let snapshot = collector.snapshot(&scope);
+        assert_eq!(snapshot["scope"]["workspace"], json!(key));
+        assert_eq!(snapshot["turns"]["completed"], json!(1));
+        assert_eq!(snapshot["turns"]["outcomes"]["end_turn"], json!(1));
+        assert_eq!(snapshot["histograms"]["cold"]["count"], json!(1));
+        assert_eq!(
+            snapshot["histograms"]["firstAnswer"]["count"],
+            json!(0),
+            "a cold turn records no first answer"
+        );
+        assert_eq!(snapshot["slots"]["used"], json!(1));
+        assert_eq!(snapshot["workers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(snapshot["rejections"]["busy"], json!(0));
+        collector.fact(Fact::Closed {
+            worker: 1,
+            expected: true,
+        });
+        let snapshot = collector.snapshot(&scope);
+        assert_eq!(snapshot["slots"]["used"], json!(0));
+        let daemon = collector.scope(None).expect("the daemon scope resolves");
+        let snapshot = collector.snapshot(&daemon);
+        assert_eq!(snapshot["turns"]["completed"], json!(1));
+        assert_eq!(snapshot["scope"]["label"], json!("*"));
+    }
+
+    #[test]
+    fn observations_carry_only_allowlisted_fields() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let (_, receiver) = collector
+            .subscribe(Some(key.clone()))
+            .expect("the subscriber registers");
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.fact(Fact::Starting {
+            worker: 7,
+            source: "peer".into(),
+            workspace: canonical,
+        });
+        let observation = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the observation arrives");
+        let fields: BTreeSet<&str> = observation
+            .as_object()
+            .expect("the observation is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "at",
+                "kind",
+                "measure",
+                "outcome",
+                "seq",
+                "source",
+                "tool",
+                "workspace",
+                "worker"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(observation["kind"], json!("worker_started"));
+        assert_eq!(observation["workspace"], json!(key));
+        assert_eq!(observation["source"], json!("peer"));
+        assert_eq!(observation["worker"], json!(7));
+        assert_eq!(observation["measure"], json!({}));
+    }
+
+    #[test]
+    fn subscriber_loss_is_reported_as_a_gap() {
+        let collector = noop_collector();
+        let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
+        for worker in 1..=300u64 {
+            let mut value = observation_base("tool_call", None, None, Some(worker));
+            collector.publish(&mut value, None);
+        }
+        for _ in 0..QUEUE_CAP {
+            let value = receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the queued observation arrives");
+            assert_eq!(value["kind"], json!("tool_call"));
+        }
+        let mut value = observation_base("tool_call", None, None, Some(301));
+        collector.publish(&mut value, None);
+        let gap = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the gap arrives");
+        assert_eq!(gap["kind"], json!("gap"));
+        assert!(gap["measure"]["lost"].as_u64().unwrap_or(0) >= 1);
+        let next = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the next observation arrives");
+        assert!(next["seq"].as_u64().unwrap_or(0) > gap["seq"].as_u64().unwrap_or(u64::MAX));
+        let daemon = collector.scope(None).expect("the daemon scope resolves");
+        let snapshot = collector.snapshot(&daemon);
+        assert!(snapshot["coverage"]["lost"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn traffic_keys_split_by_operation_and_scope() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.traffic(
+            Link::Ipc,
+            Way::In,
+            Operation::Spawn,
+            Some(&key),
+            Some("peer"),
+            Traffic {
+                bytes: 100,
+                frames: 1,
+            },
+        );
+        collector.traffic(
+            Link::Ipc,
+            Way::In,
+            Operation::Spawn,
+            Some(&key),
+            Some("peer"),
+            Traffic {
+                bytes: 10,
+                frames: 1,
+            },
+        );
+        collector.traffic(
+            Link::Acp,
+            Way::Out,
+            Operation::Send,
+            Some(&key),
+            Some("peer"),
+            Traffic {
+                bytes: 50,
+                frames: 2,
+            },
+        );
+        collector.traffic(
+            Link::Ipc,
+            Way::In,
+            Operation::Status,
+            None,
+            None,
+            Traffic {
+                bytes: 7,
+                frames: 1,
+            },
+        );
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        let snapshot = collector.snapshot(&scope);
+        assert_eq!(snapshot["traffic"]["ipc"]["in"]["bytes"], json!(110));
+        assert_eq!(snapshot["traffic"]["ipc"]["in"]["frames"], json!(2));
+        assert_eq!(snapshot["traffic"]["acp"]["out"]["bytes"], json!(50));
+        assert_eq!(snapshot["traffic"]["acp"]["out"]["frames"], json!(2));
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["bytes"], json!(0));
+        let daemon = collector.scope(None).expect("the daemon scope resolves");
+        let snapshot = collector.snapshot(&daemon);
+        assert_eq!(snapshot["traffic"]["ipc"]["in"]["bytes"], json!(117));
+        assert_eq!(snapshot["traffic"]["ipc"]["in"]["frames"], json!(3));
+    }
+
+    #[test]
+    fn export_batch_has_enumerated_attributes_only() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.traffic(
+            Link::Ipc,
+            Way::In,
+            Operation::Spawn,
+            Some(&key),
+            Some("peer"),
+            Traffic {
+                bytes: 100,
+                frames: 1,
+            },
+        );
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            warm: false,
+        });
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            elapsed: Duration::from_millis(10),
+            permissions: Duration::ZERO,
+            outcome: Outcome::EndTurn,
+        });
+        collector.fact(Fact::Closed {
+            worker: 1,
+            expected: true,
+        });
+        collector.rejection(Rejection::Connections);
+        let batch = collector.export_batch(SystemTime::now());
+        for metric in &batch.metrics {
+            for point in &metric.points {
+                for (name, _) in &point.attributes {
+                    assert!(
+                        [
+                            "link",
+                            "direction",
+                            "operation",
+                            "outcome",
+                            "reason",
+                            "source"
+                        ]
+                        .contains(name),
+                        "attribute {name} is not allowlisted on {}",
+                        metric.name
+                    );
+                }
+            }
+        }
+        let turns = batch
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "acporter_turns_total")
+            .expect("the turns counter is exported");
+        assert_eq!(turns.points.len(), 1);
+        assert_eq!(
+            turns.points[0].attributes,
+            vec![
+                ("outcome", "end_turn".to_owned()),
+                ("source", "peer".to_owned())
+            ]
+        );
+        let workers = batch
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "acporter_workers")
+            .expect("the workers gauge is exported");
+        assert!(workers.points[0].attributes.is_empty());
+        let turn_hist = batch
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "acporter_turn_duration_ms")
+            .expect("the turn histogram is exported");
+        match &turn_hist.points[0].value {
+            export::PointValue::Histogram {
+                count,
+                bucket_counts,
+                bounds,
+                ..
+            } => {
+                assert_eq!(*count, 1);
+                assert_eq!(bucket_counts.len(), 16);
+                assert_eq!(*bounds, HISTOGRAM_BOUNDS.to_vec());
+            }
+            _ => panic!("the turn histogram point is a histogram"),
+        }
+    }
+
+    #[test]
+    fn close_minute_stores_only_the_daemon_heartbeat() {
+        let mut state = State::default();
+        let attributed = Aggregate {
+            turns: 2,
+            ..Aggregate::default()
+        };
+        let unattributed = Aggregate {
+            turns: 1,
+            ..Aggregate::default()
+        };
+        state
+            .minute_groups
+            .insert((Some("k".to_owned()), Some("peer".to_owned())), attributed);
+        state.minute_groups.insert((None, None), unattributed);
+        state.minute_traffic.insert(
+            TrafficKey {
+                key: None,
+                source: None,
+                op: Operation::Status,
+                link: Link::Ipc,
+                way: Way::In,
+            },
+            Traffic {
+                bytes: 5,
+                frames: 1,
+            },
+        );
+        let records = close_minute(&mut state, 60);
+        let mut heartbeats = 0;
+        let mut workspace_records = 0;
+        let mut heartbeat_turns = None;
+        for record in &records {
+            if let history::Record::Minute {
+                partition, body, ..
+            } = record
+            {
+                match partition {
+                    history::Partition::Daemon => {
+                        heartbeats += 1;
+                        heartbeat_turns = Some(body.turns);
+                    }
+                    history::Partition::Workspace(_) => workspace_records += 1,
+                }
+            }
+        }
+        assert_eq!(
+            heartbeats, 1,
+            "the daemon partition keeps only the heartbeat"
+        );
+        assert_eq!(
+            workspace_records, 1,
+            "the attributed group keeps its record"
+        );
+        assert_eq!(
+            heartbeat_turns,
+            Some(3),
+            "the heartbeat sums attributed and unattributed turns"
+        );
+    }
+}

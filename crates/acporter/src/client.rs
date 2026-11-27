@@ -97,6 +97,10 @@ impl fmt::Display for CallError {
 #[derive(Debug)]
 pub enum Frame {
     Update(Value),
+    /// One telemetry observation of an observe operation.
+    // Typed contract; the MCP bridge ignores the payload.
+    #[allow(dead_code)]
+    Observation(Value),
     Permission {
         action: String,
         request: Permission,
@@ -487,6 +491,10 @@ fn route(inner: &Inner, line: &str) {
         deliver(inner, id, Frame::Update(update.clone()));
         return;
     }
+    if let Some(observation) = value.get("observation") {
+        deliver(inner, id, Frame::Observation(observation.clone()));
+        return;
+    }
     if value.get("permission").is_some() {
         match ipc::parse_permission(&value) {
             Some((action, request, expires_in)) => {
@@ -510,7 +518,7 @@ fn deliver(inner: &Inner, id: Option<u64>, frame: Frame) {
     let terminal = matches!(frame, Frame::Ok(_) | Frame::Error { .. });
     let shared = inner.ops.lock().unwrap().get(&id).cloned();
     let Some(shared) = shared else { return };
-    let queued_update = matches!(frame, Frame::Update(_));
+    let queued_update = matches!(frame, Frame::Update(_) | Frame::Observation(_));
     let mut state = shared.state.lock().unwrap();
     if state.closed || (queued_update && state.frames.len() >= UPDATE_QUEUE_CAP) {
         return;

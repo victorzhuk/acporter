@@ -17,7 +17,7 @@ pub const REVISION: u64 = 1;
 /// The daemon build identity reported in the hello reply.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, observe";
 const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
 const UPDATE_TEXT_CUT: usize = 256;
 
@@ -62,6 +62,20 @@ pub enum Request {
         cwd: String,
         handle: String,
     },
+    Snapshot {
+        cwd: Option<String>,
+    },
+    History {
+        cwd: Option<String>,
+        source: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        cursor: Option<String>,
+        limit: Option<u64>,
+    },
+    Observe {
+        cwd: Option<String>,
+    },
 }
 
 /// `Err` carries the message of an `invalid_request` frame.
@@ -75,6 +89,37 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
         "status" | "spawn" | "send" | "close" => {
             let id = id_of(object)?;
             Ok(Input::Request(id, request_of(op, object)?))
+        }
+        "snapshot" | "observe" => {
+            let id = id_of(object)?;
+            let cwd = optional_cwd(object)?;
+            let request = if op == "snapshot" {
+                Request::Snapshot { cwd }
+            } else {
+                Request::Observe { cwd }
+            };
+            Ok(Input::Request(id, request))
+        }
+        "history" => {
+            let id = id_of(object)?;
+            let cursor = optional_string(object, "cursor", "cursor must be a non-empty string")?;
+            let from = optional_u64(object, "from", "from must be a non-negative integer")?;
+            let to = optional_u64(object, "to", "to must be a non-negative integer")?;
+            let limit = optional_u64(object, "limit", "limit must be a non-negative integer")?;
+            if cursor.is_some() && (from.is_some() || to.is_some() || limit.is_some()) {
+                return Err("a cursor page carries no from, to or limit");
+            }
+            Ok(Input::Request(
+                id,
+                Request::History {
+                    cwd: optional_cwd(object)?,
+                    source: optional_string(object, "source", "source must be a non-empty string")?,
+                    from,
+                    to,
+                    cursor,
+                    limit,
+                },
+            ))
         }
         "decision" => Ok(Input::Decision {
             id: id_of(object)?,
@@ -173,6 +218,42 @@ fn optional_handle(object: &Map<String, Value>) -> Result<Option<String>, &'stat
     }
 }
 
+fn optional_cwd(object: &Map<String, Value>) -> Result<Option<String>, &'static str> {
+    match object.get("cwd") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|cwd| Some(cwd.to_owned()))
+            .ok_or("cwd must be a string"),
+    }
+}
+
+fn optional_u64(
+    object: &Map<String, Value>,
+    field: &str,
+    message: &'static str,
+) -> Result<Option<u64>, &'static str> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or(message),
+    }
+}
+
+fn optional_string(
+    object: &Map<String, Value>,
+    field: &str,
+    message: &'static str,
+) -> Result<Option<String>, &'static str> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| Some(text.to_owned()))
+            .ok_or(message),
+    }
+}
+
 /// The daemon's hello frame announcing the IPC revisions it accepts.
 pub fn hello(versions: &[u64]) -> String {
     line(&json!({ "op": "hello", "versions": versions }))
@@ -211,6 +292,49 @@ impl Request {
             Request::Close { cwd, handle } => line(&json!(
                 { "id": id, "op": "close", "cwd": cwd, "handle": handle }
             )),
+            Request::Snapshot { cwd } => {
+                let mut frame = json!({ "id": id, "op": "snapshot" });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                line(&frame)
+            }
+            Request::History {
+                cwd,
+                source,
+                from,
+                to,
+                cursor,
+                limit,
+            } => {
+                let mut frame = json!({ "id": id, "op": "history" });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                if let Some(source) = source {
+                    frame["source"] = json!(source);
+                }
+                if let Some(from) = from {
+                    frame["from"] = json!(from);
+                }
+                if let Some(to) = to {
+                    frame["to"] = json!(to);
+                }
+                if let Some(cursor) = cursor {
+                    frame["cursor"] = json!(cursor);
+                }
+                if let Some(limit) = limit {
+                    frame["limit"] = json!(limit);
+                }
+                line(&frame)
+            }
+            Request::Observe { cwd } => {
+                let mut frame = json!({ "id": id, "op": "observe" });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                line(&frame)
+            }
         }
     }
 }
@@ -307,6 +431,11 @@ pub fn parse_permission(frame: &Value) -> Option<(String, Permission, Duration)>
     ))
 }
 
+/// `{"id":N,"observation":…}` plus newline: one telemetry stream event.
+pub fn observation(id: u64, value: &Value) -> String {
+    format!("{{\"id\":{id},\"observation\":{value}}}\n")
+}
+
 /// `{"id":N,"ok":…}` plus newline
 pub fn ok(id: u64, value: Value) -> String {
     format!("{{\"id\":{id},\"ok\":{value}}}\n")
@@ -356,6 +485,8 @@ pub struct FrameReader {
     buffer: Vec<u8>,
     /// Bytes of `buffer` already searched for a newline.
     scanned: usize,
+    /// Bytes of complete frames refused as not UTF-8.
+    unread: u64,
 }
 
 impl FrameReader {
@@ -364,6 +495,7 @@ impl FrameReader {
             stream: stream.try_clone()?,
             buffer: Vec::new(),
             scanned: 0,
+            unread: 0,
         })
     }
 
@@ -382,9 +514,14 @@ impl FrameReader {
                 let frame = self.buffer.drain(..end).collect::<Vec<u8>>();
                 self.buffer.remove(0);
                 self.scanned = 0;
-                return String::from_utf8(frame)
-                    .map(Some)
-                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame is not UTF-8"));
+                let frame_text = match String::from_utf8(frame) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        self.unread += u64::try_from(end + 1).unwrap_or(u64::MAX);
+                        return Err(io::Error::new(ErrorKind::InvalidData, "frame is not UTF-8"));
+                    }
+                };
+                return Ok(Some(frame_text));
             }
             self.scanned = self.buffer.len();
             if self.buffer.len() > MAX_FRAME {
@@ -429,6 +566,16 @@ impl FrameReader {
         }
     }
 
+    /// Bytes the daemon never counted as frames: refused non-UTF-8 frames
+    /// plus any partial line buffered at EOF. Reading resets both.
+    pub fn uncounted(&mut self) -> usize {
+        let uncounted = self.unread as usize + self.buffer.len();
+        self.unread = 0;
+        self.buffer.clear();
+        self.scanned = 0;
+        uncounted
+    }
+
     /// The first newline at or after the bytes already scanned, so each
     /// chunk is searched once.
     fn newline(&self) -> Option<usize> {
@@ -456,8 +603,168 @@ pub fn write_frame(stream: &UnixStream, frame: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn parse_accepts_the_observation_requests() {
+        assert_eq!(
+            parse(&json!({"id":11,"op":"snapshot"})),
+            Ok(Input::Request(11, Request::Snapshot { cwd: None }))
+        );
+        assert_eq!(
+            parse(&json!({"id":12,"op":"snapshot","cwd":"/ws"})),
+            Ok(Input::Request(
+                12,
+                Request::Snapshot {
+                    cwd: Some("/ws".into())
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":13,"op":"snapshot","cwd":null})),
+            Ok(Input::Request(13, Request::Snapshot { cwd: None }))
+        );
+        assert_eq!(
+            parse(&json!({"id":14,"op":"observe","cwd":"/ws"})),
+            Ok(Input::Request(
+                14,
+                Request::Observe {
+                    cwd: Some("/ws".into())
+                }
+            ))
+        );
+        assert_eq!(
+            parse(
+                &json!({"id":15,"op":"history","cwd":"/ws","source":"peer","from":1,"to":2,"limit":30})
+            ),
+            Ok(Input::Request(
+                15,
+                Request::History {
+                    cwd: Some("/ws".into()),
+                    source: Some("peer".into()),
+                    from: Some(1),
+                    to: Some(2),
+                    cursor: None,
+                    limit: Some(30),
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":16,"op":"history","cursor":"ab"})),
+            Ok(Input::Request(
+                16,
+                Request::History {
+                    cwd: None,
+                    source: None,
+                    from: None,
+                    to: None,
+                    cursor: Some("ab".into()),
+                    limit: None,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_observation_requests() {
+        for (frame, message) in [
+            (
+                json!({"id":1,"op":"snapshot","cwd":5}),
+                "cwd must be a string",
+            ),
+            (
+                json!({"id":2,"op":"history","source":""}),
+                "source must be a non-empty string",
+            ),
+            (
+                json!({"id":3,"op":"history","from":-1}),
+                "from must be a non-negative integer",
+            ),
+            (
+                json!({"id":4,"op":"history","limit":1.5}),
+                "limit must be a non-negative integer",
+            ),
+            (
+                json!({"id":5,"op":"history","cursor":""}),
+                "cursor must be a non-empty string",
+            ),
+            (
+                json!({"id":6,"op":"history","cursor":"ab","from":1}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":7,"op":"history","cursor":"ab","to":1}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":8,"op":"history","cursor":"ab","limit":1}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (json!({"id":9,"op":"frobnicate"}), OP_MESSAGE),
+        ] {
+            assert_eq!(parse(&frame), Err(message), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn cursor_page_refuses_window_fields() {
+        assert_eq!(
+            parse(&json!({"id":2,"op":"history","cursor":"ab","to":9})),
+            Err("a cursor page carries no from, to or limit")
+        );
+    }
+
+    #[test]
+    fn observation_frame_shape() {
+        let frame = observation(3, &json!({"kind":"turn_started","seq":2}));
+        assert_eq!(
+            frame,
+            "{\"id\":3,\"observation\":{\"kind\":\"turn_started\",\"seq\":2}}\n"
+        );
+    }
+
+    #[test]
+    fn uncounted_reports_partial_and_refused_bytes() {
+        let (mine, theirs) = UnixStream::pair().expect("a socket pair opens");
+        let mut reader = FrameReader::new(&mine).expect("the reader opens");
+        let mut writer = theirs;
+        writer
+            .write_all(b"{\"op\":\"hel")
+            .expect("the bytes go out");
+        drop(writer);
+        assert_eq!(reader.read_frame().expect("eof is not an error"), None);
+        assert_eq!(
+            reader.uncounted(),
+            "{\"op\":\"hel".len(),
+            "the partial line stays uncounted"
+        );
+        assert_eq!(reader.uncounted(), 0);
+
+        let (mine, theirs) = UnixStream::pair().expect("a socket pair opens");
+        let mut reader = FrameReader::new(&mine).expect("the reader opens");
+        let writer = thread::spawn(move || {
+            let mut writer = theirs;
+            writer
+                .write_all(&vec![b'x'; MAX_FRAME + 1])
+                .expect("the bytes go out");
+        });
+        let error = reader.read_frame().expect_err("the line is refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(reader.uncounted(), MAX_FRAME + 1);
+        assert_eq!(reader.uncounted(), 0);
+        writer.join().expect("the writer finishes");
+
+        let (mine, theirs) = UnixStream::pair().expect("a socket pair opens");
+        let mut reader = FrameReader::new(&mine).expect("the reader opens");
+        let mut writer = theirs;
+        writer.write_all(b"\xff\xfe\n").expect("the bytes go out");
+        let error = reader.read_frame().expect_err("the frame is refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(reader.uncounted(), 3, "the refused frame counts its bytes");
+        assert_eq!(reader.uncounted(), 0);
+    }
 
     fn parsed(frame: &str) -> Value {
         serde_json::from_str(frame).expect("frames are JSON")

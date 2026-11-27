@@ -3,16 +3,17 @@
 //! with per-operation threads, so a blocked reader never blocks a turn and
 //! progress frames always reach their caller.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use session::acp::{Decision, Permission, TurnSink, Update};
@@ -23,6 +24,7 @@ use session::supervisor::{Config, Fault, Limits, Status, Supervisor, TurnToken};
 
 use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc::{self, FrameReader, Input, Request};
+use crate::telemetry::{Collector, Link, Operation, Rejection, Scope, Traffic, Way, history};
 
 /// Operations one connection may keep in flight.
 const MAX_IN_FLIGHT: usize = 64;
@@ -37,6 +39,24 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         current_uid().map_err(|error| (1, format!("cannot read the user identity: {error}")))?;
     let registry = Registry::load_user(|name| std::env::var_os(name), uid)
         .map_err(|error| (1, error.to_string()))?;
+    let telemetry_settings = registry.telemetry().clone();
+    let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
+    let history_dir = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| Path::new(value).is_absolute())
+        .map(|value| PathBuf::from(value).join("acporter/telemetry"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| Path::new(value).is_absolute())
+                .map(|value| PathBuf::from(value).join(".local/state/acporter/telemetry"))
+        });
+    let history = history::History::spawn(history_dir, uid);
+    let collector = Collector::start(
+        telemetry_settings,
+        limits.clone(),
+        Arc::clone(&history),
+        known_sources.clone(),
+    )
+    .map_err(|error| (1, format!("cannot start telemetry: {error}")))?;
     let endpoint =
         Endpoint::bind(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
@@ -51,7 +71,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             search_path,
             inherited: Arc::new(|name| std::env::var_os(name)),
             log: Arc::new(|line| eprintln!("acporter: {line}")),
-            observer: session::observe::discard(),
+            observer: collector.clone(),
         },
     )
     .map_err(|error| (1, error.to_string()))?;
@@ -65,6 +85,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let shared = Arc::new(Shared {
         supervisor,
         limits,
+        collector,
+        known_sources,
         unclaimed: Mutex::new(Unclaimed {
             entries: HashMap::new(),
         }),
@@ -77,6 +99,9 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             thread::sleep(Duration::from_secs(1));
             sweeper.expire_unclaimed();
             sweeper.supervisor.reap();
+            sweeper
+                .collector
+                .sample(&sweeper.supervisor, SystemTime::now());
         }
     });
 
@@ -95,6 +120,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             .is_some_and(|group| shared.supervisor.owns_worker(&group));
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= shared.limits.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
+            shared.collector.rejection(Rejection::Connections);
             let refusal = ipc::error(None, "busy", "connection limit reached");
             let _ = ipc::write_frame(&stream, &refusal);
             continue;
@@ -175,6 +201,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Shared {
     supervisor: Arc<Supervisor>,
     limits: Limits,
+    collector: Arc<Collector>,
+    known_sources: BTreeSet<String>,
     /// Spawn results written but not claimed yet, keyed by handle. The
     /// reaper and the connection sweeps close every entry and leave a
     /// tombstone only while their close runs.
@@ -317,6 +345,19 @@ impl Shared {
     }
 }
 
+/// The telemetry class of one frame: which scope and operation its
+/// lengths count.
+enum Class {
+    Handshake,
+    Observation,
+    Unclassified,
+    Workload {
+        op: Operation,
+        key: Option<String>,
+        source: Option<String>,
+    },
+}
+
 /// One accepted connection: the reader thread owns it, operation threads
 /// share it. Dropping the last arc releases the connection budget.
 struct Connection {
@@ -342,6 +383,8 @@ impl Drop for Guard {
 struct Op {
     kind: Kind,
     workspace: PathBuf,
+    key: Option<String>,
+    source: Option<String>,
     /// The operation's cancellation token: the supervisor refuses its
     /// admission or ends exactly its own turn, so a cancel of one
     /// operation never lands on another.
@@ -354,6 +397,7 @@ enum Kind {
     Spawn { source: String, prompt: String },
     Send { handle: String, prompt: String },
     Close { handle: String },
+    Observe,
 }
 
 /// The pending permission of one operation: the action id the client answers,
@@ -365,13 +409,37 @@ struct Pending {
 }
 
 impl Op {
-    fn new(kind: Kind, workspace: PathBuf) -> Op {
+    fn new(kind: Kind, workspace: PathBuf, key: Option<String>, source: Option<String>) -> Op {
         Op {
             kind,
             workspace,
+            key,
+            source,
             token: Arc::new(TurnToken::new()),
             abort: AtomicBool::new(false),
             action: Mutex::new(None),
+        }
+    }
+
+    /// The class the operation's frames count under.
+    fn class(&self) -> Class {
+        match &self.kind {
+            Kind::Spawn { .. } => Class::Workload {
+                op: Operation::Spawn,
+                key: self.key.clone(),
+                source: self.source.clone(),
+            },
+            Kind::Send { .. } => Class::Workload {
+                op: Operation::Send,
+                key: self.key.clone(),
+                source: None,
+            },
+            Kind::Close { .. } => Class::Workload {
+                op: Operation::Close,
+                key: self.key.clone(),
+                source: None,
+            },
+            Kind::Observe => Class::Observation,
         }
     }
 }
@@ -388,13 +456,22 @@ enum Terminal {
 }
 
 impl Connection {
-    /// Serializes one frame behind the write timeout. Any failure kills the
-    /// connection, so a stalled reader of the client never wedges a turn.
-    fn write(&self, frame: &str) -> io::Result<()> {
+    /// Serializes one frame behind the write timeout and counts its
+    /// lengths under the frame class. Any failure kills the connection, so
+    /// a stalled reader of the client never wedges a turn.
+    fn write(&self, frame: &str, class: Class) -> io::Result<()> {
         if self.dead.load(Ordering::Acquire) {
             return Err(io::Error::from(ErrorKind::BrokenPipe));
         }
-        let result = ipc::write_frame(&lock(&self.writer), frame);
+        let (written, result) = {
+            let mut writer = lock(&self.writer);
+            counted_write(frame.as_bytes(), &mut writer, &|| {
+                if counts_backpressure(&class) {
+                    self.shared.collector.backpressure(Link::Ipc);
+                }
+            })
+        };
+        report_out(&self.shared.collector, &class, written, result.is_ok());
         if result.is_err() {
             self.kill();
         }
@@ -406,8 +483,8 @@ impl Connection {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
-    fn refuse(&self, message: &str) {
-        let _ = self.write(&ipc::error(None, "invalid_request", message));
+    fn refuse(&self, message: &str, class: Class) {
+        let _ = self.write(&ipc::error(None, "invalid_request", message), class);
         self.kill();
     }
 
@@ -421,87 +498,330 @@ impl Connection {
         match reader.read_frame() {
             Ok(Some(line)) => match parse_line(&line) {
                 Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
-                    if self.write(&ipc::hello_reply(ipc::REVISION)).is_err() {
+                    if self
+                        .write(&ipc::hello_reply(ipc::REVISION), Class::Handshake)
+                        .is_err()
+                    {
                         return self.end();
                     }
                 }
                 Ok(Input::Hello { .. }) => {
-                    let _ = self.write(&ipc::error(
-                        None,
-                        "unsupported_version",
-                        "no shared IPC version; the daemon supports 1",
-                    ));
+                    let _ = self.write(
+                        &ipc::error(
+                            None,
+                            "unsupported_version",
+                            "no shared IPC version; the daemon supports 1",
+                        ),
+                        Class::Handshake,
+                    );
                     self.kill();
                     return self.end();
                 }
                 Ok(_) => {
-                    self.refuse("the first frame must be a hello");
+                    self.refuse("the first frame must be a hello", Class::Handshake);
                     return self.end();
                 }
                 Err(message) => {
-                    self.refuse(message);
+                    self.refuse(message, Class::Handshake);
                     return self.end();
                 }
             },
-            Ok(None) => return self.end(),
+            Ok(None) => {
+                self.count_uncounted(&mut reader);
+                return self.end();
+            }
             Err(error) => {
-                self.refuse(&error.to_string());
+                self.count_uncounted(&mut reader);
+                self.refuse(&error.to_string(), Class::Handshake);
                 return self.end();
             }
         }
         loop {
             let line = match reader.read_frame() {
                 Ok(Some(line)) => line,
-                Ok(None) => return self.end(),
+                Ok(None) => {
+                    self.count_uncounted(&mut reader);
+                    return self.end();
+                }
                 // A live turn keeps the connection open past the idle timeout.
                 Err(error) if error.kind() == ErrorKind::TimedOut => {
                     if lock(&self.ops).is_empty() {
+                        self.count_uncounted(&mut reader);
                         return self.end();
                     }
                     continue;
                 }
                 Err(error) => {
-                    self.refuse(&error.to_string());
+                    self.count_uncounted(&mut reader);
+                    self.refuse(&error.to_string(), Class::Unclassified);
                     return self.end();
                 }
             };
+            let bytes = (line.len() + 1) as u64;
             match parse_line(&line) {
-                Ok(Input::Request(id, request)) => self.request(id, request),
+                Ok(Input::Request(id, request)) => {
+                    self.count_request(&request, bytes);
+                    self.request(id, request);
+                }
                 Ok(Input::Decision {
                     id,
                     action,
                     decision,
-                }) => self.decision(id, &action, decision),
-                Ok(Input::Cancel { id }) => self.cancel(id),
+                }) => {
+                    let class = self.op_class_of(id).unwrap_or(Class::Unclassified);
+                    self.count_class(&class, bytes);
+                    self.decision(id, &action, decision);
+                }
+                Ok(Input::Cancel { id }) => {
+                    let class = self.op_class_of(id).unwrap_or(Class::Unclassified);
+                    self.count_class(&class, bytes);
+                    self.cancel(id);
+                }
                 Ok(Input::Claim { id, cwd, handle }) => {
-                    self.claim(id, cwd.as_str(), handle.as_str())
+                    let class = Class::Workload {
+                        op: Operation::Claim,
+                        key: self.workspace_key_of(Some(&cwd)),
+                        source: None,
+                    };
+                    self.count_class(&class, bytes);
+                    self.claim(id, cwd.as_str(), handle.as_str(), class);
                 }
                 Ok(Input::Hello { .. }) => {
-                    self.refuse("the hello must be the first frame");
+                    self.count_unclassified(bytes);
+                    self.refuse("the hello must be the first frame", Class::Unclassified);
                     return self.end();
                 }
                 Err(message) => {
-                    self.refuse(message);
+                    self.count_unclassified(bytes);
+                    self.refuse(message, Class::Unclassified);
                     return self.end();
                 }
             }
         }
     }
 
+    fn count_uncounted(&self, reader: &mut FrameReader) {
+        let bytes = reader.uncounted() as u64;
+        if bytes > 0 {
+            self.shared.collector.traffic(
+                Link::Ipc,
+                Way::In,
+                Operation::Unclassified,
+                None,
+                None,
+                Traffic { bytes, frames: 0 },
+            );
+        }
+    }
+
+    fn count_unclassified(&self, bytes: u64) {
+        self.shared.collector.traffic(
+            Link::Ipc,
+            Way::In,
+            Operation::Unclassified,
+            None,
+            None,
+            Traffic { bytes, frames: 1 },
+        );
+    }
+
+    fn count_class(&self, class: &Class, bytes: u64) {
+        match class {
+            Class::Handshake | Class::Observation => {}
+            Class::Unclassified => self.count_unclassified(bytes),
+            Class::Workload { op, key, source } => self.shared.collector.traffic(
+                Link::Ipc,
+                Way::In,
+                *op,
+                key.as_deref(),
+                source.as_deref(),
+                Traffic { bytes, frames: 1 },
+            ),
+        }
+    }
+
+    /// Inbound lengths of one request; the read operations count nothing.
+    fn count_request(&self, request: &Request, bytes: u64) {
+        match request {
+            Request::Snapshot { .. } | Request::History { .. } | Request::Observe { .. } => {}
+            Request::Status { cwd, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Status,
+                    key: self.workspace_key_of(Some(cwd)),
+                    source: None,
+                };
+                self.count_class(&class, bytes);
+            }
+            Request::Spawn { cwd, source, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Spawn,
+                    key: self.workspace_key_of(Some(cwd)),
+                    source: self.known_source(source),
+                };
+                self.count_class(&class, bytes);
+            }
+            Request::Send { cwd, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Send,
+                    key: self.workspace_key_of(Some(cwd)),
+                    source: None,
+                };
+                self.count_class(&class, bytes);
+            }
+            Request::Close { cwd, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Close,
+                    key: self.workspace_key_of(Some(cwd)),
+                    source: None,
+                };
+                self.count_class(&class, bytes);
+            }
+        }
+    }
+
+    fn workspace_key_of(&self, cwd: Option<&str>) -> Option<String> {
+        match self.shared.collector.scope(cwd) {
+            Ok(Scope::Workspace { key, .. }) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn known_source(&self, source: &str) -> Option<String> {
+        self.shared
+            .known_sources
+            .contains(source)
+            .then(|| source.to_owned())
+    }
+
+    fn op_class_of(&self, id: u64) -> Option<Class> {
+        lock(&self.ops).get(&id).map(|op| op.class())
+    }
+
     fn request(self: &Arc<Self>, id: u64, request: Request) {
-        let (kind, workspace, handle) = match request {
+        let (kind, workspace, handle, key, source) = match request {
+            Request::Snapshot { cwd } => {
+                let scope = match self.shared.collector.scope(cwd.as_deref()) {
+                    Ok(scope) => scope,
+                    Err(()) => {
+                        let _ = self.write(&invalid_workspace(id), Class::Observation);
+                        return;
+                    }
+                };
+                let _ = self.write(
+                    &ipc::ok(id, self.shared.collector.snapshot(&scope)),
+                    Class::Observation,
+                );
+                return;
+            }
+            Request::History {
+                cwd,
+                source,
+                from,
+                to,
+                cursor,
+                limit,
+            } => {
+                let scope = match self.shared.collector.scope(cwd.as_deref()) {
+                    Ok(scope) => scope,
+                    Err(()) => {
+                        let _ = self.write(&invalid_workspace(id), Class::Observation);
+                        return;
+                    }
+                };
+                let query = match cursor {
+                    Some(cursor) => history::Query::Next {
+                        cursor,
+                        cwd_key: self.workspace_key_of(cwd.as_deref()),
+                        source,
+                    },
+                    None => history::Query::First {
+                        partition: match &scope {
+                            Scope::Workspace { key, .. } => {
+                                history::Partition::Workspace(key.clone())
+                            }
+                            Scope::Daemon => history::Partition::Daemon,
+                        },
+                        source,
+                        from,
+                        to,
+                        limit,
+                    },
+                };
+                let reply = match self.shared.collector.history(query) {
+                    Ok(value) => ipc::ok(id, value),
+                    Err(history::HistoryError::ForeignCursor) => ipc::error(
+                        Some(id),
+                        "foreign_cursor",
+                        "the cursor belongs to another scope, filter or daemon instance",
+                    ),
+                    Err(history::HistoryError::ExpiredCursor) => ipc::error(
+                        Some(id),
+                        "expired_cursor",
+                        "retention removed the page this cursor points to; start a fresh query",
+                    ),
+                    Err(history::HistoryError::Unavailable) => {
+                        let message = self
+                            .shared
+                            .collector
+                            .history_last_error()
+                            .unwrap_or_else(|| "history storage is unavailable".to_owned());
+                        ipc::error(Some(id), "history_unavailable", &message)
+                    }
+                };
+                let _ = self.write(&reply, Class::Observation);
+                return;
+            }
+            Request::Observe { cwd } => {
+                let scope = match self.shared.collector.scope(cwd.as_deref()) {
+                    Ok(scope) => scope,
+                    Err(()) => {
+                        let _ = self.write(&invalid_workspace(id), Class::Observation);
+                        return;
+                    }
+                };
+                let key = match &scope {
+                    Scope::Workspace { key, .. } => Some(key.clone()),
+                    Scope::Daemon => None,
+                };
+                let (subscriber, receiver) = match self.shared.collector.subscribe(key) {
+                    Ok(paired) => paired,
+                    Err(()) => {
+                        let _ = self.write(
+                            &ipc::error(Some(id), "busy", "too many observers"),
+                            Class::Observation,
+                        );
+                        return;
+                    }
+                };
+                let workspace = cwd.map(PathBuf::from).unwrap_or_default();
+                let Some(op) = self.open(id, Kind::Observe, workspace, None, None, None) else {
+                    self.shared.collector.unsubscribe(subscriber);
+                    return;
+                };
+                let connection = Arc::clone(self);
+                thread::spawn(move || connection.observe(id, op, subscriber, receiver));
+                return;
+            }
             Request::Spawn { .. } if self.nested => {
-                let _ = self.write(&ipc::error(
-                    Some(id),
-                    "nested_spawn",
-                    "a process inside a broker-owned worker cannot start a session",
-                ));
+                let _ = self.write(
+                    &ipc::error(
+                        Some(id),
+                        "nested_spawn",
+                        "a process inside a broker-owned worker cannot start a session",
+                    ),
+                    Class::Unclassified,
+                );
                 return;
             }
             Request::Status { cwd, handle } => {
                 if self.duplicate(id) {
                     return;
                 }
+                let class = Class::Workload {
+                    op: Operation::Status,
+                    key: self.workspace_key_of(Some(&cwd)),
+                    source: None,
+                };
                 let reply = match self
                     .shared
                     .supervisor
@@ -513,35 +833,55 @@ impl Connection {
                     ),
                     Err(fault) => fault_frame(id, &fault),
                 };
-                let _ = self.write(&reply);
+                let _ = self.write(&reply, class);
                 return;
             }
             Request::Spawn {
                 cwd,
                 source,
                 prompt,
-            } => (Kind::Spawn { source, prompt }, PathBuf::from(cwd), None),
+            } => {
+                let key = self.workspace_key_of(Some(&cwd));
+                let known = self.known_source(&source);
+                (
+                    Kind::Spawn { source, prompt },
+                    PathBuf::from(cwd),
+                    None,
+                    key,
+                    known,
+                )
+            }
             Request::Send {
                 cwd,
                 handle,
                 prompt,
-            } => (
-                Kind::Send {
-                    handle: handle.clone(),
-                    prompt,
-                },
-                PathBuf::from(cwd),
-                Some(handle),
-            ),
-            Request::Close { cwd, handle } => (
-                Kind::Close {
-                    handle: handle.clone(),
-                },
-                PathBuf::from(cwd),
-                Some(handle),
-            ),
+            } => {
+                let key = self.workspace_key_of(Some(&cwd));
+                (
+                    Kind::Send {
+                        handle: handle.clone(),
+                        prompt,
+                    },
+                    PathBuf::from(cwd),
+                    Some(handle),
+                    key,
+                    None,
+                )
+            }
+            Request::Close { cwd, handle } => {
+                let key = self.workspace_key_of(Some(&cwd));
+                (
+                    Kind::Close {
+                        handle: handle.clone(),
+                    },
+                    PathBuf::from(cwd),
+                    Some(handle),
+                    key,
+                    None,
+                )
+            }
         };
-        let Some(op) = self.open(id, kind, workspace, handle.as_deref()) else {
+        let Some(op) = self.open(id, kind, workspace, key, source, handle.as_deref()) else {
             return;
         };
         let connection = Arc::clone(self);
@@ -556,22 +896,32 @@ impl Connection {
         id: u64,
         kind: Kind,
         workspace: PathBuf,
+        key: Option<String>,
+        source: Option<String>,
         handle: Option<&str>,
     ) -> Option<Arc<Op>> {
+        // A refused observe counts like every other observation reply.
+        let refusal_class = if matches!(kind, Kind::Observe) {
+            Class::Observation
+        } else {
+            Class::Unclassified
+        };
         {
             let ops = lock(&self.ops);
             if ops.contains_key(&id) {
                 drop(ops);
-                self.refuse(&format!("id {id} is already in use"));
+                self.refuse(&format!("id {id} is already in use"), refusal_class);
                 return None;
             }
             if ops.len() >= MAX_IN_FLIGHT {
                 drop(ops);
-                let _ = self.write(&ipc::error(
-                    Some(id),
-                    "busy",
-                    "too many operations on this connection",
-                ));
+                if !matches!(kind, Kind::Observe) {
+                    self.shared.collector.rejection(Rejection::InFlight);
+                }
+                let _ = self.write(
+                    &ipc::error(Some(id), "busy", "too many operations on this connection"),
+                    refusal_class,
+                );
                 return None;
             }
         }
@@ -582,20 +932,20 @@ impl Connection {
         if let Some(handle) = handle {
             self.shared.adopt(handle, &workspace);
         }
-        let op = Arc::new(Op::new(kind, workspace));
+        let op = Arc::new(Op::new(kind, workspace, key, source));
         lock(&self.ops).insert(id, Arc::clone(&op));
         Some(op)
     }
 
     fn duplicate(&self, id: u64) -> bool {
         if lock(&self.ops).contains_key(&id) {
-            self.refuse(&format!("id {id} is already in use"));
+            self.refuse(&format!("id {id} is already in use"), Class::Unclassified);
             return true;
         }
         false
     }
 
-    fn claim(&self, id: u64, cwd: &str, handle: &str) {
+    fn claim(&self, id: u64, cwd: &str, handle: &str, class: Class) {
         if self.duplicate(id) {
             return;
         }
@@ -605,7 +955,7 @@ impl Connection {
         let mut registry = lock(&self.shared.unclaimed);
         if matches!(registry.entries.get(handle), Some(Claim::Reaped)) {
             drop(registry);
-            let _ = self.write(&fault_frame(id, &Fault::UnknownHandle));
+            let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), class);
             return;
         }
         let reply = match self.shared.supervisor.status(Path::new(cwd), Some(handle)) {
@@ -616,7 +966,7 @@ impl Connection {
             Err(fault) => fault_frame(id, &fault),
         };
         drop(registry);
-        let _ = self.write(&reply);
+        let _ = self.write(&reply, class);
     }
 
     /// A cancel either reaches the turn that admitted this operation's
@@ -636,12 +986,13 @@ impl Connection {
                     .supervisor
                     .cancel_with_token(handle, &op.workspace, &op.token);
             }
+            Kind::Observe => op.abort.store(true, Ordering::Release),
             Kind::Close { .. } => {}
         }
     }
 
     fn decision(&self, id: u64, action: &str, decision: Decision) {
-        let reply = {
+        let (reply, class) = {
             let ops = lock(&self.ops);
             match ops.get(&id) {
                 Some(op) => {
@@ -649,15 +1000,15 @@ impl Connection {
                     match pending.as_mut() {
                         Some(pending) if pending.id == action && pending.decision.is_none() => {
                             pending.decision = Some(decision.clone());
-                            ipc::accepted(id, action)
+                            (ipc::accepted(id, action), op.class())
                         }
-                        _ => rejected_action(id, action),
+                        _ => (rejected_action(id, action), op.class()),
                     }
                 }
-                None => rejected_action(id, action),
+                None => (rejected_action(id, action), Class::Unclassified),
             }
         };
-        let _ = self.write(&reply);
+        let _ = self.write(&reply, class);
     }
 
     /// Ends the connection: marks it dead so no stranded operation can
@@ -668,7 +1019,9 @@ impl Connection {
         let ops: Vec<Arc<Op>> = lock(&self.ops).drain().map(|(_, op)| op).collect();
         for op in ops {
             match &op.kind {
-                Kind::Spawn { .. } | Kind::Send { .. } => op.abort.store(true, Ordering::Release),
+                Kind::Spawn { .. } | Kind::Send { .. } | Kind::Observe => {
+                    op.abort.store(true, Ordering::Release)
+                }
                 Kind::Close { .. } => {}
             }
         }
@@ -730,6 +1083,8 @@ impl Connection {
                     Ok(()) => Terminal::Closed,
                     Err(fault) => Terminal::Fault(fault),
                 },
+                // The observe thread ends itself; operate never runs for it.
+                Kind::Observe => return,
             }
         };
         match outcome {
@@ -748,7 +1103,10 @@ impl Connection {
                 if !published {
                     let _ = self.shared.supervisor.close(&handle, &op.workspace);
                 } else if self
-                    .write(&ipc::turn_reply(id, Some(&handle), &stop_reason, &answer))
+                    .write(
+                        &ipc::turn_reply(id, Some(&handle), &stop_reason, &answer),
+                        op.class(),
+                    )
                     .is_err()
                 {
                     // The client never learned the handle, so nobody can
@@ -762,15 +1120,45 @@ impl Connection {
                 stop_reason,
                 answer,
             } => {
-                let _ = self.write(&ipc::turn_reply(id, None, &stop_reason, &answer));
+                let _ = self.write(
+                    &ipc::turn_reply(id, None, &stop_reason, &answer),
+                    op.class(),
+                );
             }
             Terminal::Closed => {
-                let _ = self.write(&ipc::ok(id, json!({})));
+                let _ = self.write(&ipc::ok(id, json!({})), op.class());
             }
             Terminal::Fault(fault) => {
-                let _ = self.write(&fault_frame(id, &fault));
+                let _ = self.write(&fault_frame(id, &fault), op.class());
             }
         }
+        lock(&self.ops).remove(&id);
+    }
+
+    /// Streams observations to one subscriber until the connection dies,
+    /// the operation is aborted, or the collector drops the stream.
+    fn observe(self: Arc<Self>, id: u64, op: Arc<Op>, subscriber: u64, receiver: Receiver<Value>) {
+        loop {
+            if self.dead.load(Ordering::Acquire) || op.abort.load(Ordering::Acquire) {
+                break;
+            }
+            match receiver.recv_timeout(Duration::from_secs(1)) {
+                Ok(value) => {
+                    if self.dead.load(Ordering::Acquire) || op.abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if self
+                        .write(&ipc::observation(id, &value), Class::Observation)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.shared.collector.unsubscribe(subscriber);
         lock(&self.ops).remove(&id);
     }
 }
@@ -778,6 +1166,71 @@ impl Connection {
 fn parse_line(line: &str) -> Result<Input, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "request must be a JSON object")?;
     ipc::parse(&value)
+}
+
+/// Writes the frame bytes in bounded steps and counts the bytes that
+/// reached the stream. A blocked write counts one backpressure event and
+/// returns the bytes written so far.
+fn counted_write(
+    bytes: &[u8],
+    writer: &mut UnixStream,
+    backpressure: &dyn Fn(),
+) -> (usize, io::Result<()>) {
+    let mut written = 0usize;
+    loop {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => return (written, Err(io::Error::from(ErrorKind::WriteZero))),
+            Ok(count) => {
+                written += count;
+                if written == bytes.len() {
+                    return (written, Ok(()));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                    backpressure();
+                }
+                return (written, Err(error));
+            }
+        }
+    }
+}
+
+/// Reports the outbound lengths of one frame: workload traffic under its
+/// operation, unclassified traffic in the daemon scope, handshake and
+/// observation frames counting nothing.
+fn report_out(collector: &Collector, class: &Class, written: usize, complete: bool) {
+    let (op, key, source) = match class {
+        Class::Handshake | Class::Observation => return,
+        Class::Unclassified => (Operation::Unclassified, None, None),
+        Class::Workload { op, key, source } => (*op, key.as_deref(), source.as_deref()),
+    };
+    collector.traffic(
+        Link::Ipc,
+        Way::Out,
+        op,
+        key,
+        source,
+        Traffic {
+            bytes: written as u64,
+            frames: u64::from(complete),
+        },
+    );
+}
+
+/// A blocked write counts one IPC backpressure event for workload and
+/// unclassified traffic; handshake and observation frames never do.
+fn counts_backpressure(class: &Class) -> bool {
+    matches!(class, Class::Workload { .. } | Class::Unclassified)
+}
+
+fn invalid_workspace(id: u64) -> String {
+    ipc::error(
+        Some(id),
+        "invalid_workspace",
+        "the workspace must be an existing directory named by an absolute path",
+    )
 }
 
 /// Whether a stored spawn workspace and a request workspace name the same
@@ -824,7 +1277,7 @@ struct IpcSink {
 impl TurnSink for IpcSink {
     fn update(&mut self, update: Update) {
         if let Some(frame) = ipc::update(self.id, &update) {
-            let _ = self.connection.write(&frame);
+            let _ = self.connection.write(&frame, self.op.class());
         }
     }
 
@@ -847,7 +1300,7 @@ impl IpcSink {
         });
         let budget = self.connection.shared.limits.permission_timeout;
         let frame = ipc::permission(self.id, &action, &request, budget);
-        if self.connection.write(&frame).is_err() {
+        if self.connection.write(&frame, self.op.class()).is_err() {
             let decision = request.decline();
             self.store(&action, &decision);
             return decision;
@@ -896,7 +1349,90 @@ impl IpcSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
     use std::time::Instant;
+
+    #[test]
+    fn write_counts_partial_bytes_without_a_frame() {
+        let collector = Collector::start(
+            session::registry::Telemetry::default(),
+            Limits::default(),
+            history::History::spawn(None, 0),
+            BTreeSet::new(),
+        )
+        .expect("the collector starts");
+        let (mut mine, theirs) = UnixStream::pair().expect("a socket pair opens");
+        mine.set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("the write timeout is set");
+        let reader = thread::spawn(move || {
+            let mut stream = theirs;
+            let mut chunk = [0u8; 5];
+            let _ = stream.read_exact(&mut chunk);
+            thread::sleep(Duration::from_millis(100));
+            drop(stream);
+        });
+        // Larger than the socket buffer, so the write blocks partway.
+        let frame = "x".repeat(1 << 19);
+        let class = Class::Workload {
+            op: Operation::Spawn,
+            key: None,
+            source: None,
+        };
+        let (written, result) = counted_write(frame.as_bytes(), &mut mine, &|| {});
+        assert!(result.is_err(), "the reader closing breaks the write");
+        assert!(written > 0);
+        assert!(written < frame.len(), "only partial bytes are counted");
+        let _ = reader.join();
+        // The connection reports exactly these lengths, once, without a frame.
+        report_out(&collector, &class, written, false);
+        let snapshot = collector.snapshot(&Scope::Daemon);
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["bytes"], json!(written));
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["frames"], json!(0));
+        report_out(&collector, &class, written, false);
+        let snapshot = collector.snapshot(&Scope::Daemon);
+        assert_eq!(
+            snapshot["traffic"]["ipc"]["out"]["bytes"],
+            json!(written * 2),
+            "every report adds its bytes"
+        );
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["frames"], json!(0));
+    }
+
+    #[test]
+    fn refusals_count_unclassified_only() {
+        let collector = Collector::start(
+            session::registry::Telemetry::default(),
+            Limits::default(),
+            history::History::spawn(None, 0),
+            BTreeSet::new(),
+        )
+        .expect("the collector starts");
+        // Initial hello failures stay handshake, and every observation
+        // reply, a refusal included, counts nothing.
+        for silent in [Class::Handshake, Class::Observation] {
+            report_out(&collector, &silent, 40, true);
+            let snapshot = collector.snapshot(&Scope::Daemon);
+            assert_eq!(snapshot["traffic"]["ipc"]["out"]["bytes"], json!(0));
+        }
+        // A mid-connection refusal counts in the daemon scope, bytes and
+        // one frame, and a later observation refusal adds nothing.
+        report_out(&collector, &Class::Unclassified, 40, true);
+        let snapshot = collector.snapshot(&Scope::Daemon);
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["bytes"], json!(40));
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["frames"], json!(1));
+        report_out(&collector, &Class::Observation, 40, true);
+        let snapshot = collector.snapshot(&Scope::Daemon);
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["bytes"], json!(40));
+        assert_eq!(snapshot["traffic"]["ipc"]["out"]["frames"], json!(1));
+        assert!(counts_backpressure(&Class::Workload {
+            op: Operation::Spawn,
+            key: None,
+            source: None,
+        }));
+        assert!(counts_backpressure(&Class::Unclassified));
+        assert!(!counts_backpressure(&Class::Handshake));
+        assert!(!counts_backpressure(&Class::Observation));
+    }
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
