@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -90,6 +91,21 @@ impl Daemon {
         runtime: Option<&Path>,
         extra_toml: &str,
     ) -> Daemon {
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+        Self::launch_exe(&exe, env_names, env, args, prefix, runtime, extra_toml)
+    }
+
+    /// `launch_with_config` against an explicit executable, so a scenario
+    /// can drive the stripped release binary.
+    pub fn launch_exe(
+        exe: &Path,
+        env_names: &[&str],
+        env: &[(&str, &str)],
+        args: &[&str],
+        prefix: &[&str],
+        runtime: Option<&Path>,
+        extra_toml: &str,
+    ) -> Daemon {
         let (dir, owner) = match runtime {
             Some(path) => (path.to_path_buf(), None),
             None => {
@@ -97,7 +113,6 @@ impl Daemon {
                 (dir.path().to_path_buf(), Some(dir))
             }
         };
-        let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
         let peer = exe.with_file_name("acp_peer");
         assert!(
             peer.is_file(),
@@ -111,10 +126,10 @@ impl Daemon {
             Some(first) => {
                 let mut command = Command::new(first);
                 command.args(&prefix[1..]);
-                command.arg(&exe);
+                command.arg(exe);
                 command
             }
-            None => Command::new(&exe),
+            None => Command::new(exe),
         };
         if !args
             .first()
@@ -174,6 +189,15 @@ impl Daemon {
     pub fn command(&self, args: &[&str]) -> Command {
         let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
         let mut command = Command::new(&exe);
+        command.args(args);
+        apply_env(&mut command, &self.runtime, true, &self.env);
+        command
+    }
+
+    /// Builds `<exe> <args...>` with the same environment `command` gives
+    /// the binary, so a scenario can drive another build of it.
+    pub fn command_exe(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(exe);
         command.args(args);
         apply_env(&mut command, &self.runtime, true, &self.env);
         command
@@ -857,4 +881,784 @@ fn write_registry(runtime: &Path, env_names: &[&str], extra_toml: &str) {
     let path = config_dir.join("config.toml");
     fs::write(&path, config).expect("the registry config is written");
     set_mode(&path, 0o600);
+}
+
+/// One half of a pseudo-terminal pair that drives a child: the child runs in
+/// its own session with the slave as its controlling terminal, and the
+/// master collects every byte the child writes. A split spawn puts the
+/// child's stdout on a second pair whose master closes on its own, while
+/// the input pair stays the controlling terminal.
+pub struct Pty {
+    master: Option<fs::File>,
+    out_master: Option<fs::File>,
+    reader_live: Arc<AtomicBool>,
+    slave: RawFd,
+    out_slave: Option<RawFd>,
+    child: Option<Child>,
+    output: Arc<Mutex<Vec<u8>>>,
+    reader: Option<thread::JoinHandle<()>>,
+    original: libc::termios,
+}
+
+/// Marks a raw descriptor close-on-exec, so no child of the harness
+/// inherits it. The command runner dups the child's three standard
+/// descriptors onto 0, 1 and 2, which clears the flag there, while every
+/// other descriptor disappears at exec.
+fn cloexec(fd: RawFd) {
+    // SAFETY: `fd` is a valid descriptor owned by the calling thread.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0, "the descriptor flags are read");
+    // SAFETY: `fd` is a valid descriptor owned by the calling thread.
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    assert_eq!(set, 0, "the descriptor is marked close-on-exec");
+}
+
+/// Duplicates a descriptor into an owned `Stdio` for the child.
+fn dup_stdio(fd: RawFd) -> Stdio {
+    // SAFETY: `dup` creates a fresh descriptor or fails; nothing else owns it.
+    let copy = unsafe { libc::dup(fd) };
+    assert!(copy >= 0, "a slave descriptor is duplicated for the child");
+    cloexec(copy);
+    // SAFETY: the duplicate is owned by the returned `Stdio` from here on.
+    unsafe { Stdio::from_raw_fd(copy) }
+}
+
+impl Pty {
+    pub fn spawn(command: &mut Command, cols: u16, rows: u16) -> Pty {
+        Self::spawn_pty(command, cols, rows, None, false)
+    }
+
+    /// Spawns the command with its stderr on the slave of `stderr`, so a
+    /// failing child keeps a readable diagnostic channel.
+    pub fn spawn_with_stderr(command: &mut Command, cols: u16, rows: u16, stderr: &Pty) -> Pty {
+        Self::spawn_pty(command, cols, rows, Some(stderr.slave), false)
+    }
+
+    /// Spawns the command with stdin on one pair and stdout on a second
+    /// pair, both at the given size, and its stderr on the slave of
+    /// `stderr`. The input pair stays the controlling terminal, so keys,
+    /// raw mode and cursor replies follow it, while `close_output_master`
+    /// faults the child's writes without touching the input terminal.
+    pub fn spawn_split(command: &mut Command, cols: u16, rows: u16, stderr: &Pty) -> Pty {
+        Self::spawn_pty(command, cols, rows, Some(stderr.slave), true)
+    }
+
+    fn spawn_pty(
+        command: &mut Command,
+        cols: u16,
+        rows: u16,
+        stderr_slave: Option<RawFd>,
+        split: bool,
+    ) -> Pty {
+        let mut master_fd = 0;
+        let mut slave_fd = 0;
+        // SAFETY: both descriptors are freshly created for this struct; the
+        // name, termios and window-size arguments are null or plain data.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "a pseudo-terminal pair is created");
+        cloexec(master_fd);
+        cloexec(slave_fd);
+        let mut out_master_fd = master_fd;
+        let mut out_slave_fd = slave_fd;
+        if split {
+            let mut output_master = 0;
+            let mut output_slave = 0;
+            // SAFETY: both descriptors are freshly created for this struct;
+            // the name, termios and window-size arguments are null or plain
+            // data.
+            let opened = unsafe {
+                libc::openpty(
+                    &mut output_master,
+                    &mut output_slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(opened, 0, "a second pseudo-terminal pair is created");
+            cloexec(output_master);
+            cloexec(output_slave);
+            out_master_fd = output_master;
+            out_slave_fd = output_slave;
+        }
+        // SAFETY: each duplicate belongs to the reader thread, which uses
+        // it only through `libc::read` and `libc::write` and closes both
+        // descriptors itself when it exits.
+        let read_fd = unsafe { libc::dup(out_master_fd) };
+        assert!(
+            read_fd >= 0,
+            "the master descriptor is duplicated for the reader"
+        );
+        cloexec(read_fd);
+        let reply_fd = unsafe { libc::dup(master_fd) };
+        assert!(
+            reply_fd >= 0,
+            "the master descriptor is duplicated for replies"
+        );
+        cloexec(reply_fd);
+        let size = libc::winsize {
+            ws_col: cols,
+            ws_row: rows,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `master_fd` is a valid descriptor and `size` is plain data.
+        let sized = unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &size) };
+        assert_eq!(sized, 0, "the terminal is sized to {cols}x{rows}");
+        if split {
+            // SAFETY: `out_master_fd` is a valid descriptor and `size` is
+            // plain data.
+            let sized = unsafe { libc::ioctl(out_master_fd, libc::TIOCSWINSZ, &size) };
+            assert_eq!(sized, 0, "the output terminal is sized to {cols}x{rows}");
+        }
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `slave_fd` is a valid descriptor and the target is a whole
+        // `termios` value.
+        let probed = unsafe { libc::tcgetattr(slave_fd, &mut original) };
+        assert_eq!(probed, 0, "the settings before the child are captured");
+        let program = command.get_program().to_os_string();
+        let arguments: Vec<_> = command.get_args().map(|arg| arg.to_os_string()).collect();
+        let directory = command.get_current_dir().map(PathBuf::from);
+        let mut wrapped = Command::new("setsid");
+        // `-w` would make setsid fork and wait, so the child pid would name
+        // the wrapper and never the board; plain `-c` execs in place because
+        // a spawned child is never a process group leader.
+        wrapped.arg("-c").arg(&program).args(&arguments);
+        if let Some(directory) = directory {
+            wrapped.current_dir(directory);
+        }
+        // The callers build their commands with a cleared environment, so
+        // the pairs below are the whole child environment.
+        wrapped.env_clear();
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => {
+                    wrapped.env(name, value);
+                }
+                None => {
+                    wrapped.env_remove(name);
+                }
+            }
+        }
+        wrapped
+            .stdin(dup_stdio(slave_fd))
+            .stdout(dup_stdio(out_slave_fd))
+            .stderr(dup_stdio(stderr_slave.unwrap_or(slave_fd)));
+        let child = wrapped.spawn().expect("the child starts under setsid");
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        let reader_live = Arc::new(AtomicBool::new(true));
+        let awake = Arc::clone(&reader_live);
+        let reader = thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                if !awake.load(Ordering::Relaxed) {
+                    break;
+                }
+                // The bounded poll keeps the blocked window short, so the
+                // reader observes the stop flag and releases its own
+                // duplicates soon after `close_master` or
+                // `close_output_master`, which completes the master-side
+                // teardown.
+                let mut waited = [libc::pollfd {
+                    fd: read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                // SAFETY: `read_fd` serves this thread alone for its whole
+                // life; the poll list is local.
+                let ready = unsafe { libc::poll(waited.as_mut_ptr(), 1, 50) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if waited[0].revents & libc::POLLNVAL != 0 {
+                    break;
+                }
+                if ready == 0 {
+                    continue;
+                }
+                // SAFETY: `read_fd` serves this thread alone for its whole
+                // life; the buffer is local.
+                let read = unsafe { libc::read(read_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                if read <= 0 {
+                    break;
+                }
+                let read = read as usize;
+                if chunk[..read].windows(4).any(|part| part == b"\x1b[6n") {
+                    // The board asks for the cursor position; the fake
+                    // terminal answers with the home cell on the input
+                    // master, as a real terminal would: the reply rides
+                    // stdin even when stdout is a separate pair.
+                    let reply = b"\x1b[1;1R";
+                    let mut written = 0usize;
+                    while written < reply.len() {
+                        // SAFETY: `reply_fd` serves this thread alone for
+                        // its whole life.
+                        let n = unsafe {
+                            libc::write(
+                                reply_fd,
+                                reply[written..].as_ptr().cast(),
+                                reply.len() - written,
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                        written += n as usize;
+                    }
+                }
+                if let Ok(mut bytes) = sink.lock() {
+                    bytes.extend_from_slice(&chunk[..read]);
+                }
+            }
+            // The reader owns both descriptors for its whole life and no
+            // other thread closes them, so this single exit point avoids a
+            // close race with a blocked poll or read.
+            // SAFETY: each descriptor is closed exactly once, here and
+            // nowhere else.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(reply_fd);
+            }
+        });
+        Pty {
+            // SAFETY: the input master descriptor is owned by the returned
+            // file.
+            master: Some(unsafe { fs::File::from_raw_fd(master_fd) }),
+            out_master: if split {
+                // SAFETY: the output master descriptor is owned by the
+                // returned file.
+                Some(unsafe { fs::File::from_raw_fd(out_master_fd) })
+            } else {
+                None
+            },
+            reader_live,
+            slave: slave_fd,
+            out_slave: if split { Some(out_slave_fd) } else { None },
+            child: Some(child),
+            output,
+            reader: Some(reader),
+            original,
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_col: cols,
+            ws_row: rows,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let master = self
+            .master
+            .as_ref()
+            .expect("the master stays open while resizing");
+        // SAFETY: `master` is a valid descriptor and `size` is plain data.
+        let sized = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        assert_eq!(sized, 0, "the terminal is resized to {cols}x{rows}");
+        if let Some(out_master) = self.out_master.as_ref() {
+            // SAFETY: `out_master` is a valid descriptor and `size` is
+            // plain data.
+            let sized = unsafe { libc::ioctl(out_master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+            assert_eq!(sized, 0, "the output terminal is resized to {cols}x{rows}");
+        }
+    }
+
+    /// Closes the master side: the child sees end of file or errors on its
+    /// terminal, and the reader thread ends once its bounded poll observes
+    /// the flag and releases its own duplicates.
+    pub fn close_master(&mut self) {
+        self.reader_live.store(false, Ordering::Relaxed);
+        self.master = None;
+        self.out_master = None;
+    }
+
+    /// Closes only the output master of a split spawn: the child's writes
+    /// to its stdout fail while its input terminal stays alive, and the
+    /// reader exits within its bounded poll.
+    pub fn close_output_master(&mut self) {
+        self.reader_live.store(false, Ordering::Relaxed);
+        self.out_master = None;
+    }
+
+    /// Every byte the child has written so far.
+    pub fn output(&self) -> Vec<u8> {
+        self.output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn send(&self, bytes: &[u8]) {
+        let mut master = self
+            .master
+            .as_ref()
+            .expect("the master stays open while sending");
+        master
+            .write_all(bytes)
+            .expect("the bytes reach the terminal");
+    }
+
+    pub fn wait(&mut self, deadline: Duration) -> Option<ExitStatus> {
+        let end = Instant::now() + deadline;
+        loop {
+            if let Some(status) = self.poll_exit() {
+                return Some(status);
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn poll_exit(&mut self) -> Option<ExitStatus> {
+        self.child.as_mut()?.try_wait().ok().flatten()
+    }
+
+    /// The settings of the slave side, which survive the child.
+    pub fn termios(&self) -> libc::termios {
+        self.try_termios().expect("the slave descriptor answers")
+    }
+
+    /// The settings captured before the child started.
+    pub fn original_termios(&self) -> libc::termios {
+        self.original
+    }
+
+    fn try_termios(&self) -> Option<libc::termios> {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `slave` is a valid descriptor and the target is a whole
+        // `termios` value.
+        let probed = unsafe { libc::tcgetattr(self.slave, &mut termios) };
+        (probed == 0).then_some(termios)
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // The child leads a fresh session, so the negative pid reaches
+            // its whole group; the direct kill stays as the plain fallback.
+            // SAFETY: signals take no pointers and the pid belongs to this
+            // struct's own child.
+            let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.reader_live.store(false, Ordering::Relaxed);
+        self.master = None;
+        self.out_master = None;
+        // SAFETY: the retained slave descriptors are closed exactly once
+        // here, after the child is reaped and before the join, so the
+        // reader sees the end of the terminal.
+        unsafe { libc::close(self.slave) };
+        if let Some(out_slave) = self.out_slave.take() {
+            // SAFETY: the retained output slave descriptor is closed
+            // exactly once here.
+            unsafe { libc::close(out_slave) };
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum EscapeState {
+    Ground,
+    Escape,
+    Csi(bool, Vec<u8>),
+    Osc,
+    OscSlash,
+    Charset,
+}
+
+/// A minimal terminal emulator over the bytes a child wrote: two grids, the
+/// cursor, and the escapes the board's renderer emits.
+pub struct Screen {
+    cols: usize,
+    rows: usize,
+    main: Vec<Vec<char>>,
+    alt: Vec<Vec<char>>,
+    alt_active: bool,
+    cursor: (usize, usize),
+    saved: (usize, usize),
+    escape: EscapeState,
+    seen: usize,
+    carry: Vec<u8>,
+}
+
+impl Screen {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let cols = usize::from(cols);
+        let rows = usize::from(rows);
+        Self {
+            cols,
+            rows,
+            main: vec![vec![' '; cols]; rows],
+            alt: vec![vec![' '; cols]; rows],
+            alt_active: false,
+            cursor: (0, 0),
+            saved: (0, 0),
+            escape: EscapeState::Ground,
+            seen: 0,
+            carry: Vec::new(),
+        }
+    }
+
+    /// Feeds every byte the child wrote since the last poll.
+    pub fn poll(&mut self, pty: &Pty) {
+        let bytes = pty.output();
+        if bytes.len() > self.seen {
+            self.carry.extend_from_slice(&bytes[self.seen..]);
+            self.seen = bytes.len();
+            self.feed();
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = usize::from(cols);
+        self.rows = usize::from(rows);
+        for grid in [&mut self.main, &mut self.alt] {
+            grid.truncate(self.rows);
+            while grid.len() < self.rows {
+                grid.push(vec![' '; self.cols]);
+            }
+            for row in grid.iter_mut() {
+                row.truncate(self.cols);
+                while row.len() < self.cols {
+                    row.push(' ');
+                }
+            }
+        }
+        self.cursor.0 = self.cursor.0.min(self.rows - 1);
+        self.cursor.1 = self.cursor.1.min(self.cols - 1);
+    }
+
+    /// The visible rows with trailing blanks trimmed and empty bottom rows
+    /// dropped.
+    pub fn lines(&self) -> Vec<String> {
+        let grid = if self.alt_active {
+            &self.alt
+        } else {
+            &self.main
+        };
+        let mut lines: Vec<String> = grid
+            .iter()
+            .map(|row| row.iter().collect::<String>().trim_end().to_owned())
+            .collect();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
+
+    pub fn text(&self) -> String {
+        self.lines().join("\n")
+    }
+
+    fn grid(&mut self) -> &mut Vec<Vec<char>> {
+        if self.alt_active {
+            &mut self.alt
+        } else {
+            &mut self.main
+        }
+    }
+
+    fn feed(&mut self) {
+        let mut index = 0;
+        while index < self.carry.len() {
+            let byte = self.carry[index];
+            match std::mem::replace(&mut self.escape, EscapeState::Ground) {
+                EscapeState::Ground => match byte {
+                    0x1b => {
+                        self.escape = EscapeState::Escape;
+                        index += 1;
+                    }
+                    b'\r' => {
+                        self.cursor.1 = 0;
+                        index += 1;
+                    }
+                    b'\n' => {
+                        self.line_feed();
+                        index += 1;
+                    }
+                    0x08 => {
+                        self.cursor.1 = self.cursor.1.saturating_sub(1);
+                        index += 1;
+                    }
+                    0x00..=0x1f | 0x7f => {
+                        index += 1;
+                    }
+                    _ if byte < 0x80 => {
+                        self.put(byte as char);
+                        index += 1;
+                    }
+                    _ => match self.decode_char(index) {
+                        Some((c, len)) => {
+                            self.put(c);
+                            index += len;
+                        }
+                        None => break,
+                    },
+                },
+                EscapeState::Escape => {
+                    index += 1;
+                    match byte {
+                        b'[' => self.escape = EscapeState::Csi(false, Vec::new()),
+                        b']' => self.escape = EscapeState::Osc,
+                        b'(' | b')' => self.escape = EscapeState::Charset,
+                        _ => {}
+                    }
+                }
+                EscapeState::Csi(private, params) => {
+                    index += 1;
+                    match byte {
+                        b'?' if params.is_empty() => {
+                            self.escape = EscapeState::Csi(true, params);
+                        }
+                        0x30..=0x3f => {
+                            let mut params = params;
+                            params.push(byte);
+                            self.escape = EscapeState::Csi(private, params);
+                        }
+                        0x40..=0x7e => {
+                            let text = String::from_utf8_lossy(&params).into_owned();
+                            self.csi(private, &text, byte as char);
+                        }
+                        _ => self.escape = EscapeState::Csi(private, params),
+                    }
+                }
+                EscapeState::Osc => {
+                    index += 1;
+                    if byte == 0x1b {
+                        self.escape = EscapeState::OscSlash;
+                    } else if byte != 0x07 {
+                        self.escape = EscapeState::Osc;
+                    }
+                }
+                EscapeState::OscSlash | EscapeState::Charset => {
+                    index += 1;
+                }
+            }
+        }
+        self.carry.drain(..index);
+    }
+
+    fn decode_char(&self, start: usize) -> Option<(char, usize)> {
+        let bytes = self.carry.get(start..)?;
+        let len = match bytes.first()? {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => return Some(('\u{fffd}', 1)),
+        };
+        if bytes.len() < len {
+            return None;
+        }
+        match std::str::from_utf8(&bytes[..len]) {
+            Ok(text) => text.chars().next().map(|c| (c, len)),
+            Err(_) => Some(('\u{fffd}', 1)),
+        }
+    }
+
+    fn put(&mut self, c: char) {
+        let (row, col) = self.advance();
+        self.grid()[row][col] = c;
+    }
+
+    fn advance(&mut self) -> (usize, usize) {
+        let (mut row, mut col) = self.cursor;
+        if col >= self.cols {
+            col = 0;
+            row += 1;
+            if row >= self.rows {
+                self.scroll();
+                row = self.rows - 1;
+            }
+        }
+        self.cursor = (row, col + 1);
+        (row, col)
+    }
+
+    fn line_feed(&mut self) {
+        self.cursor.0 += 1;
+        if self.cursor.0 >= self.rows {
+            self.scroll();
+            self.cursor.0 = self.rows - 1;
+        }
+    }
+
+    fn scroll(&mut self) {
+        let cols = self.cols;
+        let grid = self.grid();
+        grid.remove(0);
+        grid.push(vec![' '; cols]);
+    }
+
+    fn switch_alt(&mut self, enter: bool) {
+        self.alt_active = enter;
+        let grid = self.grid();
+        for cells in grid.iter_mut() {
+            for cell in cells {
+                *cell = ' ';
+            }
+        }
+        self.cursor = (0, 0);
+    }
+
+    fn csi(&mut self, private: bool, params: &str, final_byte: char) {
+        if private && (final_byte == 'h' || final_byte == 'l') {
+            if params.split(';').any(|part| part == "1049") {
+                self.switch_alt(final_byte == 'h');
+            }
+            return;
+        }
+        let numbers: Vec<usize> = params
+            .split(';')
+            .map(|part| part.parse::<usize>().unwrap_or(1))
+            .collect();
+        let at = |index: usize| numbers.get(index).copied().unwrap_or(1).max(1);
+        let last_row = self.rows.saturating_sub(1);
+        let last_col = self.cols.saturating_sub(1);
+        match final_byte {
+            'H' | 'f' => {
+                self.cursor.0 = at(0).saturating_sub(1).min(last_row);
+                self.cursor.1 = at(1).saturating_sub(1).min(last_col);
+            }
+            'G' => self.cursor.1 = at(0).saturating_sub(1).min(last_col),
+            'd' => self.cursor.0 = at(0).saturating_sub(1).min(last_row),
+            'A' => self.cursor.0 = self.cursor.0.saturating_sub(at(0)),
+            'B' => self.cursor.0 = (self.cursor.0 + at(0)).min(last_row),
+            'C' => self.cursor.1 = (self.cursor.1 + at(0)).min(last_col),
+            'D' => self.cursor.1 = self.cursor.1.saturating_sub(at(0)),
+            'J' | 'K' => {
+                let mode = params
+                    .split(';')
+                    .next()
+                    .and_then(|part| part.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if final_byte == 'J' {
+                    self.erase_display(mode);
+                } else {
+                    self.erase_line(mode);
+                }
+            }
+            's' => self.saved = self.cursor,
+            'u' => self.cursor = self.saved,
+            _ => {}
+        }
+    }
+
+    fn erase_display(&mut self, mode: usize) {
+        let (row, col) = self.cursor;
+        let grid = self.grid();
+        match mode {
+            0 => {
+                for cells in grid.iter_mut().skip(row + 1) {
+                    for cell in cells {
+                        *cell = ' ';
+                    }
+                }
+                if let Some(cells) = grid.get_mut(row) {
+                    for cell in cells.iter_mut().skip(col) {
+                        *cell = ' ';
+                    }
+                }
+            }
+            1 => {
+                for cells in grid.iter_mut().take(row) {
+                    for cell in cells {
+                        *cell = ' ';
+                    }
+                }
+                if let Some(cells) = grid.get_mut(row) {
+                    for cell in cells.iter_mut().take(col + 1) {
+                        *cell = ' ';
+                    }
+                }
+            }
+            _ => {
+                for cells in grid.iter_mut() {
+                    for cell in cells {
+                        *cell = ' ';
+                    }
+                }
+            }
+        }
+    }
+
+    fn erase_line(&mut self, mode: usize) {
+        let (_, col) = self.cursor;
+        let row = self.cursor.0;
+        let grid = self.grid();
+        if let Some(cells) = grid.get_mut(row) {
+            match mode {
+                0 => {
+                    for cell in cells.iter_mut().skip(col) {
+                        *cell = ' ';
+                    }
+                }
+                1 => {
+                    for cell in cells.iter_mut().take(col + 1) {
+                        *cell = ' ';
+                    }
+                }
+                _ => {
+                    for cell in cells.iter_mut() {
+                        *cell = ' ';
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Polls the screen until `ready` holds or the deadline passes.
+pub fn wait_screen(
+    pty: &Pty,
+    screen: &mut Screen,
+    deadline: Duration,
+    ready: impl Fn(&str) -> bool,
+) -> bool {
+    let end = Instant::now() + deadline;
+    loop {
+        screen.poll(pty);
+        if ready(&screen.text()) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether the text carries a run of at least 64 hexadecimal characters, the
+/// shape of a session handle that must never reach the board.
+pub fn has_hex64(text: &str) -> bool {
+    let mut run = 0;
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run += 1;
+            if run >= 64 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
