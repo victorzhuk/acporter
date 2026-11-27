@@ -660,10 +660,24 @@ mod tests {
             ("{\"ok\":{\"revision\":1,\"build\":\"\"}}", false),
             ("{\"ok\":{\"revision\":1,\"build\":\"0.9.0\"}}", true),
         ] {
-            let (mine, mut theirs) = UnixStream::pair().unwrap();
+            let (mine, theirs) = UnixStream::pair().unwrap();
             let peer = thread::spawn(move || {
                 theirs.set_write_timeout(Some(TIMEOUT)).unwrap();
-                theirs.write_all(format!("{reply}\n").as_bytes()).unwrap();
+                theirs.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let mut reader = BufReader::new(theirs);
+                let mut hello = String::new();
+                reader.read_line(&mut hello).expect("the hello arrives");
+                let hello = serde_json::from_str::<Value>(&hello).expect("the hello is JSON");
+                assert_eq!(hello["op"], "hello", "the first frame is the hello");
+                assert_eq!(
+                    hello["versions"],
+                    serde_json::json!([ipc::REVISION]),
+                    "the hello announces the shared IPC revision"
+                );
+                reader
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .unwrap();
             });
             let client = Client::from_stream(mine, TIMEOUT);
             assert_eq!(client.is_ok(), good, "reply: {reply}");
