@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_acporter"))
@@ -71,6 +71,9 @@ fn cli_argument_grammar() {
         vec!["close"],
         vec!["close", "handle", "extra"],
         vec!["status", "handle", "extra"],
+        vec!["board", "--bogus"],
+        vec!["board", "--all", "x"],
+        vec!["board", "all"],
         vec!["stdio-bridge", "x"],
         vec!["mcp"],
         vec!["mcp", "x"],
@@ -87,6 +90,16 @@ fn cli_argument_grammar() {
     ] {
         assert_usage(&args);
     }
+}
+
+#[test]
+fn board_needs_a_terminal() {
+    let output = run(&["board"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: the board needs a terminal\n"
+    );
 }
 
 #[test]

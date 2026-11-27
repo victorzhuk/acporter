@@ -1,3 +1,4 @@
+mod board;
 mod cli;
 mod client;
 mod daemon;
@@ -10,7 +11,7 @@ mod telemetry;
 
 use std::{env, ffi::OsString, process::ExitCode};
 
-pub(crate) const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+pub(crate) const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let Some((command, rest)) = args.split_first() else {
@@ -21,7 +22,7 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         Some("gate") => gate::run(rest),
         Some("stdio-bridge") => mcp::run(rest),
         Some("setup") => setup::run(rest),
-        Some(name @ ("spawn" | "send" | "close" | "status")) => {
+        Some(name @ ("spawn" | "send" | "close" | "status" | "board")) => {
             let Some(rest) = rest
                 .iter()
                 .map(|arg| arg.to_str())
@@ -29,7 +30,11 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             else {
                 return Err((2, USAGE.to_string()));
             };
-            cli::run(name, &rest)
+            if name == "board" {
+                board::run(&rest)
+            } else {
+                cli::run(name, &rest)
+            }
         }
         _ => Err((2, USAGE.to_string())),
     }

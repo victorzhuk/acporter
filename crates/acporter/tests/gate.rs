@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn peer_path() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_acporter")).with_file_name("acp_peer")
