@@ -1166,13 +1166,17 @@ impl Supervisor {
             sessions.remove(&session.handle);
             (session, control)
         };
+        // Teardown writes the final cancel request, so the worker stays
+        // attributed until the stop completes.
+        let result = self
+            .shutdown(&session, control.as_deref())
+            .map(|_| ())
+            .map_err(Fault::Manager);
         self.observer.fact(Fact::Closed {
             worker: session.worker,
             expected: true,
         });
-        self.shutdown(&session, control.as_deref())
-            .map(|_| ())
-            .map_err(Fault::Manager)
+        result
     }
 
     pub fn status(&self, workspace: &Path, handle: Option<&str>) -> Result<Vec<Status>, Fault> {
@@ -1244,14 +1248,12 @@ impl Supervisor {
             }
             due
         };
-        for (session, _) in &due {
+        for (session, control) in due {
+            let _ = self.shutdown(&session, control.as_deref());
             self.observer.fact(Fact::Closed {
                 worker: session.worker,
                 expected: true,
             });
-        }
-        for (session, control) in due {
-            let _ = self.shutdown(&session, control.as_deref());
         }
     }
 
@@ -1395,14 +1397,15 @@ impl Supervisor {
             let info = self.manager.show(&session.unit).unwrap_or_default();
             return unit_outcome(&info);
         }
+        let outcome = match self.shutdown(session, control.as_deref()) {
+            Ok(outcome) => outcome,
+            Err(error) => error.to_string(),
+        };
         self.observer.fact(Fact::Closed {
             worker: session.worker,
             expected,
         });
-        match self.shutdown(session, control.as_deref()) {
-            Ok(outcome) => outcome,
-            Err(error) => error.to_string(),
-        }
+        outcome
     }
 
     fn shutdown(
