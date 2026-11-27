@@ -23,6 +23,7 @@ use session::registry::{Export, Telemetry};
 use session::supervisor::{Limits, Supervisor};
 
 pub(crate) mod detect;
+pub(crate) mod engine;
 pub(crate) mod export;
 pub(crate) mod history;
 
@@ -483,6 +484,8 @@ pub(crate) struct Collector {
     settings: Telemetry,
     export: Mutex<ExportHealth>,
     known_sources: BTreeSet<String>,
+    engines: Arc<engine::Engines>,
+    engine_findings: Mutex<Receiver<engine::EngineFinding>>,
 }
 
 impl Collector {
@@ -504,6 +507,8 @@ impl Collector {
                 )
             }
         };
+        let (findings, engine_findings) = sync_channel(engine::FINDING_QUEUE);
+        let engines = engine::Engines::start(&settings.detectors, findings);
         let collector = Arc::new(Self {
             state: Mutex::new(State::default()),
             publish: Mutex::new(()),
@@ -518,6 +523,8 @@ impl Collector {
             settings,
             export: Mutex::new(ExportHealth::default()),
             known_sources,
+            engines,
+            engine_findings: Mutex::new(engine_findings),
         });
         if let Some(endpoint) = endpoint {
             let exporter = Arc::clone(&collector);
@@ -634,6 +641,7 @@ impl Collector {
     /// Reads one resource sample for every worker and closes the minute
     /// that ended, if any.
     pub(crate) fn sample(&self, supervisor: &Supervisor, now: SystemTime) {
+        self.collect_engine_findings();
         let samples = supervisor.sample();
         let sampled = Instant::now();
         let minute = unix_minute_of(now);
@@ -730,6 +738,29 @@ impl Collector {
             },
         };
         self.submit_record(state, record);
+    }
+
+    /// Stores the findings validated engines returned since the last drain.
+    pub(crate) fn collect_engine_findings(&self) {
+        loop {
+            let finding = match lock(&self.engine_findings).try_recv() {
+                Ok(finding) => finding,
+                Err(_) => break,
+            };
+            let record = history::Record::Finding {
+                at: finding.at,
+                partition: partition_of(&finding.key),
+                finding: history::Finding {
+                    detector: finding.detector,
+                    rule: finding.rule,
+                    severity: finding.severity,
+                    source: finding.source,
+                    evidence: finding.evidence,
+                },
+            };
+            let mut state = lock(&self.state);
+            self.submit_record(&mut state, record);
+        }
     }
 
     fn flush_loss(&self, state: &mut State) {
@@ -852,7 +883,7 @@ impl Collector {
         object.extend(members);
         object.insert("history".into(), history);
         object.insert("exporter".into(), exporter);
-        object.insert("engines".into(), Value::Array(Vec::new()));
+        object.insert("engines".into(), self.engines.health());
         Value::Object(object)
     }
 
@@ -1086,6 +1117,7 @@ impl Collector {
         let _order = lock(&self.publish);
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         observation["seq"] = json!(seq);
+        self.engines.publish(observation);
         let mut dropped = false;
         let mut subscribers = lock(&self.subscribers);
         subscribers.retain_mut(|subscriber| {
@@ -2029,6 +2061,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use session::registry::Detector;
+
     fn noop_collector() -> Arc<Collector> {
         let history = history::History::spawn(None, 0);
         Collector::start(
@@ -2513,7 +2547,7 @@ mod tests {
 
     /// A collector over a real history directory; the uid follows
     /// `history.rs`'s `temp_history`, so the writer accepts the records.
-    fn history_collector() -> (tempfile::TempDir, Arc<Collector>) {
+    fn history_collector_with(telemetry: Telemetry) -> (tempfile::TempDir, Arc<Collector>) {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().expect("the history directory is created");
         let history = history::History::spawn(
@@ -2523,13 +2557,17 @@ mod tests {
                 .uid(),
         );
         let collector = Collector::start(
-            Telemetry::default(),
+            telemetry,
             Limits::default(),
             history,
             BTreeSet::from(["peer".to_owned()]),
         )
         .expect("the collector starts");
         (dir, collector)
+    }
+
+    fn history_collector() -> (tempfile::TempDir, Arc<Collector>) {
+        history_collector_with(Telemetry::default())
     }
 
     fn findings_of(collector: &Collector, key: &str) -> Vec<Value> {
@@ -2633,5 +2671,41 @@ mod tests {
         assert_eq!(observation["outcome"], json!("permission"));
         assert_eq!(observation["measure"]["elapsedMs"], json!(3210));
         assert_eq!(observation["measure"]["limitMs"], json!(300000));
+    }
+
+    #[test]
+    fn a_failing_engine_reports_restarts() {
+        let telemetry = Telemetry {
+            detectors: vec![Detector {
+                name: "watch".to_owned(),
+                argv: vec!["/bin/false".to_owned()],
+            }],
+            ..Telemetry::default()
+        };
+        let (_dir, collector) = history_collector_with(telemetry);
+        let scope = collector.scope(None).expect("the daemon scope resolves");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let watch = loop {
+            let snapshot = collector.snapshot(&scope);
+            let engines = snapshot["engines"].as_array().cloned().unwrap_or_default();
+            let watch = engines.first().cloned().unwrap_or(Value::Null);
+            if watch["restarts"]
+                .as_u64()
+                .is_some_and(|restarts| restarts >= 1)
+                && watch["lastError"]
+                    .as_str()
+                    .is_some_and(|error| error.starts_with("exited"))
+            {
+                break watch;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the engine never restarted: {watch}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(watch["name"], json!("watch"));
+        assert_eq!(watch["state"], json!("backoff"));
+        collector.engines.halt();
     }
 }
