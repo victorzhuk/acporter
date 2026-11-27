@@ -1052,7 +1052,13 @@ fn cancellation_before_registration_stays_silent() {
     );
     let handle = spawned["result"]["structuredContent"]["handle"]
         .as_str()
-        .expect("the handle")
+        .unwrap_or_else(|| {
+            panic!(
+                "the spawn answer carries no handle: {spawned}\nbridge: {}\ndaemon: {}",
+                bridge.dump(),
+                daemon.log()
+            )
+        })
         .to_owned();
 
     bridge.send(&json!({
@@ -1063,15 +1069,22 @@ fn cancellation_before_registration_stays_silent() {
         "params": call("acp_send", json!({"handle": handle, "prompt": "linger"}), modern_meta(false)),
     }));
     bridge.assert_silent_for("t", Duration::from_secs(5));
-    // The tombstoned cancel reaches the daemon before the send turn is
-    // busy, where cancel is a no-op; the close preempts the running
-    // linger turn, so the reclaim stays deterministic.
     let closed = bridge.request(
         "c1",
         "tools/call",
         call("acp_close", json!({"handle": handle}), modern_meta(false)),
     );
-    assert_eq!(closed["result"]["isError"], false);
+    // The cancel races the admission of the send. Before the admission it
+    // refuses the turn and this close reclaims the session; after it the
+    // turn is bound, and a worker that does not answer is released once
+    // `close_grace` passes, so the close answers `unknown_handle`.
+    assert!(
+        closed["result"]["isError"] == false
+            || closed["result"]["structuredContent"]["code"] == "unknown_handle",
+        "the close answer is outside the contract: {closed}\nbridge: {}\ndaemon: {}",
+        bridge.dump(),
+        daemon.log()
+    );
     assert!(wait_until(Duration::from_secs(10), || daemon
         .state_dirs()
         .is_empty()));
@@ -1087,7 +1100,13 @@ fn cancellation_before_registration_stays_silent() {
     );
     let handle = spawned["result"]["structuredContent"]["handle"]
         .as_str()
-        .expect("the handle")
+        .unwrap_or_else(|| {
+            panic!(
+                "the spawn answer carries no handle: {spawned}\nbridge: {}\ndaemon: {}",
+                bridge.dump(),
+                daemon.log()
+            )
+        })
         .to_owned();
     let mut params = call(
         "acp_send",
@@ -1118,7 +1137,13 @@ fn cancellation_before_registration_stays_silent() {
         "tools/call",
         call("acp_close", json!({"handle": handle}), modern_meta(false)),
     );
-    assert_eq!(closed["result"]["isError"], false);
+    assert_eq!(
+        closed["result"]["isError"],
+        false,
+        "the close answer is outside the contract: {closed}\nbridge: {}\ndaemon: {}",
+        bridge.dump(),
+        daemon.log()
+    );
     assert!(wait_until(Duration::from_secs(10), || daemon
         .state_dirs()
         .is_empty()));
