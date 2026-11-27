@@ -1,0 +1,56 @@
+# Native telemetry
+
+The daemon measures workload from startup, whether or not a client reads telemetry. It counts IPC and ACP bytes from the daemon's perspective, including newline delimiters. Complete frames count once. Partial transfers count as bytes only. The shared handshake, observation traffic, and export traffic are excluded. Unattributable caller traffic stays at daemon scope. A source outside the registry adds no source label.
+
+Snapshots include worker state, resource samples, rejection and backpressure counts, and latency distributions for cold readiness, warm first answer, turn duration, and permission wait. A failed resource read is unavailable, not zero. Telemetry does not retain prompts, answers, permission payloads, tool arguments, session handles, or raw tool call IDs. It does not measure provider network traffic, token use, or billing.
+
+## Private IPC reads
+
+Use the same-user daemon socket after the normal handshake. All three operations accept optional `cwd`. It must resolve to an existing absolute directory. Omit it for daemon scope. An invalid directory returns `invalid_workspace`.
+
+| `op` | Request and result |
+|---|---|
+| `snapshot` | `cwd` only. Returns the versioned current view with daemon instance, counters, timing distributions, workers, coverage, and history and export health. |
+| `history` | First page: optional `source`, `from`, `to`, `limit`. Bounds are Unix minutes, with `to` exclusive. Rows are newest first. The default page size is 60 and the maximum is 360. Next page: send `cursor` with the same `cwd` and `source` and no window fields. A cursor from another scope, filter, or instance returns `foreign_cursor`. If pruning removed the next page, `expired_cursor` means start again. Storage failure can return `history_unavailable`. |
+| `observe` | `cwd` only. Streams `observation` frames under the request ID. Each event carries `seq`, `kind`, `at`, `workspace`, `source`, `worker`, `measure`, `outcome`, and `tool`. A full observer table returns `busy`. Slow observers can lose events. Gap events identify dropped coverage without changing workload counters. |
+
+Live delivery allows 64 subscribers and 256 queued observations per subscriber. History keeps at most 256 active cursors.
+
+## Local history
+
+History lives in `$XDG_STATE_HOME/acporter/telemetry`, or `$HOME/.local/state/acporter/telemetry` if the XDG variable is unset. The daemon owns the directories (0700) and files (0600). A private workspace index maps stable workspace keys to canonical paths and display labels. The history segments use keys, not full workspace paths.
+
+Rotating segments store daemon starts, completed UTC minute aggregates, findings, and coverage gaps. A `data` row has measurements. A `zero` row has known coverage and no matching activity. A `gap` row reports unavailable coverage, such as downtime, storage loss, a truncated write, or an uncovered interval. A restart preserves complete records and marks incomplete tails as gaps. Retention is capped at 14 days and 64 MiB across segments. Storage failure degrades history without blocking turns.
+
+## Optional export
+
+Export defaults to `noop` and opens no collector connection. Local collection and history remain active. To enable export, add this table to the daemon's `config.toml`:
+
+```toml
+[telemetry]
+export = "otlp"
+endpoint = "http://127.0.0.1:4318/v1/metrics"
+interval_secs = 60
+```
+
+The endpoint must be HTTP with a loopback IP literal and explicit port. IPv6 loopback is `[::1]`. The interval accepts 1 through 3600 seconds, default 60. The daemon sends cumulative counters and histograms and current gauges in OTLP/HTTP protobuf. Vector 0.57.0 accepts protobuf on this endpoint, not OTLP/JSON, and requires unpacked histogram bucket counts and explicit bounds. The collector owns onward transport.
+
+Export attributes are limited to enumerated link, direction, operation, outcome, and reason, plus configured registry source labels. The snapshot reports `mode`, `lastSuccess`, `attempted`, `succeeded`, `failed`, `rejected`, `partial`, and `lastError`. Requests and retries are bounded. Failed batches are not replayed from disk.
+
+## Acceptance record
+
+2026-11-27. acporter 0.1.0 on Linux 7.3.6-1-cachyos-bore. Vector 0.57.0.
+
+The four traffic legs matched the independent instruments in all three runs with observation and export varied. In each pair below, bytes precede frames, then inbound precedes outbound. The real full-volume test returned ENOSPC while a subsequent turn still completed. The warm-status p95 is a baseline, not a release threshold for this change.
+
+```text
+TELEMETRY_RECORD | traffic | A | ipc 507 4 538 8 | acp 1542 11 611 5
+TELEMETRY_RECORD | traffic | B | ipc 507 4 538 8 | acp 1542 11 611 5
+TELEMETRY_RECORD | traffic | C | ipc 507 4 538 8 | acp 1542 11 611 5
+TELEMETRY_RECORD | limits | maxSessions=16 maxPendingStarts=4 maxConnections=64 memoryMax=2147483648 memorySwapMax=0 tasksMax=512 startTimeoutMs=60000 turnTimeoutMs=1800000 permissionTimeoutMs=300000
+TELEMETRY_RECORD | elapsed | coldReadinessMs=41.104805 turnDurationMs=0.183215 turnSamples=1 permissionWaitMs=0.0
+TELEMETRY_RECORD | warm-status-p95 | p95Us=20 samples=200 concurrency=1 payloadBytes=32
+TELEMETRY_RECORD | vector | vector 0.57.0 (x86_64-unknown-linux-gnu) | events=52
+```
+
+Vector forwarded cumulative values that matched the daemon snapshot, an explicit zero worker gauge, and the cold-readiness histogram. The check also verified the bounded metric tags and Vector's resource and scope metadata, including the build version in `resource.service.version`.

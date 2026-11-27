@@ -10,7 +10,7 @@ Support local inspection and optional aggregate export throughout the daemon lif
 
 ## Decisions
 
-The daemon owns the versioned snapshot and paged history operations for both workspace and explicit same-user daemon scope. Bind each page cursor to the query filters, scope and daemon instance. If retention removes the next page, return an expired cursor so the reader can restart the query. Prove both operations with a private IPC client before the terminal board exists.
+The daemon owns the versioned snapshot and paged history operations for both workspace and explicit same-user daemon scope. Bind each page cursor to the query filters, scope and daemon instance. If retention removes the next page, return an expired cursor so the reader can restart the query. Prove both operations with a private IPC client before the terminal board exists. The read operations are the IPC operations snapshot, history and observe; telemetry settings live in the telemetry table of config.toml (export, endpoint, interval_secs).
 
 Classify caller traffic per operation on connections that carry both workload and observation queries. Exclude the shared IPC handshake from all workload totals. Attribute a response and its updates to the originating operation. Keep unclassifiable caller bytes out of workspace totals.
 
@@ -22,7 +22,7 @@ Build observations from allowlisted fields before fan-out. Translate tool-call i
 
 Keep a single bounded background writer. Rotate owner-only history segments below the user's XDG state directory. Partition by a stable local workspace key derived from the canonical directory. Retain a display label that distinguishes projects with the same basename. Use wall-clock UTC minute buckets for queries, monotonic time for measured durations, and daemon instance identity to distinguish restarts. Record counter deltas and fixed histogram bucket counts, sums and sample counts. Prune all segment types against the combined cap. Keep completed buckets on restart, ignore incomplete tails and mark intervals of lost coverage. [XDG state directory](https://specifications.freedesktop.org/basedir/latest/)
 
-Use OTLP/HTTP JSON metrics at the configured loopback Collector endpoint. Give the exporter its own bounded worker. Export cumulative counters and histograms with an instance start time and current gauges. Keep request timeouts, response size, retries and backoff finite. Surface exporter mode, last success and loss. The Collector owns onward transport. [OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
+Use OTLP/HTTP protobuf metrics at the configured loopback Collector endpoint; the chosen Collector accepts no OTLP/JSON on its HTTP endpoint. Give the exporter its own bounded worker. Export cumulative counters and histograms with an instance start time and current gauges. Keep request timeouts, response size, retries and backoff finite. Surface exporter mode, last success and loss. The Collector owns onward transport. [OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
 
 ## Risks / Trade-offs
 
