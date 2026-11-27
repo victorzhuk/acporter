@@ -650,6 +650,38 @@ mod tests {
         out
     }
 
+    /// Reads one bounded request so the fixture close carries no unread
+    /// bytes and never resets the connection before the client reads.
+    fn consume_request(stream: &mut TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 2048];
+        let split = loop {
+            if let Some(index) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+            if raw.len() > HEADER_CAP {
+                return;
+            }
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => raw.extend_from_slice(&buffer[..read]),
+            }
+        };
+        let declared = str::from_utf8(&raw[..split])
+            .ok()
+            .and_then(content_length)
+            .unwrap_or(0)
+            .min(BODY_CAP);
+        let mut body = raw.len() - split;
+        while body < declared {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => body += read,
+            }
+        }
+    }
+
     fn responder(scripts: &[Vec<u8>]) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -659,6 +691,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
+                consume_request(&mut stream);
                 let _ = stream.write_all(&script);
             }
         });
