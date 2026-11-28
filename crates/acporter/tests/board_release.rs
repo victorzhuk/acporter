@@ -207,13 +207,13 @@ fn read_http_body(stream: &mut TcpStream, head: &str) -> Vec<u8> {
 /// acceptance step never ran.
 fn release_exe() -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/x86_64-unknown-linux-musl/release/acporter");
+        .join("../../target/x86_64-unknown-linux-musl/release-musl/acporter");
     path.canonicalize().unwrap_or_else(|error| {
         panic!(
             "the musl release binary is missing ({error}); build it first:\n  \
              rustup target add x86_64-unknown-linux-musl\n  \
-             cargo rustc --locked --release -j 2 --target x86_64-unknown-linux-musl \
-             -p acporter --bin acporter -- -C strip=symbols"
+             cargo build --locked --profile release-musl -j 2 \
+             --target x86_64-unknown-linux-musl -p acporter --bin acporter"
         )
     })
 }

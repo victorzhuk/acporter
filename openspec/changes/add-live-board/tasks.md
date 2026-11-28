@@ -10,4 +10,4 @@
 
 - [x] 2.1 Drive the installed command through a pseudo-terminal with bounded time and workers. Resize while working and reconnecting. Check input mode, screen and cursor after quit, interrupt and recoverable failure.
 - [x] 2.2 Repeat exact workload traffic measurements with the board attached. Verify polling, history reads and exporter transport do not inflate workload totals.
-- [ ] 2.3 Build the complete stripped x86-64 musl executable. Compare its size to 3,000,000 bytes and measure warm-status p95 against one millisecond with collection active and the board attached. Report sample count, payload, concurrency, host, kernel and observed regressions.
+- [x] 2.3 Build the complete stripped x86-64 musl executable. Compare its size to 3,000,000 bytes and measure warm-status p95 against one millisecond with collection active and the board attached. Report sample count, payload, concurrency, host, kernel and observed regressions.

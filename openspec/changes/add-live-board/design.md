@@ -16,6 +16,8 @@ Use one full-screen Ratatui view. Put connection state, sample age, counts and f
 
 Use color sparingly for state, with text equivalents. On narrow terminals move CPU, memory and traffic detail into the detail view before hiding state or wait age. At unusable dimensions show a resize hint. Escape terminal control characters in all labels. Distinguish zero traffic, missing samples and disconnection. On reconnect, refresh scope and clear stale worker selections before displaying live data. Keep polling independent of input and exit cleanly even when the daemon is offline. [Ratatui backends](https://ratatui.rs/concepts/backends/)
 
+Build the stripped x86-64 musl executable with `release-musl`. This profile inherits `release` and adds size optimization, thin LTO, and symbol stripping. It leaves the ordinary release profile and panic behavior unchanged.
+
 ## Risks / Trade-offs
 
 A renderer test can check layout but cannot establish terminal cleanup. Use a real pseudo-terminal for resize, interrupt and error recovery. Measure the stripped release with the terminal backend linked into the same executable.

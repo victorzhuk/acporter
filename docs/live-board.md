@@ -61,7 +61,7 @@ BOARD_RECORD | release | bytes=3453792 limit=3000000 target=x86_64-unknown-linux
 BOARD_RECORD | warm-status-p95 | p95Us=76 samples=200 concurrency=1 spacingMs=5 payloadBytes=32 targetUs=1000 daemon=release board=attached exporter=noop
 ```
 
-Final verification:
+Default-profile rerun:
 
 ```text
 BOARD_RECORD | traffic | A | ipc 507 4 538 8 | acp 1550 11 614 5
@@ -70,4 +70,22 @@ BOARD_RECORD | release | bytes=3453792 limit=3000000 target=x86_64-unknown-linux
 BOARD_RECORD | warm-status-p95 | p95Us=42 samples=200 concurrency=1 spacingMs=5 payloadBytes=32 targetUs=1000 daemon=release board=attached exporter=noop
 ```
 
-The stripped, statically linked PIE exceeded 3,000,000 bytes by 453,792 bytes under the default release profile. Warm-status p95 met the one-millisecond gate in both runs. Release acceptance remains open on size.
+Both default-profile runs exceeded the size limit by 453,792 bytes. Both met the one-millisecond latency limit.
+
+Rebuild the stripped x86-64 musl executable with the size-tuned profile. The ordinary `release` profile stays unchanged.
+
+```sh
+cargo build --locked --profile release-musl -j 2 \
+  --target x86_64-unknown-linux-musl -p acporter --bin acporter
+```
+
+The final run used the same host, with load averages of 7.06, 3.47, and 1.47. The executable was a stripped static PIE with no ELF interpreter or dynamic library dependencies.
+
+```text
+BOARD_RECORD | traffic | A | ipc 507 4 538 8 | acp 1550 11 614 5
+BOARD_RECORD | traffic | B | ipc 507 4 538 8 | acp 1550 11 614 5
+BOARD_RECORD | release | bytes=2790240 limit=3000000 target=x86_64-unknown-linux-musl
+BOARD_RECORD | warm-status-p95 | p95Us=77 samples=200 concurrency=1 spacingMs=5 payloadBytes=32 targetUs=1000 daemon=release board=attached exporter=noop
+```
+
+The tuned build met both limits: 2,790,240 bytes and 77 microseconds warm-status p95.
