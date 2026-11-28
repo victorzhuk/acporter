@@ -6,6 +6,8 @@ The board is a read-only, keyboard-only view of live workers, broker traffic, fi
 
 Run `acporter board` for the canonical launch workspace or `acporter board --all` for every workspace served by your daemon. Stdout must be a terminal. The board can start, stay open, and exit while the daemon is offline. Quit and Ctrl-C exit with status `0`. Terminal errors exit with `1`, and invalid arguments exit with `2`.
 
+For a current-workspace session summary, use `acporter status`. For machine-readable output, use `acporter --json status`. Run `acporter help board` for launch options and controls.
+
 ## Keys
 
 | Key | Main | Detail | History |

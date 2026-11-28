@@ -36,9 +36,27 @@ fn cli(daemon: &Daemon, workspace: &Path, args: &[&str]) -> Output {
 }
 
 fn result(output: &Output) -> Value {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|error| panic!("stdout {stdout:?} is not one JSON line: {error}"))
+    json_result(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parses exactly one compact, newline-terminated JSON line; anything
+/// else, including multi-line or pretty-printed output, fails.
+fn json_result(stdout: &str) -> Value {
+    let Some(line) = stdout.strip_suffix('\n') else {
+        panic!("stdout {stdout:?} is not newline-terminated");
+    };
+    assert!(
+        !line.contains('\n'),
+        "stdout {stdout:?} is not one JSON line"
+    );
+    let value: Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("stdout {stdout:?} is not one JSON line: {error}"));
+    assert_eq!(
+        serde_json::to_string(&value).unwrap(),
+        line,
+        "stdout {stdout:?} is not compact JSON"
+    );
+    value
 }
 
 fn is_handle(value: &Value) -> bool {
@@ -179,17 +197,10 @@ fn cli_terminal_choice_reaches_only_its_action() {
 
     let mut base = daemon.command(&["spawn", "peer", "permission"]);
     base.current_dir(ws.path());
-    let program = base.get_program().to_owned();
-    let mut command = wrapped(Command::new("script"), &base);
     // `script` runs the CLI on a pty it owns, so /dev/tty answers the
     // permission prompt; -q -e keeps the output quiet and propagates the
     // exit code.
-    command.arg("-qec").arg(format!(
-        "'{}' spawn peer permission",
-        program.to_string_lossy()
-    ));
-    command.arg("/dev/null");
-    command.env("SHELL", "/bin/sh");
+    let mut command = script(&base, script_line(&base));
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -210,11 +221,14 @@ fn cli_terminal_choice_reaches_only_its_action() {
             break;
         }
         pty.push_str(&String::from_utf8_lossy(&chunk[..read]));
-        if pty.contains("Choice: ") {
+        if pty.contains("Choice (Enter cancels): ") {
             break;
         }
     }
-    assert!(pty.contains("Choice: "), "the prompt appears: {pty}");
+    assert!(
+        pty.contains("Choice (Enter cancels): "),
+        "the prompt appears: {pty}"
+    );
     stdin.write_all(b"2\n").expect("the choice is written");
     stdin.flush().expect("the choice is flushed");
     let status = child.wait().expect("script exits");
@@ -227,19 +241,91 @@ fn cli_terminal_choice_reaches_only_its_action() {
     pty.push_str(&rest);
     drop(stderr);
     assert_eq!(status.code(), Some(0), "pty: {pty}");
-    assert!(
-        pty.contains("Permission requested: Run tests (call_2)"),
-        "pty: {pty}"
-    );
-    let line = pty
+    assert!(pty.contains("Permission: Run tests (call_2)"), "pty: {pty}");
+    let handle_line = pty
         .lines()
-        .find(|line| {
-            serde_json::from_str::<Value>(line)
-                .is_ok_and(|value| value["stopReason"] == "end_turn" && is_handle(&value["handle"]))
-        })
-        .unwrap_or_else(|| panic!("the pty output carries the spawn result: {pty}"));
-    let spawned: Value = serde_json::from_str(line).expect("the spawn result line is valid JSON");
-    assert!(is_handle(&spawned["handle"]), "line: {line}");
+        .find(|line| line.starts_with("Handle: "))
+        .unwrap_or_else(|| panic!("the pty output carries the spawn handle: {pty}"));
+    let handle = handle_line
+        .strip_prefix("Handle: ")
+        .expect("the handle")
+        .trim();
+    assert!(
+        handle.len() == 64 && handle.chars().all(|c| c.is_ascii_hexdigit()),
+        "line: {handle_line}"
+    );
+    assert!(pty.contains("Stop: end_turn"), "pty: {pty}");
+
+    let state = state_dir(&daemon);
+    assert_eq!(
+        fs::read_to_string(state.join("permission.txt")).expect("permission.txt"),
+        "selected:reject\n"
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("decisions.log")).expect("decisions.log"),
+        "call_2 selected:reject\n"
+    );
+}
+
+#[ignore]
+#[test]
+fn cli_permission_menu_stays_on_the_terminal() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+
+    let stdout_path = ws.path().join("result.json");
+    let mut base = daemon.command(&["spawn", "peer", "permission"]);
+    base.current_dir(ws.path());
+    // stdout lands in a file inside the script line, so the CLI sees a
+    // redirected stdout: the menu goes to /dev/tty, the result to the
+    // file as machine output.
+    let line = format!(
+        "{} >{}",
+        script_line(&base),
+        shell_quote(&stdout_path.display().to_string())
+    );
+    let mut command = script(&base, line);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("script starts");
+
+    let mut stdin = child.stdin.take().expect("script stdin");
+    let mut stdout = child.stdout.take().expect("script stdout");
+    let stderr = child.stderr.take().expect("script stderr");
+    let mut pty_out = String::new();
+    loop {
+        let mut chunk = [0u8; 4096];
+        let read = stdout.read(&mut chunk).expect("the pty output is read");
+        if read == 0 {
+            break;
+        }
+        pty_out.push_str(&String::from_utf8_lossy(&chunk[..read]));
+        if pty_out.contains("Choice (Enter cancels): ") {
+            break;
+        }
+    }
+    assert!(
+        pty_out.contains("Permission: Run tests (call_2)"),
+        "the menu appears on the terminal: {pty_out}"
+    );
+    assert!(
+        pty_out.contains("Choice (Enter cancels): "),
+        "the prompt appears on the terminal: {pty_out}"
+    );
+    stdin.write_all(b"2\n").expect("the choice is written");
+    stdin.flush().expect("the choice is flushed");
+    let status = child.wait().expect("script exits");
+    drop(stdin);
+    drop(stderr);
+    assert_eq!(status.code(), Some(0), "pty: {pty_out}");
+
+    let redirected = fs::read_to_string(&stdout_path).expect("the redirected result");
+    let result = json_result(&redirected);
+    assert!(is_handle(&result["handle"]), "result: {result}");
+    assert_eq!(result["stopReason"], "end_turn");
 
     let state = state_dir(&daemon);
     assert_eq!(
@@ -279,4 +365,131 @@ fn cli_reports_output_limit_and_progress_rules() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+/// One POSIX shell word: single-quoted, embedded quotes split apart.
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// The `sh -c` line for `script`: the program and its operands, each
+/// quoted so spaces and metacharacters stay one argument.
+fn script_line(base: &Command) -> String {
+    let mut line = shell_quote(&base.get_program().to_string_lossy());
+    for arg in base.get_args() {
+        line.push(' ');
+        line.push_str(&shell_quote(&arg.to_string_lossy()));
+    }
+    line
+}
+
+/// `script -qec LINE /dev/null` carrying the workspace and daemon
+/// environment: a pty whose shell runs `LINE`.
+fn script(base: &Command, line: String) -> Command {
+    let mut command = wrapped(Command::new("script"), base);
+    command.arg("-qec").arg(line);
+    command.arg("/dev/null");
+    command.env("SHELL", "/bin/sh");
+    command
+}
+
+/// Runs one command on a pty and returns its output with CRLF line
+/// endings normalized.
+fn pty(daemon: &Daemon, ws: &Path, args: &[&str]) -> String {
+    let mut base = daemon.command(args);
+    base.current_dir(ws);
+    let mut command = script(&base, script_line(&base));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command.output().expect("script runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+#[ignore]
+#[test]
+fn cli_terminal_results_are_human() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+
+    let pty_out = pty(&daemon, ws.path(), &["spawn", "peer", "notify"]);
+    let handle_line = pty_out
+        .lines()
+        .find(|line| line.starts_with("Handle: "))
+        .unwrap_or_else(|| panic!("the pty output carries the handle: {pty_out}"));
+    let handle = handle_line.strip_prefix("Handle: ").expect("the handle");
+    assert!(
+        handle.len() == 64 && handle.chars().all(|c| c.is_ascii_hexdigit()),
+        "line: {handle_line}"
+    );
+    assert!(pty_out.contains("Stop: end_turn"), "{pty_out}");
+    assert!(pty_out.contains("\n\nhello world"), "{pty_out}");
+
+    let pty_out = pty(&daemon, ws.path(), &["status"]);
+    assert!(
+        pty_out
+            .lines()
+            .any(|line| line == "SOURCE  STATE  MEMORY (B)  CPU (us)"),
+        "{pty_out}"
+    );
+    let session_row = pty_out
+        .lines()
+        .find(|line| line.starts_with("peer "))
+        .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
+    let cells: Vec<&str> = session_row.split_whitespace().collect();
+    assert_eq!(cells[0], "peer");
+    assert_eq!(cells[1], "idle");
+    let memory_cell = cells[2];
+    let cpu_cell = cells[3];
+    assert!(
+        memory_cell.parse::<u64>().is_ok() || memory_cell == "-",
+        "memory cell {memory_cell:?}"
+    );
+    assert!(
+        cpu_cell.parse::<u64>().is_ok() || cpu_cell == "-",
+        "cpu cell {cpu_cell:?}"
+    );
+
+    let pty_out = pty(&daemon, ws.path(), &["status", handle]);
+    assert!(
+        pty_out
+            .lines()
+            .any(|line| line == "SOURCE  STATE  MEMORY (B)  CPU (us)"),
+        "{pty_out}"
+    );
+    let row = pty_out
+        .lines()
+        .find(|line| line.starts_with("peer "))
+        .unwrap_or_else(|| panic!("the single-session table shows the row: {pty_out}"));
+    assert_eq!(row.split_whitespace().nth(1), Some("idle"), "{row}");
+
+    let pty_out = pty(&daemon, ws.path(), &["send", handle, "reply hi"]);
+    assert!(pty_out.contains("Stop: end_turn"), "{pty_out}");
+    assert!(pty_out.contains("\n\nhi"), "{pty_out}");
+    assert!(!pty_out.contains("Handle: "), "{pty_out}");
+
+    let pty_out = pty(&daemon, ws.path(), &["--json", "status"]);
+    let listed = json_result(&pty_out);
+    assert_eq!(
+        listed["sessions"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+
+    let pty_out = pty(&daemon, ws.path(), &["close", handle]);
+    assert!(pty_out.contains("Session closed."), "{pty_out}");
+
+    let pty_out = pty(&daemon, ws.path(), &["status"]);
+    assert!(
+        pty_out.contains("No sessions in this workspace."),
+        "{pty_out}"
+    );
 }

@@ -8,8 +8,6 @@
 #[path = "../../acporter/src/gate.rs"]
 mod gate;
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;

@@ -1,8 +1,20 @@
-//! Command-line grammar and one-line error output of the acporter binary.
+//! Command-line grammar, help pages and one-line diagnostics of the
+//! acporter binary.
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--verify] | acporter install <TAG> --unit <PATH> | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const DAEMON: &str = "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]";
+const SPAWN: &str = "acporter spawn <SOURCE> <PROMPT>";
+const SEND: &str = "acporter send <HANDLE> <PROMPT>";
+const CLOSE: &str = "acporter close <HANDLE>";
+const STATUS: &str = "acporter status [HANDLE]";
+const BOARD: &str = "acporter board [--all]";
+const BRIDGE: &str = "acporter stdio-bridge";
+const SETUP: &str = "acporter setup <HOST> [--profile <NAME>] [--verify]";
+const INSTALL: &str = "acporter install <TAG> --unit <PATH>";
+const GATE: &str = "acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_acporter"))
@@ -12,7 +24,12 @@ fn run(args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn assert_usage(args: &[&str]) {
+fn usage_line(synopsis: &str, command: &str) -> String {
+    format!("acporter: invalid arguments. Usage: {synopsis}. See 'acporter {command} --help'.\n")
+}
+
+/// Exit 2, the one diagnostic line on stderr, and nothing on stdout.
+fn assert_usage(args: &[&str], expected: &str) {
     let output = run(args);
     assert_eq!(
         output.status.code(),
@@ -22,84 +39,327 @@ fn assert_usage(args: &[&str]) {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        format!("acporter: {USAGE}\n"),
+        expected,
         "args {args:?}"
+    );
+    assert!(output.stdout.is_empty(), "args {args:?} wrote stdout");
+}
+
+#[test]
+fn missing_command_points_at_help() {
+    assert_usage(&[], "acporter: missing command. Run 'acporter --help'.\n");
+}
+
+#[test]
+fn unknown_commands_point_at_help() {
+    for (args, name) in [
+        (vec!["bogus"], "bogus"),
+        (vec!["mcp"], "mcp"),
+        (vec!["mcp", "x"], "mcp"),
+        (vec!["--version", "x"], "--version"),
+    ] {
+        assert_usage(
+            &args,
+            &format!("acporter: unknown command '{name}'. Run 'acporter --help'.\n"),
+        );
+    }
+}
+
+#[test]
+fn invalid_command_names_stay_generic() {
+    let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .arg(OsString::from(OsStr::from_bytes(b"\xff")))
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: invalid command name. Run 'acporter --help'.\n"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn unknown_command_names_escape_control_characters() {
+    assert_usage(
+        &["\u{7}bell"],
+        "acporter: unknown command '\u{FFFD}bell'. Run 'acporter --help'.\n",
     );
 }
 
 #[test]
-fn daemon_argument_grammar() {
-    for args in [
-        vec!["daemon", "--memory-max-mib", "15"],
-        vec!["daemon", "--memory-max-mib", "1048577"],
-        vec!["daemon", "--memory-max-mib", "+16"],
-        vec!["daemon", "--memory-max-mib", "16x"],
-        vec!["daemon", "--memory-max-mib", "16", "--memory-max-mib", "32"],
-        vec!["daemon", "--permission-timeout-secs", "0"],
-        vec!["daemon", "--permission-timeout-secs", "3601"],
-        vec!["daemon", "--permission-timeout-secs", "x"],
-        vec![
+fn command_grammar_errors_name_their_syntax() {
+    for (args, synopsis, command) in [
+        (vec!["daemon", "--memory-max-mib", "15"], DAEMON, "daemon"),
+        (
+            vec!["daemon", "--memory-max-mib", "1048577"],
+            DAEMON,
             "daemon",
-            "--permission-timeout-secs",
-            "300",
-            "--permission-timeout-secs",
-            "900",
-        ],
-        vec![],
-        vec!["bogus"],
+        ),
+        (vec!["daemon", "--memory-max-mib", "+16"], DAEMON, "daemon"),
+        (vec!["daemon", "--memory-max-mib", "16x"], DAEMON, "daemon"),
+        (
+            vec!["daemon", "--memory-max-mib", "16", "--memory-max-mib", "32"],
+            DAEMON,
+            "daemon",
+        ),
+        (
+            vec!["daemon", "--permission-timeout-secs", "0"],
+            DAEMON,
+            "daemon",
+        ),
+        (
+            vec!["daemon", "--permission-timeout-secs", "3601"],
+            DAEMON,
+            "daemon",
+        ),
+        (
+            vec!["daemon", "--permission-timeout-secs", "x"],
+            DAEMON,
+            "daemon",
+        ),
+        (
+            vec![
+                "daemon",
+                "--permission-timeout-secs",
+                "300",
+                "--permission-timeout-secs",
+                "900",
+            ],
+            DAEMON,
+            "daemon",
+        ),
+        (vec!["spawn"], SPAWN, "spawn"),
+        (vec!["spawn", "peer"], SPAWN, "spawn"),
+        (vec!["spawn", "peer", "hi", "extra"], SPAWN, "spawn"),
+        (vec!["spawn", "--role"], SPAWN, "spawn"),
+        (vec!["send"], SEND, "send"),
+        (vec!["send", "handle"], SEND, "send"),
+        (vec!["send", "handle", "hi", "extra"], SEND, "send"),
+        (vec!["close"], CLOSE, "close"),
+        (vec!["close", "handle", "extra"], CLOSE, "close"),
+        (vec!["status", "handle", "extra"], STATUS, "status"),
+        (vec!["board", "--bogus"], BOARD, "board"),
+        (vec!["board", "--all", "x"], BOARD, "board"),
+        (vec!["board", "all"], BOARD, "board"),
+        (vec!["stdio-bridge", "x"], BRIDGE, "stdio-bridge"),
+        (vec!["setup"], SETUP, "setup"),
+        (vec!["setup", "omp", "--profile"], SETUP, "setup"),
+        (
+            vec!["setup", "omp", "--profile", "a", "--profile", "b"],
+            SETUP,
+            "setup",
+        ),
+        (vec!["setup", "omp", "--verify", "--verify"], SETUP, "setup"),
+        (vec!["setup", "omp", "--dry-run"], SETUP, "setup"),
+        (vec!["setup", "omp", "--bogus"], SETUP, "setup"),
+        (vec!["setup", "omp", "--profile", "../x"], SETUP, "setup"),
+        (vec!["setup", "omp", "extra"], SETUP, "setup"),
+        (vec!["install"], INSTALL, "install"),
+        (vec!["install", "v0.1.0"], INSTALL, "install"),
+        (vec!["install", "0.1.0", "--unit", "x"], INSTALL, "install"),
+        (vec!["install", "v1.0", "--unit", "x"], INSTALL, "install"),
+        (vec!["install", "v1.0.0", "--unit"], INSTALL, "install"),
+        (
+            vec!["install", "v1.0.0", "--unit", "x", "--unit", "y"],
+            INSTALL,
+            "install",
+        ),
+        (
+            vec!["install", "v1.0.0", "--bogus", "x"],
+            INSTALL,
+            "install",
+        ),
+        (
+            vec!["install", "v1.0.0-rc.1", "--unit", "x"],
+            INSTALL,
+            "install",
+        ),
     ] {
-        assert_usage(&args);
+        assert_usage(&args, &usage_line(synopsis, command));
     }
+}
 
+#[test]
+fn setup_mistakes_get_specific_reasons() {
+    let suffix = format!("Usage: {SETUP}. See 'acporter setup --help'.\n");
+    for (args, reason) in [
+        (vec!["setup", "nope"], "unsupported setup host 'nope'"),
+        (
+            vec!["setup", "pi", "--profile", "x"],
+            "pi does not accept --profile",
+        ),
+        (
+            vec!["setup", "agy", "--profile", "x"],
+            "agy does not accept --profile",
+        ),
+        (vec!["setup", "dsh"], "dsh requires --profile <NAME>"),
+    ] {
+        assert_usage(&args, &format!("acporter: {reason}. {suffix}"));
+    }
+}
+
+#[test]
+fn root_help_is_the_only_stdout_of_the_entry_points() {
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["help"],
+        vec!["help", "-h"],
+        vec!["help", "--help"],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "args {args:?}");
+        assert!(output.stderr.is_empty(), "args {args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("acporter "), "args {args:?}: {stdout}");
+        assert!(
+            stdout.contains("Usage: acporter [--json] COMMAND [ARGS]"),
+            "args {args:?}: {stdout}"
+        );
+        for section in [
+            "Sessions:",
+            "Setup and service:",
+            "Integration:",
+            "Options:",
+            "Next steps:",
+        ] {
+            assert!(stdout.contains(section), "args {args:?} misses {section}");
+        }
+        assert!(stdout.contains("acporter setup codex"), "{stdout}");
+        assert!(stdout.contains("acporter help spawn"), "{stdout}");
+        assert!(stdout.ends_with('\n'), "args {args:?}");
+        assert!(
+            !stdout.ends_with("\n\n"),
+            "args {args:?} ends in a blank line"
+        );
+    }
+}
+
+#[test]
+fn every_command_has_a_help_page() {
+    for (name, synopsis, marker) in [
+        ("daemon", DAEMON, "--permission-timeout-secs"),
+        ("spawn", SPAWN, "<SOURCE>"),
+        ("send", SEND, "<HANDLE>"),
+        ("close", CLOSE, "<HANDLE>"),
+        ("status", STATUS, "[HANDLE]"),
+        ("board", BOARD, "--all"),
+        ("stdio-bridge", BRIDGE, "stdio-bridge"),
+        ("setup", SETUP, "--verify"),
+        ("install", INSTALL, "--unit <PATH>"),
+        ("gate", GATE, "--env NAME"),
+    ] {
+        for args in [vec!["help", name], vec![name, "-h"], vec![name, "--help"]] {
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(0), "{name} {args:?}");
+            assert!(output.stderr.is_empty(), "{name} {args:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let heading = format!("Usage: {synopsis}\n\n");
+            assert!(stdout.starts_with(&heading), "{name} {args:?}: {stdout}");
+            assert!(stdout.contains(marker), "{name} misses {marker}");
+            assert!(stdout.contains("Example:"), "{name} misses an example");
+            assert!(stdout.ends_with('\n'), "{name} {args:?}");
+            assert!(!stdout.ends_with("\n\n"), "{name} ends in a blank line");
+        }
+    }
+}
+
+#[test]
+fn help_topics_are_usage_errors_like_unknown_commands() {
+    assert_usage(
+        &["help", "bogus"],
+        "acporter: unknown command 'bogus'. Run 'acporter --help'.\n",
+    );
+    for args in [vec!["-h", "x"], vec!["--help", "x"], vec!["help", "a", "b"]] {
+        assert_usage(
+            &args,
+            "acporter: invalid arguments. Usage: acporter help [COMMAND]. See 'acporter --help'.\n",
+        );
+    }
+}
+
+#[test]
+fn command_help_with_extra_operands_is_a_usage_error() {
+    for (command, synopsis) in [
+        ("daemon", DAEMON),
+        ("close", CLOSE),
+        ("status", STATUS),
+        ("board", BOARD),
+        ("stdio-bridge", BRIDGE),
+        ("setup", SETUP),
+        ("install", INSTALL),
+        ("gate", GATE),
+    ] {
+        for flag in ["-h", "--help"] {
+            assert_usage(&[command, flag, "extra"], &usage_line(synopsis, command));
+        }
+    }
+}
+
+#[test]
+fn help_flags_in_data_positions_stay_data() {
+    for args in [
+        vec!["spawn", "peer", "--help"],
+        vec!["send", "handle", "--help"],
+        vec!["spawn", "--help", "peer"],
+        vec!["send", "--help", "extra"],
+        vec!["--json", "spawn", "peer", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+            .args(&args)
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", "/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+    }
+}
+
+#[test]
+fn the_global_json_prefix_dispatches_the_session_command() {
+    let output = run(&["--json", "status"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn the_global_json_prefix_stays_scoped() {
+    let scope =
+        "acporter: --json applies only to spawn, send, status, close. Run 'acporter --help'.\n";
+    for args in [
+        vec!["--json"],
+        vec!["--json", "help"],
+        vec!["--json", "board"],
+        vec!["--json", "daemon"],
+        vec!["--json", "setup", "codex"],
+        vec!["--json", "install", "v1.0.0", "--unit", "x"],
+        vec!["--json", "gate", "--", "true"],
+        vec!["--json", "stdio-bridge"],
+    ] {
+        assert_usage(&args, scope);
+    }
+    assert_usage(
+        &["--json", "--json", "status"],
+        "acporter: --json given more than once. Run 'acporter --help'.\n",
+    );
+}
+
+#[test]
+fn daemon_argument_boundaries_stay_runtime_errors() {
     let output = run(&["daemon", "--memory-max-mib", "16"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         "acporter: XDG_RUNTIME_DIR is not set; a shared fallback is refused\n"
     );
-}
-
-#[test]
-fn cli_argument_grammar() {
-    for args in [
-        vec!["spawn"],
-        vec!["spawn", "peer"],
-        vec!["spawn", "peer", "hi", "extra"],
-        vec!["send"],
-        vec!["send", "handle"],
-        vec!["send", "handle", "hi", "extra"],
-        vec!["close"],
-        vec!["close", "handle", "extra"],
-        vec!["status", "handle", "extra"],
-        vec!["board", "--bogus"],
-        vec!["board", "--all", "x"],
-        vec!["board", "all"],
-        vec!["stdio-bridge", "x"],
-        vec!["mcp"],
-        vec!["mcp", "x"],
-        vec!["setup"],
-        vec!["setup", "nope"],
-        vec!["setup", "pi", "--profile", "x"],
-        vec!["setup", "agy", "--profile", "x"],
-        vec!["setup", "dsh"],
-        vec!["setup", "omp", "--profile"],
-        vec!["setup", "omp", "--profile", "a", "--profile", "b"],
-        vec!["setup", "omp", "--verify", "--verify"],
-        vec!["setup", "omp", "--dry-run"],
-        vec!["setup", "omp", "--bogus"],
-        vec!["setup", "omp", "--profile", "../x"],
-        vec!["setup", "omp", "extra"],
-        vec!["install"],
-        vec!["install", "v0.1.0"],
-        vec!["install", "0.1.0", "--unit", "x"],
-        vec!["install", "v1.0", "--unit", "x"],
-        vec!["install", "v1.0.0", "--unit"],
-        vec!["install", "v1.0.0", "--unit", "x", "--unit", "y"],
-        vec!["install", "v1.0.0", "--bogus", "x"],
-        vec!["install", "v1.0.0-rc.1", "--unit", "x"],
-    ] {
-        assert_usage(&args);
-    }
 }
 
 #[test]

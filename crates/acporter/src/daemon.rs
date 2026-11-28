@@ -159,31 +159,31 @@ fn limits(args: &[OsString]) -> Result<Limits, (i32, String)> {
         let slot = match flag.to_str() {
             Some("--memory-max-mib") => 0,
             Some("--permission-timeout-secs") => 1,
-            _ => return Err((2, super::USAGE.to_string())),
+            _ => return Err((2, super::help::usage_error("daemon"))),
         };
         if seen[slot] {
-            return Err((2, super::USAGE.to_string()));
+            return Err((2, super::help::usage_error("daemon")));
         }
         seen[slot] = true;
         let Some(value) = rest.get(1).and_then(|value| value.to_str()) else {
-            return Err((2, super::USAGE.to_string()));
+            return Err((2, super::help::usage_error("daemon")));
         };
         if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err((2, super::USAGE.to_string()));
+            return Err((2, super::help::usage_error("daemon")));
         }
         let Ok(parsed) = value.parse::<u64>() else {
-            return Err((2, super::USAGE.to_string()));
+            return Err((2, super::help::usage_error("daemon")));
         };
         match slot {
             0 => {
                 if !(16..=1_048_576).contains(&parsed) {
-                    return Err((2, super::USAGE.to_string()));
+                    return Err((2, super::help::usage_error("daemon")));
                 }
                 limits.memory_max = parsed << 20;
             }
             _ => {
                 if !(1..=1800).contains(&parsed) {
-                    return Err((2, super::USAGE.to_string()));
+                    return Err((2, super::help::usage_error("daemon")));
                 }
                 limits.permission_timeout = Duration::from_secs(parsed);
             }
@@ -1513,7 +1513,7 @@ mod tests {
         ] {
             assert_eq!(
                 limits(&args(&shape)),
-                Err((2, crate::USAGE.to_string())),
+                Err((2, crate::help::usage_error("daemon"))),
                 "shape {shape:?}"
             );
         }

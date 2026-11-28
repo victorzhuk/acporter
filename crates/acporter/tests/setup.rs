@@ -244,8 +244,13 @@ fn instructions_name_the_registration_and_write_nothing() {
         );
         assert_line(
             &output,
-            "Pass: exit 0 and one JSON line with \"status\":\"registered\". Any other result names the file and the problem on stderr: repair the existing acporter entry, then verify again. Keep every other setting. Print no configuration file and no secret.",
+            "Pass: exit 0 and one JSON line with \"status\":\"registered\".",
         );
+        assert_line(
+            &output,
+            "If it fails: read stderr, repair only the acporter entry, keep every other",
+        );
+        assert_line(&output, "setting, print no secret, and verify again.");
         assert_line(&output, &format!("acporter setup {host}{flag} --verify"));
         match host {
             "agy" => {

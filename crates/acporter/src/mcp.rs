@@ -27,9 +27,8 @@ use session::{
 };
 
 use crate::{
-    USAGE,
     client::{self, CallError, Client, Failure, Frame, Op},
-    endpoint,
+    endpoint, help,
     ipc::Request,
 };
 
@@ -507,7 +506,7 @@ struct Server {
 
 pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     if !args.is_empty() {
-        return Err((2, USAGE.to_string()));
+        return Err((2, help::usage_error("stdio-bridge")));
     }
     let workspace = match env::current_dir() {
         Ok(dir) => Ok(dir),

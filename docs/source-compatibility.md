@@ -3,6 +3,8 @@
 Recorded 2026-11-25 on Linux against the installed sources. Rows are printed by
 `cargo test --locked -p session --test live_sources -- --ignored --test-threads=1 --nocapture`.
 
+These rows measure source behavior and credential readiness, not a parent host's MCP registration. A source must be ready for provider calls independently of host registration. See the [host registration runbook](host-registration.md) to register and verify a parent host.
+
 | Source | Version | State | Init | Session | Prompt | Isolation | Without credentials | Credentials |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | agy | 1.5.14 | none | pass/pass | pass/pass | pass/pass | not-checked | pass/pass/pass | GEMINI_API_KEY:unset |

@@ -10,6 +10,14 @@ use std::{
 
 const RELEASE_LIMIT: usize = 64;
 
+/// The one gate synopsis. The session supervisor tests include this
+/// file, so the text stays self-contained and identical in both builds.
+pub(crate) const SYNOPSIS: &str = "acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+
+fn usage_error() -> String {
+    format!("invalid arguments. Usage: {SYNOPSIS}. See 'acporter gate --help'.")
+}
+
 pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let (names, program, arguments) = parse(args)?;
     if !released()? {
@@ -48,14 +56,14 @@ fn parse(args: &[OsString]) -> Selection<'_> {
     let mut rest = args;
     loop {
         let Some((head, tail)) = rest.split_first() else {
-            return Err((2, super::USAGE.to_string()));
+            return Err((2, usage_error()));
         };
         if head == "--env" {
             let Some(name) = tail.first() else {
-                return Err((2, super::USAGE.to_string()));
+                return Err((2, usage_error()));
             };
             if !valid_name(name) {
-                return Err((2, super::USAGE.to_string()));
+                return Err((2, usage_error()));
             }
             names.push(name.clone());
             rest = &tail[1..];
@@ -63,14 +71,14 @@ fn parse(args: &[OsString]) -> Selection<'_> {
             rest = tail;
             break;
         } else {
-            return Err((2, super::USAGE.to_string()));
+            return Err((2, usage_error()));
         }
     }
     let Some((program, arguments)) = rest.split_first() else {
-        return Err((2, super::USAGE.to_string()));
+        return Err((2, usage_error()));
     };
     if program.as_encoded_bytes().is_empty() {
-        return Err((2, super::USAGE.to_string()));
+        return Err((2, usage_error()));
     }
     Ok((names, program, arguments))
 }

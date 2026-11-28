@@ -1,5 +1,7 @@
 //! One-shot CLI commands over the shared client: spawn, send, close,
 //! status. Errors come back bare; `main` renders the `acporter:` line.
+//! On a terminal the results are human text; everywhere else, and with
+//! the global `--json` prefix, they stay one compact JSON line.
 
 use std::collections::VecDeque;
 use std::env;
@@ -12,9 +14,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use session::acp::{Decision, Permission};
 
-use crate::USAGE;
+use crate::board::{clean, hostile};
 use crate::client::{CALL, Client, Failure, Frame, Op, TURN};
 use crate::endpoint;
+use crate::help;
 use crate::ipc::Request;
 
 /// How often the permission wait checks for a terminal frame.
@@ -22,14 +25,24 @@ const POLL: Duration = Duration::from_millis(200);
 
 const CHOOSE_AGAIN: &str = "Choose a listed number.\n";
 
-pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
+/// Where a result goes: people read text on a terminal, everywhere
+/// else the compact JSON line is kept.
+#[derive(Clone, Copy)]
+enum Output {
+    Human,
+    Json,
+}
+
+const COLUMNS: [&str; 4] = ["SOURCE", "STATE", "MEMORY (B)", "CPU (us)"];
+
+pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)> {
     match (command, args) {
         ("spawn", [_, _])
         | ("send", [_, _])
         | ("close", [_])
         | ("status", [])
         | ("status", [_]) => {}
-        _ => return Err((2, USAGE.to_string())),
+        _ => return Err((2, help::usage_error(command))),
     }
     let cwd = env::current_dir()
         .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
@@ -37,6 +50,11 @@ pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
     let socket =
         endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let client = Client::connect(&socket, CALL).map_err(|error| (1, error.to_string()))?;
+    let output = if json || !io::stdout().is_terminal() {
+        Output::Json
+    } else {
+        Output::Human
+    };
     match (command, args) {
         ("spawn", [source, prompt]) => turn(
             &client,
@@ -47,6 +65,7 @@ pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
             },
             true,
             &workspace,
+            output,
         ),
         ("send", [handle, prompt]) => turn(
             &client,
@@ -57,6 +76,7 @@ pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
             },
             false,
             &workspace,
+            output,
         ),
         ("close", [handle]) => simple(
             &client,
@@ -64,6 +84,8 @@ pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
                 cwd: workspace.clone(),
                 handle: handle.to_string(),
             },
+            close_line,
+            output,
         ),
         ("status", []) => simple(
             &client,
@@ -71,6 +93,8 @@ pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
                 cwd: workspace.clone(),
                 handle: None,
             },
+            status_table,
+            output,
         ),
         ("status", [handle]) => simple(
             &client,
@@ -78,8 +102,10 @@ pub fn run(command: &str, args: &[&str]) -> Result<(), (i32, String)> {
                 cwd: workspace.clone(),
                 handle: Some(handle.to_string()),
             },
+            status_table,
+            output,
         ),
-        _ => Err((2, USAGE.to_string())),
+        _ => Err((2, help::usage_error(command))),
     }
 }
 
@@ -91,6 +117,7 @@ fn turn(
     request: Request,
     claim: bool,
     workspace: &str,
+    output: Output,
 ) -> Result<(), (i32, String)> {
     let op = client
         .request(request)
@@ -116,7 +143,7 @@ fn turn(
             }
         };
         match frame {
-            Frame::Ok(value) => return emit_turn(client, &value, claim, workspace),
+            Frame::Ok(value) => return emit_turn(client, &value, claim, workspace, output),
             Frame::Error { message, .. } => return Err((1, message)),
             Frame::Update(update) => progress(&update),
             Frame::Permission {
@@ -126,7 +153,9 @@ fn turn(
                     .map_err(|error| (1, error.to_string()))?
                 {
                     match frame {
-                        Frame::Ok(value) => return emit_turn(client, &value, claim, workspace),
+                        Frame::Ok(value) => {
+                            return emit_turn(client, &value, claim, workspace, output);
+                        }
                         Frame::Error { message, .. } => return Err((1, message)),
                         _ => {}
                     }
@@ -142,8 +171,12 @@ fn emit_turn(
     value: &Value,
     claim: bool,
     workspace: &str,
+    output: Output,
 ) -> Result<(), (i32, String)> {
-    let line = serde_json::to_string(value).expect("ok values are valid JSON");
+    let line = match output {
+        Output::Json => json_line(value),
+        Output::Human => turn_text(value),
+    };
     print_result(&line)?;
     if claim && let Some(handle) = value.get("handle").and_then(Value::as_str) {
         client
@@ -153,12 +186,144 @@ fn emit_turn(
     Ok(())
 }
 
-fn simple(client: &Client, request: Request) -> Result<(), (i32, String)> {
+fn simple(
+    client: &Client,
+    request: Request,
+    render: fn(&Value) -> String,
+    output: Output,
+) -> Result<(), (i32, String)> {
     let value = client
         .call(request, CALL)
         .map_err(|error| (1, error.to_string()))?;
-    let line = serde_json::to_string(&value).expect("ok values are valid JSON");
+    let line = match output {
+        Output::Json => json_line(&value),
+        Output::Human => render(&value),
+    };
     print_result(&line)
+}
+
+/// One compact JSON line for the machine surface of a result.
+fn json_line(value: &Value) -> String {
+    serde_json::to_string(value).expect("ok values are valid JSON")
+}
+
+/// The turn result as text: the handle when this result carries one,
+/// the stop reason, then the answer with its line breaks kept.
+fn turn_text(value: &Value) -> String {
+    // The daemon's turn shape: a string stopReason, with handle and
+    // answer as strings when they appear; any other shape keeps its
+    // JSON so no fields are invented.
+    let string_or_absent = |key: &str| value.get(key).is_none_or(Value::is_string);
+    let Some(stop) = value
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .filter(|_| string_or_absent("handle") && string_or_absent("answer"))
+    else {
+        return json_line(value);
+    };
+    let handle = value.get("handle").and_then(Value::as_str);
+    let answer = value.get("answer").and_then(Value::as_str);
+    let mut text = String::new();
+    if let Some(handle) = handle {
+        text.push_str("Handle: ");
+        text.push_str(&clean(handle));
+        text.push('\n');
+    }
+    text.push_str("Stop: ");
+    text.push_str(&clean(stop));
+    text.push_str("\n\n");
+    match answer {
+        Some("") | None => text.push_str("(no answer)"),
+        Some(answer) => text.push_str(&answer_text(answer)),
+    }
+    text
+}
+
+/// Clean with line breaks kept: an answer may span lines but carries
+/// no control or bidi-directional characters.
+fn answer_text(answer: &str) -> String {
+    answer
+        .chars()
+        .map(|c| {
+            if c == '\n' || !hostile(c) {
+                c
+            } else {
+                '\u{FFFD}'
+            }
+        })
+        .collect()
+}
+
+/// One session table row as rendered cells; missing and null readings
+/// print as `-` while zero stays visible.
+fn row(session: &Value) -> [String; 4] {
+    [
+        cell(session, "source"),
+        cell(session, "state"),
+        number(session, "memoryBytes"),
+        number(session, "cpuUsec"),
+    ]
+}
+
+fn cell(session: &Value, key: &str) -> String {
+    match session.get(key).and_then(Value::as_str) {
+        Some(text) => clean(text),
+        None => "-".to_owned(),
+    }
+}
+
+fn number(session: &Value, key: &str) -> String {
+    match session.get(key) {
+        Some(number @ Value::Number(_)) => number.to_string(),
+        _ => "-".to_owned(),
+    }
+}
+
+/// The sessions of one status reply as a compact table; any other
+/// shape keeps its JSON so nothing is invented.
+fn status_table(value: &Value) -> String {
+    let Some(sessions) = value.get("sessions").and_then(Value::as_array) else {
+        return json_line(value);
+    };
+    if sessions.is_empty() {
+        return "No sessions in this workspace.".to_owned();
+    }
+    let rows: Vec<[String; 4]> = sessions.iter().map(row).collect();
+    let mut widths = [0usize; 4];
+    for (column, heading) in COLUMNS.iter().enumerate() {
+        widths[column] = heading.chars().count();
+    }
+    for cells in &rows {
+        for (column, cell) in cells.iter().enumerate() {
+            widths[column] = widths[column].max(cell.chars().count());
+        }
+    }
+    let mut table = String::new();
+    for cells in std::iter::once(COLUMNS.map(str::to_owned)).chain(rows) {
+        for (column, cell) in cells.iter().enumerate() {
+            if column > 0 {
+                table.push_str("  ");
+            }
+            table.push_str(cell);
+            if column < 3 {
+                for _ in cell.chars().count()..widths[column] {
+                    table.push(' ');
+                }
+            }
+        }
+        table.push('\n');
+    }
+    table.pop();
+    table
+}
+
+/// `Session closed.` for the broker's empty reply; any other shape
+/// keeps its JSON.
+fn close_line(value: &Value) -> String {
+    match value.as_object() {
+        Some(map) if map.is_empty() => "Session closed.".to_owned(),
+        _ => json_line(value),
+    }
 }
 
 pub(crate) fn print_result(line: &str) -> Result<(), (i32, String)> {
@@ -181,7 +346,7 @@ fn progress(update: &Value) {
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            eprintln!("[thought] {text}");
+            eprintln!("Thought: {}", clean(text));
         }
         Some("tool_call") => {
             let label = update
@@ -189,12 +354,19 @@ fn progress(update: &Value) {
                 .and_then(Value::as_str)
                 .or_else(|| update.get("toolCallId").and_then(Value::as_str))
                 .unwrap_or_default();
-            match update.get("status").and_then(Value::as_str) {
-                Some(status) => eprintln!("[tool] {label} {status}"),
-                None => eprintln!("[tool] {label}"),
-            }
+            let status = update.get("status").and_then(Value::as_str);
+            eprintln!("{}", tool_line(label, status));
         }
         _ => {}
+    }
+}
+
+/// One progress line for a tool call: label and status are
+/// provider-controlled and carry no controls or bidi marks.
+fn tool_line(label: &str, status: Option<&str>) -> String {
+    match status {
+        Some(status) => format!("Tool: {} [{}]", clean(label), clean(status)),
+        None => format!("Tool: {}", clean(label)),
     }
 }
 
@@ -310,13 +482,14 @@ fn decide(op: &Op, action: &str, request: &Permission) -> Result<Option<Frame>, 
 
 fn menu(request: &Permission) -> String {
     let mut menu = format!(
-        "Permission requested: {} ({})\n",
-        request.title, request.tool_call_id
+        "Permission: {} ({})\n",
+        clean(&request.title),
+        clean(&request.tool_call_id)
     );
     for (index, option) in request.options.iter().enumerate() {
-        menu.push_str(&format!("{}) {}\n", index + 1, option.name));
+        menu.push_str(&format!("{}) {}\n", index + 1, clean(&option.name)));
     }
-    menu.push_str("0) Cancel\nChoice: ");
+    menu.push_str("0) Cancel\nChoice (Enter cancels): ");
     menu
 }
 
@@ -336,5 +509,168 @@ fn choice(line: &str, request: &Permission) -> Choice {
             Choice::Decide(Decision::Select(request.options[index - 1].id.clone()))
         }
         _ => Choice::Again,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn human_turns_show_handle_stop_and_answer() {
+        let text = turn_text(&json!({
+            "handle": "ab", "stopReason": "end_turn", "answer": "one\ntwo"
+        }));
+        assert_eq!(text, "Handle: ab\nStop: end_turn\n\none\ntwo");
+    }
+
+    #[test]
+    fn human_sends_omit_the_handle() {
+        let text = turn_text(&json!({"stopReason": "end_turn", "answer": "hi"}));
+        assert_eq!(text, "Stop: end_turn\n\nhi");
+    }
+
+    #[test]
+    fn human_turns_scrub_control_characters() {
+        let text = turn_text(&json!({
+            "handle": "a\u{7}b",
+            "stopReason": "end\u{1b}turn",
+            "answer": "x\u{1b}y\nz"
+        }));
+        assert_eq!(
+            text,
+            "Handle: a\u{FFFD}b\nStop: end\u{FFFD}turn\n\nx\u{FFFD}y\nz"
+        );
+        let text = turn_text(&json!({"stopReason": "end_turn", "answer": "x\u{202e}y\nz"}));
+        assert_eq!(text, "Stop: end_turn\n\nx\u{FFFD}y\nz");
+    }
+
+    #[test]
+    fn human_turns_name_the_empty_answer() {
+        let text = turn_text(&json!({
+            "handle": "ab", "stopReason": "cancelled", "answer": ""
+        }));
+        assert_eq!(text, "Handle: ab\nStop: cancelled\n\n(no answer)");
+        let text = turn_text(&json!({"handle": "ab", "stopReason": "end_turn"}));
+        assert_eq!(text, "Handle: ab\nStop: end_turn\n\n(no answer)");
+    }
+
+    #[test]
+    fn human_turns_keep_json_for_unexpected_shapes() {
+        assert_eq!(
+            turn_text(&json!({"unexpected": true})),
+            "{\"unexpected\":true}"
+        );
+        assert_eq!(turn_text(&json!("end_turn")), "\"end_turn\"");
+        assert_eq!(turn_text(&json!({"answer": "hi"})), "{\"answer\":\"hi\"}");
+        assert_eq!(
+            turn_text(&json!({"stopReason": 3, "answer": "hi"})),
+            "{\"stopReason\":3,\"answer\":\"hi\"}"
+        );
+        assert_eq!(
+            turn_text(&json!({"stopReason": "end_turn", "handle": 5})),
+            "{\"stopReason\":\"end_turn\",\"handle\":5}"
+        );
+        assert_eq!(
+            turn_text(&json!({"stopReason": "end_turn", "answer": 7})),
+            "{\"stopReason\":\"end_turn\",\"answer\":7}"
+        );
+    }
+
+    #[test]
+    fn the_status_table_aligns_and_marks_missing_readings() {
+        let value = json!({"sessions": [
+            {"source": "peer", "state": "idle", "memoryBytes": 0, "cpuUsec": null},
+            {
+                "source": "a-very-long-source-name",
+                "state": "busy",
+                "memoryBytes": 1048576,
+                "cpuUsec": 42
+            },
+            {"source": "omp", "state": "idle"}
+        ]});
+        let table = status_table(&value);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(
+            lines[0],
+            "SOURCE                   STATE  MEMORY (B)  CPU (us)"
+        );
+        assert_eq!(lines[1], "peer                     idle   0           -");
+        assert_eq!(lines[2], "a-very-long-source-name  busy   1048576     42");
+        assert_eq!(lines[3], "omp                      idle   -           -");
+    }
+
+    #[test]
+    fn the_status_table_reports_the_empty_workspace() {
+        assert_eq!(
+            status_table(&json!({"sessions": []})),
+            "No sessions in this workspace."
+        );
+    }
+
+    #[test]
+    fn the_status_table_keeps_json_for_unexpected_shapes() {
+        assert_eq!(
+            status_table(&json!({"unexpected": true})),
+            "{\"unexpected\":true}"
+        );
+    }
+
+    #[test]
+    fn human_close_falls_back_to_json() {
+        assert_eq!(close_line(&json!({})), "Session closed.");
+        assert_eq!(close_line(&json!({"closed": true})), "{\"closed\":true}");
+    }
+
+    #[test]
+    fn tool_progress_scrubs_label_and_status() {
+        assert_eq!(
+            tool_line("Run \u{202e}tests", Some("run\u{202c}ning\u{7}")),
+            "Tool: Run \u{FFFD}tests [run\u{FFFD}ning\u{FFFD}]"
+        );
+        assert_eq!(tool_line("call\u{200f}2", None), "Tool: call\u{FFFD}2");
+    }
+
+    #[test]
+    fn the_status_table_scrubs_hostile_cells() {
+        let value = json!({"sessions": [
+            {"source": "pe\u{202e}er\u{200f}", "state": "idle\u{7}", "memoryBytes": 0, "cpuUsec": null}
+        ]});
+        let table = status_table(&value);
+        assert!(table.contains("pe\u{FFFD}er\u{FFFD}"), "{table}");
+        assert!(table.contains("idle\u{FFFD}"), "{table}");
+        assert!(
+            !table.contains('\u{202e}') && !table.contains('\u{200f}') && !table.contains('\u{7}'),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn the_permission_menu_scrubs_hostile_labels() {
+        use session::acp::PermissionOption;
+        let request = Permission::new(
+            "call\u{200f}2".to_owned(),
+            "Run \u{202e}tests".to_owned(),
+            vec![PermissionOption {
+                id: "allow".to_owned(),
+                name: "\u{061c}allow once".to_owned(),
+                kind: "allow_once".to_owned(),
+            }],
+        );
+        let menu = menu(&request);
+        assert!(
+            menu.starts_with("Permission: Run \u{FFFD}tests (call\u{FFFD}2)\n"),
+            "{menu}"
+        );
+        assert!(menu.contains("1) \u{FFFD}allow once\n"), "{menu}");
+        assert!(
+            menu.ends_with("0) Cancel\nChoice (Enter cancels): "),
+            "{menu}"
+        );
+        assert!(
+            !menu.contains('\u{202e}') && !menu.contains('\u{200f}') && !menu.contains('\u{061c}'),
+            "{menu}"
+        );
     }
 }

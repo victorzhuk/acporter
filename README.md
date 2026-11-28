@@ -4,10 +4,10 @@ A same-user broker for ACP coding agents. A parent agent (Codex, agy, Pi, omp, d
 
 ## Install
 
-- Release: verify and install a tagged build, see [docs/release.md](docs/release.md).
-- Checkout: `make install` builds the static musl binary, installs it to `~/.local/bin`, installs the systemd user unit and restarts the daemon.
+- Release: follow the [verified installation steps](docs/release.md).
+- Checkout: install the musl target with `rustup target add x86_64-unknown-linux-musl` if missing, then run `make install`. It builds the binary, installs the user unit, and enables and restarts the daemon.
 
-Prerequisite: a systemd user manager with the memory controller enabled.
+Both paths require a systemd user manager with the memory controller enabled. Run `acporter --help` to check the commands supported by the installed version.
 
 ## Make targets
 
@@ -21,25 +21,39 @@ Prerequisite: a systemd user manager with the memory controller enabled.
 
 ## Use
 
-Register each parent once. `acporter setup <host>` prints the registration for that host: the host's own `mcp add` command for agy, Codex and Pi, or the exact entry for omp and dsh. Apply it, then `acporter setup <host> --verify` proves that the host holds the bridge and lists its tools ([docs/host-registration.md](docs/host-registration.md)):
+Register a parent host, then verify its registration. For Codex:
 
 ```sh
-acporter setup codex              # agy and pi: same form
-acporter setup dsh --profile acp  # omp: same form
+acporter setup codex
+# Run the printed Codex command.
 acporter setup codex --verify
 ```
 
-The host gets `acp_spawn(source, prompt)`, `acp_send(handle, prompt)`, `acp_close(handle)` and `acp_status(handle?)`. From a shell:
+Verification succeeds with `"status":"registered"`. For readiness checks, other hosts, and recovery, see the [host registration runbook](docs/host-registration.md) and `acporter help setup`. Setup prints instructions; it does not write host settings.
+
+Provider calls below are optional and require a ready source. From one working directory:
 
 ```sh
 acporter spawn omp "describe this crate"
-acporter status                    # sessions in the working directory
-acporter send <handle> "list its public API"
-acporter close <handle>
-acporter board                     # live workers, traffic, findings
+acporter status
+# Copy the full Handle from spawn output.
+acporter send "<handle>" "list its public API"
+acporter close "<handle>"
+acporter status
+acporter board
 ```
 
-Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, `omp`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more.
+Use the full handle from the selected spawn result. Run `send` and `close` from the same directory as `spawn`. After the last session closes, terminal `status` shows `No sessions in this workspace.` The board is a live view; press `q` to quit.
+
+For scripts, force JSON and capture the handle separately:
+
+```sh
+handle=$(acporter --json spawn omp "describe this crate" | jq -er .handle)
+acporter --json send "$handle" "list its public API"
+acporter --json close "$handle"
+```
+
+Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, and `omp`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, and dsh. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools.
 
 ## More
 

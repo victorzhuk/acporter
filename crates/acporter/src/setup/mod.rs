@@ -22,7 +22,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
-use crate::{USAGE, cli, endpoint};
+use crate::{board::clean, cli, endpoint, help};
 use process::bridge_lists_tools;
 pub(super) use process::{run_host, run_program};
 pub(super) use update::{Backup, Installed, install, rollback};
@@ -230,49 +230,73 @@ pub(super) const TOOLS: [&str; 4] = ["acp_spawn", "acp_send", "acp_close", "acp_
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let Some((name, flags)) = args.split_first() else {
-        return Err((2, USAGE.to_owned()));
+        return Err((2, help::usage_error("setup")));
     };
     let Some(host_name) = name.to_str() else {
-        return Err((2, USAGE.to_owned()));
+        return Err((2, help::usage_error("setup")));
     };
     let mut profile: Option<String> = None;
     let mut verify = false;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         let Some(flag) = flag.to_str() else {
-            return Err((2, USAGE.to_owned()));
+            return Err((2, help::usage_error("setup")));
         };
         match flag {
             "--profile" => {
                 if profile.is_some() {
-                    return Err((2, USAGE.to_owned()));
+                    return Err((2, help::usage_error("setup")));
                 }
                 let value = flags.next().and_then(|value| value.to_str());
                 match value.filter(|value| !value.is_empty()) {
                     Some(value) => profile = Some(value.to_owned()),
-                    None => return Err((2, USAGE.to_owned())),
+                    None => return Err((2, help::usage_error("setup"))),
                 }
             }
-            "--verify" if verify => return Err((2, USAGE.to_owned())),
+            "--verify" if verify => return Err((2, help::usage_error("setup"))),
             "--verify" => verify = true,
-            _ => return Err((2, USAGE.to_owned())),
+            _ => return Err((2, help::usage_error("setup"))),
         }
     }
     if profile
         .as_deref()
         .is_some_and(|name| !is_generic_profile(name))
     {
-        return Err((2, USAGE.to_owned()));
+        return Err((2, help::usage_error("setup")));
     }
     match host_name {
-        "pi" if profile.is_some() => return Err((2, USAGE.to_owned())),
-        "omp" if profile.as_deref().is_some_and(|name| !is_omp_profile(name)) => {
-            return Err((2, USAGE.to_owned()));
+        "pi" if profile.is_some() => {
+            return Err((
+                2,
+                format!("pi does not accept --profile. {}", help::usage("setup")),
+            ));
         }
-        "dsh" if profile.is_none() => return Err((2, USAGE.to_owned())),
-        "agy" if profile.is_some() => return Err((2, USAGE.to_owned())),
+        "omp" if profile.as_deref().is_some_and(|name| !is_omp_profile(name)) => {
+            return Err((2, help::usage_error("setup")));
+        }
+        "dsh" if profile.is_none() => {
+            return Err((
+                2,
+                format!("dsh requires --profile <NAME>. {}", help::usage("setup")),
+            ));
+        }
+        "agy" if profile.is_some() => {
+            return Err((
+                2,
+                format!("agy does not accept --profile. {}", help::usage("setup")),
+            ));
+        }
         "pi" | "codex" | "omp" | "dsh" | "agy" => {}
-        _ => return Err((2, USAGE.to_owned())),
+        _ => {
+            return Err((
+                2,
+                format!(
+                    "unsupported setup host '{}'. {}",
+                    clean(host_name),
+                    help::usage("setup")
+                ),
+            ));
+        }
     }
     let get = |name: &str| env::var_os(name);
     let host: Box<dyn Host> = match host_name {
@@ -321,7 +345,9 @@ fn instructions(host_name: &str, host: &dyn Host, registration: &Registration) -
     )
 }
 
-const PASS: &str = "Pass: exit 0 and one JSON line with \"status\":\"registered\". Any other result names the file and the problem on stderr: repair the existing acporter entry, then verify again. Keep every other setting. Print no configuration file and no secret.\n";
+const PASS: &str = "Pass: exit 0 and one JSON line with \"status\":\"registered\".\n\
+If it fails: read stderr, repair only the acporter entry, keep every other\n\
+setting, print no secret, and verify again.\n";
 
 /// `--verify`: the effective file holds one enabled registration, the
 /// bridge lists the tools, and the host sees the registration.
@@ -793,11 +819,11 @@ mod tests {
                 OsString::from("omp"),
                 OsString::from(OsStr::from_bytes(b"--\xff"))
             ]),
-            Err((2, USAGE.to_owned()))
+            Err((2, help::usage_error("setup")))
         );
         assert_eq!(
             run(&[OsString::from(OsStr::from_bytes(b"\xff"))]),
-            Err((2, USAGE.to_owned()))
+            Err((2, help::usage_error("setup")))
         );
     }
 }

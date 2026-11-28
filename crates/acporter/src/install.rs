@@ -16,9 +16,8 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    USAGE,
     client::{CallError, Client},
-    endpoint,
+    endpoint, help,
     ipc::Request,
     setup::{self, Backup, Installed, SetupError, Snapshot, run_program},
 };
@@ -203,7 +202,7 @@ struct Staged {
 pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let (version, unit_path) = match parse_args(args) {
         Ok(parsed) => parsed,
-        Err(()) => return Err((2, USAGE.to_owned())),
+        Err(()) => return Err((2, help::usage_error("install"))),
     };
     match install(version, unit_path) {
         Ok(()) => Ok(()),

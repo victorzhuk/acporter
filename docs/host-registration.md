@@ -1,8 +1,53 @@
 # Host registration
 
-`acporter setup <HOST> [--profile <NAME>]` prints what the host needs: the registration of the absolute path of the running `acporter` binary with one argument, `stdio-bridge`, the file the host reads, and the verify command. Setup writes no host file and starts no host. Apply the printed step yourself, or let the host agent run it.
+## Readiness
 
-`acporter setup <HOST> [--profile <NAME>] --verify` reads the effective host file, checks the bridge `tools/list`, and uses the host-specific readback. On success it prints one JSON line with `"status":"registered"` and the evidence. A missing, conflicting, disabled, or unusable registration names the file and the cause on stderr and exits 1. Verify does not update the registration.
+Start with the installed executable and user service:
+
+```sh
+command -v acporter
+acporter --version
+systemctl --user is-active acporter
+acporter --json status
+```
+
+The service should be active. Status reports sessions in the current working directory. Check `acporter --help` for the installed version's commands; older tagged releases may not have the CLI described here.
+
+For a release, follow the [verified installation steps](release.md). From a checkout, install the Rust target if missing, then install the binary and service:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+make install
+```
+
+`make install` enables and restarts the systemd user service. Both installation paths require a systemd user manager with the memory controller enabled.
+
+## Register and verify
+
+For Codex, print the instructions:
+
+```sh
+acporter setup codex
+```
+
+Run the printed `codex mcp add` command. It contains the absolute path of the `acporter` executable that produced the instructions and the `stdio-bridge` argument. Check that this is the installed executable you intend to use. Then verify:
+
+```sh
+acporter setup codex --verify
+```
+
+Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks used. Setup prints instructions and does not write the host registration. Verification checks the effective registration, the bridge tool list, and host-specific readback. It does not update the registration, though dsh readback has the side effect described below.
+
+For the other parent hosts, use `acporter setup <HOST> [--profile <NAME>]`, apply the printed step, and run the same command with `--verify`. See `acporter help setup` and the host details below.
+
+## Troubleshooting
+
+- Missing, disabled, or conflicting registration: read stderr, repair only the acporter entry, and verify again. Keep other server settings.
+- Host executable missing: install the named host or correct `PATH`, then repeat verification. omp uses config readback instead of a host executable.
+- Stale binary or wrong `PATH`: compare `command -v acporter`, `acporter --version`, and the path printed by setup. Install the intended binary and update only its registration if needed.
+- Daemon unreachable: inspect `systemctl --user status acporter` and `journalctl --user -u acporter`, then repair the user service. Retry `acporter --json status`.
+
+Inspect status and logs locally. Do not dump configuration, export the entire environment, print secrets, or blindly overwrite another server.
 
 ## agy
 

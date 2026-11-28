@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--verify] | acporter install <TAG> --unit <PATH> | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const GATE_USAGE: &str = "acporter: invalid arguments. Usage: acporter gate [--env NAME]... -- PROGRAM [ARG...]. See 'acporter gate --help'.\n";
 
 fn peer_path() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_acporter")).with_file_name("acp_peer")
@@ -86,6 +86,27 @@ fn gate_runs_the_source_with_only_listed_names() {
 }
 
 #[test]
+fn gate_forwards_json_after_the_boundary_as_data() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut command, report) = report_gate(home.path());
+    command.arg("--json");
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !report.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(report.exists(), "the peer did not write its report");
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "gate exited with {status}");
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    let peer = peer_path().to_str().unwrap().to_string();
+    assert_eq!(report["argv"], json!([peer, "--json"]));
+}
+
+#[test]
 fn gate_exits_without_release_on_eof() {
     let home = tempfile::tempdir().unwrap();
     let (mut command, report) = report_gate(home.path());
@@ -125,10 +146,51 @@ fn gate_requires_a_command() {
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            format!("acporter: {USAGE}\n"),
+            GATE_USAGE,
             "gate {args:?} stderr"
         );
+        assert!(output.stdout.is_empty(), "gate {args:?} wrote stdout");
     }
+}
+
+#[test]
+fn gate_help_prints_before_the_release() {
+    for args in [vec!["gate", "-h"], vec!["gate", "--help"]] {
+        let mut command = gate(&args);
+        test_environment(&mut command);
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "gate {args:?} exited with {output:?}"
+        );
+        assert!(output.stderr.is_empty(), "gate {args:?} wrote stderr");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.starts_with("Usage: acporter gate [--env NAME]... -- PROGRAM [ARG...]\n\n"),
+            "gate {args:?}: {stdout}"
+        );
+        assert!(stdout.contains("Example:"), "{stdout}");
+        assert!(stdout.ends_with('\n'), "{stdout}");
+        assert!(!stdout.ends_with("\n\n"), "{stdout}");
+    }
+}
+
+#[test]
+fn gate_help_after_the_boundary_is_data() {
+    let mut command = gate(&["gate", "--", "--help"]);
+    test_environment(&mut command);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "gate exited with {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot start --help"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
 }
 
 #[test]

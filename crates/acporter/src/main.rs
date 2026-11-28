@@ -4,6 +4,7 @@ mod client;
 mod daemon;
 mod endpoint;
 mod gate;
+mod help;
 mod install;
 mod ipc;
 mod mcp;
@@ -12,7 +13,7 @@ mod telemetry;
 
 use std::{env, ffi::OsString, process::ExitCode};
 
-pub(crate) const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--verify] | acporter install <TAG> --unit <PATH> | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+use crate::board::clean;
 
 fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     if args == [OsString::from("--version")] {
@@ -20,30 +21,77 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         return Ok(());
     }
     let Some((command, rest)) = args.split_first() else {
-        return Err((2, USAGE.to_string()));
+        return Err((2, help::MISSING.to_owned()));
     };
-    match command.to_str() {
-        Some("daemon") => daemon::run(rest),
-        Some("gate") => gate::run(rest),
-        Some("install") => install::run(rest),
-        Some("stdio-bridge") => mcp::run(rest),
-        Some("setup") => setup::run(rest),
-        Some(name @ ("spawn" | "send" | "close" | "status" | "board")) => {
+    let name = command.to_str();
+    if matches!(name, Some("-h" | "--help")) {
+        return if rest.is_empty() {
+            cli::print_result(help::root())
+        } else {
+            Err((2, help::ROOT_USAGE.to_owned()))
+        };
+    }
+    if name == Some("help") {
+        return help::command(rest);
+    }
+    let Some(name) = name else {
+        return Err((2, help::unknown(None)));
+    };
+    let (name, rest, json) = global_json(name, rest)?;
+    if help::requested(rest)
+        && let Some(page) = help::page(name)
+        && let [_] = rest
+    {
+        return cli::print_result(&page);
+    }
+    match name {
+        "daemon" => daemon::run(rest),
+        "gate" => gate::run(rest),
+        "install" => install::run(rest),
+        "stdio-bridge" => mcp::run(rest),
+        "setup" => setup::run(rest),
+        "spawn" | "send" | "close" | "status" | "board" => {
             let Some(rest) = rest
                 .iter()
                 .map(|arg| arg.to_str())
                 .collect::<Option<Vec<_>>>()
             else {
-                return Err((2, USAGE.to_string()));
+                return Err((2, help::usage_error(name)));
             };
             if name == "board" {
                 board::run(&rest)
             } else {
-                cli::run(name, &rest)
+                cli::run(name, &rest, json)
             }
         }
-        _ => Err((2, USAGE.to_string())),
+        _ => Err((2, help::unknown(Some(name)))),
     }
+}
+
+/// Reserves the global `--json` prefix for the four one-shot session
+/// commands: repeat it, aim it at another command, or give it nothing
+/// to aim at, and the command never runs.
+fn global_json<'a>(
+    name: &'a str,
+    rest: &'a [OsString],
+) -> Result<(&'a str, &'a [OsString], bool), (i32, String)> {
+    if name != "--json" {
+        return Ok((name, rest, false));
+    }
+    let Some((head, tail)) = rest.split_first() else {
+        return Err((2, help::JSON_SCOPE.to_owned()));
+    };
+    // The prefix itself was the first `--json`; another one before the
+    // command is a repeat.
+    let command = match head.to_str() {
+        Some("--json") => return Err((2, help::JSON_REPEATED.to_owned())),
+        Some(command) => command,
+        None => return Err((2, help::unknown(None))),
+    };
+    if !matches!(command, "spawn" | "send" | "status" | "close") {
+        return Err((2, help::JSON_SCOPE.to_owned()));
+    }
+    Ok((command, tail, true))
 }
 
 fn main() -> ExitCode {
@@ -51,7 +99,8 @@ fn main() -> ExitCode {
     let code = match run(&args) {
         Ok(()) => 0,
         Err((code, message)) => {
-            eprintln!("acporter: {}", message.replace(['\n', '\r'], " "));
+            let flat = message.replace(['\n', '\r'], " ");
+            eprintln!("acporter: {}", clean(&flat));
             code
         }
     };

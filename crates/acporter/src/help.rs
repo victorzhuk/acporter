@@ -1,0 +1,266 @@
+//! The static operator help: one synopsis per command, shared by the
+//! command's help page and its usage diagnostic. Pages are plain text
+//! for stdout; diagnostics are one `acporter:` line for `main`.
+
+use std::ffi::OsString;
+
+use crate::board::clean;
+use crate::cli;
+
+const ROOT: &str = "acporter brokers turns between a parent agent and local ACP sources.
+
+Usage: acporter [--json] COMMAND [ARGS]
+
+Sessions:
+  spawn   Start a session in this directory and run its first prompt.
+  send    Send a follow-up prompt to a session of this directory.
+  status  List the sessions of this directory, or show one.
+  close   Close a session.
+  board   Open the live terminal board for this directory.
+
+Setup and service:
+  setup    Print registration steps or verify a parent host.
+  daemon   Run the daemon that owns the sessions and the socket.
+  install  Install a tagged release binary and its user unit.
+
+Integration:
+  stdio-bridge  Serve the MCP tools over stdio for an MCP client.
+  gate          Start a source under the supervisor's release handshake.
+
+Options:
+  -h, --help  Show this page; 'acporter help COMMAND' shows one command.
+  --version   Print the version and exit.
+  --json      Force machine output for spawn, send, status, close.
+
+Next steps:
+  acporter setup codex
+  acporter help spawn";
+
+/// `acporter:` body when top-level help operands do not fit.
+pub(crate) const ROOT_USAGE: &str =
+    "invalid arguments. Usage: acporter help [COMMAND]. See 'acporter --help'.";
+
+/// `acporter:` body for a bare `acporter` call.
+pub(crate) const MISSING: &str = "missing command. Run 'acporter --help'.";
+
+/// `acporter:` body when the global machine-output prefix aims at a
+/// command without machine output, or at nothing.
+pub(crate) const JSON_SCOPE: &str =
+    "--json applies only to spawn, send, status, close. Run 'acporter --help'.";
+
+/// `acporter:` body for a repeated global machine-output prefix.
+pub(crate) const JSON_REPEATED: &str = "--json given more than once. Run 'acporter --help'.";
+
+struct Command {
+    name: &'static str,
+    synopsis: &'static str,
+    body: &'static str,
+}
+
+const COMMANDS: [Command; 10] = [
+    Command {
+        name: "daemon",
+        synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
+        body: "Run the session daemon until interrupted.
+
+The daemon owns the sessions of every workspace on one socket. It
+is normally started by the 'acporter.service' user unit, not by
+hand. Each limit is decimal and accepted at most once.
+
+  --memory-max-mib <MiB>         Memory ceiling per session, 16 to
+                                 1048576.
+  --permission-timeout-secs <S>  Permission wait per request, 1 to
+                                 1800.
+
+Example:
+  acporter daemon --memory-max-mib 512",
+    },
+    Command {
+        name: "spawn",
+        synopsis: "acporter spawn <SOURCE> <PROMPT>",
+        body: "Start a session in this directory and run PROMPT as its
+first turn.
+
+SOURCE names a packaged profile ('omp', 'dsh', 'agy') or a source
+from '[sources.<name>]' in the registry configuration; registered
+parent hosts are not sources themselves. The session belongs to
+the directory of this call: run 'send', 'status' and 'close' from
+the same directory and copy the full handle from the result.
+
+  SOURCE         Source name to start.
+  PROMPT         First prompt, one argument.
+
+Example:
+  acporter spawn omp \"describe this crate\"",
+    },
+    Command {
+        name: "send",
+        synopsis: "acporter send <HANDLE> <PROMPT>",
+        body: "Send PROMPT to the session HANDLE in this directory.
+
+HANDLE is the full handle printed when the session was spawned.
+
+Example:
+  acporter send \"$handle\" \"list its public API\"",
+    },
+    Command {
+        name: "close",
+        synopsis: "acporter close <HANDLE>",
+        body: "Close the session HANDLE in this directory.
+
+Example:
+  acporter close \"$handle\"",
+    },
+    Command {
+        name: "status",
+        synopsis: "acporter status [HANDLE]",
+        body: "List the sessions of this directory, or show one session.
+
+Without HANDLE every session of the current directory is listed;
+with HANDLE only that session is shown.
+
+Example:
+  acporter status",
+    },
+    Command {
+        name: "board",
+        synopsis: "acporter board [--all]",
+        body: "Open the live terminal board.
+
+Needs a terminal. Without '--all' the board follows this
+directory; with it, every workspace the daemon serves. Press 'q'
+to quit.
+
+  --all  Follow every workspace, not only this directory.
+
+Example:
+  acporter board",
+    },
+    Command {
+        name: "stdio-bridge",
+        synopsis: "acporter stdio-bridge",
+        body: "Serve the MCP tools over stdio for an MCP client.
+
+Started by the MCP client configuration that 'setup' prints, not
+by hand. It reads JSON-RPC lines on stdin and answers on stdout in
+the working directory it was started in.
+
+Example:
+  acporter stdio-bridge",
+    },
+    Command {
+        name: "setup",
+        synopsis: "acporter setup <HOST> [--profile <NAME>] [--verify]",
+        body: "Print how to register a parent host, or verify an applied
+one.
+
+HOST is one of agy, codex, dsh, omp, pi. codex and omp accept a
+profile with '--profile <NAME>'; dsh requires an existing profile;
+pi and agy take none. Without '--verify' the registration steps
+are printed for you to apply; with '--verify' an applied
+registration is checked and one JSON line reports the result.
+
+  HOST              Host to register or verify.
+  --profile <NAME>  Existing profile of the host to register.
+  --verify          Check an applied registration.
+
+Example:
+  acporter setup codex --verify",
+    },
+    Command {
+        name: "install",
+        synopsis: "acporter install <TAG> --unit <PATH>",
+        body: "Install a tagged release binary and its user unit for this
+user.
+
+This is the release installer's operation for verified builds, not
+the normal first install; follow the release documentation. The
+installer backs up the previous binary and unit, replaces them
+before readiness, and attempts rollback when the candidate does
+not answer.
+
+  TAG            Release tag like 'v1.2.3'.
+  --unit <PATH>  Systemd user unit file to install.
+
+Example:
+  acporter install v1.2.3 --unit ./acporter.service",
+    },
+    Command {
+        name: "gate",
+        synopsis: crate::gate::SYNOPSIS,
+        body: "Start PROGRAM under the supervisor's release handshake.
+
+Only the environment variables named with '--env' pass through to
+the program; everything after '--' is the program and its
+arguments. The session supervisor writes the release on stdin, so
+operators do not run this command by hand.
+
+  --env NAME  Environment variable to pass through, repeatable.
+  --          Everything after this is PROGRAM [ARG...].
+
+Example:
+  acporter gate --env PATH -- /path/to/source",
+    },
+];
+
+fn find(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// The usage part of a diagnostic: the one synopsis of `name`.
+pub(crate) fn usage(name: &str) -> String {
+    let command = find(name).expect("diagnostics name a real command");
+    format!(
+        "Usage: {}. See 'acporter {} --help'.",
+        command.synopsis, command.name
+    )
+}
+
+/// The `acporter:` body for a parser rejection of `name`.
+pub(crate) fn usage_error(name: &str) -> String {
+    format!("invalid arguments. {}", usage(name))
+}
+
+/// The `acporter:` body for an unknown command or help topic; names
+/// that cannot be echoed stay generic.
+pub(crate) fn unknown(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("unknown command '{}'. Run 'acporter --help'.", clean(name)),
+        None => "invalid command name. Run 'acporter --help'.".to_owned(),
+    }
+}
+
+/// The root page for `-h`, `--help` and bare `help`.
+pub(crate) fn root() -> &'static str {
+    ROOT
+}
+
+/// The page of one command, without its trailing newline.
+pub(crate) fn page(name: &str) -> Option<String> {
+    find(name).map(|command| format!("Usage: {}\n\n{}", command.synopsis, command.body))
+}
+
+/// True when the operands open with a help flag; flags anywhere else
+/// are data.
+pub(crate) fn requested(args: &[OsString]) -> bool {
+    matches!(
+        args.first().and_then(|arg| arg.as_os_str().to_str()),
+        Some("-h" | "--help")
+    )
+}
+
+/// `help [COMMAND]`: the root page, one topic, or a usage error.
+pub(crate) fn command(args: &[OsString]) -> Result<(), (i32, String)> {
+    match args {
+        [] => cli::print_result(ROOT),
+        [topic] => match topic.to_str() {
+            Some("-h" | "--help") => cli::print_result(ROOT),
+            Some(name) => match page(name) {
+                Some(page) => cli::print_result(&page),
+                None => Err((2, unknown(Some(name)))),
+            },
+            None => Err((2, unknown(None))),
+        },
+        _ => Err((2, ROOT_USAGE.to_owned())),
+    }
+}

@@ -28,7 +28,7 @@ Run every check above before executing the downloaded script; a failed check sto
 
 On a readiness failure the installer restores the previous files and activation state before exiting. If an operator edits an installed file during rollback, the installer keeps that edit, stops the service, and names the recovery step and the backup path. Exit codes: `0` installed, `1` failed with a recovery note on stderr, `2` usage error.
 
-Host registration stays a separate step: run `acporter setup <HOST>` after installing. It prints the registration steps for that host, and `acporter setup <HOST> --verify` proves them, as described in docs/host-registration.md.
+Host registration stays a separate step. Follow the [readiness and registration runbook](host-registration.md) after installing.
 
 ## Release process
 

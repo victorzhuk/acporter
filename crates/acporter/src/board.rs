@@ -25,9 +25,8 @@ use ratatui::{
 };
 
 use crate::{
-    USAGE,
     client::{Client, Failure, Frame as Reply, Op},
-    endpoint,
+    endpoint, help,
     ipc::Request,
     telemetry::rfc3339,
 };
@@ -56,7 +55,7 @@ pub fn run(args: &[&str]) -> Result<(), (i32, String)> {
     let all = match args {
         [] => false,
         ["--all"] => true,
-        _ => return Err((2, USAGE.to_string())),
+        _ => return Err((2, help::usage_error("board"))),
     };
     if !io::stdout().is_terminal() {
         return Err((1, "the board needs a terminal".to_owned()));
@@ -1475,16 +1474,19 @@ impl Link {
     }
 }
 
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            if c.is_control() || ('\u{80}'..='\u{9F}').contains(&c) {
-                '\u{FFFD}'
-            } else {
-                c
-            }
-        })
+        .map(|c| if hostile(c) { '\u{FFFD}' } else { c })
         .collect()
+}
+
+/// Control characters and bidi directional marks: a terminal renders
+/// neither safely inside provider-controlled labels.
+pub(crate) fn hostile(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}')
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 
 fn field_str(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -1987,6 +1989,10 @@ mod tests {
         let text = "a\u{0}b\u{7}c\u{7f}d\u{85}e\u{1b}f";
         let cleaned = clean(text);
         assert_eq!(cleaned, "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f");
+        assert!(!cleaned.chars().any(char::is_control));
+        let text = "a\u{202e}b\u{200f}c\u{2066}d\u{61c}e";
+        let cleaned = clean(text);
+        assert_eq!(cleaned, "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e");
         assert!(!cleaned.chars().any(char::is_control));
     }
 
