@@ -2443,3 +2443,52 @@ mod tests {
         assert!(findings_page.findings.is_empty());
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use ephyra::{Config, Source, check};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// 0 to 12 ranges of at most seven minutes over three partitions.
+    fn ranges(g: &mut Source) -> Vec<(Partition, u64, u64)> {
+        let count: usize = g.int(0..=12);
+        (0..count)
+            .map(|_| {
+                let partition = match g.index(3) {
+                    0 => Partition::Daemon,
+                    1 => Partition::Workspace(String::new()),
+                    _ => Partition::Workspace("w".to_owned()),
+                };
+                let from: u64 = g.int(0..=20);
+                (partition, from, g.int(from..=from + 6))
+            })
+            .collect()
+    }
+
+    fn covered(ranges: &[(Partition, u64, u64)]) -> BTreeMap<Partition, BTreeSet<u64>> {
+        let mut set: BTreeMap<Partition, BTreeSet<u64>> = BTreeMap::new();
+        for (partition, from, to) in ranges {
+            set.entry(partition.clone()).or_default().extend(*from..*to);
+        }
+        set
+    }
+
+    /// Coalescing merges overlapping ranges and never changes which
+    /// minutes each partition covers.
+    #[test]
+    fn coalescing_changes_shape_but_never_coverage() {
+        let report = check(&Config::default().tests(300), ranges, |ranges| {
+            let merged = coalesce(ranges.clone());
+            assert!(merged.len() <= ranges.len());
+            assert!(
+                merged
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0 || pair[0].2 < pair[1].1),
+                "merged ranges stay sorted and disjoint"
+            );
+            assert_eq!(covered(&merged), covered(&ranges));
+        });
+        report.assert_passed();
+    }
+}

@@ -1460,3 +1460,64 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use ephyra::{Config, Source, check};
+    use std::io::Write;
+
+    fn text(g: &mut Source) -> String {
+        const CHARS: &[char] = &[
+            'a', 'b', 'Z', '0', ' ', '"', '\\', '\n', '\t', '/', '{', '}', ':', ',', '#', 'é',
+            '😀', '\u{2028}',
+        ];
+        let len: usize = g.int(0..=10);
+        (0..len).map(|_| *g.pick(CHARS)).collect()
+    }
+
+    /// 0 to 40 replies: an id over the whole range and a payload with
+    /// control characters, quotes, non-ASCII and a short array.
+    fn replies(g: &mut Source) -> Vec<(u64, Value)> {
+        let count: usize = g.int(0..=40);
+        (0..count)
+            .map(|_| {
+                let items: usize = g.int(0..=4);
+                let payload = json!({
+                    "text": text(g),
+                    "items": (0..items).map(|_| g.int(-1000i64..=1000)).collect::<Vec<_>>(),
+                });
+                (g.int(0..=u64::MAX), payload)
+            })
+            .collect()
+    }
+
+    /// Every reply written as one line comes back as the same value, in
+    /// order, and the stream ends exactly after the last one.
+    #[test]
+    fn written_frames_read_back_as_the_same_replies() {
+        let report = check(&Config::default().tests(200), replies, |replies| {
+            let (mut writer, reader) = UnixStream::pair().expect("socket pair");
+            for (id, payload) in &replies {
+                let frame = ok(*id, payload.clone());
+                assert!(
+                    !frame.trim_end_matches('\n').contains('\n'),
+                    "a frame must be one line"
+                );
+                writer.write_all(frame.as_bytes()).expect("frame written");
+            }
+            drop(writer);
+            let mut reader = FrameReader::new(&reader).expect("reader");
+            for (id, payload) in &replies {
+                let frame = reader
+                    .read_frame()
+                    .expect("frame read")
+                    .expect("frame before EOF");
+                let back: Value = serde_json::from_str(&frame).expect("frame parses");
+                assert_eq!(back, json!({ "id": id, "ok": payload }));
+            }
+            assert_eq!(reader.read_frame().expect("EOF read"), None);
+        });
+        report.assert_passed();
+    }
+}

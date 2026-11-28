@@ -17,4 +17,5 @@ libc = "0.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 
 [dev-dependencies]
+ephyra = { version = "0.0.1", default-features = false }
 tempfile = "3"

@@ -799,3 +799,54 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use ephyra::{Config, Source, check};
+
+    /// 1 to 6 distinct field numbers, each with a small or a full-range
+    /// value.
+    fn fields(g: &mut Source) -> Vec<(u32, u64)> {
+        let mut numbers: Vec<u32> = (1..=300).collect();
+        let count: usize = g.int(1..=6);
+        (0..count)
+            .map(|_| {
+                let field = numbers.swap_remove(g.index(numbers.len()));
+                let value = if g.bool_with(0.5) {
+                    g.int(0u64..=1000)
+                } else {
+                    g.int(0u64..=u64::MAX)
+                };
+                (field, value)
+            })
+            .collect()
+    }
+
+    /// A varint decodes to its value in at most ten minimal bytes, and a
+    /// field keeps its address among other fields.
+    #[test]
+    fn varints_round_trip_and_keep_their_field_addressable() {
+        let report = check(&Config::default().tests(300), fields, |fields| {
+            for (_field, value) in &fields {
+                let mut out = Vec::new();
+                push_varint(&mut out, *value);
+                assert!(out.len() <= 10);
+                assert_eq!(varint(&out), Some((*value, out.len())));
+                assert!(
+                    out.len() == 1 || out.last().is_some_and(|byte| byte & 0x7f != 0),
+                    "the encoding is not minimal"
+                );
+            }
+            let mut message = Vec::new();
+            for (field, value) in &fields {
+                push_varint_field(&mut message, *field, *value);
+            }
+            for (field, value) in &fields {
+                assert_eq!(varint_field(&message, *field), Some(*value));
+            }
+            assert_eq!(varint_field(&message, 301), None);
+        });
+        report.assert_passed();
+    }
+}
