@@ -13,14 +13,14 @@ use super::{SetupError, Snapshot, ensure_private_dir, snapshot};
 use session::random_hex;
 
 /// A verified private copy of the previous destination bytes.
-pub(super) struct Backup {
+pub(crate) struct Backup {
     dir: PathBuf,
 }
 
 impl Backup {
     /// Copies `previous` into `<state>/backups/backup-<hex>` and verifies
     /// both files by reading them back; any failure removes the directory.
-    pub(super) fn create(
+    pub(crate) fn create(
         state: &Path,
         destination: &Path,
         previous: &Option<Snapshot>,
@@ -86,20 +86,20 @@ impl Backup {
     }
 
     /// The directory holding `previous` and `meta.json`.
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.dir
     }
 
     /// Removes the backup; errors are ignored because the run is already
     /// finishing.
-    pub(super) fn remove(&self) {
+    pub(crate) fn remove(&self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 /// The identity of the installed file, used to detect later edits; the
 /// exact bytes and mode this run wrote.
-pub(super) struct Installed {
+pub(crate) struct Installed {
     dev: u64,
     ino: u64,
     bytes: Vec<u8>,
@@ -110,11 +110,13 @@ pub(super) struct Installed {
 /// file beside it, and renames it onto the snapshot's real path. The
 /// destination is re-checked immediately before the rename, including
 /// the path it resolves to; an intervening edit or retarget is reported
-/// as `Concurrent` and changes nothing.
-pub(super) fn install(
+/// as `Concurrent` and changes nothing. A new file takes `new_mode`; a
+/// replaced file keeps the previous mode.
+pub(crate) fn install(
     destination: &Path,
     previous: &Option<Snapshot>,
     candidate: &[u8],
+    new_mode: u32,
 ) -> Result<Installed, SetupError> {
     let refused = |reason: String| SetupError::Install {
         destination: destination.to_path_buf(),
@@ -130,7 +132,7 @@ pub(super) fn install(
         destination: path,
         reason,
     })?;
-    let mode = previous.as_ref().map_or(0o600, |snapshot| snapshot.mode);
+    let mode = previous.as_ref().map_or(new_mode, |snapshot| snapshot.mode);
     let temp = parent.join(format!(
         ".acporter-setup-{}.tmp",
         random_hex(8).ok_or_else(|| refused("no random bytes are available".into()))?
@@ -211,7 +213,7 @@ fn check_unchanged(path: &Path, previous: &Option<Snapshot>) -> Result<(), Setup
 /// must still resolve to the installed target with its exact identity:
 /// an intervening edit or retarget is reported as `Concurrent`, keeps
 /// the backup, and is preserved.
-pub(super) fn rollback(
+pub(crate) fn rollback(
     destination: &Path,
     previous: &Option<Snapshot>,
     installed: &Installed,
@@ -395,7 +397,7 @@ mod tests {
         let state = state_dir(home.path());
         let (destination, previous) = prepare(home.path(), 0o640);
         let backup = Backup::create(&state, &destination, &Some(previous.clone())).unwrap();
-        let installed = install(&destination, &Some(previous.clone()), b"new").unwrap();
+        let installed = install(&destination, &Some(previous.clone()), b"new", 0o600).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         rollback(&destination, &Some(previous), &installed, &backup).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"old");
@@ -412,8 +414,26 @@ mod tests {
         let state = state_dir(home.path());
         let destination = home.path().join("mcp.json");
         let backup = Backup::create(&state, &destination, &None).unwrap();
-        let installed = install(&destination, &None, b"new").unwrap();
+        let installed = install(&destination, &None, b"new", 0o600).unwrap();
         assert!(destination.is_file());
+        rollback(&destination, &None, &installed, &backup).unwrap();
+        assert!(!destination.exists());
+        assert!(!backup.path().exists());
+    }
+
+    #[test]
+    fn a_new_file_takes_the_requested_mode() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_dir(home.path());
+        let destination = home.path().join("mcp.json");
+        let backup = Backup::create(&state, &destination, &None).unwrap();
+        let installed = install(&destination, &None, b"new", 0o755).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert_eq!(installed.mode, 0o755);
+        assert_eq!(
+            fs::metadata(&destination).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
         rollback(&destination, &None, &installed, &backup).unwrap();
         assert!(!destination.exists());
         assert!(!backup.path().exists());
@@ -423,7 +443,7 @@ mod tests {
     fn installs_create_missing_parents_privately() {
         let home = tempfile::tempdir().unwrap();
         let destination = home.path().join("deep").join("nested").join("mcp.json");
-        install(&destination, &None, b"new").unwrap();
+        install(&destination, &None, b"new", 0o600).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         for parent in [
             home.path().join("deep"),
@@ -474,7 +494,7 @@ mod tests {
         let state = state_dir(home.path());
         let (destination, previous) = prepare(home.path(), 0o640);
         let backup = Backup::create(&state, &destination, &Some(previous.clone())).unwrap();
-        let installed = install(&destination, &Some(previous.clone()), b"new").unwrap();
+        let installed = install(&destination, &Some(previous.clone()), b"new", 0o600).unwrap();
         fs::write(&destination, b"new-edited").unwrap();
         assert!(matches!(
             rollback(&destination, &Some(previous), &installed, &backup),
@@ -496,7 +516,7 @@ mod tests {
         let previous = snapshot(&destination).unwrap().unwrap();
         assert_eq!(previous.path, real);
         let backup = Backup::create(&state, &destination, &Some(previous.clone())).unwrap();
-        let installed = install(&destination, &Some(previous.clone()), b"new").unwrap();
+        let installed = install(&destination, &Some(previous.clone()), b"new", 0o600).unwrap();
         assert!(
             fs::symlink_metadata(&destination)
                 .unwrap()
@@ -539,12 +559,12 @@ mod tests {
         let previous = snapshot(&destination).unwrap().unwrap();
         assert_eq!(previous.path, real);
         let backup = Backup::create(&state, &destination, &Some(previous.clone())).unwrap();
-        let installed = install(&destination, &Some(previous.clone()), b"new").unwrap();
+        let installed = install(&destination, &Some(previous.clone()), b"new", 0o600).unwrap();
         assert_eq!(fs::read(&real).unwrap(), b"new");
         fs::remove_file(&destination).unwrap();
         symlink(&other, &destination).unwrap();
         assert!(matches!(
-            install(&destination, &Some(previous.clone()), b"newer"),
+            install(&destination, &Some(previous.clone()), b"newer", 0o600),
             Err(SetupError::Concurrent { .. })
         ));
         assert_eq!(fs::read(&other).unwrap(), b"other");
@@ -585,7 +605,7 @@ mod tests {
         let state = state_dir(home.path());
         let (destination, previous) = prepare(home.path(), 0o644);
         let backup = Backup::create(&state, &destination, &Some(previous.clone())).unwrap();
-        let installed = install(&destination, &Some(previous.clone()), b"new").unwrap();
+        let installed = install(&destination, &Some(previous.clone()), b"new", 0o600).unwrap();
         fs::write(&destination, b"n3w").unwrap();
         assert!(matches!(
             rollback(&destination, &Some(previous), &installed, &backup),
@@ -610,7 +630,7 @@ mod tests {
         let backup = Backup::create(&state, &destination, &Some(previous.clone())).unwrap();
         fs::write(&destination, b"old-edit").unwrap();
         assert!(matches!(
-            install(&destination, &Some(previous.clone()), b"new"),
+            install(&destination, &Some(previous.clone()), b"new", 0o600),
             Err(SetupError::Concurrent { .. })
         ));
         assert_eq!(fs::read(&destination).unwrap(), b"old-edit");
@@ -622,7 +642,7 @@ mod tests {
         );
         backup.remove();
         fs::write(&destination, b"old").unwrap();
-        let installed = install(&destination, &Some(previous), b"new").unwrap();
+        let installed = install(&destination, &Some(previous), b"new", 0o600).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
         assert_eq!(
             fs::metadata(&destination).unwrap().permissions().mode() & 0o7777,

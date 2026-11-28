@@ -23,8 +23,9 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::{USAGE, cli, endpoint};
-use process::{bridge_lists_tools, run_host};
-use update::{Backup, install, rollback};
+use process::bridge_lists_tools;
+pub(super) use process::{run_host, run_program};
+pub(super) use update::{Backup, Installed, install, rollback};
 
 /// The registration write of one host failed or was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -347,7 +348,8 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         ));
     }
     let state = state_dir(&get).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let _lock = lock_setup(&state).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
+    let _lock = lock_file(&state.join("setup.lock"))
+        .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
     let previous =
         snapshot(&destination).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
     let classification = host
@@ -378,7 +380,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
     let backup = Backup::create(&state, &destination, &previous)
         .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let installed = match install(&destination, &previous, &candidate) {
+    let installed = match install(&destination, &previous, &candidate, 0o600) {
         Ok(installed) => installed,
         Err(error) => {
             backup.remove();
@@ -490,7 +492,7 @@ fn print_report(
 
 /// Inspects the destination, or `None` when it does not exist; the stored
 /// path is the canonical path of a regular file owned by this user.
-fn snapshot(destination: &Path) -> Result<Option<Snapshot>, SetupError> {
+pub(super) fn snapshot(destination: &Path) -> Result<Option<Snapshot>, SetupError> {
     let refused = |reason: String| SetupError::Unrecognized {
         source: destination.to_path_buf(),
         reason,
@@ -785,7 +787,7 @@ fn state_dir(get: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, SetupEr
 
 /// Creates the missing tail of `path` as 0700 directories and refuses an
 /// existing path that is not a directory owned by this user.
-fn ensure_private_dir(
+pub(super) fn ensure_private_dir(
     path: &Path,
     wrap: &impl Fn(PathBuf, String) -> SetupError,
 ) -> Result<(), SetupError> {
@@ -819,15 +821,14 @@ fn ensure_private_dir(
 }
 
 /// The exclusive setup lock, held for the rest of the run.
-struct SetupLock {
+pub(super) struct SetupLock {
     _file: std::fs::File,
 }
 
-fn lock_setup(state: &Path) -> Result<SetupLock, SetupError> {
-    let path = state.join("setup.lock");
+pub(super) fn lock_file(path: &Path) -> Result<SetupLock, SetupError> {
     let refused = |reason: String| -> SetupError {
         SetupError::State {
-            path: Some(path.clone()),
+            path: Some(path.to_path_buf()),
             reason,
         }
     };
@@ -837,7 +838,7 @@ fn lock_setup(state: &Path) -> Result<SetupLock, SetupError> {
         .write(true)
         .truncate(false)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .map_err(|error| refused(error.to_string()))?;
     let uid = endpoint::current_uid()
         .map_err(|error| refused(format!("cannot read the user identity ({error})")))?;
@@ -949,10 +950,13 @@ mod tests {
     #[test]
     fn the_setup_lock_is_exclusive() {
         let state = tempfile::tempdir().unwrap();
-        let first = lock_setup(state.path()).unwrap();
-        assert!(matches!(lock_setup(state.path()), Err(SetupError::Lock)));
+        let first = lock_file(&state.path().join("setup.lock")).unwrap();
+        assert!(matches!(
+            lock_file(&state.path().join("setup.lock")),
+            Err(SetupError::Lock)
+        ));
         drop(first);
-        assert!(lock_setup(state.path()).is_ok());
+        assert!(lock_file(&state.path().join("setup.lock")).is_ok());
     }
 
     #[test]

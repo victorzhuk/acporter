@@ -5,6 +5,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, BufRead, BufReader, Read, Write},
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, sync_channel},
     thread,
@@ -16,9 +17,9 @@ use serde_json::{Value, json};
 use super::{Registration, SetupError, TOOLS, reader};
 
 /// One finished host command: captured stdout and its exit status.
-pub(super) struct HostOutput {
-    pub(super) stdout: Vec<u8>,
-    pub(super) code: Option<i32>,
+pub(crate) struct HostOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) code: Option<i32>,
 }
 
 /// Stdout is captured up to this size; extra bytes are discarded.
@@ -33,10 +34,8 @@ const QUEUE_CAP: usize = 64;
 
 const POLL: Duration = Duration::from_millis(20);
 
-/// Runs `program` with `args` until exit or `deadline`, killing the child
-/// at the deadline and discarding stdout beyond 4 MiB. A timeout is a
-/// `Reader` error; the exit status is returned for the caller to judge.
-pub(super) fn run_host(
+/// Resolves `program` on `PATH` and runs it through `run_program`.
+pub(crate) fn run_host(
     program: &str,
     args: &[&str],
     deadline: Duration,
@@ -46,14 +45,30 @@ pub(super) fn run_host(
             program: program.to_owned(),
         }
     })?;
+    run_program(&resolved, args, deadline)
+}
+
+/// Runs `program` with `args` until exit or `deadline`, killing the child
+/// at the deadline and discarding stdout beyond 4 MiB. A timeout is a
+/// `Reader` error; the exit status is returned for the caller to judge.
+pub(crate) fn run_program(
+    program: &Path,
+    args: &[&str],
+    deadline: Duration,
+) -> Result<HostOutput, SetupError> {
     let started = Instant::now();
-    let mut child = Command::new(&resolved)
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| reader(program, format!("cannot be started ({error})")))?;
+        .map_err(|error| {
+            reader(
+                &program.to_string_lossy(),
+                format!("cannot be started ({error})"),
+            )
+        })?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let (sender, receiver) = sync_channel(QUEUE_CAP);
     thread::spawn(move || {
@@ -78,14 +93,17 @@ pub(super) fn run_host(
     while status.is_none() && failure.is_none() {
         if started.elapsed() >= deadline {
             let _ = child.kill();
-            failure = Some(reader(program, "timeout".into()));
+            failure = Some(reader(&program.to_string_lossy(), "timeout".into()));
             break;
         }
         match child.try_wait() {
             Ok(waited) => status = waited,
             Err(error) => {
                 let _ = child.kill();
-                failure = Some(reader(program, format!("cannot be waited ({error})")));
+                failure = Some(reader(
+                    &program.to_string_lossy(),
+                    format!("cannot be waited ({error})"),
+                ));
             }
         }
         if status.is_none() && failure.is_none() {

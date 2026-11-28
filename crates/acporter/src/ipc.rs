@@ -3,7 +3,7 @@
 use std::{
     io::{self, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Map, Value, json};
@@ -518,6 +518,19 @@ impl FrameReader {
     /// is consumed: `skip_line` drains the rejected line, and a line that is
     /// not UTF-8 is an error, not a frame.
     pub fn read_frame(&mut self) -> io::Result<Option<String>> {
+        self.read_frame_until(None)
+    }
+
+    /// One JSON object per line with every `read` bounded by `deadline`:
+    /// the read timeout is recomputed from the remaining time before each
+    /// syscall, so a peer trickling partial frames cannot stretch the wait
+    /// past the cutoff. Frame extraction and error categories are the
+    /// ones of `read_frame`.
+    pub fn read_frame_bounded(&mut self, deadline: Instant) -> io::Result<Option<String>> {
+        self.read_frame_until(Some(deadline))
+    }
+
+    fn read_frame_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<String>> {
         loop {
             if let Some(end) = self.newline() {
                 if end > MAX_FRAME {
@@ -540,13 +553,28 @@ impl FrameReader {
                 return Err(io::Error::new(ErrorKind::InvalidInput, "frame too large"));
             }
             let mut chunk = [0u8; 8192];
-            match self.stream.read(&mut chunk) {
+            match self.read_chunk(deadline, &mut chunk) {
                 Ok(0) => return Ok(None),
                 Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
                 Err(error) if Self::expired(&error) => return Err(Self::timed_out()),
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// One `read` of the frame loop. A deadline recomputes the stream's
+    /// read timeout from the remaining time before the syscall; `None`
+    /// keeps the timeout the stream already has. Linux treats a zero
+    /// SO_RCVTIMEO as no timeout at all, so a spent cutoff ends here.
+    fn read_chunk(&mut self, deadline: Option<Instant>, chunk: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Self::timed_out());
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(chunk)
     }
 
     /// Discards bytes through the next newline, so a rejected line never
@@ -610,6 +638,30 @@ impl FrameReader {
 pub fn write_frame(stream: &UnixStream, frame: &str) -> io::Result<()> {
     let mut stream = stream;
     stream.write_all(frame.as_bytes())
+}
+
+/// Writes one frame with its newline, bounded by `deadline`: the write
+/// timeout is recomputed from the remaining time before each `write`, so
+/// a peer that stops draining the socket cannot stretch the write past
+/// the cutoff. A spent cutoff is `ErrorKind::TimedOut`; Linux treats a
+/// zero SO_SNDTIMEO as no timeout at all, so it is checked before every
+/// syscall.
+pub fn write_frame_bounded(stream: &UnixStream, frame: &str, deadline: Instant) -> io::Result<()> {
+    let bytes = frame.as_bytes();
+    let mut stream = stream;
+    let mut written = 0;
+    while written < bytes.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(ErrorKind::TimedOut));
+        }
+        stream.set_write_timeout(Some(left))?;
+        written += match stream.write(&bytes[written..])? {
+            0 => return Err(io::Error::from(ErrorKind::WriteZero)),
+            wrote => wrote,
+        };
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -805,6 +857,37 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(reader.uncounted(), 3, "the refused frame counts its bytes");
         assert_eq!(reader.uncounted(), 0);
+    }
+
+    #[test]
+    fn a_spent_write_cutoff_writes_nothing() {
+        let (mine, _theirs) = UnixStream::pair().expect("a socket pair opens");
+        let error = write_frame_bounded(&mine, "{\"op\":\"hello\"}\n", Instant::now())
+            .expect_err("the cutoff is already spent");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    /// A partial frame with a spent cutoff: the read refuses at once
+    /// with `ErrorKind::TimedOut` and keeps the partial line buffered
+    /// for the next call, like an expired stream timeout does.
+    #[test]
+    fn a_spent_read_cutoff_keeps_the_partial_frame() {
+        let (mine, mut theirs) = UnixStream::pair().expect("a socket pair opens");
+        theirs
+            .write_all(b"{\"op\":\"hel")
+            .expect("the partial frame goes out");
+        let mut reader = FrameReader::new(&mine).expect("the reader opens");
+        let error = reader
+            .read_frame_bounded(Instant::now())
+            .expect_err("the cutoff is already spent");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        drop(theirs);
+        assert_eq!(reader.read_frame().expect("eof is not an error"), None);
+        assert_eq!(
+            reader.uncounted(),
+            "{\"op\":\"hel".len(),
+            "the partial line stays uncounted"
+        );
     }
 
     fn parsed(frame: &str) -> Value {

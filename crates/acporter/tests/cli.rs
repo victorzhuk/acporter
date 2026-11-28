@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter install <TAG> --unit <PATH> | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_acporter"))
@@ -87,6 +87,14 @@ fn cli_argument_grammar() {
         vec!["setup", "omp", "--bogus"],
         vec!["setup", "omp", "--profile", "../x"],
         vec!["setup", "omp", "extra"],
+        vec!["install"],
+        vec!["install", "v0.1.0"],
+        vec!["install", "0.1.0", "--unit", "x"],
+        vec!["install", "v1.0", "--unit", "x"],
+        vec!["install", "v1.0.0", "--unit"],
+        vec!["install", "v1.0.0", "--unit", "x", "--unit", "y"],
+        vec!["install", "v1.0.0", "--bogus", "x"],
+        vec!["install", "v1.0.0-rc.1", "--unit", "x"],
     ] {
         assert_usage(&args);
     }
@@ -132,6 +140,37 @@ fn errors_are_one_stderr_line() {
     assert_eq!(
         stderr,
         "acporter: /nonexistent/ /runtime: unsafe runtime directory: not a directory\n"
+    );
+    assert_eq!(stderr.lines().count(), 1);
+}
+
+#[test]
+fn version_line() {
+    let output = run(&["--version"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("acporter {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn install_preflight_fails_before_any_change() {
+    let output = run(&[
+        "install",
+        "v0.1.0",
+        "--unit",
+        "/nonexistent/acporter.service",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("acporter: install: /nonexistent/acporter.service: "),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.ends_with("; nothing was replaced\n"),
+        "stderr: {stderr}"
     );
     assert_eq!(stderr.lines().count(), 1);
 }

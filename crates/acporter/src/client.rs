@@ -5,7 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
+use std::mem::size_of;
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +29,8 @@ pub const TURN: Duration = Duration::from_secs(32 * 60);
 
 const READ_TICK: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between connect attempts while the peer's listen backlog is full.
+const CONNECT_TICK: Duration = Duration::from_millis(250);
 
 /// Queued updates past this bound are dropped, so a stalled reader of a
 /// live turn cannot grow the queue without end. Control frames always
@@ -134,11 +139,27 @@ struct Inner {
 
 impl Inner {
     fn write(&self, frame: &str) -> Result<(), Failure> {
+        self.write_with(frame, ipc::write_frame)
+    }
+
+    /// Writes one request frame against an absolute cutoff, so a peer
+    /// that stops draining the socket cannot stretch the write past it.
+    fn write_bounded(&self, frame: &str, deadline: Instant) -> Result<(), Failure> {
+        self.write_with(frame, |stream, frame| {
+            ipc::write_frame_bounded(stream, frame, deadline)
+        })
+    }
+
+    fn write_with(
+        &self,
+        frame: &str,
+        write: impl FnOnce(&UnixStream, &str) -> io::Result<()>,
+    ) -> Result<(), Failure> {
         if self.dead.load(Ordering::Acquire) {
             return Err(Failure::Closed);
         }
         let stream = self.stream.lock().unwrap();
-        match ipc::write_frame(&stream, frame) {
+        match write(&stream, frame) {
             Ok(()) => Ok(()),
             Err(error) => {
                 drop(stream);
@@ -181,7 +202,6 @@ impl Inner {
 pub struct Client {
     inner: Arc<Inner>,
     // Typed contract; read by build() for CLI and bridge callers.
-    #[allow(dead_code)]
     build: String,
 }
 
@@ -190,6 +210,22 @@ impl Client {
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Client, ConnectError> {
         let stream = UnixStream::connect(socket).map_err(ConnectError::Io)?;
         Self::from_stream(stream, timeout)
+    }
+
+    /// Connects for one readiness probe: the whole attempt stays within
+    /// `deadline` even while the listen backlog of the daemon socket is
+    /// full or the peer stalls or trickles during the handshake. The
+    /// connect runs in non-blocking mode with the remaining budget spent
+    /// in `poll` and paced retries; the hello write and the hello read
+    /// recompute the stream timeout from the remaining time before every
+    /// syscall. Reply parsing and error categories are the ones of
+    /// `from_stream`.
+    pub(crate) fn connect_bounded(
+        socket: &Path,
+        deadline: Instant,
+    ) -> Result<Client, ConnectError> {
+        let stream = transport_bounded(socket, deadline).map_err(ConnectError::Io)?;
+        Self::handshake_bounded(stream, deadline)
     }
 
     /// Handshakes an already connected socket. `UnixStream::pair` keeps
@@ -214,7 +250,37 @@ impl Client {
             }
             Err(error) => return Err(ConnectError::Io(error)),
         };
-        let value = serde_json::from_str::<Value>(&reply).map_err(|_| ConnectError::Closed)?;
+        let build = Self::handshake_reply(&reply)?;
+        Self::finish(stream, reader, build)
+    }
+
+    /// The handshake phase of `connect_bounded`: the hello write and the
+    /// hello read share the caller's cutoff, recomputed into a stream
+    /// timeout before every syscall, so a stalled or trickling peer ends
+    /// the attempt at the deadline instead of stretching it.
+    fn handshake_bounded(stream: UnixStream, deadline: Instant) -> Result<Client, ConnectError> {
+        ipc::write_frame_bounded(&stream, &ipc::hello(&[ipc::REVISION]), deadline)
+            .map_err(ConnectError::Io)?;
+        let mut reader = FrameReader::new(&stream).map_err(ConnectError::Io)?;
+        let reply = match reader.read_frame_bounded(deadline) {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err(ConnectError::Closed),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(ConnectError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the handshake did not complete in time",
+                )));
+            }
+            Err(error) => return Err(ConnectError::Io(error)),
+        };
+        let build = Self::handshake_reply(&reply)?;
+        Self::finish(stream, reader, build)
+    }
+
+    /// Validates one hello reply: the shared IPC revision and a non-empty
+    /// build identity; a refusal is the daemon's error frame.
+    fn handshake_reply(reply: &str) -> Result<String, ConnectError> {
+        let value = serde_json::from_str::<Value>(reply).map_err(|_| ConnectError::Closed)?;
         let Some(ok) = value.get("ok") else {
             return match value.get("error") {
                 Some(error) => Err(ConnectError::Refused {
@@ -234,15 +300,21 @@ impl Client {
                 ),
             )));
         }
-        let build = match ok.get("build").and_then(Value::as_str) {
-            Some(build) if !build.is_empty() => build.to_owned(),
-            _ => {
-                return Err(ConnectError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the daemon reports no build identity",
-                )));
-            }
-        };
+        match ok.get("build").and_then(Value::as_str) {
+            Some(build) if !build.is_empty() => Ok(build.to_owned()),
+            _ => Err(ConnectError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the daemon reports no build identity",
+            ))),
+        }
+    }
+
+    /// Sets the demux read pace and hands the connection to its thread.
+    fn finish(
+        stream: UnixStream,
+        reader: FrameReader,
+        build: String,
+    ) -> Result<Client, ConnectError> {
         stream
             .set_read_timeout(Some(READ_TICK))
             .map_err(ConnectError::Io)?;
@@ -259,7 +331,6 @@ impl Client {
     }
 
     /// The daemon build identity from the hello reply.
-    #[allow(dead_code)]
     pub fn build(&self) -> &str {
         &self.build
     }
@@ -285,6 +356,24 @@ impl Client {
     }
 
     fn submit(&self, frame: impl FnOnce(u64) -> String) -> Result<Op, Failure> {
+        self.submit_with(frame, |frame| self.inner.write(frame))
+    }
+
+    /// Registers one operation whose request write is bounded by an
+    /// absolute cutoff.
+    fn submit_bounded(
+        &self,
+        frame: impl FnOnce(u64) -> String,
+        deadline: Instant,
+    ) -> Result<Op, Failure> {
+        self.submit_with(frame, |frame| self.inner.write_bounded(frame, deadline))
+    }
+
+    fn submit_with(
+        &self,
+        frame: impl FnOnce(u64) -> String,
+        write: impl FnOnce(&str) -> Result<(), Failure>,
+    ) -> Result<Op, Failure> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(OpShared::default());
         self.inner
@@ -292,7 +381,7 @@ impl Client {
             .lock()
             .unwrap()
             .insert(id, Arc::clone(&shared));
-        match self.inner.write(&frame(id)) {
+        match write(&frame(id)) {
             Ok(()) => Ok(Op {
                 id,
                 inner: Arc::clone(&self.inner),
@@ -312,7 +401,11 @@ impl Client {
         timeout: Duration,
     ) -> Result<Value, CallError> {
         let op = self.submit(frame).map_err(CallError::from)?;
-        let deadline = Instant::now() + timeout;
+        self.await_reply(&op, Instant::now() + timeout)
+    }
+
+    /// Waits for the terminal frame of one operation until `deadline`.
+    fn await_reply(&self, op: &Op, deadline: Instant) -> Result<Value, CallError> {
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -327,6 +420,20 @@ impl Client {
                 None => return Err(CallError::Timeout),
             }
         }
+    }
+
+    /// One `status` round trip bounded by an absolute cutoff: the request
+    /// write and the reply wait share `deadline`, and the write recomputes
+    /// the stream timeout from the remaining time on every syscall.
+    pub(crate) fn call_bounded(
+        &self,
+        request: Request,
+        deadline: Instant,
+    ) -> Result<Value, CallError> {
+        let op = self
+            .submit_bounded(|id| request.frame(id), deadline)
+            .map_err(CallError::from)?;
+        self.await_reply(&op, deadline)
     }
 }
 
@@ -423,6 +530,129 @@ impl Op {
 impl Drop for Op {
     fn drop(&mut self) {
         self.inner.retire(self.id);
+    }
+}
+
+/// The transport phase of `Client::connect_bounded`: connects to
+/// `socket` within `deadline` even while the peer's listen backlog is
+/// full. A blocking `UnixStream::connect` parks in the kernel until the
+/// backlog drains, without any timeout, so the attempt runs in
+/// non-blocking mode and the wait stays under the caller's control.
+fn transport_bounded(socket: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    loop {
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the socket connect did not complete in time",
+            ));
+        }
+        match connect_attempt(socket, budget)? {
+            Some(stream) => {
+                // The handshake reads with SO_RCVTIMEO, which Linux
+                // ignores while the descriptor stays non-blocking.
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            None => thread::sleep(CONNECT_TICK.min(budget)),
+        }
+    }
+}
+
+/// The `sockaddr_un` for a filesystem socket path, NUL-terminated inside
+/// `sun_path`, with the byte length `connect(2)` expects.
+fn connect_addr(socket: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let bytes = socket.as_os_str().as_bytes();
+    if bytes.len() >= 108 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the socket path does not fit in sockaddr_un",
+        ));
+    }
+    let mut addr = libc::sockaddr_un {
+        sun_family: libc::AF_UNIX as libc::sa_family_t,
+        sun_path: [0; 108],
+    };
+    for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    Ok((addr, size_of::<libc::sockaddr_un>() as libc::socklen_t))
+}
+
+/// One non-blocking connect attempt. `Ok(Some(_))` carries a connected
+/// stream that is still in non-blocking mode; `Ok(None)` reports a full
+/// listen backlog or an interrupted wait and asks for a retry.
+fn connect_attempt(socket: &Path, budget: Duration) -> io::Result<Option<UnixStream>> {
+    let (addr, length) = connect_addr(socket)?;
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Safety: `raw` is a descriptor just returned by `socket(2)`; the
+    // `OwnedFd` adopts it and closes it wherever this attempt fails, so
+    // no descriptor leaks and none is closed twice.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            length,
+        )
+    };
+    if connected == 0 {
+        return Ok(Some(UnixStream::from(fd)));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Linux reports a full backlog as EAGAIN; a retry paces itself on
+        // the caller's remaining budget.
+        Some(libc::EAGAIN) => Ok(None),
+        Some(libc::EINPROGRESS) => wait_connected(fd, budget),
+        _ => Err(error),
+    }
+}
+
+/// Waits for a connect in progress to settle within `budget` and reports
+/// the result the same way `connect_attempt` does.
+fn wait_connected(fd: OwnedFd, budget: Duration) -> io::Result<Option<UnixStream>> {
+    let mut pollfds = [libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    }];
+    let millis = budget.as_millis().min(i32::MAX as u128) as i32;
+    let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), 1, millis) };
+    match ready {
+        // A signal or a spent budget leaves the decision to the caller's
+        // loop, which recomputes the remaining time.
+        -1 | 0 => Ok(None),
+        _ => {
+            let mut code: libc::c_int = 0;
+            let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+            let read = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut code as *mut libc::c_int).cast(),
+                    &mut length,
+                )
+            };
+            if read < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if code == 0 {
+                Ok(Some(UnixStream::from(fd)))
+            } else {
+                Err(io::Error::from_raw_os_error(code))
+            }
+        }
     }
 }
 
@@ -535,6 +765,7 @@ fn deliver(inner: &Inner, id: Option<u64>, frame: Frame) {
 mod tests {
     use super::*;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
     use std::thread;
     use std::time::Instant;
 
@@ -687,5 +918,136 @@ mod tests {
             drop(client);
             peer.join().unwrap();
         }
+    }
+
+    /// Fills the listener's accept queue by holding every connection that
+    /// the kernel accepts; the first refused attempt means it is full.
+    /// The cap covers any listen backlog up to `net.core.somaxconn`.
+    fn fill_backlog(path: &Path) -> Vec<UnixStream> {
+        let mut held = Vec::new();
+        for _ in 0..8192 {
+            match connect_attempt(path, TIMEOUT).unwrap() {
+                Some(stream) => held.push(stream),
+                None => return held,
+            }
+        }
+        panic!("the backlog never filled with {} streams held", held.len());
+    }
+
+    #[test]
+    fn connect_stays_within_the_deadline_on_a_full_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let held = fill_backlog(&path);
+        let start = Instant::now();
+        let Err(error) =
+            Client::connect_bounded(&path, Instant::now() + Duration::from_millis(500))
+        else {
+            panic!("a saturated backlog must refuse the connect");
+        };
+        let spent = start.elapsed();
+        let ConnectError::Io(error) = &error else {
+            panic!("a full backlog reports an io error, got {error:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            spent >= Duration::from_millis(450),
+            "the connect gave up after {spent:?} instead of spending the budget"
+        );
+        assert!(
+            spent < Duration::from_secs(2),
+            "the probe did not return promptly: {spent:?}"
+        );
+        // Nothing accepted a connection while the probe ran: the backlog
+        // must still refuse every attempt, slot for slot.
+        assert!(
+            connect_attempt(&path, TIMEOUT).unwrap().is_none(),
+            "the backlog stayed saturated"
+        );
+        drop(held);
+        drop(listener);
+    }
+
+    #[test]
+    fn connect_returns_a_blocking_stream_against_a_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let stream =
+            transport_bounded(&path, Instant::now() + TIMEOUT).expect("the connect completes");
+        // Safety: the descriptor of a connected UnixStream.
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "the stream is back in blocking mode"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn connect_reports_an_absent_socket_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let Err(error) =
+            Client::connect_bounded(&dir.path().join("absent.sock"), Instant::now() + TIMEOUT)
+        else {
+            panic!("an absent socket must refuse the connect");
+        };
+        let ConnectError::Io(error) = &error else {
+            panic!("an absent socket reports an io error, got {error:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A peer that answers the hello phase one byte at a time and never
+    /// completes the frame line: the probe must end at its cutoff even
+    /// though every individual read still had time left.
+    #[test]
+    fn connect_bounded_ends_by_the_cutoff_while_the_hello_trickles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let peer = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if byte[0] == b'\n' => break,
+                    Ok(_) => {}
+                }
+            }
+            // Trickle well past the probe's cutoff, then end the byte
+            // stream so a probe that rides the trickle still sees EOF.
+            for _ in 0..60 {
+                if stream.write_all(b"{").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        let Err(error) =
+            Client::connect_bounded(&path, Instant::now() + Duration::from_millis(600))
+        else {
+            panic!("a trickling peer must not complete the handshake");
+        };
+        let spent = start.elapsed();
+        let ConnectError::Io(error) = &error else {
+            panic!("a trickling peer reports an io error, got {error:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            spent >= Duration::from_millis(500),
+            "the probe gave up after {spent:?} instead of spending the cutoff"
+        );
+        assert!(
+            spent < Duration::from_secs(2),
+            "the trickling hello stretched past the cutoff: {spent:?}"
+        );
+        peer.join().unwrap();
     }
 }
