@@ -42,7 +42,7 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-mkdir -p -m 700 "$work/runtime" "$work/config/systemd/user"
+mkdir -p -m 700 "$work/runtime" "$work/config/systemd/user" "$work/home"
 # dbus.socket and dbus.service give the manager the session bus it registers
 # org.freedesktop.systemd1 on; without them a transient start is impossible.
 printf '%s\n' \
@@ -55,8 +55,8 @@ printf '%s\n' \
   > "$work/config/systemd/user/acporter-test.target"
 status=0
 systemd-run --user --quiet --scope --unit="acporter-test-$$" -p Delegate=1 \
-  env -i HOME="$HOME" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" SYSTEMD="$systemd" \
-  WORK="$work" \
+  env -i HOME="$work/home" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" SYSTEMD="$systemd" \
+  WORK="$work" ACP_TEST_REAL_HOME="$HOME" \
   XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config" \
   sh -c '
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -75,6 +75,8 @@ systemd-run --user --quiet --scope --unit="acporter-test-$$" -p Delegate=1 \
       if [ "$i" -ge 100 ]; then echo "acporter: the test manager bus name did not appear" >&2; exit 1; fi
       sleep 0.1
     done
+    ACP_TEST_MANAGER=1
+    export ACP_TEST_MANAGER
     "$@"
     status=$?
     systemctl --user exit >/dev/null 2>&1

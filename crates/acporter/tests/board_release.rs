@@ -8,8 +8,7 @@ mod support;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,44 +16,17 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, Pty, Reply, Screen, claim, close, hello, private_dir, send, snapshot, spawn,
-    wait_screen,
+    Client, Daemon, Pty, Reply, Screen, assert_restored, claim, close, frame_line_of, private_dir,
+    raw_client, release_exe, require_prerequisites, send, snapshot, spawn, wait_screen,
 };
 
 const CALL: Duration = Duration::from_secs(20);
-
-/// Manager-tier scenarios assert their prerequisites instead of skipping.
-fn require_prerequisites() {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for tool in ["systemd-run", "script", "setsid"] {
-        let found = std::env::split_paths(&path).any(|dir| dir.join(tool).is_file());
-        assert!(found, "missing prerequisite: {tool} must be on PATH");
-    }
-}
 
 fn ok_of(reply: Reply) -> Value {
     match reply {
         Reply::Ok(value) => value,
         other => panic!("expected an ok reply, got {other:?}"),
     }
-}
-
-/// One raw frame with its wire length, so instruments can count bytes.
-fn frame_line_of(client: &mut Client, deadline: Duration) -> (String, Value) {
-    let line = client
-        .read_line(deadline)
-        .expect("the daemon sends a frame");
-    let value = serde_json::from_str(&line).expect("the frame parses");
-    (line, value)
-}
-
-/// A client past the hello handshake, for scenarios that drive the raw wire.
-fn raw_client(daemon: &Daemon) -> Client {
-    let mut client = Client::raw(&daemon.socket).expect("the socket accepts a client");
-    client.send_raw(format!("{}\n", hello()).as_bytes());
-    let (line, reply) = frame_line_of(&mut client, CALL);
-    assert_eq!(reply["ok"]["revision"], 1, "the hello reply: {line}");
-    client
 }
 
 fn raw_spawn(client: &mut Client, ws: &Path, prompt: &str, id: u64) -> String {
@@ -201,66 +173,6 @@ fn read_http_body(stream: &mut TcpStream, head: &str) -> Vec<u8> {
         body.clear();
     }
     body
-}
-
-/// The stripped musl release binary; missing means the build commands of the
-/// acceptance step never ran.
-fn release_exe() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/x86_64-unknown-linux-musl/release-musl/acporter");
-    path.canonicalize().unwrap_or_else(|error| {
-        panic!(
-            "the musl release binary is missing ({error}); build it first:\n  \
-             rustup target add x86_64-unknown-linux-musl\n  \
-             cargo build --locked --profile release-musl -j 2 \
-             --target x86_64-unknown-linux-musl -p acporter --bin acporter"
-        )
-    })
-}
-
-/// Every flag, control character and speed of a `termios` value matches the
-/// state before the session.
-fn assert_termios_restored(original: &libc::termios, restored: &libc::termios) {
-    assert_eq!(original.c_iflag, restored.c_iflag, "c_iflag is restored");
-    assert_eq!(original.c_oflag, restored.c_oflag, "c_oflag is restored");
-    assert_eq!(original.c_cflag, restored.c_cflag, "c_cflag is restored");
-    assert_eq!(original.c_lflag, restored.c_lflag, "c_lflag is restored");
-    assert_eq!(original.c_line, restored.c_line, "c_line is restored");
-    assert_eq!(original.c_cc, restored.c_cc, "c_cc is restored");
-    assert_eq!(original.c_ispeed, restored.c_ispeed, "c_ispeed is restored");
-    assert_eq!(original.c_ospeed, restored.c_ospeed, "c_ospeed is restored");
-}
-
-/// Exit status, terminal settings, alternate screen and cursor are back to
-/// how they were before the board started.
-fn assert_restored(pty: &Pty, status: ExitStatus) {
-    assert_eq!(status.code(), Some(0), "the board exits cleanly: {status}");
-    let original = pty.original_termios();
-    let restored = pty.termios();
-    assert_termios_restored(&original, &restored);
-    let out = pty.output();
-    assert!(
-        out.starts_with(b"\x1b[?1049h"),
-        "the alternate screen is entered first: {:?}",
-        String::from_utf8_lossy(&out[..out.len().min(64)])
-    );
-    assert!(
-        out.ends_with(b"\x1b[?1049l\x1b[?25h"),
-        "the alternate screen and cursor are restored last"
-    );
-    assert!(
-        out.windows(6).any(|part| part == b"\x1b[?25l"),
-        "the cursor is hidden during the session"
-    );
-    let last = out
-        .windows(8)
-        .rposition(|part| part == b"\x1b[?1049l")
-        .expect("the alternate screen is left");
-    assert!(
-        out[last + 8..] == *b"\x1b[?25h",
-        "only the cursor-show follows the alternate screen exit: {:?}",
-        String::from_utf8_lossy(&out[last + 8..])
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -554,11 +466,11 @@ fn board_release_size_and_warm_status_p95() {
         p95.as_micros()
     );
     assert!(
-        bytes <= 3_000_000,
-        "the stripped release binary is {bytes} bytes, above the 3000000 gate"
+        bytes < 3_000_000,
+        "the stripped release binary is {bytes} bytes, at or above the 3000000 gate"
     );
     assert!(
-        p95 <= Duration::from_millis(1),
-        "the warm status p95 is {p95:?}, above the 1 ms gate"
+        p95 < Duration::from_millis(1),
+        "the warm status p95 is {p95:?}, at or above the 1 ms gate"
     );
 }
