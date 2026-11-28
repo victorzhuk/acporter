@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Command, Output};
 
 const DAEMON: &str = "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]";
-const SPAWN: &str = "acporter spawn <SOURCE> <PROMPT>";
+const SPAWN: &str = "acporter spawn [--role ROLE] <SOURCE> <PROMPT>";
 const SEND: &str = "acporter send <HANDLE> <PROMPT>";
 const CLOSE: &str = "acporter close <HANDLE>";
 const STATUS: &str = "acporter status [HANDLE]";
@@ -306,6 +306,27 @@ fn help_flags_in_data_positions_stay_data() {
         vec!["spawn", "--help", "peer"],
         vec!["send", "--help", "extra"],
         vec!["--json", "spawn", "peer", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+            .args(&args)
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", "/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+    }
+}
+
+#[test]
+fn role_flag_stays_a_prefix_and_empty_roles_fail_before_contact() {
+    assert_usage(
+        &["spawn", "--role", "", "peer", "hi"],
+        &usage_line(SPAWN, "spawn"),
+    );
+    for args in [
+        vec!["spawn", "peer", "--role"],
+        vec!["spawn", "--role", "z-architect", "peer", "--role"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
             .args(&args)

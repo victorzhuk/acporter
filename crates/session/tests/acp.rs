@@ -736,3 +736,123 @@ impl TurnSink for SplitProbe {
         }
     }
 }
+
+/// Starts a token-bearing peer that advertises the given configuration:
+/// `pairs` carry `ACP_PEER_ROLES` or `ACP_PEER_META_MODELS` values.
+fn start_with_pairs(pairs: &[(&str, &str)]) -> Peer {
+    let home = tempfile::tempdir().expect("peer home tempdir");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
+    command
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.env("ACP_PEER_TOKEN", "t");
+    command.env("ACP_PEER_HOME", home.path());
+    command.env("ACP_PEER_WIRE", home.path().join("wire.log"));
+    for (name, value) in pairs {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("spawn acp_peer");
+    let agent = Arc::new(
+        Agent::from_child(&mut child, session::observe::discard_transfers())
+            .expect("agent over the peer pipes"),
+    );
+    Peer { home, child, agent }
+}
+
+fn open_with_role(peer: &Peer, role: &str) -> Result<String, AcpError> {
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let cwd = peer.home().to_path_buf();
+    peer.agent
+        .new_session_with_role(&cwd, Some(role), LIMIT, &|| false)
+}
+
+fn refusal_reason(peer: &Peer, role: &str) -> &'static str {
+    match open_with_role(peer, role) {
+        Err(AcpError::Protocol { reason }) => reason,
+        other => panic!("expected a Protocol refusal, got {other:?}"),
+    }
+}
+
+fn ends_turn(peer: &Peer, session: &str) -> bool {
+    let sink = &mut Record::default();
+    matches!(prompt(&peer.agent, session, "notify", sink), Ok(stop) if stop == "end_turn")
+}
+
+#[test]
+fn an_advertised_role_value_is_selected_before_prompting() {
+    let peer = start_with_pairs(&[("ACP_PEER_ROLES", "z-architect,standard")]);
+    let session = open_with_role(&peer, "z-architect").expect("the advertised role is selected");
+    assert!(session.starts_with("peer-"));
+    assert!(ends_turn(&peer, &session), "the confirmed role still turns");
+    assert_eq!(
+        fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
+        format!("{session} 1\n"),
+        "the prompt follows the confirmed selection"
+    );
+}
+
+#[test]
+fn an_advertised_meta_model_name_is_selected_before_prompting() {
+    let peer = start_with_pairs(&[("ACP_PEER_META_MODELS", "architect=opaque,fast=mini")]);
+    let session = open_with_role(&peer, "architect").expect("the meta model is selected");
+    assert!(
+        ends_turn(&peer, &session),
+        "the meta model selection still turns"
+    );
+    assert_eq!(
+        fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
+        format!("{session} 1\n")
+    );
+}
+
+#[test]
+fn an_unavailable_role_is_refused_without_selection() {
+    let peer = start_with_pairs(&[]);
+    assert_eq!(
+        refusal_reason(&peer, "z-architect"),
+        "requested role unavailable"
+    );
+}
+
+#[test]
+fn an_unconfirmed_role_value_is_refused_for_both_configs() {
+    let role_peer = start_with_pairs(&[
+        ("ACP_PEER_ROLES", "z-architect"),
+        ("ACP_PEER_UNCONFIRMED", "1"),
+    ]);
+    assert_eq!(
+        refusal_reason(&role_peer, "z-architect"),
+        "requested role was not confirmed"
+    );
+    let model_peer = start_with_pairs(&[
+        ("ACP_PEER_META_MODELS", "architect=opaque"),
+        ("ACP_PEER_UNCONFIRMED", "1"),
+    ]);
+    assert_eq!(
+        refusal_reason(&model_peer, "architect"),
+        "requested role was not confirmed"
+    );
+    for peer in [&role_peer, &model_peer] {
+        assert!(
+            !peer.home().join("prompts.log").exists(),
+            "a refused selection prompts nothing"
+        );
+    }
+}
+
+#[test]
+fn an_empty_advertised_value_never_qualifies() {
+    let peer = start_with_pairs(&[("ACP_PEER_META_MODELS", "broken=")]);
+    assert_eq!(
+        refusal_reason(&peer, "broken"),
+        "requested role unavailable"
+    );
+}
+
+#[test]
+fn plain_sessions_still_open_without_a_role() {
+    let peer = Peer::start(true);
+    assert!(peer.session().starts_with("peer-"));
+}

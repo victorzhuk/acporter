@@ -722,6 +722,20 @@ impl Supervisor {
         prompt: &str,
         abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
+        self.spawn_with_role(sink, source, workspace, None, prompt, abort)
+    }
+
+    /// Spawns one worker and, when `role` is set, selects and confirms it
+    /// before the first prompt; a refused selection reclaims the worker.
+    pub fn spawn_with_role(
+        &self,
+        sink: &mut dyn TurnSink,
+        source: &str,
+        workspace: &Path,
+        role: Option<&str>,
+        prompt: &str,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
         let mut rejected = false;
         {
@@ -961,7 +975,10 @@ impl Supervisor {
             self.release(&session, false);
             return Err(start_fault(error));
         }
-        match control.agent.new_session(&workspace, remaining(), &abort) {
+        match control
+            .agent
+            .new_session_with_role(&workspace, role, remaining(), &abort)
+        {
             Ok(session_id) => {
                 *lock(&control.acp_session) = Some(session_id);
                 self.observer.fact(Fact::Ready {

@@ -394,9 +394,18 @@ struct Op {
 }
 
 enum Kind {
-    Spawn { source: String, prompt: String },
-    Send { handle: String, prompt: String },
-    Close { handle: String },
+    Spawn {
+        source: String,
+        role: Option<String>,
+        prompt: String,
+    },
+    Send {
+        handle: String,
+        prompt: String,
+    },
+    Close {
+        handle: String,
+    },
     Observe,
 }
 
@@ -499,7 +508,7 @@ impl Connection {
             Ok(Some(line)) => match parse_line(&line) {
                 Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
                     if self
-                        .write(&ipc::hello_reply(ipc::REVISION), Class::Handshake)
+                        .write(&ipc::hello_reply(ipc::REVISION, true), Class::Handshake)
                         .is_err()
                     {
                         return self.end();
@@ -848,12 +857,17 @@ impl Connection {
             Request::Spawn {
                 cwd,
                 source,
+                role,
                 prompt,
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
                 let known = self.known_source(&source);
                 (
-                    Kind::Spawn { source, prompt },
+                    Kind::Spawn {
+                        source,
+                        role,
+                        prompt,
+                    },
                     PathBuf::from(cwd),
                     None,
                     key,
@@ -1048,12 +1062,17 @@ impl Connection {
             Terminal::Fault(Fault::Cancelled)
         } else {
             match &op.kind {
-                Kind::Spawn { source, prompt } => {
+                Kind::Spawn {
+                    source,
+                    role,
+                    prompt,
+                } => {
                     let abort = || op.abort.load(Ordering::Acquire);
-                    match self.shared.supervisor.spawn(
+                    match self.shared.supervisor.spawn_with_role(
                         &mut sink,
                         source,
                         &op.workspace,
+                        role.as_deref(),
                         prompt,
                         &abort,
                     ) {

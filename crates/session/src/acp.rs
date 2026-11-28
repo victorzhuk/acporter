@@ -262,13 +262,48 @@ impl Agent {
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<String, AcpError> {
+        self.new_session_with_role(cwd, None, timeout, cancelled)
+    }
+
+    /// Opens the session and, when `role` is set, selects it from the
+    /// advertised configuration and confirms the applied value before
+    /// returning; the caller must not prompt after a refusal.
+    pub fn new_session_with_role(
+        &self,
+        cwd: &Path,
+        role: Option<&str>,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, AcpError> {
+        let deadline = Instant::now() + timeout;
         let params = json!({
             "cwd": cwd.to_string_lossy(),
             "mcpServers": [],
         });
         let result = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
         match result["sessionId"].as_str() {
-            Some(id) if !id.is_empty() => Ok(id.to_string()),
+            Some(id) if !id.is_empty() => {
+                if let Some(role) = role {
+                    let (config, value) =
+                        advertised_role(&result, role).ok_or(AcpError::Protocol {
+                            reason: "requested role unavailable",
+                        })?;
+                    let params = json!({"sessionId": id, "configId": config, "value": value});
+                    let applied = self.exchange(
+                        "session/set_config_option",
+                        params,
+                        &mut PassSink,
+                        deadline.saturating_duration_since(Instant::now()),
+                        cancelled,
+                    )?;
+                    if !role_confirmed(&applied, config, value) {
+                        return Err(AcpError::Protocol {
+                            reason: "requested role was not confirmed",
+                        });
+                    }
+                }
+                Ok(id.to_string())
+            }
             _ => Err(AcpError::Protocol {
                 reason: "session id",
             }),
@@ -879,5 +914,86 @@ mod tests {
         );
         assert_eq!(request(&["allow_once"]).decline(), Decision::Cancel);
         assert_eq!(request(&[]).decline(), Decision::Cancel);
+    }
+}
+
+/// The reply confirms the selection only when the applied config
+/// reports the requested config id with the requested value current.
+fn role_confirmed(response: &Value, config: &str, value: &Value) -> bool {
+    response["configOptions"].as_array().is_some_and(|options| {
+        options
+            .iter()
+            .any(|option| option["id"] == *config && option["currentValue"] == *value)
+    })
+}
+
+/// The advertised selection for `role`: the exact value in the `role`
+/// config options first, then the name in the `model` config's `@meta`
+/// group. Only non-empty string values qualify.
+fn advertised_role<'a>(session: &'a Value, role: &str) -> Option<(&'a str, &'a Value)> {
+    let controls = session["configOptions"].as_array()?;
+    for control in controls {
+        if control["id"] == "role" {
+            for option in control["options"].as_array().into_iter().flatten() {
+                if option["value"].as_str() == Some(role) {
+                    return Some(("role", &option["value"]));
+                }
+            }
+        }
+    }
+    let models = controls.iter().find(|control| control["id"] == "model")?;
+    let metas = models["options"]
+        .as_array()?
+        .iter()
+        .find(|group| group["group"] == "@meta")?;
+    let option = metas["options"].as_array()?.iter().find(|option| {
+        option["name"].as_str() == Some(role)
+            && option["value"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+    })?;
+    Some(("model", &option["value"]))
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn verifies_the_confirmed_config_and_value() {
+        let response = json!({"configOptions":[{"id":"role","currentValue":"standard"}]});
+        assert!(!role_confirmed(&response, "role", &json!("z-architect")));
+        assert!(role_confirmed(&response, "role", &json!("standard")));
+        assert!(!role_confirmed(&json!({}), "role", &json!("standard")));
+        let model = json!({"configOptions":[{"id":"model","currentValue":"opaque"}]});
+        assert!(role_confirmed(&model, "model", &json!("opaque")));
+        assert!(!role_confirmed(&model, "role", &json!("opaque")));
+    }
+
+    #[test]
+    fn selects_only_advertised_roles_and_meta_models() {
+        let session = json!({"configOptions": [
+            {"id":"role","options":[
+                {"value":"z-architect","name":"Architect"},
+                {"value":"","name":"Empty"},
+                {"value": 3}
+            ]},
+            {"id":"model","options":[{"group":"@meta","options":[
+                {"name":"architect","value":"opaque"},
+                {"name":"broken","value":""}
+            ]}]}
+        ]});
+        assert_eq!(
+            advertised_role(&session, "z-architect"),
+            Some(("role", &json!("z-architect")))
+        );
+        assert_eq!(
+            advertised_role(&session, "architect"),
+            Some(("model", &json!("opaque")))
+        );
+        assert_eq!(advertised_role(&session, "Empty"), None);
+        assert_eq!(advertised_role(&session, "broken"), None);
+        assert_eq!(advertised_role(&session, "missing"), None);
+        assert_eq!(advertised_role(&json!({}), "z-architect"), None);
     }
 }

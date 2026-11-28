@@ -203,6 +203,8 @@ pub struct Client {
     inner: Arc<Inner>,
     // Typed contract; read by build() for CLI and bridge callers.
     build: String,
+    // True only when the daemon's hello announced `spawnRole: true`.
+    spawn_role: bool,
 }
 
 impl Client {
@@ -250,8 +252,8 @@ impl Client {
             }
             Err(error) => return Err(ConnectError::Io(error)),
         };
-        let build = Self::handshake_reply(&reply)?;
-        Self::finish(stream, reader, build)
+        let (build, spawn_role) = Self::handshake_reply(&reply)?;
+        Self::finish(stream, reader, build, spawn_role)
     }
 
     /// The handshake phase of `connect_bounded`: the hello write and the
@@ -273,13 +275,13 @@ impl Client {
             }
             Err(error) => return Err(ConnectError::Io(error)),
         };
-        let build = Self::handshake_reply(&reply)?;
-        Self::finish(stream, reader, build)
+        let (build, spawn_role) = Self::handshake_reply(&reply)?;
+        Self::finish(stream, reader, build, spawn_role)
     }
 
     /// Validates one hello reply: the shared IPC revision and a non-empty
     /// build identity; a refusal is the daemon's error frame.
-    fn handshake_reply(reply: &str) -> Result<String, ConnectError> {
+    fn handshake_reply(reply: &str) -> Result<(String, bool), ConnectError> {
         let value = serde_json::from_str::<Value>(reply).map_err(|_| ConnectError::Closed)?;
         let Some(ok) = value.get("ok") else {
             return match value.get("error") {
@@ -300,8 +302,11 @@ impl Client {
                 ),
             )));
         }
+        // Role selection exists only when the daemon says so: any other
+        // value, including an absent or non-boolean field, means no.
+        let spawn_role = ok.get("spawnRole") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
-            Some(build) if !build.is_empty() => Ok(build.to_owned()),
+            Some(build) if !build.is_empty() => Ok((build.to_owned(), spawn_role)),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the daemon reports no build identity",
@@ -314,6 +319,7 @@ impl Client {
         stream: UnixStream,
         reader: FrameReader,
         build: String,
+        spawn_role: bool,
     ) -> Result<Client, ConnectError> {
         stream
             .set_read_timeout(Some(READ_TICK))
@@ -327,7 +333,11 @@ impl Client {
         });
         let demux_inner = Arc::clone(&inner);
         thread::spawn(move || demux(reader, demux_inner));
-        Ok(Client { inner, build })
+        Ok(Client {
+            inner,
+            build,
+            spawn_role,
+        })
     }
 
     /// The daemon build identity from the hello reply.
@@ -340,8 +350,18 @@ impl Client {
         !self.inner.dead.load(Ordering::Acquire)
     }
 
-    /// Registers a new operation and writes its request frame.
+    /// Registers a new operation and writes its request frame. A
+    /// role-bearing spawn is refused here, before any frame is written,
+    /// when the daemon's hello did not announce role support.
     pub fn request(&self, request: Request) -> Result<Op, Failure> {
+        if let Request::Spawn { role: Some(_), .. } = &request
+            && !self.spawn_role
+        {
+            return Err(Failure::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the connected daemon does not support role selection; upgrade the daemon to spawn with a role",
+            )));
+        }
         self.submit(|id| request.frame(id))
     }
 
@@ -774,26 +794,42 @@ mod tests {
     /// Runs a scripted daemon peer on one half of a socket pair: the
     /// hello reply goes out first, then the scenario drives the frames.
     fn peer(
+        stream: UnixStream,
+        script: impl FnOnce(&mut BufReader<UnixStream>) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        peer_hello(
+            stream,
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+                ipc::REVISION
+            ),
+            script,
+        )
+    }
+
+    /// `peer` with a custom hello line, so scenarios decide whether the
+    /// daemon announces `spawnRole`.
+    fn peer_hello(
         mut stream: UnixStream,
+        hello: String,
         script: impl FnOnce(&mut BufReader<UnixStream>) + Send + 'static,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             stream.set_write_timeout(Some(TIMEOUT)).unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-            stream
-                .write_all(
-                    format!(
-                        "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
-                        ipc::REVISION
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
+            stream.write_all(hello.as_bytes()).unwrap();
             let mut reader = BufReader::new(stream);
-            let mut hello = String::new();
-            reader.read_line(&mut hello).expect("the hello arrives");
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("the hello arrives");
             script(&mut reader);
         })
+    }
+
+    /// The raw request line after the hello, as JSON.
+    fn next_request(reader: &mut BufReader<UnixStream>) -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("the request arrives");
+        serde_json::from_str(line.trim()).expect("the request is JSON")
     }
 
     fn read_request(reader: &mut BufReader<UnixStream>) -> u64 {
@@ -809,6 +845,119 @@ mod tests {
             cwd: "/".to_owned(),
             handle: None,
         }
+    }
+
+    /// The hello of a daemon that supports role selection.
+    fn supporting_hello() -> String {
+        format!(
+            "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnRole\":true}}}}\n",
+            ipc::REVISION
+        )
+    }
+
+    fn role_spawn() -> Request {
+        Request::Spawn {
+            role: Some("z-architect".to_owned()),
+            cwd: "/ws".to_owned(),
+            source: "peer".to_owned(),
+            prompt: "echo".to_owned(),
+        }
+    }
+
+    #[test]
+    fn hello_support_only_a_true_boolean() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(theirs, supporting_hello(), |_| {});
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        assert!(client.spawn_role);
+        drop(client);
+        handle.join().unwrap();
+
+        for hello in [
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+                ipc::REVISION
+            ),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnRole\":\"true\"}}}}\n",
+                ipc::REVISION
+            ),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnRole\":1}}}}\n",
+                ipc::REVISION
+            ),
+        ] {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let handle = peer_hello(theirs, hello, |_| {});
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            assert!(!client.spawn_role);
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_role_spawn_on_an_unsupporting_daemon_writes_no_spawn_frame() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer(theirs, |reader| {
+            let request = next_request(reader);
+            assert_eq!(request["op"], "spawn");
+            assert!(
+                request.get("role").is_none(),
+                "the ordinary spawn carries no role: {request}"
+            );
+            let id = request["id"].as_u64().expect("the request id");
+            reader
+                .get_mut()
+                .write_all(format!("{{\"id\":{id},\"ok\":{{}}}}\n").as_bytes())
+                .unwrap();
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let refusal = client.request(role_spawn());
+        let error = refusal.err().expect("the role spawn is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("does not support role selection"),
+            "{error}"
+        );
+        let ordinary = client
+            .request(Request::Spawn {
+                role: None,
+                cwd: "/ws".to_owned(),
+                source: "peer".to_owned(),
+                prompt: "echo".to_owned(),
+            })
+            .expect("an ordinary request still goes through");
+        match ordinary.next(TIMEOUT).expect("the reply arrives") {
+            Some(frame) => assert!(matches!(frame, crate::client::Frame::Ok(_))),
+            other => panic!("expected the ok reply, got {other:?}"),
+        }
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_supported_role_spawn_reaches_the_daemon_with_the_role() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(theirs, supporting_hello(), |reader| {
+            let request = next_request(reader);
+            assert_eq!(request["op"], "spawn");
+            assert_eq!(request["role"], "z-architect", "{request}");
+            let id = request["id"].as_u64().expect("the request id");
+            reader
+                .get_mut()
+                .write_all(format!("{{\"id\":{id},\"ok\":{{}}}}\n").as_bytes())
+                .unwrap();
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let op = client.request(role_spawn()).expect("the spawn goes out");
+        match op.next(TIMEOUT).expect("the reply arrives") {
+            Some(frame) => assert!(matches!(frame, crate::client::Frame::Ok(_))),
+            other => panic!("expected the ok reply, got {other:?}"),
+        }
+        drop(client);
+        handle.join().unwrap();
     }
 
     #[test]

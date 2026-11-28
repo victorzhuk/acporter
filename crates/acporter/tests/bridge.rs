@@ -364,6 +364,76 @@ fn legacy_handshake_lists_tools_and_calls() {
 
 #[ignore]
 #[test]
+fn legacy_role_spawn_delivers_the_role_and_refuses_an_empty_one() {
+    require_prerequisites();
+    let daemon = Daemon::start(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "z-architect,standard")],
+        &[],
+    );
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let init = bridge.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let spawn = bridge.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify", "role": "z-architect"}),
+            json!({}),
+        ),
+    );
+    assert_eq!(spawn["result"]["isError"], false);
+    let spawned = &spawn["result"]["structuredContent"];
+    assert_eq!(spawned["answer"], "hello world");
+    assert_eq!(spawned["stopReason"], "end_turn");
+    assert!(is_handle(&spawned["handle"]), "{spawned}");
+
+    let prompts = log_lines(&daemon, "prompts.log");
+    assert_eq!(
+        prompts.len(),
+        1,
+        "the role spawn prompts exactly once: {prompts:?}"
+    );
+    assert!(
+        prompts[0].ends_with(" 1"),
+        "the prompt follows the selection: {prompts:?}"
+    );
+
+    let refused = bridge.request(
+        "r",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify", "role": ""}),
+            json!({}),
+        ),
+    );
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(
+        refused["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(
+        refused["result"]["structuredContent"]["message"],
+        "acp_spawn: `role` must be a non-empty string"
+    );
+}
+
+#[ignore]
+#[test]
 fn protocol_errors_match_the_revision() {
     require_prerequisites();
     let daemon = Daemon::start(&[], &[], &[]);

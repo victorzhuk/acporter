@@ -65,7 +65,17 @@ fn run() -> io::Result<()> {
                 )
             }
             "session/new" => match new_session(&mut sessions) {
-                Ok(session_id) => reply(id, json!({"sessionId": session_id})),
+                Ok(session_id) => {
+                    let mut result = json!({"sessionId": session_id});
+                    if let Some(options) = advertised_config() {
+                        result["configOptions"] = options;
+                    }
+                    reply(id, result)
+                }
+                Err(rejected) => failure(id, rejected),
+            },
+            "session/set_config_option" => match set_config_option(&request, &mut sessions) {
+                Ok(applied) => reply(id, applied),
                 Err(rejected) => failure(id, rejected),
             },
             "session/prompt" => {
@@ -765,4 +775,69 @@ fn reply(id: &Value, result: Value) -> Value {
 
 fn failure(id: &Value, (code, message): (i64, &str)) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// The `configOptions` the session/new reply advertises: role values
+/// from `ACP_PEER_ROLES`, and model names with values from
+/// `ACP_PEER_META_MODELS` entries shaped `name=value`. `1` in
+/// `ACP_PEER_UNCONFIRMED` makes `session/set_config_option` report a
+/// stale value so the broker's confirmation must refuse it.
+fn advertised_config() -> Option<Value> {
+    let mut controls = Vec::new();
+    if let Some(roles) = env::var_os("ACP_PEER_ROLES") {
+        let options: Vec<Value> = roles
+            .to_string_lossy()
+            .split(',')
+            .filter(|value| !value.is_empty())
+            .map(|value| json!({"value": value, "name": value}))
+            .collect();
+        if !options.is_empty() {
+            controls.push(json!({"id": "role", "options": options}));
+        }
+    }
+    if let Some(metas) = env::var_os("ACP_PEER_META_MODELS") {
+        let options: Vec<Value> = metas
+            .to_string_lossy()
+            .split(',')
+            .filter_map(|entry| entry.split_once('='))
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        if !options.is_empty() {
+            controls.push(json!({
+                "id": "model",
+                "options": [{"group": "@meta", "options": options}],
+            }));
+        }
+    }
+    if controls.is_empty() {
+        None
+    } else {
+        Some(Value::Array(controls))
+    }
+}
+
+/// Applies one configuration selection and reports it as current; an
+/// unknown session or config id, or a missing value, is refused.
+fn set_config_option(
+    request: &serde_json::Map<String, Value>,
+    sessions: &mut Vec<String>,
+) -> Result<Value, (i64, &'static str)> {
+    let session_id = request["params"]["sessionId"].as_str().unwrap_or("");
+    if !sessions.iter().any(|known| known == session_id) {
+        return Err((-32000, "Unknown session"));
+    }
+    let config_id = request["params"]["configId"].as_str().unwrap_or("");
+    if !["role", "model"].contains(&config_id) {
+        return Err((-32002, "Unknown config option"));
+    }
+    let value = match request["params"]["value"].as_str() {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => return Err((-32002, "Invalid config value")),
+    };
+    let current = if env::var_os("ACP_PEER_UNCONFIRMED").is_some_and(|flag| flag == "1") {
+        "stale".to_string()
+    } else {
+        value.clone()
+    };
+    Ok(json!({"configOptions": [{"id": config_id, "currentValue": current}]}))
 }

@@ -49,6 +49,7 @@ pub enum Request {
         handle: Option<String>,
     },
     Spawn {
+        role: Option<String>,
         cwd: String,
         source: String,
         prompt: String,
@@ -151,6 +152,7 @@ fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static
             handle: optional_handle(object)?,
         }),
         "spawn" => Ok(Request::Spawn {
+            role: optional_string(object, "role", "role must be a non-empty string")?,
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             source: string_of(object, "source", "source must be a string")?,
             prompt: string_of(object, "prompt", "prompt must be a string")?,
@@ -267,9 +269,14 @@ pub fn hello(versions: &[u64]) -> String {
     line(&json!({ "op": "hello", "versions": versions }))
 }
 
-/// `{"ok":{"revision":…,"build":…}}` for a shared IPC revision.
-pub fn hello_reply(revision: u64) -> String {
-    line(&json!({ "ok": { "revision": revision, "build": BUILD } }))
+/// `{"ok":{"revision":…,"build":…,"spawnRole":…}}` for a shared IPC
+/// revision; `spawnRole` is present only when the daemon selects roles.
+pub fn hello_reply(revision: u64, spawn_role: bool) -> String {
+    let mut ok = json!({ "revision": revision, "build": BUILD });
+    if spawn_role {
+        ok["spawnRole"] = json!(true);
+    }
+    line(&json!({ "ok": ok }))
 }
 
 impl Request {
@@ -284,12 +291,17 @@ impl Request {
                 line(&frame)
             }
             Request::Spawn {
+                role,
                 cwd,
                 source,
                 prompt,
-            } => line(&json!(
-                { "id": id, "op": "spawn", "cwd": cwd, "source": source, "prompt": prompt }
-            )),
+            } => {
+                let mut frame = json!({ "id": id, "op": "spawn", "cwd": cwd, "source": source, "prompt": prompt });
+                if let Some(role) = role {
+                    frame["role"] = json!(role);
+                }
+                line(&frame)
+            }
             Request::Send {
                 cwd,
                 handle,
@@ -960,6 +972,7 @@ mod tests {
             Ok(Input::Request(
                 4,
                 Request::Spawn {
+                    role: None,
                     cwd: "/ws".into(),
                     source: "peer".into(),
                     prompt: "echo".into(),
@@ -1101,7 +1114,11 @@ mod tests {
         assert_eq!(parsed(&hello(&[1])), json!({"op":"hello","versions":[1]}));
         assert!(hello(&[1]).ends_with('\n'));
         assert_eq!(
-            parsed(&hello_reply(REVISION)),
+            parsed(&hello_reply(REVISION, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true}})
+        );
+        assert_eq!(
+            parsed(&hello_reply(REVISION, false)),
             json!({"ok":{"revision":1,"build":BUILD}})
         );
     }
@@ -1126,6 +1143,7 @@ mod tests {
             json!({"id":1,"op":"status","cwd":"/ws","handle":"ab"})
         );
         let spawn = Request::Spawn {
+            role: None,
             cwd: "/ws".into(),
             source: "peer".into(),
             prompt: "echo".into(),
@@ -1133,6 +1151,16 @@ mod tests {
         assert_eq!(
             parsed(&spawn.frame(4)),
             json!({"id":4,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo"})
+        );
+        let role = Request::Spawn {
+            role: Some("z-architect".into()),
+            cwd: "/ws".into(),
+            source: "peer".into(),
+            prompt: "echo".into(),
+        };
+        assert_eq!(
+            parsed(&role.frame(4)),
+            json!({"id":4,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo","role":"z-architect"})
         );
         let send = Request::Send {
             cwd: "/ws".into(),

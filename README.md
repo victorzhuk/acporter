@@ -45,6 +45,12 @@ acporter board
 
 Use the full handle from the selected spawn result. Run `send` and `close` from the same directory as `spawn`. After the last session closes, terminal `status` shows `No sessions in this workspace.` The board is a live view; press `q` to quit.
 
+To select a role for a new session, the daemon and the source must support and confirm it; a refused role fails the spawn before the first prompt:
+
+```sh
+acporter spawn --role z-architect dsh "review the design"
+```
+
 For scripts, force JSON and capture the handle separately:
 
 ```sh

@@ -91,7 +91,7 @@ const TOOLS: &[Tool] = &[
         name: "acp_spawn",
         title: "Spawn ACP session",
         description: "Start a session from an ACP source profile in the current workspace, run the first prompt, and return {handle, stopReason, answer}. Keep the handle for acp_send and acp_close. The session closes after 15 idle minutes.",
-        fields: &["source", "prompt"],
+        fields: &["source", "prompt", "role"],
         required: &["source", "prompt"],
         read_only: false,
     },
@@ -931,6 +931,10 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             &site,
             Request::Spawn {
                 cwd: site.text.clone(),
+                role: arguments
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 source: arguments["source"].as_str().expect("validated").to_owned(),
                 prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
             },
@@ -1761,7 +1765,11 @@ fn emit_progress(server: &Arc<Server>, context: &CallContext, progress: u64, upd
 
 fn daemon_code(failure: &Failure) -> String {
     match failure {
-        Failure::Closed | Failure::Io(_) => "daemon_unavailable".to_owned(),
+        Failure::Closed => "daemon_unavailable".to_owned(),
+        Failure::Io(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            "role_unsupported".to_owned()
+        }
+        Failure::Io(_) => "daemon_unavailable".to_owned(),
     }
 }
 

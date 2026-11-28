@@ -36,6 +36,17 @@ enum Output {
 const COLUMNS: [&str; 4] = ["SOURCE", "STATE", "MEMORY (B)", "CPU (us)"];
 
 pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)> {
+    // Only the exact leading `--role NAME` pair of `spawn` is a role
+    // selection; a flag-looking word in the prompt position stays data.
+    let (role, args) = match (command, args) {
+        ("spawn", ["--role", name, rest @ ..]) => {
+            if name.is_empty() {
+                return Err((2, help::usage_error(command)));
+            }
+            (Some((*name).to_owned()), rest)
+        }
+        _ => (None, args),
+    };
     match (command, args) {
         ("spawn", [_, _])
         | ("send", [_, _])
@@ -61,6 +72,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             Request::Spawn {
                 cwd: workspace.clone(),
                 source: source.to_string(),
+                role,
                 prompt: prompt.to_string(),
             },
             true,

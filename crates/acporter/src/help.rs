@@ -77,7 +77,7 @@ Example:
     },
     Command {
         name: "spawn",
-        synopsis: "acporter spawn <SOURCE> <PROMPT>",
+        synopsis: "acporter spawn [--role ROLE] <SOURCE> <PROMPT>",
         body: "Start a session in this directory and run PROMPT as its
 first turn.
 
@@ -86,6 +86,11 @@ from '[sources.<name>]' in the registry configuration; registered
 parent hosts are not sources themselves. The session belongs to
 the directory of this call: run 'send', 'status' and 'close' from
 the same directory and copy the full handle from the result.
+
+ROLE selects a role the source advertises, by value in its 'role'
+options or by name in the '@meta' model options. The daemon and
+the source must support selection; a refused role fails the spawn
+before the first prompt.
 
   SOURCE         Source name to start.
   PROMPT         First prompt, one argument.

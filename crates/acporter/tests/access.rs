@@ -493,3 +493,89 @@ fn cli_terminal_results_are_human() {
         "{pty_out}"
     );
 }
+
+#[ignore]
+#[test]
+fn cli_role_selection_reaches_the_worker_before_prompting() {
+    require_prerequisites();
+    let daemon = Daemon::start(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "z-architect,standard")],
+        &[],
+    );
+    let ws = private_dir();
+
+    let output = cli(
+        &daemon,
+        ws.path(),
+        &["spawn", "--role", "z-architect", "peer", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spawned = result(&output);
+    assert_eq!(
+        spawned,
+        json!({"answer": "hello world", "handle": spawned["handle"], "stopReason": "end_turn"}),
+    );
+    let prompts = fs::read_to_string(state_dir(&daemon).join("prompts.log"))
+        .expect("the confirmed selection prompts");
+    assert!(prompts.ends_with(" 1\n"), "prompts: {prompts}");
+
+    let output = cli(&daemon, ws.path(), &["spawn", "peer", "notify"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result(&output)["stopReason"], "end_turn");
+}
+
+#[ignore]
+#[test]
+fn cli_an_unconfirmed_role_is_refused_and_reclaims_the_worker() {
+    require_prerequisites();
+    let daemon = Daemon::start(
+        &["ACP_PEER_ROLES", "ACP_PEER_UNCONFIRMED"],
+        &[
+            ("ACP_PEER_ROLES", "z-architect"),
+            ("ACP_PEER_UNCONFIRMED", "1"),
+        ],
+        &[],
+    );
+    let ws = private_dir();
+
+    let output = cli(
+        &daemon,
+        ws.path(),
+        &["spawn", "--role", "z-architect", "peer", "notify"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requested role was not confirmed"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
+    assert!(
+        wait_until(Duration::from_secs(5), || daemon.state_dirs().is_empty()),
+        "state dirs never emptied: {:?}",
+        daemon.state_dirs()
+    );
+
+    let output = cli(&daemon, ws.path(), &["spawn", "peer", "notify"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result(&output)["stopReason"], "end_turn");
+    let prompts = fs::read_to_string(state_dir(&daemon).join("prompts.log"))
+        .expect("the ordinary spawn prompts");
+    assert!(prompts.ends_with(" 1\n"), "prompts: {prompts}");
+}
