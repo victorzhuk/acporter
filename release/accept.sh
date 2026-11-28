@@ -72,7 +72,7 @@ cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
 rustup_home=${RUSTUP_HOME:-"$HOME/.rustup"}
 scenario release env "$candidate" "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test release -- --ignored --test-threads=1 --nocapture
 scenario install env "$candidate" "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test install -- --ignored --test-threads=1 --nocapture
-scenario hosts env "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test setup four_host_acceptance_matrix -- --exact --ignored --test-threads=1 --nocapture
+scenario hosts env "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test setup host_acceptance_matrix -- --exact --ignored --test-threads=1 --nocapture
 # live_sources reads the host's provider credentials, so it runs outside the
 # disposable manager with the inherited environment.
 run_scenario sources timeout 900 cargo test --locked -j 2 -p session --test live_sources -- --ignored --test-threads=1 --nocapture
@@ -102,7 +102,7 @@ done
 require_record "$out/install.records" 'INSTALL_RECORD | foreign-build |'
 require_record "$out/install.records" 'INSTALL_RECORD | first-install |'
 require_record "$out/install.records" 'INSTALL_RECORD | concurrent-edit |'
-for host in pi codex omp dsh; do require_record "$out/hosts.records" "SETUP_RECORD | $host |"; done
+for host in pi codex omp dsh agy; do require_record "$out/hosts.records" "SETUP_RECORD | $host |"; done
 for source in agy omp dsh; do require_record "$out/sources.records" "LIVE_RECORD | $source |"; done
 # Exact filters that match no test still exit 0, so each start marker
 # proves the named test ran while the scenario exit status above gates its

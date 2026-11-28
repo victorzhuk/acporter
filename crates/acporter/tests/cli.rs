@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--dry-run] | acporter install <TAG> --unit <PATH> | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
+const USAGE: &str = "usage: acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>] | acporter spawn <SOURCE> <PROMPT> | acporter send <HANDLE> <PROMPT> | acporter close <HANDLE> | acporter status [HANDLE] | acporter board [--all] | acporter stdio-bridge | acporter setup <HOST> [--profile <NAME>] [--verify] | acporter install <TAG> --unit <PATH> | acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_acporter"))
@@ -80,10 +80,12 @@ fn cli_argument_grammar() {
         vec!["setup"],
         vec!["setup", "nope"],
         vec!["setup", "pi", "--profile", "x"],
+        vec!["setup", "agy", "--profile", "x"],
         vec!["setup", "dsh"],
         vec!["setup", "omp", "--profile"],
         vec!["setup", "omp", "--profile", "a", "--profile", "b"],
-        vec!["setup", "omp", "--dry-run", "--dry-run"],
+        vec!["setup", "omp", "--verify", "--verify"],
+        vec!["setup", "omp", "--dry-run"],
         vec!["setup", "omp", "--bogus"],
         vec!["setup", "omp", "--profile", "../x"],
         vec!["setup", "omp", "extra"],

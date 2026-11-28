@@ -5,12 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::{
     Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    cannot_extend, codex, insert_server, launch_of, not_absolute, parse_mcp_json, pretty,
-    read_optional, shadow, validate_json_extension,
+    codex, launch_of, not_absolute, parse_mcp_json, read_optional, shadow,
 };
 
 #[derive(Debug)]
@@ -141,12 +140,12 @@ impl Omp {
                     if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
                         Err(SetupError::Disabled { source })
                     } else {
-                        Ok(Classification::Unchanged { source })
+                        Ok(Classification::Present { source })
                     }
                 }
             };
         }
-        Ok(Classification::Add)
+        Ok(Classification::Absent)
     }
 }
 
@@ -159,11 +158,12 @@ impl Host for Omp {
         self.profile.as_deref()
     }
 
-    fn entry(&self, registration: &Registration) -> Value {
-        json!({
-            "command": registration.command.to_string_lossy(),
-            "args": ["stdio-bridge"],
-        })
+    fn register(&self, registration: &Registration) -> String {
+        format!(
+            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"acporter\": {{\n  \"command\": \"{}\",\n  \"args\": [\"stdio-bridge\"]\n}}\n```",
+            self.destination.display(),
+            registration.command.to_string_lossy()
+        )
     }
 
     fn classify(
@@ -177,24 +177,6 @@ impl Host for Omp {
         )
     }
 
-    fn candidate(
-        &self,
-        previous: &Option<Snapshot>,
-        registration: &Registration,
-    ) -> Result<Vec<u8>, SetupError> {
-        let bytes = previous.as_ref().map(|snapshot| snapshot.bytes.as_slice());
-        let mut root = parse_mcp_json(bytes, &self.destination)?;
-        let entry = self.entry(registration);
-        insert_server(&mut root, entry.clone(), &self.destination)?;
-        let candidate = pretty(&Value::Object(root), b"  ", false);
-        let reparsed: Value =
-            serde_json::from_slice(&candidate).map_err(|_| cannot_extend(&self.destination))?;
-        let before = parse_mcp_json(bytes, &self.destination)?;
-        validate_json_extension(&before, &reparsed, &entry)
-            .map_err(|_| cannot_extend(&self.destination))?;
-        Ok(candidate)
-    }
-
     fn readback(
         &self,
         registration: &Registration,
@@ -202,7 +184,7 @@ impl Host for Omp {
     ) -> Result<String, SetupError> {
         let bytes = read_optional(&self.destination)?;
         match self.classify_from(bytes.as_deref(), registration)? {
-            Classification::Unchanged { source } if source == expected_source => {}
+            Classification::Present { source } if source == expected_source => {}
             _ => return Err(shadow("the omp configuration after the update")),
         }
         Ok("config readback, bridge tools/list".to_owned())
@@ -213,6 +195,7 @@ impl Host for Omp {
 mod tests {
     use super::*;
     use crate::setup::tests::test_registration;
+    use serde_json::json;
     use std::{collections::HashMap, fs};
 
     fn env(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
@@ -347,10 +330,10 @@ mod tests {
         let classified =
             |text: &str| host.classify(&snapshot(&destination, text), &test_registration());
 
-        assert_eq!(classified(""), Ok(Classification::Add));
+        assert_eq!(classified(""), Ok(Classification::Absent));
         assert_eq!(
             classified(&servers_table(entry(&[]))),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: destination.clone()
             })
         );
@@ -400,7 +383,7 @@ mod tests {
         let dot = write_agent_file(&root, ".mcp.json", &servers_table(entry(&[])));
         assert_eq!(
             host.classify(&snapshot(&destination, ""), &test_registration()),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: dot.clone()
             })
         );
@@ -408,7 +391,7 @@ mod tests {
         let matching = servers_table(entry(&[]));
         assert_eq!(
             host.classify(&snapshot(&destination, &matching), &test_registration()),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: destination.clone()
             })
         );
@@ -425,7 +408,7 @@ mod tests {
         for (text, expected) in [
             (
                 "[mcp_servers.acporter]\ncommand = '/bin/acporter'\nargs = ['stdio-bridge']\n",
-                Ok(Classification::Unchanged {
+                Ok(Classification::Present {
                     source: codex_base.clone(),
                 }),
             ),
@@ -462,7 +445,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             host.classify(&snapshot(&destination, &matching), &test_registration()),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: destination.clone()
             })
         );
@@ -479,47 +462,5 @@ mod tests {
                 .unwrap_err(),
             dot.to_str().unwrap(),
         );
-    }
-
-    #[test]
-    fn the_candidate_keeps_order_and_omits_a_trailing_newline() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().to_path_buf();
-        let host = host(None, home_env(&root, &[])).unwrap();
-        let destination = root.join(".omp/agent/mcp.json");
-
-        let original = json!({
-            "$schema": "x",
-            "mcpServers": {
-                "zeta": {"command": "/bin/z"},
-                "alpha": {"command": "/bin/a"}
-            }
-        });
-        let candidate = host
-            .candidate(
-                &snapshot(&destination, &original.to_string()),
-                &test_registration(),
-            )
-            .unwrap();
-        let text = String::from_utf8(candidate).unwrap();
-        assert!(!text.ends_with('\n'));
-        assert!(text.starts_with("{\n  \"$schema\""));
-        let value: Value = serde_json::from_str(&text).unwrap();
-        let mut keys = value.as_object().unwrap().keys();
-        assert_eq!(keys.next(), Some(&"$schema".to_owned()));
-        assert_eq!(keys.next(), Some(&"mcpServers".to_owned()));
-        let mut servers = value["mcpServers"].as_object().unwrap().keys();
-        assert_eq!(servers.next(), Some(&"zeta".to_owned()));
-        assert_eq!(servers.next(), Some(&"alpha".to_owned()));
-        assert_eq!(servers.next(), Some(&"acporter".to_owned()));
-        assert_eq!(
-            value["mcpServers"]["acporter"],
-            json!({"command": "/bin/acporter", "args": ["stdio-bridge"]})
-        );
-
-        let candidate = host.candidate(&None, &test_registration()).unwrap();
-        let text = String::from_utf8(candidate).unwrap();
-        assert!(!text.ends_with('\n'));
-        assert!(text.starts_with("{\n  \"mcpServers\": {\n    \"acporter\""));
     }
 }

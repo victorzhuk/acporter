@@ -88,15 +88,14 @@ fn version() -> String {
 }
 
 fn require_prerequisites() {
-    for program in ["systemd-run", "codex"] {
-        let found = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
-            .unwrap_or(false);
-        assert!(
-            found,
-            "{program} must be on PATH; the scenario cannot be skipped"
-        );
-    }
+    let program = "systemd-run";
+    let found = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+        .unwrap_or(false);
+    assert!(
+        found,
+        "{program} must be on PATH; the scenario cannot be skipped"
+    );
     assert!(
         std::env::var("ACP_TEST_MANAGER").ok().as_deref() == Some("1"),
         "ACP_TEST_MANAGER must be 1; the scenarios refuse to run outside tests/support/manager.sh"
@@ -457,12 +456,17 @@ fn healthy_install_activates_the_service_and_keeps_hosts() {
     let sandbox = Sandbox::open();
     let exe = candidate();
     let version = version();
-    let setup = sandbox.run(&exe, &["setup", "codex"]);
-    assert_eq!(
-        setup.status.code(),
-        Some(0),
-        "setup codex: {}",
-        String::from_utf8_lossy(&setup.stderr)
+    let codex = sandbox.home.join(".codex/config.toml");
+    expect_clean(
+        fs::create_dir_all(codex.parent().unwrap()),
+        codex.parent().unwrap(),
+    );
+    expect_clean(
+        fs::write(
+            &codex,
+            "[mcp_servers.acporter]\ncommand = \"/bin/acporter\"\nargs = [\"stdio-bridge\"]\n",
+        ),
+        &codex,
     );
     let pi = sandbox.home.join(".pi/agent/mcp.json");
     expect_clean(

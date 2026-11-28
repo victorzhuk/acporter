@@ -1,6 +1,5 @@
-//! Nested-spawn guard and host-setup launch stability. Every test needs a
-//! user manager and runs `#[ignore]d`, serially, behind the disposable
-//! manager wrapper.
+//! Nested-spawn guard and the stability of source launch settings while a
+//! host registration is verified.
 
 mod support;
 
@@ -84,15 +83,16 @@ fn nested_worker_cannot_spawn_while_the_parent_can() {
         &[],
     );
 
-    let output = daemon
-        .command(&["setup", "omp"])
-        .output()
-        .expect("setup omp runs");
-    assert!(
-        output.status.success(),
-        "setup omp failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    fs::create_dir_all(config.parent().expect("agent directory")).expect("agent directory created");
+    fs::write(
+        &config,
+        serde_json::json!({"mcpServers": {"acporter": {
+            "command": env!("CARGO_BIN_EXE_acporter"),
+            "args": ["stdio-bridge"],
+        }}})
+        .to_string(),
+    )
+    .expect("host registration written");
     assert!(
         config.is_file(),
         "the omp destination is missing: {}",
@@ -148,21 +148,24 @@ fn host_setup_keeps_source_launch_settings() {
             .expect("the peer report parses");
 
     let home = private_dir();
-    let mut setup = daemon.command(&["setup", "omp"]);
+    let mcp = home.path().join(".omp").join("agent").join("mcp.json");
+    fs::create_dir_all(mcp.parent().expect("agent directory")).expect("agent directory created");
+    fs::write(
+        &mcp,
+        serde_json::json!({"mcpServers": {"acporter": {
+            "command": env!("CARGO_BIN_EXE_acporter"),
+            "args": ["stdio-bridge"],
+        }}})
+        .to_string(),
+    )
+    .expect("host registration written");
+    let mut setup = daemon.command(&["setup", "omp", "--verify"]);
     setup.env("HOME", home.path());
-    let output = setup.output().expect("setup omp runs");
+    let output = setup.output().expect("setup omp --verify runs");
     assert!(
         output.status.success(),
-        "setup omp failed: {}",
+        "setup omp --verify failed: {}",
         String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        home.path()
-            .join(".omp")
-            .join("agent")
-            .join("mcp.json")
-            .is_file(),
-        "setup omp wrote no destination"
     );
 
     let after_bytes = fs::read(&config).expect("the registry reads");

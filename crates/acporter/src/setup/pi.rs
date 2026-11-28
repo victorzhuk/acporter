@@ -6,12 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, TOOLS,
-    absolute_home, cannot_extend, indent_of, insert_server, launch_of, parse_mcp_json, pretty,
-    reader, validate_json_extension,
+    absolute_home, launch_of, parse_mcp_json, reader,
 };
 
 #[derive(Debug)]
@@ -68,10 +67,10 @@ impl Pi {
                     reason: "mcpServers is not a JSON object".into(),
                 });
             }
-            None => return Ok(Classification::Add),
+            None => return Ok(Classification::Absent),
         };
         let Some(entry) = servers.get("acporter") else {
-            return Ok(Classification::Add);
+            return Ok(Classification::Absent);
         };
         match launch_of(entry, registration) {
             Launch::Unknown => Err(SetupError::Unrecognized {
@@ -89,7 +88,7 @@ impl Pi {
                         source: self.destination.clone(),
                     })
                 } else {
-                    Ok(Classification::Unchanged {
+                    Ok(Classification::Present {
                         source: self.destination.clone(),
                     })
                 }
@@ -107,11 +106,12 @@ impl Host for Pi {
         None
     }
 
-    fn entry(&self, registration: &Registration) -> Value {
-        json!({
-            "command": registration.command.to_string_lossy(),
-            "args": ["stdio-bridge"],
-        })
+    fn register(&self, registration: &Registration) -> String {
+        format!(
+            "1. Register, in a shell:\n\n```sh\npi mcp add acporter -- {} stdio-bridge\n```\n\nThis writes {}.",
+            registration.command.to_string_lossy(),
+            self.destination.display()
+        )
     }
 
     fn classify(
@@ -120,25 +120,6 @@ impl Host for Pi {
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
         self.classify_from(previous.as_ref().map(|s| s.bytes.as_slice()), registration)
-    }
-
-    fn candidate(
-        &self,
-        previous: &Option<Snapshot>,
-        registration: &Registration,
-    ) -> Result<Vec<u8>, SetupError> {
-        let bytes = previous.as_ref().map(|snapshot| snapshot.bytes.as_slice());
-        let mut root = parse_mcp_json(bytes, &self.destination)?;
-        let entry = self.entry(registration);
-        insert_server(&mut root, entry.clone(), &self.destination)?;
-        let indent = indent_of(bytes.unwrap_or(b""));
-        let candidate = pretty(&Value::Object(root), &indent, true);
-        let reparsed: Value =
-            serde_json::from_slice(&candidate).map_err(|_| cannot_extend(&self.destination))?;
-        let before = parse_mcp_json(bytes, &self.destination)?;
-        validate_json_extension(&before, &reparsed, &entry)
-            .map_err(|_| cannot_extend(&self.destination))?;
-        Ok(candidate)
     }
 
     fn readback(
@@ -225,6 +206,7 @@ impl Host for Pi {
 mod tests {
     use super::*;
     use crate::setup::tests::test_registration;
+    use serde_json::json;
     use std::collections::HashMap;
 
     fn env(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
@@ -266,11 +248,11 @@ mod tests {
     fn the_classification_table_matches_the_contract() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        assert_eq!(classified(&path, ""), Ok(Classification::Add));
-        assert_eq!(classified(&path, "{}"), Ok(Classification::Add));
+        assert_eq!(classified(&path, ""), Ok(Classification::Absent));
+        assert_eq!(classified(&path, "{}"), Ok(Classification::Absent));
         assert_eq!(
             classified(&path, &table(entry("/bin/acporter", &[]))),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: path.join("mcp.json")
             })
         );
@@ -315,31 +297,6 @@ mod tests {
             Err(SetupError::Disabled { .. })
         ));
         fs::write(dir.path().join("settings.json"), "{oops").unwrap();
-        assert_eq!(classified(&path, ""), Ok(Classification::Add));
-    }
-
-    #[test]
-    fn the_candidate_keeps_layout_and_appends_a_trailing_newline() {
-        let original = "{\n    \"$schema\": \"x\",\n    \"mcpServers\": {\n        \"zeta\": {\"command\": \"/bin/z\"}\n    }\n}";
-        let dir = tempfile::tempdir().unwrap();
-        let host = host(env(&[(
-            "PI_CODING_AGENT_DIR",
-            dir.path().to_str().unwrap(),
-        )]))
-        .unwrap();
-        let candidate = host
-            .candidate(&snapshot(original), &test_registration())
-            .unwrap();
-        let text = String::from_utf8(candidate).unwrap();
-        assert!(text.ends_with('\n'));
-        assert!(text.starts_with("{\n    \"$schema\""));
-        assert!(text.find("\"zeta\"").unwrap() < text.find("\"acporter\"").unwrap());
-        let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            value["mcpServers"]["acporter"],
-            json!({"command": "/bin/acporter", "args": ["stdio-bridge"]})
-        );
-        assert_eq!(value["mcpServers"]["zeta"]["command"], "/bin/z");
-        assert_eq!(value["$schema"], "x");
+        assert_eq!(classified(&path, ""), Ok(Classification::Absent));
     }
 }

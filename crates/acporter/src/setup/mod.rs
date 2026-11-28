@@ -1,7 +1,8 @@
-//! The `acporter setup <HOST>` engine: one guarded registration write per
-//! host, verified by a host readback and recoverable through a private
-//! backup.
+//! The `acporter setup <HOST>` engine: the registration each host needs,
+//! and `--verify`, which proves it through the host readback and the
+//! bridge tool list. Setup writes no host file.
 
+mod agy;
 mod codex;
 mod dsh;
 mod omp;
@@ -19,7 +20,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::{USAGE, cli, endpoint};
@@ -34,6 +34,9 @@ pub enum SetupError {
         source: PathBuf,
     },
     Disabled {
+        source: PathBuf,
+    },
+    Missing {
         source: PathBuf,
     },
     Unrecognized {
@@ -68,10 +71,6 @@ pub enum SetupError {
     Concurrent {
         destination: PathBuf,
     },
-    RollbackKept {
-        destination: PathBuf,
-        backup: PathBuf,
-    },
     Install {
         destination: PathBuf,
         reason: String,
@@ -90,6 +89,9 @@ impl std::fmt::Display for SetupError {
             ),
             Self::Disabled { source } => {
                 write!(formatter, "{} disables acporter", source.display())
+            }
+            Self::Missing { source } => {
+                write!(formatter, "{} does not register acporter", source.display())
             }
             Self::Unrecognized { source, reason } => {
                 write!(formatter, "cannot use {}: {reason}", source.display())
@@ -125,15 +127,6 @@ impl std::fmt::Display for SetupError {
                 formatter,
                 "{} changed during setup; the intervening edit was kept",
                 destination.display()
-            ),
-            Self::RollbackKept {
-                destination,
-                backup,
-            } => write!(
-                formatter,
-                "verification failed and {} changed after the update; previous bytes are in {}",
-                destination.display(),
-                backup.display()
             ),
             Self::Install {
                 destination,
@@ -191,11 +184,11 @@ pub(super) struct Snapshot {
     pub(super) ino: u64,
 }
 
-/// The outcome of comparing a host file against the registration.
+/// What the effective host file holds for the registration.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Classification {
-    Add,
-    Unchanged { source: PathBuf },
+    Absent,
+    Present { source: PathBuf },
 }
 
 /// How one JSON or Codex entry compares against the registration launch.
@@ -212,20 +205,15 @@ pub(super) trait Host {
 
     fn profile(&self) -> Option<&str>;
 
-    /// The entry as it is reported in the JSON line on stdout.
-    fn entry(&self, registration: &Registration) -> Value;
+    /// Step one of the instruction, from `1. Register` to its closing
+    /// fence, without a trailing newline.
+    fn register(&self, registration: &Registration) -> String;
 
     fn classify(
         &self,
         previous: &Option<Snapshot>,
         registration: &Registration,
     ) -> Result<Classification, SetupError>;
-
-    fn candidate(
-        &self,
-        previous: &Option<Snapshot>,
-        registration: &Registration,
-    ) -> Result<Vec<u8>, SetupError>;
 
     fn readback(
         &self,
@@ -240,9 +228,6 @@ pub(super) const ENTRY_SHAPE: &str = "the acporter entry has an unknown shape";
 /// The four tools the stdio-bridge must list.
 pub(super) const TOOLS: [&str; 4] = ["acp_spawn", "acp_send", "acp_close", "acp_status"];
 
-const NOTHING_CHANGED: &str = "; nothing was changed";
-const RESTORED: &str = "; previous state restored";
-
 pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let Some((name, flags)) = args.split_first() else {
         return Err((2, USAGE.to_owned()));
@@ -251,7 +236,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         return Err((2, USAGE.to_owned()));
     };
     let mut profile: Option<String> = None;
-    let mut dry_run = false;
+    let mut verify = false;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         let Some(flag) = flag.to_str() else {
@@ -268,8 +253,8 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                     None => return Err((2, USAGE.to_owned())),
                 }
             }
-            "--dry-run" if dry_run => return Err((2, USAGE.to_owned())),
-            "--dry-run" => dry_run = true,
+            "--verify" if verify => return Err((2, USAGE.to_owned())),
+            "--verify" => verify = true,
             _ => return Err((2, USAGE.to_owned())),
         }
     }
@@ -285,139 +270,106 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             return Err((2, USAGE.to_owned()));
         }
         "dsh" if profile.is_none() => return Err((2, USAGE.to_owned())),
-        "pi" | "codex" | "omp" | "dsh" => {}
+        "agy" if profile.is_some() => return Err((2, USAGE.to_owned())),
+        "pi" | "codex" | "omp" | "dsh" | "agy" => {}
         _ => return Err((2, USAGE.to_owned())),
     }
     let get = |name: &str| env::var_os(name);
     let host: Box<dyn Host> = match host_name {
-        "pi" => Box::new(pi::host(get).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?),
-        "codex" => Box::new(
-            codex::host(profile.as_deref(), get)
-                .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?,
-        ),
-        "omp" => Box::new(
-            omp::host(profile.as_deref(), get)
-                .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?,
-        ),
+        "pi" => Box::new(pi::host(get).map_err(|error| fail(host_name, error))?),
+        "codex" => {
+            Box::new(codex::host(profile.as_deref(), get).map_err(|error| fail(host_name, error))?)
+        }
+        "omp" => {
+            Box::new(omp::host(profile.as_deref(), get).map_err(|error| fail(host_name, error))?)
+        }
+        "agy" => Box::new(agy::host(get).map_err(|error| fail(host_name, error))?),
         _ => Box::new(
             dsh::host(profile.as_deref().expect("dsh requires a profile"), get)
-                .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?,
+                .map_err(|error| fail(host_name, error))?,
         ),
     };
-    let registration = match build_registration() {
-        Ok(registration) => registration,
-        Err(error) => return Err(fail(host_name, error, NOTHING_CHANGED)),
-    };
-    let destination = host.destination().to_path_buf();
-    if dry_run {
-        let previous =
-            snapshot(&destination).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-        let classification = host
-            .classify(&previous, &registration)
-            .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-        let action = match classification {
-            Classification::Add => "add",
-            Classification::Unchanged { .. } => "unchanged",
-        };
-        return print_report(
-            host_name,
-            host.as_ref(),
-            &registration,
-            action,
-            Some(true),
-            None,
-        );
+    let registration = build_registration().map_err(|error| fail(host_name, error))?;
+    if verify {
+        verify_registration(host_name, host.as_ref(), &registration)
+    } else {
+        cli::print_result(
+            instructions(host_name, host.as_ref(), &registration).trim_end_matches('\n'),
+        )
     }
-    if host_name != "omp" && on_path(host_name, &get).is_none() {
+}
+
+fn fail(host_name: &str, error: SetupError) -> (i32, String) {
+    (1, format!("setup {host_name}: {error}"))
+}
+
+/// The instruction for one host: what to register, where, and how to
+/// prove it.
+fn instructions(host_name: &str, host: &dyn Host, registration: &Registration) -> String {
+    let target = match host.profile() {
+        Some(profile) if host_name == "dsh" => format!("dsh profile {profile}"),
+        Some(profile) => format!("{host_name} profile {profile}"),
+        None => host_name.to_owned(),
+    };
+    let profile_flag = host
+        .profile()
+        .map(|profile| format!(" --profile {profile}"))
+        .unwrap_or_default();
+    format!(
+        "Register acporter in {target} as a stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag} --verify\n```\n\n{PASS}",
+        host.register(registration)
+    )
+}
+
+const PASS: &str = "Pass: exit 0 and one JSON line with \"status\":\"registered\". Any other result names the file and the problem on stderr: repair the existing acporter entry, then verify again. Keep every other setting. Print no configuration file and no secret.\n";
+
+/// `--verify`: the effective file holds one enabled registration, the
+/// bridge lists the tools, and the host sees the registration.
+fn verify_registration(
+    host_name: &str,
+    host: &dyn Host,
+    registration: &Registration,
+) -> Result<(), (i32, String)> {
+    let destination = host.destination().to_path_buf();
+    let previous = snapshot(&destination).map_err(|error| fail(host_name, error))?;
+    let source = match host
+        .classify(&previous, registration)
+        .map_err(|error| fail(host_name, error))?
+    {
+        Classification::Absent => {
+            return Err(fail(
+                host_name,
+                SetupError::Missing {
+                    source: destination.clone(),
+                },
+            ));
+        }
+        Classification::Present { source } => source,
+    };
+    if host_name != "omp" && on_path(host_name, &|name: &str| env::var_os(name)).is_none() {
         return Err(fail(
             host_name,
             SetupError::HostUnavailable {
                 program: host_name.to_owned(),
             },
-            NOTHING_CHANGED,
         ));
     }
-    if let Err(error) = endpoint::socket_path(get) {
-        return Err(fail(
-            host_name,
-            SetupError::State {
-                path: None,
-                reason: error.to_string(),
-            },
-            NOTHING_CHANGED,
-        ));
+    bridge_lists_tools(registration).map_err(|error| fail(host_name, error))?;
+    let evidence = host
+        .readback(registration, &source)
+        .map_err(|error| fail(host_name, error))?;
+    let mut report = Map::new();
+    report.insert("host".into(), json!(host_name));
+    if let Some(profile) = host.profile() {
+        report.insert("profile".into(), json!(profile));
     }
-    let state = state_dir(&get).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let _lock = lock_file(&state.join("setup.lock"))
-        .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let previous =
-        snapshot(&destination).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let classification = host
-        .classify(&previous, &registration)
-        .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let expected_source = match &classification {
-        Classification::Add => destination.clone(),
-        Classification::Unchanged { source } => source.clone(),
-    };
-    if let Classification::Unchanged { .. } = classification {
-        bridge_lists_tools(&registration)
-            .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-        let evidence = host
-            .readback(&registration, &expected_source)
-            .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-        return print_report(
-            host_name,
-            host.as_ref(),
-            &registration,
-            "unchanged",
-            None,
-            Some(&evidence),
-        );
-    }
-    bridge_lists_tools(&registration).map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let candidate = host
-        .candidate(&previous, &registration)
-        .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let backup = Backup::create(&state, &destination, &previous)
-        .map_err(|error| fail(host_name, error, NOTHING_CHANGED))?;
-    let installed = match install(&destination, &previous, &candidate, 0o600) {
-        Ok(installed) => installed,
-        Err(error) => {
-            backup.remove();
-            return Err(fail(host_name, error, NOTHING_CHANGED));
-        }
-    };
-    match host.readback(&registration, &expected_source) {
-        Ok(evidence) => {
-            backup.remove();
-            print_report(
-                host_name,
-                host.as_ref(),
-                &registration,
-                "added",
-                None,
-                Some(&evidence),
-            )
-        }
-        Err(error) => match rollback(&destination, &previous, &installed, &backup) {
-            Ok(()) => Err(fail(host_name, error, RESTORED)),
-            Err(SetupError::Concurrent { .. }) => Err(fail(
-                host_name,
-                SetupError::RollbackKept {
-                    destination,
-                    backup: backup.path().to_path_buf(),
-                },
-                "",
-            )),
-            // A rollback that failed without an intervening edit keeps the
-            // backup; no restored state is claimed.
-            Err(other) => Err(fail(host_name, other, "")),
-        },
-    }
-}
-
-fn fail(host_name: &str, error: SetupError, suffix: &str) -> (i32, String) {
-    (1, format!("setup {host_name}: {error}{suffix}"))
+    report.insert(
+        "destination".into(),
+        json!(destination.to_string_lossy().into_owned()),
+    );
+    report.insert("status".into(), json!("registered"));
+    report.insert("evidence".into(), json!(evidence));
+    cli::print_result(&Value::Object(report).to_string())
 }
 
 fn is_generic_profile(name: &str) -> bool {
@@ -460,34 +412,6 @@ fn build_registration() -> Result<Registration, SetupError> {
         command: OsString::from(command),
         args: vec![OsString::from("stdio-bridge")],
     })
-}
-
-fn print_report(
-    host_name: &str,
-    host: &dyn Host,
-    registration: &Registration,
-    action: &str,
-    dry_run: Option<bool>,
-    evidence: Option<&str>,
-) -> Result<(), (i32, String)> {
-    let mut report = Map::new();
-    report.insert("host".into(), json!(host_name));
-    if let Some(profile) = host.profile() {
-        report.insert("profile".into(), json!(profile));
-    }
-    report.insert(
-        "destination".into(),
-        json!(host.destination().to_string_lossy().into_owned()),
-    );
-    report.insert("action".into(), json!(action));
-    report.insert("entry".into(), host.entry(registration));
-    if let Some(true) = dry_run {
-        report.insert("dryRun".into(), json!(true));
-    }
-    if let Some(evidence) = evidence {
-        report.insert("evidence".into(), json!(evidence));
-    }
-    cli::print_result(&Value::Object(report).to_string())
 }
 
 /// Inspects the destination, or `None` when it does not exist; the stored
@@ -568,110 +492,6 @@ fn parse_mcp_json(bytes: Option<&[u8]>, source: &Path) -> Result<Map<String, Val
         })
 }
 
-/// Inserts `entry` as `mcpServers.acporter`, creating the table at the
-/// end when absent.
-fn insert_server(
-    root: &mut Map<String, Value>,
-    entry: Value,
-    source: &Path,
-) -> Result<(), SetupError> {
-    match root.get("mcpServers") {
-        Some(Value::Object(_)) => {}
-        Some(_) => {
-            return Err(SetupError::Unrecognized {
-                source: source.to_path_buf(),
-                reason: "mcpServers is not a JSON object".into(),
-            });
-        }
-        None => {
-            root.insert("mcpServers".into(), json!({}));
-        }
-    }
-    let servers = root
-        .get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| SetupError::Unrecognized {
-            source: source.to_path_buf(),
-            reason: "mcpServers is not a JSON object".into(),
-        })?;
-    servers.insert("acporter".into(), entry);
-    Ok(())
-}
-
-/// Serializes `value` with `indent` and an optional trailing newline.
-fn pretty(value: &Value, indent: &[u8], trailing_newline: bool) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent);
-    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
-    value
-        .serialize(&mut serializer)
-        .expect("serializing to memory cannot fail");
-    if trailing_newline {
-        bytes.push(b'\n');
-    }
-    bytes
-}
-
-/// The leading whitespace of the first indented line, two spaces by
-/// default.
-fn indent_of(text: &[u8]) -> Vec<u8> {
-    for line in text.split(|byte| *byte == b'\n') {
-        let end = line
-            .iter()
-            .position(|byte| !byte.is_ascii_whitespace())
-            .unwrap_or(line.len());
-        if end > 0 {
-            return line[..end].to_vec();
-        }
-    }
-    b"  ".to_vec()
-}
-
-/// Confirms `after` extends the parsed `before` table by exactly `entry`
-/// at `mcpServers.acporter` and changes no other key.
-fn validate_json_extension(
-    before: &Map<String, Value>,
-    after: &Value,
-    entry: &Value,
-) -> Result<(), ()> {
-    let after_root = after.as_object().ok_or(())?;
-    for (key, value) in after_root {
-        if key != "mcpServers" && before.get(key) != Some(value) {
-            return Err(());
-        }
-    }
-    for key in before.keys() {
-        if key != "mcpServers" && !after_root.contains_key(key) {
-            return Err(());
-        }
-    }
-    let empty = Map::new();
-    let before_servers = before
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let after_servers = after_root
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .ok_or(())?;
-    for (key, value) in after_servers {
-        let expected = if key == "acporter" {
-            Some(entry)
-        } else {
-            before_servers.get(key)
-        };
-        if expected != Some(value) {
-            return Err(());
-        }
-    }
-    for key in before_servers.keys() {
-        if key != "acporter" && !after_servers.contains_key(key) {
-            return Err(());
-        }
-    }
-    Ok(())
-}
-
 /// Compares one JSON MCP entry against the registration launch; a `url`
 /// entry is a conflicting transport, whatever else it holds.
 fn launch_of(entry: &Value, registration: &Registration) -> Launch {
@@ -713,13 +533,6 @@ fn has_tool(tools: Option<&Value>, tool: &str) -> bool {
     })
 }
 
-fn cannot_extend(source: &Path) -> SetupError {
-    SetupError::Unrecognized {
-        source: source.to_path_buf(),
-        reason: "cannot extend this file".into(),
-    }
-}
-
 fn not_absolute(variable: &str) -> SetupError {
     SetupError::Unrecognized {
         source: PathBuf::from(variable),
@@ -757,32 +570,6 @@ fn home_error() -> SetupError {
         source: PathBuf::from("HOME"),
         reason: "HOME is unset or relative".into(),
     }
-}
-
-/// `$XDG_STATE_HOME/acporter/setup`, else
-/// `$HOME/.local/state/acporter/setup`; missing components are created
-/// private.
-fn state_dir(get: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, SetupError> {
-    let base = match get("XDG_STATE_HOME") {
-        Some(base) if Path::new(&base).is_absolute() => PathBuf::from(base),
-        _ => match get("HOME") {
-            Some(home) if Path::new(&home).is_absolute() => {
-                PathBuf::from(home).join(".local").join("state")
-            }
-            _ => {
-                return Err(SetupError::State {
-                    path: None,
-                    reason: String::new(),
-                });
-            }
-        },
-    };
-    let dir = base.join("acporter").join("setup");
-    ensure_private_dir(&dir, &|path, reason| SetupError::State {
-        path: Some(path),
-        reason,
-    })?;
-    Ok(dir)
 }
 
 /// Creates the missing tail of `path` as 0700 directories and refuses an
@@ -877,74 +664,12 @@ fn on_path(program: &str, get: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     pub fn test_registration() -> Registration {
         Registration {
             command: OsString::from("/bin/acporter"),
             args: vec![OsString::from("stdio-bridge")],
         }
-    }
-
-    fn env(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
-        let map: HashMap<String, OsString> = entries
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), OsString::from(*value)))
-            .collect();
-        move |name| map.get(name).cloned()
-    }
-
-    #[test]
-    fn the_state_directory_prefers_an_absolute_xdg() {
-        let home = tempfile::tempdir().unwrap();
-        let xdg = tempfile::tempdir().unwrap();
-        let get = env(&[
-            ("HOME", home.path().to_str().unwrap()),
-            ("XDG_STATE_HOME", xdg.path().to_str().unwrap()),
-        ]);
-        let state = state_dir(&get).unwrap();
-        assert_eq!(state, xdg.path().join("acporter").join("setup"));
-        assert_eq!(
-            fs::metadata(&state).unwrap().permissions().mode() & 0o7777,
-            0o700
-        );
-    }
-
-    #[test]
-    fn the_state_directory_falls_back_to_the_home() {
-        let home = tempfile::tempdir().unwrap();
-        let get = env(&[
-            ("XDG_STATE_HOME", "state"),
-            ("HOME", home.path().to_str().unwrap()),
-        ]);
-        let state = state_dir(&get).unwrap();
-        assert_eq!(
-            state,
-            home.path()
-                .join(".local")
-                .join("state")
-                .join("acporter")
-                .join("setup")
-        );
-        assert_eq!(
-            fs::metadata(&state).unwrap().permissions().mode() & 0o7777,
-            0o700
-        );
-    }
-
-    #[test]
-    fn the_state_directory_is_refused_without_an_absolute_home() {
-        assert_eq!(
-            state_dir(&env(&[])),
-            Err(SetupError::State {
-                path: None,
-                reason: String::new(),
-            })
-        );
-        assert!(matches!(
-            state_dir(&env(&[("XDG_STATE_HOME", "state"), ("HOME", "home")])),
-            Err(SetupError::State { path: None, .. })
-        ));
     }
 
     #[test]
@@ -957,55 +682,6 @@ mod tests {
         ));
         drop(first);
         assert!(lock_file(&state.path().join("setup.lock")).is_ok());
-    }
-
-    #[test]
-    fn indentation_is_detected_from_the_first_indented_line() {
-        assert_eq!(indent_of(b"{\n  \"a\": 1\n}"), b"  ");
-        assert_eq!(indent_of(b"{\n    \"a\": 1\n}"), b"    ");
-        assert_eq!(indent_of(b"{\n\t\"a\": 1\n}"), b"\t");
-        assert_eq!(indent_of(b"{\"a\": 1}"), b"  ");
-        assert_eq!(indent_of(b""), b"  ");
-    }
-
-    #[test]
-    fn pretty_prints_the_requested_trailing_newline() {
-        let value = json!({"a": 1});
-        let with = pretty(&value, b"  ", true);
-        assert_eq!(String::from_utf8(with).unwrap(), "{\n  \"a\": 1\n}\n");
-        let without = pretty(&value, b"  ", false);
-        assert_eq!(String::from_utf8(without).unwrap(), "{\n  \"a\": 1\n}");
-    }
-
-    #[test]
-    fn inserting_keeps_the_table_order() {
-        let text = "{\"$schema\":\"s\",\"mcpServers\":{\"zeta\":{\"command\":\"z\"},\
-                    \"alpha\":{\"command\":\"a\"}},\"extra\":1}";
-        let before = parse_mcp_json(Some(text.as_bytes()), Path::new("mcp.json")).unwrap();
-        let mut root = before.clone();
-        let entry = json!({"command": "/bin/acporter", "args": ["stdio-bridge"]});
-        insert_server(&mut root, entry.clone(), Path::new("mcp.json")).unwrap();
-        let keys: Vec<&str> = root.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["$schema", "mcpServers", "extra"]);
-        let servers = root.get("mcpServers").unwrap().as_object().unwrap();
-        let server_keys: Vec<&str> = servers.keys().map(String::as_str).collect();
-        assert_eq!(server_keys, ["zeta", "alpha", "acporter"]);
-        assert_eq!(servers.get("acporter"), Some(&entry));
-        let candidate = pretty(&Value::Object(root.clone()), b"  ", true);
-        let reparsed: Value = serde_json::from_slice(&candidate).unwrap();
-        validate_json_extension(&before, &reparsed, &entry).unwrap();
-    }
-
-    #[test]
-    fn extensions_are_refused_when_another_entry_changes() {
-        let before = parse_mcp_json(
-            Some(b"{\"mcpServers\": {\"zeta\": {\"command\": \"z\"}}}".as_slice()),
-            Path::new("mcp.json"),
-        )
-        .unwrap();
-        let after = json!({"mcpServers": {"zeta": {"command": "changed"}, "acporter": {}}});
-        assert!(validate_json_extension(&before, &after, &json!({})).is_err());
-        assert!(validate_json_extension(&Map::new(), &json!([]), &json!({})).is_err());
     }
 
     #[test]

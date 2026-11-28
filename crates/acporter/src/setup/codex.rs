@@ -6,11 +6,11 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::{
     Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    cannot_extend, launch_of, not_absolute, read_optional, reader, run_host, shadow,
+    launch_of, not_absolute, read_optional, reader, run_host, shadow,
 };
 
 pub(super) struct Codex {
@@ -165,7 +165,7 @@ impl Codex {
     ) -> Result<Classification, SetupError> {
         let (effective, overlay_entry) = self.effective(overlay)?;
         let Some(entry) = effective else {
-            return Ok(Classification::Add);
+            return Ok(Classification::Absent);
         };
         let entry = Value::Object(entry);
         match launch_of(&entry, registration) {
@@ -197,7 +197,7 @@ impl Codex {
                         ),
                     })
                 } else {
-                    Ok(Classification::Unchanged {
+                    Ok(Classification::Present {
                         source: setter_of(
                             overlay_entry.as_ref(),
                             &["command"],
@@ -211,17 +211,6 @@ impl Codex {
     }
 }
 
-fn without_empty_group(mut table: toml::Table) -> toml::Table {
-    if table
-        .get("mcp_servers")
-        .and_then(toml::Value::as_table)
-        .is_some_and(toml::Table::is_empty)
-    {
-        table.remove("mcp_servers");
-    }
-    table
-}
-
 impl Host for Codex {
     fn destination(&self) -> &Path {
         &self.destination
@@ -231,11 +220,19 @@ impl Host for Codex {
         self.profile.as_deref()
     }
 
-    fn entry(&self, registration: &Registration) -> Value {
-        json!({
-            "command": registration.command.to_string_lossy(),
-            "args": ["stdio-bridge"],
-        })
+    fn register(&self, registration: &Registration) -> String {
+        let mut text = format!(
+            "1. Register, in a shell:\n\n```sh\ncodex mcp add acporter -- {} stdio-bridge\n```\n\nThis writes {}.",
+            registration.command.to_string_lossy(),
+            self.base.display()
+        );
+        if let Some(profile) = &self.profile {
+            text.push_str(&format!(
+                "\nProfile {profile} overlays {}: an acporter entry there replaces the one this command writes.",
+                self.destination.display()
+            ));
+        }
+        text
     }
 
     fn classify(
@@ -247,57 +244,6 @@ impl Host for Codex {
             previous.as_ref().map(|snapshot| snapshot.bytes.as_slice()),
             registration,
         )
-    }
-
-    fn candidate(
-        &self,
-        previous: &Option<Snapshot>,
-        registration: &Registration,
-    ) -> Result<Vec<u8>, SetupError> {
-        let mut text = previous
-            .as_ref()
-            .map(|snapshot| String::from_utf8_lossy(&snapshot.bytes).into_owned())
-            .unwrap_or_default();
-        if !text.is_empty() {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push('\n');
-        }
-        let command = toml::Value::String(registration.command.to_string_lossy().into_owned());
-        let args = toml::Value::Array(vec![toml::Value::String("stdio-bridge".to_owned())]);
-        text.push_str("[mcp_servers.acporter]\n");
-        text.push_str(&format!("command = {command}\n"));
-        text.push_str(&format!("args = {args}\n"));
-        let parsed: toml::Table = text.parse().map_err(|_| cannot_extend(&self.destination))?;
-        let entry = parsed
-            .get("mcp_servers")
-            .and_then(|servers| servers.get("acporter"))
-            .and_then(toml::Value::as_table)
-            .ok_or_else(|| cannot_extend(&self.destination))?;
-        if entry.len() != 2
-            || entry.get("command") != Some(&command)
-            || entry.get("args") != Some(&args)
-        {
-            return Err(cannot_extend(&self.destination));
-        }
-        let mut stripped = parsed;
-        if let Some(servers) = stripped
-            .get_mut("mcp_servers")
-            .and_then(toml::Value::as_table_mut)
-        {
-            servers.remove("acporter");
-        }
-        let previous_table: toml::Table = previous
-            .as_ref()
-            .map(|snapshot| String::from_utf8_lossy(&snapshot.bytes).into_owned())
-            .unwrap_or_default()
-            .parse()
-            .unwrap_or_default();
-        if without_empty_group(stripped) != without_empty_group(previous_table) {
-            return Err(cannot_extend(&self.destination));
-        }
-        Ok(text.into_bytes())
     }
 
     fn readback(
@@ -361,6 +307,7 @@ mod tests {
     use super::*;
     use crate::setup::snapshot;
     use crate::setup::tests::test_registration;
+    use serde_json::json;
     use std::{collections::HashMap, fs};
 
     fn env(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
@@ -400,7 +347,7 @@ mod tests {
         let path = dir.path().to_path_buf();
         let base = path.join("config.toml");
 
-        assert_eq!(classified(&path), Ok(Classification::Add));
+        assert_eq!(classified(&path), Ok(Classification::Absent));
 
         fs::write(
             &base,
@@ -409,7 +356,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             classified(&path),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: base.clone()
             })
         );
@@ -488,7 +435,7 @@ mod tests {
         );
         assert_eq!(
             classified(""),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: base.clone()
             })
         );
@@ -506,7 +453,7 @@ mod tests {
             classified(&table(
                 "command = '/bin/acporter'\nargs = ['stdio-bridge']\nenabled = true\n"
             )),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: overlay.clone()
             })
         );
@@ -522,7 +469,7 @@ mod tests {
             classified(&table(
                 "command = '/bin/acporter'\nargs = ['stdio-bridge']\n"
             )),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: overlay.clone()
             })
         );
@@ -533,69 +480,6 @@ mod tests {
             })
         );
         assert_unrecognized(classified("[broken").unwrap_err(), &overlay);
-    }
-
-    #[test]
-    fn the_candidate_appends_a_table_and_keeps_the_previous_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = host_in(dir.path(), None);
-        let config = dir.path().join("config.toml");
-
-        fs::write(&config, "# config\nkey = 1").unwrap();
-        let candidate = String::from_utf8(
-            host.candidate(&snapshot(&config).unwrap(), &test_registration())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            candidate,
-            "# config\nkey = 1\n\n[mcp_servers.acporter]\ncommand = \"/bin/acporter\"\nargs = [\"stdio-bridge\"]\n"
-        );
-
-        fs::write(&config, "# just a comment").unwrap();
-        let candidate = String::from_utf8(
-            host.candidate(&snapshot(&config).unwrap(), &test_registration())
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(candidate.starts_with("# just a comment\n\n[mcp_servers.acporter]\n"));
-
-        let candidate =
-            String::from_utf8(host.candidate(&None, &test_registration()).unwrap()).unwrap();
-        assert_eq!(
-            candidate,
-            "[mcp_servers.acporter]\ncommand = \"/bin/acporter\"\nargs = [\"stdio-bridge\"]\n"
-        );
-
-        fs::write(&config, "[mcp_servers.zeta]\ncommand = 'z'\n").unwrap();
-        let candidate = String::from_utf8(
-            host.candidate(&snapshot(&config).unwrap(), &test_registration())
-                .unwrap(),
-        )
-        .unwrap();
-        let parsed: toml::Table = candidate.parse().unwrap();
-        assert_eq!(
-            parsed
-                .get("mcp_servers")
-                .and_then(|servers| servers.get("zeta"))
-                .and_then(|zeta| zeta.get("command"))
-                .and_then(toml::Value::as_str),
-            Some("z")
-        );
-        assert_eq!(
-            parsed
-                .get("mcp_servers")
-                .and_then(|servers| servers.get("acporter"))
-                .and_then(|entry| entry.get("command"))
-                .and_then(toml::Value::as_str),
-            Some("/bin/acporter")
-        );
-
-        fs::write(&config, table("command = '/bin/other'\n")).unwrap();
-        assert!(matches!(
-            host.candidate(&snapshot(&config).unwrap(), &test_registration()),
-            Err(SetupError::Unrecognized { .. })
-        ));
     }
 
     #[test]

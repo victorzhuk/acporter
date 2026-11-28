@@ -8,12 +8,11 @@ use std::{
 };
 
 use saphyr::Yaml;
-use serde_json::{Value, json};
 
 use super::yaml;
 use super::{
-    Classification, Host, Registration, SetupError, Snapshot, absolute_home, cannot_extend,
-    not_absolute, read_optional, reader, run_host, shadow,
+    Classification, Host, Registration, SetupError, Snapshot, absolute_home, not_absolute,
+    read_optional, reader, run_host, shadow,
 };
 
 #[derive(Debug)]
@@ -115,41 +114,13 @@ fn outcome(
             source: source.to_path_buf(),
         });
     }
-    Ok(Classification::Unchanged {
+    Ok(Classification::Present {
         source: source.to_path_buf(),
     })
 }
 
-/// The longest prefix of blank or comment-only lines of `text`.
-fn comment_header(text: &str) -> String {
-    let mut header = String::new();
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            header.push_str(line);
-        } else {
-            break;
-        }
-    }
-    header
-}
-
-/// True when the first content after the comment header is a flow-style
-/// sequence other than the exact `[]` template.
-fn leading_flow(text: &str) -> bool {
-    let rest = text[comment_header(text).len()..].trim();
-    rest.starts_with('[') && rest != "[]"
-}
-
-fn flow_refusal(path: &Path) -> SetupError {
-    SetupError::Unrecognized {
-        source: path.to_path_buf(),
-        reason: "cannot extend a flow-style patch list".into(),
-    }
-}
-
 impl Dsh {
-    /// The patch entry that `candidate` appends, as block YAML.
+    /// The patch row the instruction prints, as block YAML.
     fn entry_text(&self, registration: &Registration) -> String {
         let command = yaml::quoted(&registration.command.to_string_lossy());
         format!(
@@ -178,7 +149,7 @@ impl Dsh {
                 });
             }
         }
-        Ok(Classification::Add)
+        Ok(Classification::Absent)
     }
 }
 
@@ -191,19 +162,12 @@ impl Host for Dsh {
         Some(&self.profile)
     }
 
-    fn entry(&self, registration: &Registration) -> Value {
-        json!({
-            "insert": [{
-                "id": "mcp-acporter",
-                "name": "@deepseek-ai/dsh-mcp-client",
-                "config": {
-                    "serverName": "acporter",
-                    "transport": "stdio",
-                    "command": registration.command.to_string_lossy(),
-                    "args": ["stdio-bridge"],
-                },
-            }],
-        })
+    fn register(&self, registration: &Registration) -> String {
+        format!(
+            "1. Register: put this row in {} after the rows it already has. A file that holds only `[]` is replaced by the row; keep its leading comments.\n\n```yaml\n{}```",
+            self.destination.display(),
+            self.entry_text(registration)
+        )
     }
 
     fn classify(
@@ -211,93 +175,11 @@ impl Host for Dsh {
         previous: &Option<Snapshot>,
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
-        if let Some(snapshot) = previous.as_ref() {
-            let text = str::from_utf8(&snapshot.bytes).map_err(|_| not_utf8(&self.destination))?;
-            if leading_flow(text) {
-                return Err(flow_refusal(&self.destination));
-            }
-        }
         let destination = previous
             .as_ref()
             .map(|snapshot| documents_of(&snapshot.bytes, &self.destination))
             .transpose()?;
         self.classify_from(destination, registration)
-    }
-
-    fn candidate(
-        &self,
-        previous: &Option<Snapshot>,
-        registration: &Registration,
-    ) -> Result<Vec<u8>, SetupError> {
-        let previous_text = match previous.as_ref() {
-            Some(snapshot) => str::from_utf8(&snapshot.bytes)
-                .map_err(|_| not_utf8(&self.destination))?
-                .to_owned(),
-            None => String::new(),
-        };
-        if leading_flow(&previous_text) {
-            return Err(flow_refusal(&self.destination));
-        }
-        let (empty, before, previous_definitions): (bool, usize, Vec<yaml::Definition>) = {
-            let docs = parsed(&previous_text, &self.destination)?;
-            (
-                docs.is_empty(),
-                docs.first()
-                    .and_then(|doc| doc.as_vec())
-                    .map_or(0, |items| items.len()),
-                docs.iter().flat_map(yaml::definitions).collect(),
-            )
-        };
-        let mut candidate = previous_text;
-        if empty {
-            if !candidate.is_empty() && !candidate.ends_with('\n') {
-                candidate.push('\n');
-            }
-            candidate.push_str(&self.entry_text(registration));
-        } else if before == 0 {
-            let header = comment_header(&candidate);
-            if candidate[header.len()..].trim() != "[]" {
-                return Err(flow_refusal(&self.destination));
-            }
-            candidate = header;
-            candidate.push_str(&self.entry_text(registration));
-        } else {
-            if !candidate.ends_with('\n') {
-                candidate.push('\n');
-            }
-            candidate.push_str(&self.entry_text(registration));
-        }
-        let appended = {
-            let docs = parsed(&candidate, &self.destination)?;
-            let [doc] = docs.as_slice() else {
-                return Err(cannot_extend(&self.destination));
-            };
-            let Some(items) = doc.as_vec() else {
-                return Err(cannot_extend(&self.destination));
-            };
-            if items.len() != before + 1 {
-                return Err(cannot_extend(&self.destination));
-            }
-            let kept: Vec<yaml::Definition> = items[..items.len() - 1]
-                .iter()
-                .flat_map(yaml::item_definitions)
-                .collect();
-            let Some(last) = items.last() else {
-                return Err(cannot_extend(&self.destination));
-            };
-            let last_definitions = yaml::item_definitions(last);
-            matches!(
-                last_definitions.as_slice(),
-                [definition]
-                    if definition.id.as_deref() == Some("mcp-acporter")
-                        && matches_launch(definition, registration)
-                        && kept == previous_definitions
-            )
-        };
-        if !appended {
-            return Err(cannot_extend(&self.destination));
-        }
-        Ok(candidate.into_bytes())
     }
 
     fn readback(
@@ -363,16 +245,6 @@ mod tests {
     fn host_for(home: &Path) -> Dsh {
         let home_string = home.to_str().unwrap().to_owned();
         host(PROFILE, env(&[("HOME", home_string.as_str())])).unwrap()
-    }
-
-    fn snapshot_with(text: &str) -> Option<Snapshot> {
-        (!text.is_empty()).then(|| Snapshot {
-            path: PathBuf::from("/cordis.patch.yml"),
-            bytes: text.as_bytes().to_vec(),
-            mode: 0o644,
-            dev: 1,
-            ino: 1,
-        })
     }
 
     fn command_of(registration: &Registration) -> String {
@@ -491,28 +363,31 @@ mod tests {
             .join("cordis.patch.yml");
         let layer = home.join(".dsh").join("cordis.patch.yml");
 
-        assert_eq!(classified_with(home, None, None), Ok(Classification::Add));
+        assert_eq!(
+            classified_with(home, None, None),
+            Ok(Classification::Absent)
+        );
         assert_eq!(
             classified_with(home, Some(""), None),
-            Ok(Classification::Add)
+            Ok(Classification::Absent)
         );
         assert_eq!(
             classified_with(home, Some("# notes\n"), None),
-            Ok(Classification::Add)
+            Ok(Classification::Absent)
         );
         assert_eq!(
             classified_with(home, Some("[alpha, beta]\n"), None),
-            Err(flow_refusal(&destination))
+            Ok(Classification::Absent)
         );
         assert_eq!(
             classified_with(home, Some(inserted_entry(&registration).as_str()), None),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: destination.clone()
             })
         );
         assert_eq!(
             classified_with(home, Some(plain_row(&command).as_str()), None),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: destination.clone()
             })
         );
@@ -555,7 +430,7 @@ mod tests {
                 Some(plain_row("/bin/other").as_str()),
                 Some(inserted_entry(&registration).as_str())
             ),
-            Ok(Classification::Unchanged {
+            Ok(Classification::Present {
                 source: layer.clone()
             })
         );
@@ -585,96 +460,6 @@ mod tests {
             classified_with(home, Some("name: x\n"), None),
             Err(SetupError::Unrecognized { .. })
         ));
-    }
-
-    #[test]
-    fn the_candidate_appends_to_templates_and_sequences() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        prepare(home);
-        let registration = test_registration();
-        let dsh = host_for(home);
-
-        let template = "# dsh patch\n# managed\n\n[]\n";
-        let candidate = String::from_utf8(
-            dsh.candidate(&snapshot_with(template), &registration)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            candidate,
-            format!(
-                "# dsh patch\n# managed\n\n{}",
-                inserted_entry(&registration)
-            )
-        );
-
-        let candidate =
-            String::from_utf8(dsh.candidate(&snapshot_with(""), &registration).unwrap()).unwrap();
-        assert_eq!(candidate, inserted_entry(&registration));
-
-        let notes = "# just notes\n";
-        let candidate =
-            String::from_utf8(dsh.candidate(&snapshot_with(notes), &registration).unwrap())
-                .unwrap();
-        assert_eq!(
-            candidate,
-            format!("{notes}{}", inserted_entry(&registration))
-        );
-
-        let sequence = plain_row("/bin/other");
-        let candidate = String::from_utf8(
-            dsh.candidate(&snapshot_with(&sequence), &registration)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            candidate,
-            format!("{sequence}{}", inserted_entry(&registration))
-        );
-
-        let flow = "[alpha, beta]\n";
-        match dsh.candidate(&snapshot_with(flow), &registration) {
-            Err(SetupError::Unrecognized { source, reason }) => {
-                assert_eq!(source, dsh.destination().to_path_buf());
-                assert_eq!(reason, "cannot extend a flow-style patch list");
-            }
-            other => panic!("unexpected result {other:?}"),
-        }
-    }
-
-    #[test]
-    fn leading_flow_accepts_only_the_exact_empty_template() {
-        assert!(!leading_flow(""));
-        assert!(!leading_flow("# notes\n"));
-        assert!(!leading_flow("# header\n\n[]\n"));
-        assert!(!leading_flow("[]"));
-        assert!(!leading_flow("- alpha\n"));
-        assert!(leading_flow("[alpha, beta]\n"));
-        assert!(leading_flow("# header\n\n[alpha]\n"));
-        assert!(leading_flow("[ ]"));
-    }
-
-    #[test]
-    fn the_report_entry_describes_the_inserted_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        prepare(home);
-        let registration = test_registration();
-        let dsh = host_for(home);
-        let entry = dsh.entry(&registration);
-        assert_eq!(entry["insert"][0]["id"], "mcp-acporter");
-        assert_eq!(entry["insert"][0]["name"], "@deepseek-ai/dsh-mcp-client");
-        assert_eq!(entry["insert"][0]["config"]["serverName"], "acporter");
-        assert_eq!(entry["insert"][0]["config"]["transport"], "stdio");
-        assert_eq!(
-            entry["insert"][0]["config"]["command"],
-            command_of(&registration)
-        );
-        assert_eq!(
-            entry["insert"][0]["config"]["args"],
-            json!(["stdio-bridge"])
-        );
     }
 
     #[test]
