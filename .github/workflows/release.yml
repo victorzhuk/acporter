@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  # gh release verify and gh release verify-asset read the release
+  # attestation, which the attestation API gates behind its own
+  # attestations: read permission for fine-grained tokens.
+  attestations: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          set -eu
+          rustup show
+          rustup target add "$TARGET"
+      - name: Build
+        run: cargo build --locked --profile release-musl -j 2 --target "$TARGET" -p acporter --bin acporter
+      - name: Tag matches the build version
+        run: |
+          set -eu
+          version="$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "acporter") | .version')"
+          exe="./target/$TARGET/release-musl/acporter"
+          [ "$GITHUB_REF_NAME" = "v$version" ]
+          [ "$("$exe" --version)" = "acporter $version" ]
+      - name: Inspect the executable
+        run: release/inspect-elf.sh "target/$TARGET/release-musl/acporter"
+      - name: Package
+        run: |
+          set -eu
+          mkdir dist
+          cp "target/$TARGET/release-musl/acporter" dist/acporter
+          cp release/acporter.service release/install.sh dist/
+          cp release/notes.md dist/release-notes.md
+          chmod 0755 dist/acporter dist/install.sh
+      - name: GitHub CLI verifier
+        run: |
+          set -eu
+          if ! gh release verify-asset --help >/dev/null 2>&1; then
+            echo "gh $(gh --version | head -n 1) lacks release verify-asset; the runner needs gh 2.105.0 or newer" >&2
+            exit 1
+          fi
+      - name: Publish and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ACPORTER_IMMUTABILITY_TOKEN: ${{ secrets.ACPORTER_IMMUTABILITY_TOKEN }}
+        run: release/publish.sh dist

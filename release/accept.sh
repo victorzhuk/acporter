@@ -1,0 +1,178 @@
+#!/bin/sh
+# Release acceptance on the support host: verifies the published release,
+# measures the release candidate, runs the acceptance scenarios with a
+# bounded time and one worker, and writes the release report.
+# usage: release/accept.sh TAG   (run on master at or after the tagged commit)
+set -eu
+tag=${1:?usage: release/accept.sh TAG}
+repo=victorzhuk/acporter
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+[ -z "$(git status --porcelain)" ] || {
+  echo "release/accept.sh: the working tree is not clean" >&2
+  exit 1
+}
+git merge-base --is-ancestor "$tag" HEAD || {
+  echo "release/accept.sh: $tag is not an ancestor of HEAD; update master first" >&2
+  exit 1
+}
+git check-ignore -q "$root/scratchpad/release-$tag" || {
+  echo "release/accept.sh: scratchpad/ is not ignored by git; refusing to write release evidence" >&2
+  exit 1
+}
+out="$root/scratchpad/release-$tag"
+umask 077
+mkdir -p "$out"
+# The verification reads the release attestation, which the attestation API
+# gates behind attestations: read for fine-grained tokens. Before the first
+# publication the repository has no attestation to list, so the permission
+# can only be proven by the verification itself; a failure names the causes.
+gh release verify "$tag" --repo "$repo" || {
+  if gh api "repos/$repo/releases/tags/$tag" --jq .immutable >/dev/null 2>&1; then
+    echo "release/accept.sh: $tag exists in $repo but gh release verify failed; the token needs attestations: read, or the release is not the attested immutable one" >&2
+  else
+    echo "release/accept.sh: gh has no release $tag for $repo" >&2
+  fi
+  exit 1
+}
+[ "$(gh api "repos/$repo/releases/tags/$tag" --jq .immutable)" = true ] || {
+  echo "release/accept.sh: $tag in $repo does not report immutable=true" >&2
+  exit 1
+}
+gh release download "$tag" --repo "$repo" --dir "$out" --clobber \
+  --pattern acporter --pattern acporter.service --pattern install.sh
+for asset in acporter acporter.service install.sh; do
+  gh release verify-asset "$tag" "$out/$asset" --repo "$repo" >/dev/null
+done
+cmp release/acporter.service "$out/acporter.service"
+cmp release/install.sh "$out/install.sh"
+chmod 0755 "$out/acporter"
+[ "$("$out/acporter" --version)" = "acporter ${tag#v}" ]
+: > "$out/scenarios"
+run_scenario() {
+  name=$1
+  shift
+  if "$@" >"$out/$name.log" 2>&1; then
+    echo "$name pass" >> "$out/scenarios"
+  else
+    echo "$name fail" >> "$out/scenarios"
+  fi
+}
+scenario() {
+  name=$1
+  shift
+  run_scenario "$name" crates/acporter/tests/support/manager.sh "$@"
+}
+candidate="ACP_RELEASE_EXE=$out/acporter"
+release_tag="ACP_RELEASE_TAG=$tag"
+# The wrapper replaces HOME with a disposable one, so the toolchain state is
+# carried by absolute path: the caller's values when set, otherwise the
+# canonical locations under the original HOME.
+cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+rustup_home=${RUSTUP_HOME:-"$HOME/.rustup"}
+scenario release env "$candidate" "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test release -- --ignored --test-threads=1 --nocapture
+scenario install env "$candidate" "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test install -- --ignored --test-threads=1 --nocapture
+scenario hosts env "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test setup four_host_acceptance_matrix -- --exact --ignored --test-threads=1 --nocapture
+# live_sources reads the host's provider credentials, so it runs outside the
+# disposable manager with the inherited environment.
+run_scenario sources timeout 900 cargo test --locked -j 2 -p session --test live_sources -- --ignored --test-threads=1 --nocapture
+scenario isolation env "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test daemon -- two_turns_reach_one_worker_and_wrong_workspace_fails unavailable_isolation_fails_spawn_before_the_source_runs memory_exhaustion_fails_one_session_only --exact --ignored --test-threads=1 --nocapture
+scenario nested env "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test nested -- --ignored --test-threads=1 --nocapture
+# libtest with --nocapture prints the first output line of every test after
+# the "test <name> ... " progress marker on the same line, so records are
+# extracted by content wherever they sit on a line, one record per output
+# line. Only the extracted records are reused and published; the raw logs
+# stay in the scratchpad.
+for log in release install hosts sources isolation; do
+  grep -hEo '((RELEASE|INSTALL|SETUP|LIVE)_RECORD \| |ISOLATION_RECORD ).*' "$out/$log.log" > "$out/$log.records" || :
+done
+require_record() {
+  grep -qF "$2" "$1" || echo "$2 missing" >> "$out/scenarios"
+}
+require_record "$out/release.records" 'RELEASE_RECORD | release |'
+require_record "$out/release.records" 'RELEASE_RECORD | host |'
+require_record "$out/release.records" 'RELEASE_RECORD | cold-spawn |'
+require_record "$out/release.records" 'RELEASE_RECORD | daemon-timing |'
+require_record "$out/release.records" 'RELEASE_RECORD | warm-status-p95 |'
+require_record "$out/release.records" 'RELEASE_RECORD | provider-time |'
+require_record "$out/install.records" 'INSTALL_RECORD | healthy |'
+for state in enabled/active enabled/inactive disabled/inactive; do
+  require_record "$out/install.records" "INSTALL_RECORD | rollback | prior=$state |"
+done
+require_record "$out/install.records" 'INSTALL_RECORD | foreign-build |'
+require_record "$out/install.records" 'INSTALL_RECORD | first-install |'
+require_record "$out/install.records" 'INSTALL_RECORD | concurrent-edit |'
+for host in pi codex omp dsh; do require_record "$out/hosts.records" "SETUP_RECORD | $host |"; done
+for source in agy omp dsh; do require_record "$out/sources.records" "LIVE_RECORD | $source |"; done
+# Exact filters that match no test still exit 0, so each start marker
+# proves the named test ran while the scenario exit status above gates its
+# outcome. The memory test prints its ISOLATION_RECORD before libtest
+# prints ok, so that record is required on its own.
+for name in two_turns_reach_one_worker_and_wrong_workspace_fails unavailable_isolation_fails_spawn_before_the_source_runs memory_exhaustion_fails_one_session_only; do
+  require_record "$out/isolation.log" "test $name ..."
+done
+require_record "$out/isolation.records" 'ISOLATION_RECORD hog='
+size=$(sed -n 's/^RELEASE_RECORD | release |.*sizeTarget=\([a-z]*\).*/\1/p' "$out/release.records" | head -n 1)
+latency=$(sed -n 's/^RELEASE_RECORD | warm-status-p95 |.*latencyTarget=\([a-z]*\).*/\1/p' "$out/release.records" | head -n 1)
+# met and missed are valid measurements; anything else is recorded as a
+# named missing in scenarios so the run still writes its rejection report.
+case "$size" in
+  met|missed) ;;
+  *) echo "sizeTarget missing:${size:-nothing}" >> "$out/scenarios"; size=missing ;;
+esac
+case "$latency" in
+  met|missed) ;;
+  *) echo "latencyTarget missing:${latency:-nothing}" >> "$out/scenarios"; latency=missing ;;
+esac
+mkdir -p docs/releases
+report="docs/releases/$tag.md"
+{
+  echo "# acporter $tag release report"
+  echo
+  echo "Tag commit \`$(git rev-parse "$tag^{commit}")\`, acceptance harness at \`$(git rev-parse HEAD)\`. Acceptance run $(date -u +%Y-%m-%dT%H:%M:%SZ) on the support host with a 900 s deadline and one test worker. The disposable user manager wrapper isolates every scenario except sources, which runs with the inherited environment."
+  echo
+  echo "## Assets"
+  echo
+  echo '```text'
+  (cd "$out" && sha256sum acporter acporter.service install.sh)
+  echo '```'
+  echo
+  echo "## Targets"
+  echo
+  echo "- Stripped size below 3,000,000 bytes: $size"
+  echo "- Warm IPC p95 below 1,000 microseconds: $latency"
+  echo
+  echo "## Build and performance evidence"
+  echo
+  echo '```text'
+  cat "$out/release.records"
+  echo '```'
+  echo
+  echo "Worker startup, local message handling, and provider time are reported separately. Provider time is not measured in this run. No performance benefit over a headless ACP client is claimed, because this run did not compare against one."
+  echo
+  echo "## Installer recovery"
+  echo
+  echo '```text'
+  cat "$out/install.records"
+  echo '```'
+  echo
+  echo "## Hosts, sources and isolation"
+  echo
+  echo '```text'
+  cat "$out/hosts.records"
+  cat "$out/sources.records"
+  cat "$out/isolation.records"
+  cat "$out/scenarios"
+  echo '```'
+  echo
+  if grep -qE ' (fail|missing)' "$out/scenarios"; then
+    echo "Release $tag is NOT accepted. Failed or missing scenarios above must be resolved before any host or source is advertised as supported."
+  else
+    echo "Release $tag is accepted. Hosts and sources are supported only as recorded above."
+  fi
+} > "$report"
+if grep -qE ' (fail|missing)' "$out/scenarios"; then
+  echo "release/accept.sh: failed or missing scenarios; see $report" >&2
+  exit 1
+fi
+echo "release/accept.sh: report written to $report"
