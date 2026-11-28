@@ -8,46 +8,37 @@ An operator can register and verify the local bridge for an explicitly selected 
 
 ### Requirement: Host-aware setup
 
-Setup SHALL support Pi, Codex, omp, and dsh, honor the selected profile, and register an absolute executable with stdio-bridge as a separate argument.
+Setup SHALL support Pi, Codex, omp, dsh, and agy, honor the selected profile, and print the registration of the absolute executable with stdio-bridge as a separate argument. Setup SHALL write no host settings. With `--verify` it SHALL report one enabled registration of that executable and the tools the bridge lists.
 
 #### Scenario: Preview
 
-- **WHEN** the operator previews setup for a host
-- **THEN** the output identifies its effective destination and proposed change without modifying host settings
+- **WHEN** the operator runs setup for a host
+- **THEN** the output states the command or entry that registers the absolute executable with `stdio-bridge` as a separate argument, the file the host reads, and the verify command, without modifying host settings
 
 #### Scenario: Discovery
 
-- **WHEN** setup runs in a disposable profile for each supported host
-- **THEN** each host discovers one effective acporter registration and lists its session tools
+- **WHEN** the operator applies the printed registration and runs setup with `--verify` for each supported host
+- **THEN** each host reports `registered` with the evidence of its readback and the bridge lists the session tools
 
 #### Scenario: Already registered
 
 - **WHEN** the effective registration already matches, including through supported config imports
-- **THEN** setup succeeds without adding another entry or rewriting the configuration
+- **THEN** `--verify` reports `registered` without rewriting the configuration
+
+#### Scenario: Refused registration
+
+- **WHEN** the host holds no registration, a registration of another command, a disabled entry, or a file that is not valid JSON, TOML or YAML
+- **THEN** `--verify` exits 1, names the file and the cause on stderr, and writes nothing
 
 #### Scenario: Register a host that is also a source
 
-- **WHEN** the operator registers omp or dsh as a parent host while a trusted ACP source profile exists for that executable
-- **THEN** the host discovers the bridge and the source still launches with its previously configured command, arguments and state settings
+- **WHEN** the operator registers omp, dsh or agy as a parent host while a trusted ACP source profile exists for that executable
+- **THEN** `--verify` reports `registered` and the source still launches with its previously configured command, arguments and state settings
 
-### Requirement: Recoverable updates
+#### Scenario: agy readback
 
-Setup MUST preserve unrelated settings, verify recovery data before replacement, and protect concurrent edits during update and rollback.
-
-#### Scenario: Name collision
-
-- **WHEN** an existing acporter registration launches a different command
-- **THEN** setup reports a conflict and preserves the entry
-
-#### Scenario: Interrupted update
-
-- **WHEN** verification fails after a registration change
-- **THEN** setup restores the verified previous state if its own write is still current
-
-#### Scenario: Concurrent edit
-
-- **WHEN** the configuration changes between inspection and replacement or rollback
-- **THEN** setup stops without overwriting the intervening edit and identifies the affected destination
+- **WHEN** `agy mcp add acporter <command> stdio-bridge` has run and `agy mcp list` reports the `acporter` row as enabled stdio with the registered command and `stdio-bridge`
+- **THEN** `--verify` reports `registered`, and a `disabled` entry or a file that is not strict JSON makes it exit 1 without writing
 
 ### Requirement: Nested host startup
 
@@ -55,5 +46,5 @@ The broker SHALL prevent accidental recursive delegation from its own workers wh
 
 #### Scenario: Child imports registration
 
-- **WHEN** a supervised omp or dsh child automatically loads acporter through its host configuration
+- **WHEN** a supervised omp, dsh or agy child automatically loads acporter through its host configuration
 - **THEN** it cannot start another broker session through that registration while independent parent calls still work
