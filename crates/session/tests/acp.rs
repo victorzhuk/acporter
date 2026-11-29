@@ -766,6 +766,7 @@ fn open_with_role(peer: &Peer, role: &str) -> Result<String, AcpError> {
     let cwd = peer.home().to_path_buf();
     peer.agent
         .new_session_with_role(&cwd, Some(role), LIMIT, &|| false)
+        .map(|(id, _)| id)
 }
 
 fn refusal_reason(peer: &Peer, role: &str) -> &'static str {
@@ -805,6 +806,28 @@ fn an_advertised_meta_model_name_is_selected_before_prompting() {
         fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
         format!("{session} 1\n")
     );
+}
+
+#[test]
+fn a_confirmed_model_selection_reports_only_the_model_config() {
+    let meta = start_with_pairs(&[("ACP_PEER_META_MODELS", "architect=opaque,fast=mini")]);
+    meta.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (_, model) = meta
+        .agent
+        .new_session_with_role(meta.home(), Some("fast"), LIMIT, &|| false)
+        .expect("the meta model is selected");
+    assert_eq!(model.as_deref(), Some("fast"));
+
+    let roles = start_with_pairs(&[("ACP_PEER_ROLES", "z-architect,standard")]);
+    roles
+        .agent
+        .initialize(LIMIT, &|| false)
+        .expect("initialize");
+    let (_, model) = roles
+        .agent
+        .new_session_with_role(roles.home(), Some("z-architect"), LIMIT, &|| false)
+        .expect("the role is selected");
+    assert_eq!(model, None);
 }
 
 #[test]

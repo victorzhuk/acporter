@@ -81,6 +81,7 @@ pub struct Config {
 pub struct Status {
     pub source: String,
     pub state: &'static str,
+    pub model: Option<String>,
     pub memory_bytes: Option<u64>,
     pub cpu_usec: Option<u64>,
 }
@@ -226,6 +227,7 @@ struct Session {
     workspace: PathBuf,
     state_dir: PathBuf,
     cgroup: OnceLock<PathBuf>,
+    model: OnceLock<String>,
     worker: WorkerId,
     phase: Mutex<Phase>,
     control: Mutex<Option<Arc<Control>>>,
@@ -843,6 +845,7 @@ impl Supervisor {
             workspace: workspace.clone(),
             state_dir: state_dir.clone(),
             cgroup: OnceLock::new(),
+            model: OnceLock::new(),
             worker,
             phase: Mutex::new(Phase::Starting),
             control: Mutex::new(None),
@@ -1009,11 +1012,15 @@ impl Supervisor {
             .agent
             .new_session_with_role(&workspace, role, remaining(), &abort)
         {
-            Ok(session_id) => {
+            Ok((session_id, model)) => {
                 *lock(&control.acp_session) = Some(session_id);
+                if let Some(name) = model.as_deref() {
+                    let _ = session.model.set(name.to_owned());
+                }
                 self.observer.fact(Fact::Ready {
                     worker,
                     elapsed: launched.elapsed(),
+                    model,
                 });
             }
             Err(error) => {
@@ -1294,7 +1301,12 @@ impl Supervisor {
                     Phase::Idle { .. } => "idle",
                     Phase::Busy | Phase::Closing => "busy",
                 };
-                rows.push((session.source.clone(), state, session.cgroup.get().cloned()));
+                rows.push((
+                    session.source.clone(),
+                    state,
+                    session.model.get().cloned(),
+                    session.cgroup.get().cloned(),
+                ));
             }
         }
         if handle.is_some() && rows.is_empty() {
@@ -1302,7 +1314,7 @@ impl Supervisor {
         }
         Ok(rows
             .into_iter()
-            .map(|(source, state, cgroup)| {
+            .map(|(source, state, model, cgroup)| {
                 let (memory_bytes, cpu_usec) = match cgroup {
                     Some(dir) => (read_u64(&dir.join("memory.current")), cpu_usage(&dir)),
                     None => (None, None),
@@ -1310,6 +1322,7 @@ impl Supervisor {
                 Status {
                     source,
                     state,
+                    model,
                     memory_bytes,
                     cpu_usec,
                 }

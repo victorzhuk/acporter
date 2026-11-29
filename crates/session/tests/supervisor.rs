@@ -44,7 +44,7 @@ struct Bench {
 fn write_registry(path: &Path) {
     let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
     let text = format!(
-        "[sources.peer]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\"]\n",
+        "[sources.peer]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\"]\n",
         peer.display(),
     );
     fs::write(path, text).unwrap();
@@ -168,6 +168,7 @@ fn idle_session_closes_after_its_ttl() {
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].state, "idle");
     assert_eq!(status[0].source, "peer");
+    assert_eq!(status[0].model, None);
     let unit = started_unit(&bench.log);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -184,6 +185,35 @@ fn idle_session_closes_after_its_ttl() {
     let info = bench.manager.show(&unit).unwrap();
     assert_eq!(info.active, "inactive");
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_role_spawn_reports_the_confirmed_model() {
+    let (bench, facts) =
+        setup_observed(Limits::default(), &[("ACP_PEER_META_MODELS", "fast=mini")]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn_with_role(
+            &mut Quiet,
+            "peer",
+            ws.path(),
+            Some("fast"),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn");
+    assert!(spawned.handle.is_some());
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].model.as_deref(), Some("fast"));
+    assert!(
+        facts.lock().unwrap().iter().any(|fact| matches!(
+            fact,
+            Fact::Ready { model: Some(model), .. } if model == "fast"
+        )),
+        "expected Ready carrying the confirmed model"
+    );
 }
 
 fn start_deadline_fails_and_reclaims() {
@@ -977,7 +1007,11 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 8] = [
+    let scenarios: [(&str, fn()); 9] = [
+        (
+            "a_role_spawn_reports_the_confirmed_model",
+            a_role_spawn_reports_the_confirmed_model,
+        ),
         (
             "answer_budget_terminates_the_turn",
             answer_budget_terminates_the_turn,

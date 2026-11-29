@@ -773,6 +773,7 @@ fn the_roster_lists_the_live_member() {
     assert!(name.starts_with("peer-"), "member name {name}");
     assert_eq!(member["phase"], json!("BUSY"), "{member}");
     assert_eq!(member["role"], json!("worker"));
+    assert_eq!(member["model"], json!(""), "{member}");
     assert_eq!(member["killed"], json!(false));
     assert_eq!(member["wake_mode"], json!("working"), "{member}");
     assert_eq!(

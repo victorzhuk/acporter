@@ -411,6 +411,7 @@ struct Worker {
     source: Option<String>,
     label: Option<String>,
     controller: Option<String>,
+    model: Option<String>,
     warm: bool,
     state: WorkerState,
     op: Operation,
@@ -926,6 +927,7 @@ impl Collector {
                     "label": worker.label,
                     "controller": worker.controller,
                     "state": worker.state.as_str(),
+                    "model": worker.model,
                     "turnAgeMs": worker.began.map(|at| elapsed_ms(at.elapsed())),
                     "permissionWaitMs": worker.permission_since.map(|at| elapsed_ms(at.elapsed())),
                     "lastActivityMs": worker.last_activity.map(|at| elapsed_ms(at.elapsed())),
@@ -1787,6 +1789,7 @@ impl Observer for Collector {
                             label: key.as_ref().map(|_| workspace_label(&canonical)),
                             source: source.clone(),
                             controller,
+                            model: None,
                             warm: false,
                             state: WorkerState::Starting,
                             op: Operation::Spawn,
@@ -1807,7 +1810,11 @@ impl Observer for Collector {
                         key,
                     ));
                 }
-                Fact::Ready { worker, elapsed } => {
+                Fact::Ready {
+                    worker,
+                    elapsed,
+                    model,
+                } => {
                     let context = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
                     if let Some((key, source)) = &context {
@@ -1817,6 +1824,7 @@ impl Observer for Collector {
                     }
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Idle;
+                        entry.model = model;
                     }
                     let (key, source) = context.unwrap_or((None, None));
                     let mut value = observation_base(
@@ -2246,6 +2254,7 @@ mod tests {
         collector.fact(Fact::Ready {
             worker: 1,
             elapsed: Duration::from_millis(500),
+            model: None,
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,

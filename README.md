@@ -45,7 +45,7 @@ acporter board
 
 Use the full handle from the selected spawn result. Run `send` and `close` from the same directory as `spawn`. After the last session closes, terminal `status` shows `No sessions in this workspace.` The board is a live view; press `q` to quit.
 
-To select a role for a new session, the daemon and the source must support and confirm it; a refused role fails the spawn before the first prompt:
+To select a role or model for a new session, pass the advertised role value or the exact model name. The source must confirm the selection before the first prompt:
 
 ```sh
 acporter spawn --role z-architect dsh "review the design"
@@ -69,9 +69,23 @@ Mirror live acporter workers into agy's native swarm pane:
 acporter swarm-setup --conversation <ID>
 ```
 
-`<ID>` is an agy conversation id (list candidates with `agy conversations list`). The command attaches a swarm anchor and configures the sidecar. It refuses an existing local swarm or foreign file without overwriting it. If the command writes or updates the board definition while the Swarm sidecar is running, restart agy. Then open the conversation and press Alt+S (or run `/swarm board`).
+`<ID>` is an agy conversation ID (list candidates with `agy conversations list`). The command attaches a swarm anchor and configures the sidecar. It refuses an existing local swarm or foreign file without overwriting it. Restart agy if setup updates the board definition while the sidecar is running.
 
-The anchor selects the local daemon. Do not copy it to another machine. The feed carries lifecycle facts, source names, workspace labels, and controller names, never handles, full paths, prompts, or answers.
+From the parent agy conversation, call `acp_spawn` with source `agy`, role `Gemini 3.8 Flash`, and the worker's task as `prompt`. CLI equivalent:
+
+```sh
+acporter spawn --role 'Gemini 3.8 Flash' agy "<task>"
+```
+
+The role selects the model, not its reasoning effort. `acp_status` and CLI status report the confirmed model. Keep the spawn handle for `acp_close`.
+
+In agy CLI 1.5.20, Alt+S invokes `/swarm board`, which rejects the `acporter` backend. Use the mirror directly to view the live roster and lifecycle feed:
+
+```sh
+acporter swarm --json --watch <swarm_id>
+```
+
+Use the swarm ID printed by setup. The anchor selects the local daemon. Do not copy it to another machine or run `/swarm on` in the anchored conversation. The feed carries lifecycle facts, source names, confirmed model names, workspace labels, and controller names. It never carries handles, full paths, prompts, or answers.
 
 ## More
 

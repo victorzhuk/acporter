@@ -33,7 +33,7 @@ enum Output {
     Json,
 }
 
-const COLUMNS: [&str; 4] = ["SOURCE", "STATE", "MEMORY (B)", "CPU (us)"];
+const COLUMNS: [&str; 5] = ["SOURCE", "STATE", "MODEL", "MEMORY (B)", "CPU (us)"];
 
 pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)> {
     // Only the exact leading `--role NAME` pair of `spawn` is a role
@@ -268,10 +268,11 @@ fn answer_text(answer: &str) -> String {
 
 /// One session table row as rendered cells; missing and null readings
 /// print as `-` while zero stays visible.
-fn row(session: &Value) -> [String; 4] {
+fn row(session: &Value) -> [String; 5] {
     [
         cell(session, "source"),
         cell(session, "state"),
+        cell(session, "model"),
         number(session, "memoryBytes"),
         number(session, "cpuUsec"),
     ]
@@ -300,8 +301,8 @@ fn status_table(value: &Value) -> String {
     if sessions.is_empty() {
         return "No sessions in this workspace.".to_owned();
     }
-    let rows: Vec<[String; 4]> = sessions.iter().map(row).collect();
-    let mut widths = [0usize; 4];
+    let rows: Vec<[String; 5]> = sessions.iter().map(row).collect();
+    let mut widths = [0usize; 5];
     for (column, heading) in COLUMNS.iter().enumerate() {
         widths[column] = heading.chars().count();
     }
@@ -317,7 +318,7 @@ fn status_table(value: &Value) -> String {
                 table.push_str("  ");
             }
             table.push_str(cell);
-            if column < 3 {
+            if column < 4 {
                 for _ in cell.chars().count()..widths[column] {
                     table.push(' ');
                 }
@@ -593,10 +594,11 @@ mod tests {
     #[test]
     fn the_status_table_aligns_and_marks_missing_readings() {
         let value = json!({"sessions": [
-            {"source": "peer", "state": "idle", "memoryBytes": 0, "cpuUsec": null},
+            {"source": "peer", "state": "idle", "model": null, "memoryBytes": 0, "cpuUsec": null},
             {
                 "source": "a-very-long-source-name",
                 "state": "busy",
+                "model": "flash-x",
                 "memoryBytes": 1048576,
                 "cpuUsec": 42
             },
@@ -606,11 +608,20 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(
             lines[0],
-            "SOURCE                   STATE  MEMORY (B)  CPU (us)"
+            "SOURCE                   STATE  MODEL    MEMORY (B)  CPU (us)"
         );
-        assert_eq!(lines[1], "peer                     idle   0           -");
-        assert_eq!(lines[2], "a-very-long-source-name  busy   1048576     42");
-        assert_eq!(lines[3], "omp                      idle   -           -");
+        assert_eq!(
+            lines[1],
+            "peer                     idle   -        0           -"
+        );
+        assert_eq!(
+            lines[2],
+            "a-very-long-source-name  busy   flash-x  1048576     42"
+        );
+        assert_eq!(
+            lines[3],
+            "omp                      idle   -        -           -"
+        );
     }
 
     #[test]

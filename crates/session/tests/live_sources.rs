@@ -206,6 +206,57 @@ fn live_agy() {
 
 #[test]
 #[ignore]
+fn live_agy_model_config() {
+    let scratch = tempfile::tempdir().unwrap();
+    let registry = Registry::load(
+        &scratch.path().join("absent.toml"),
+        owner_of(scratch.path()),
+    )
+    .unwrap();
+    let search_path = std::env::var_os("PATH").unwrap();
+    let home = std::env::var_os("HOME").unwrap();
+    let mut worker = start(&registry, "agy", &search_path, Path::new(&home), &[]);
+
+    let (method, params) = initialize();
+    let (outcome, passed) = value(&worker.call(1, method, params, INIT));
+    assert!(passed, "agy initialize: {outcome}");
+
+    let (method, params) = session_new(scratch.path());
+    let reply = worker.call(2, method, params, SESSION);
+    let Reply::Result(result) = reply else {
+        panic!("agy session/new: {}", value(&reply).0);
+    };
+    assert!(
+        result["sessionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    for control in result["configOptions"].as_array().into_iter().flatten() {
+        println!("config id={}", control["id"]);
+        if control["id"] != "model" {
+            continue;
+        }
+        for option in control["options"].as_array().into_iter().flatten() {
+            if let Some(group) = option["group"].as_str() {
+                println!("model group={group}");
+                if group == "@meta" {
+                    for option in option["options"].as_array().into_iter().flatten() {
+                        println!("model name={} value={}", option["name"], option["value"]);
+                    }
+                }
+            } else if option["name"].is_string() && option["value"].is_string() {
+                println!(
+                    "ungrouped model name={} value={}",
+                    option["name"], option["value"]
+                );
+            }
+        }
+    }
+    worker.finish();
+}
+
+#[test]
+#[ignore]
 fn live_omp() {
     probe("omp");
 }

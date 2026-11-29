@@ -1451,6 +1451,7 @@ fn entry_frame(entry: Status) -> Value {
     json!({
         "source": entry.source,
         "state": entry.state,
+        "model": entry.model,
         "memoryBytes": entry.memory_bytes,
         "cpuUsec": entry.cpu_usec,
     })

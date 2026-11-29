@@ -55,7 +55,9 @@ The instruction is `agy mcp add acporter <acporter> stdio-bridge`, which writes 
 
 `agy mcp list` must list `acporter` as an enabled stdio server with the registered command and `stdio-bridge`. Verify checks the bridge tool list independently.
 
-With agy 1.5.20, registration verification succeeded and a print-mode prompt returned `ok`. The native swarm pane, `acp_send`, agy-origin attribution, and tool-call timeout were not exercised.
+With agy 1.5.20, registration verification passed. A print-mode run with `--output-format=stream-json` recorded successful `acp_spawn`, `acp_status`, and `acp_close` calls in that order. Status reported one worker with the confirmed model `Gemini 3.8 Flash`. No tool-call timeout occurred in that run. `acp_send` and timeout handling were not exercised.
+
+A live mirror watch recorded the Flash worker in `working` and `mentions` states, with six ordered lifecycle posts and removal on close. In the anchored TUI conversation, an agy-origin spawn appeared in the roster with `controller: "agy"` and the same confirmed model. The worker left the roster after `acp_close`. Alt+S invoked `/swarm board`, which rejected the anchor with `unknown board backend "acporter"`. The native terminal pane did not render the roster or feed.
 
 ## Pi
 

@@ -55,6 +55,7 @@ A filter or page change discards outstanding replies from the previous selection
 - `workers[].workspace` names the worker's workspace key, or is null if unattributed.
 - `workers[].label` gives its workspace display label, or is null if unattributed.
 - `workers[].controller` names the parent host the spawning connection came from (`agy`, `codex`, `omp`, `dsh`, `pi`, `gemini`), resolved from `/proc` ancestry at accept time, or null when unattributed.
+- `workers[].model` gives the source-confirmed model name, or is null when no model was confirmed.
 - `workspaces` lists known keys and labels at daemon scope, sorted by key.
 - `sources` lists configured source names in sorted order at either scope.
 
@@ -64,7 +65,7 @@ With two or more distinct controllers among the visible workers, the Main table 
 
 ## agy swarm mirror
 
-`acporter swarm-setup --conversation <ID>` attaches the local daemon's workers to an agy conversation. The anchor selects the local daemon. Do not copy it to another machine. If setup writes or updates the board definition while the Swarm sidecar is running, restart agy before opening the pane with Alt+S.
+`acporter swarm-setup --conversation <ID>` attaches the local daemon's workers to an agy conversation. The anchor selects the local daemon. Do not copy it to another machine. If setup updates the board definition while the Swarm sidecar is running, restart agy. In agy CLI 1.5.20, Alt+S runs `/swarm board`, which rejects the `acporter` backend. `acporter swarm --json --watch <swarm_id>` streams the mirror directly.
 
 ## Acceptance record
 

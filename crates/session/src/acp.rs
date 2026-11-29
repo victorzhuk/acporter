@@ -259,18 +259,21 @@ impl Agent {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<String, AcpError> {
         self.new_session_with_role(cwd, None, timeout, cancelled)
+            .map(|(id, _)| id)
     }
 
     /// Opens the session and, when `role` is set, selects it from the
     /// advertised configuration and confirms the applied value before
-    /// returning; the caller must not prompt after a refusal.
+    /// returning; the caller must not prompt after a refusal. The model
+    /// half names the selection only when the confirming config id is
+    /// `model`.
     pub fn new_session_with_role(
         &self,
         cwd: &Path,
         role: Option<&str>,
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, AcpError> {
+    ) -> Result<(String, Option<String>), AcpError> {
         let deadline = Instant::now() + timeout;
         let params = json!({
             "cwd": cwd.to_string_lossy(),
@@ -279,6 +282,7 @@ impl Agent {
         let result = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
         match result["sessionId"].as_str() {
             Some(id) if !id.is_empty() => {
+                let mut model = None;
                 if let Some(role) = role {
                     let (config, value) =
                         advertised_role(&result, role).ok_or(AcpError::Protocol {
@@ -297,8 +301,11 @@ impl Agent {
                             reason: "requested role was not confirmed",
                         });
                     }
+                    if config == "model" {
+                        model = Some(role.to_owned());
+                    }
                 }
-                Ok(id.to_string())
+                Ok((id.to_string(), model))
             }
             _ => Err(AcpError::Protocol {
                 reason: "session id",
@@ -988,8 +995,10 @@ fn role_confirmed(response: &Value, config: &str, value: &Value) -> bool {
 }
 
 /// The advertised selection for `role`: the exact value in the `role`
-/// config options first, then the name in the `model` config's `@meta`
-/// group. Only non-empty string values qualify.
+/// config options first, then the requested name among the `model`
+/// config options - the `@meta` group first, then exact flat model
+/// names as advertised. Only non-empty string values qualify; `mode`
+/// and `thought_level` options never qualify.
 fn advertised_role<'a>(session: &'a Value, role: &str) -> Option<(&'a str, &'a Value)> {
     let controls = session["configOptions"].as_array()?;
     for control in controls {
@@ -1002,17 +1011,25 @@ fn advertised_role<'a>(session: &'a Value, role: &str) -> Option<(&'a str, &'a V
         }
     }
     let models = controls.iter().find(|control| control["id"] == "model")?;
-    let metas = models["options"]
-        .as_array()?
-        .iter()
-        .find(|group| group["group"] == "@meta")?;
-    let option = metas["options"].as_array()?.iter().find(|option| {
+    let options = models["options"].as_array()?;
+    let named = |option: &Value| {
         option["name"].as_str() == Some(role)
             && option["value"]
                 .as_str()
                 .is_some_and(|value| !value.is_empty())
-    })?;
-    Some(("model", &option["value"]))
+    };
+    for group in options.iter().filter(|group| group["group"] == "@meta") {
+        let Some(grouped) = group["options"].as_array() else {
+            continue;
+        };
+        if let Some(option) = grouped.iter().find(|option| named(option)) {
+            return Some(("model", &option["value"]));
+        }
+    }
+    let flat = options
+        .iter()
+        .find(|option| option.get("group").is_none() && named(option))?;
+    Some(("model", &flat["value"]))
 }
 
 #[cfg(test)]
@@ -1031,17 +1048,24 @@ mod role_tests {
     }
 
     #[test]
-    fn selects_only_advertised_roles_and_meta_models() {
+    fn selects_only_advertised_roles_and_models() {
         let session = json!({"configOptions": [
             {"id":"role","options":[
                 {"value":"z-architect","name":"Architect"},
                 {"value":"","name":"Empty"},
                 {"value": 3}
             ]},
-            {"id":"model","options":[{"group":"@meta","options":[
-                {"name":"architect","value":"opaque"},
-                {"name":"broken","value":""}
-            ]}]}
+            {"id":"model","options":[
+                {"group":"@meta","options":[
+                    {"name":"architect","value":"opaque"},
+                    {"name":"broken","value":""}
+                ]},
+                {"name":"Gemini 3.8 Flash","value":"gemini-3.8-flash"},
+                {"name":"Opaque Value","value":""}
+            ]},
+            {"id":"mode","options":[
+                {"name":"Gemini 3.8 Flash","value":"must-not-match"}
+            ]}
         ]});
         assert_eq!(
             advertised_role(&session, "z-architect"),
@@ -1051,6 +1075,12 @@ mod role_tests {
             advertised_role(&session, "architect"),
             Some(("model", &json!("opaque")))
         );
+        assert_eq!(
+            advertised_role(&session, "Gemini 3.8 Flash"),
+            Some(("model", &json!("gemini-3.8-flash")))
+        );
+        assert_eq!(advertised_role(&session, "gemini-3.8-flash"), None);
+        assert_eq!(advertised_role(&session, "Opaque Value"), None);
         assert_eq!(advertised_role(&session, "Empty"), None);
         assert_eq!(advertised_role(&session, "broken"), None);
         assert_eq!(advertised_role(&session, "missing"), None);

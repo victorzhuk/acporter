@@ -128,6 +128,7 @@ pub enum Fact {
     Ready {
         worker: WorkerId,
         elapsed: Duration,
+        model: Option<String>,
     },
     TurnBegan {
         worker: WorkerId,

@@ -437,7 +437,7 @@ fn cli_terminal_results_are_human() {
     assert!(
         pty_out
             .lines()
-            .any(|line| line == "SOURCE  STATE  MEMORY (B)  CPU (us)"),
+            .any(|line| line == "SOURCE  STATE  MODEL  MEMORY (B)  CPU (us)"),
         "{pty_out}"
     );
     let session_row = pty_out
@@ -447,8 +447,9 @@ fn cli_terminal_results_are_human() {
     let cells: Vec<&str> = session_row.split_whitespace().collect();
     assert_eq!(cells[0], "peer");
     assert_eq!(cells[1], "idle");
-    let memory_cell = cells[2];
-    let cpu_cell = cells[3];
+    assert_eq!(cells[2], "-", "the model cell");
+    let memory_cell = cells[3];
+    let cpu_cell = cells[4];
     assert!(
         memory_cell.parse::<u64>().is_ok() || memory_cell == "-",
         "memory cell {memory_cell:?}"
@@ -462,7 +463,7 @@ fn cli_terminal_results_are_human() {
     assert!(
         pty_out
             .lines()
-            .any(|line| line == "SOURCE  STATE  MEMORY (B)  CPU (us)"),
+            .any(|line| line == "SOURCE  STATE  MODEL  MEMORY (B)  CPU (us)"),
         "{pty_out}"
     );
     let row = pty_out

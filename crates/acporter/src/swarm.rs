@@ -264,12 +264,15 @@ fn write_line(out: &mut impl Write, doc: &Value) -> io::Result<()> {
 struct Member {
     phase: String,
     controller: Option<String>,
+    model: String,
     updated_at: String,
 }
 
 impl Member {
     fn stable_eq(&self, other: &Member) -> bool {
-        self.phase == other.phase && self.controller == other.controller
+        self.phase == other.phase
+            && self.controller == other.controller
+            && self.model == other.model
     }
 
     fn with_updated_at(mut self, updated_at: String) -> Member {
@@ -292,7 +295,7 @@ impl Member {
             "role": "worker",
             "wake_mode": self.wake_mode(),
             "phase": self.phase,
-            "model": "",
+            "model": self.model,
             "killed": false,
             "owner_kind": "AGENT",
             "owner_label": BOARD_LABEL,
@@ -347,6 +350,7 @@ fn member_from_row(row: &Value) -> Option<(String, Member)> {
         Member {
             phase,
             controller: row["controller"].as_str().map(str::to_owned),
+            model: row["model"].as_str().unwrap_or("").to_owned(),
             updated_at: String::new(),
         },
     ))
@@ -576,7 +580,9 @@ impl Watcher {
         let mut members = BTreeMap::new();
         for (name, member) in next {
             let kept = match self.members.get(&name) {
-                Some(old) if old.stable_eq(&member) => old.clone(),
+                Some(old) if old.stable_eq(&member) => {
+                    member.with_updated_at(old.updated_at.clone())
+                }
                 _ => member.with_updated_at(now.clone()),
             };
             members.insert(name, kept);
@@ -1033,6 +1039,7 @@ mod tests {
             "workspace": "aaaa1111",
             "label": "proj/main",
             "controller": controller,
+            "model": Value::Null,
             "state": state,
             "turnAgeMs": Value::Null,
             "permissionWaitMs": Value::Null,
@@ -1075,8 +1082,10 @@ mod tests {
         let mut watcher = Watcher::new("aaaa1111".to_owned(), "d".to_owned());
         let mut waiting = worker(3, json!("dsh"), "idle", Value::Null);
         waiting["permissionWaitMs"] = json!(500);
+        let mut modeled = worker(1, json!("peer"), "busy", json!("agy"));
+        modeled["model"] = json!("Gemini 3.8 Flash");
         let rows = json!([
-            worker(1, json!("peer"), "busy", json!("agy")),
+            modeled,
             worker(2, Value::Null, "starting", Value::Null),
             waiting,
         ]);
@@ -1087,10 +1096,13 @@ mod tests {
         assert_eq!(members.len(), 3, "{members:?}");
         assert_eq!(members["peer-1"]["phase"], json!("BUSY"));
         assert_eq!(members["peer-1"]["controller"], json!("agy"));
+        assert_eq!(members["peer-1"]["model"], json!("Gemini 3.8 Flash"));
         assert_eq!(members["worker-2"]["phase"], json!("STARTING"));
         assert_eq!(members["worker-2"]["controller"], Value::Null);
+        assert_eq!(members["worker-2"]["model"], json!(""));
         assert_eq!(members["dsh-3"]["phase"], json!("PERMISSION"));
         assert_eq!(members["dsh-3"]["controller"], Value::Null);
+        assert_eq!(members["dsh-3"]["model"], json!(""));
         for member in members.values() {
             assert_eq!(member["role"], json!("worker"));
             assert_eq!(member["wake_mode"], json!("working"), "{member}");
@@ -1098,7 +1110,6 @@ mod tests {
             assert_eq!(member["owner_kind"], json!("AGENT"));
             assert_eq!(member["owner_label"], json!("acporter"), "{member}");
             assert_eq!(member["conversation_id"], json!(""));
-            assert_eq!(member["model"], json!(""));
             assert!(
                 member["updated_at"]
                     .as_str()
@@ -1141,6 +1152,48 @@ mod tests {
         assert!(
             watcher.take_emit().is_none(),
             "the roster is still unchanged"
+        );
+    }
+
+    #[test]
+    fn a_model_change_moves_the_member_and_unchanged_models_emit_nothing() {
+        const PRIOR: &str = "2026-01-01T00:00:00Z";
+        let mut watcher = Watcher::new("aaaa1111".to_owned(), "d".to_owned());
+        watcher.apply(&snapshot(
+            "i1",
+            json!([worker(1, json!("peer"), "idle", Value::Null)]),
+        ));
+        watcher
+            .members
+            .get_mut("peer-1")
+            .expect("the roster holds the worker")
+            .updated_at = PRIOR.to_owned();
+        let full = watcher.take_emit().expect("the first document is full");
+        assert_eq!(full["members"]["peer-1"]["model"], json!(""));
+        assert_eq!(full["members"]["peer-1"]["updated_at"], json!(PRIOR));
+
+        let mut named = worker(1, json!("peer"), "idle", Value::Null);
+        named["model"] = json!("Gemini 3.8 Flash");
+        watcher.apply(&snapshot("i1", json!([named])));
+        let delta = watcher.take_emit().expect("a model change emits a delta");
+        let member = &delta["members"]["peer-1"];
+        assert_eq!(member["model"], json!("Gemini 3.8 Flash"));
+        assert_ne!(
+            member["updated_at"],
+            json!(PRIOR),
+            "the move stamps a fresh time: {member}"
+        );
+        assert!(
+            member["updated_at"]
+                .as_str()
+                .is_some_and(|at| at.ends_with('Z')),
+            "the member moved: {member}"
+        );
+
+        watcher.apply(&snapshot("i1", json!([named])));
+        assert!(
+            watcher.take_emit().is_none(),
+            "an unchanged model emits nothing"
         );
     }
 

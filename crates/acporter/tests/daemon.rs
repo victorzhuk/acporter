@@ -536,7 +536,7 @@ fn status_omits_handles_and_prompts() {
             let entry = entry.as_object().expect("a session entry");
             let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["cpuUsec", "memoryBytes", "source", "state"]);
+            assert_eq!(keys, ["cpuUsec", "memoryBytes", "model", "source", "state"]);
             assert!(
                 entry["memoryBytes"].is_i64() || entry["memoryBytes"].is_u64(),
                 "memoryBytes is not an integer: {entry:?}"

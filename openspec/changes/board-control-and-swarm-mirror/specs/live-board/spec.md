@@ -9,12 +9,12 @@
 
 ### Requirement: Scoped operator board
 
-The board SHALL offer confirmed kill, interrupt, and message commands by snapshot worker ID. It SHALL hide controls unless the daemon advertises `workerControl`. The daemon SHALL restrict scoped requests to the launch workspace. The board SHALL never display session handles. It SHALL decline message-turn permission requests and show a note.
+`acporter board` SHALL scope to the canonical launch workspace. `acporter board --all` SHALL include all workspaces served by the same user's daemon. The board SHALL offer confirmed kill, interrupt, and message by snapshot worker ID only with `workerControl`. The daemon SHALL enforce workspace scope. The board SHALL NOT display session handles. It SHALL decline message-turn permissions and show a note.
 
 #### Scenario: Workspace boundaries
 
-- **WHEN** two workspaces have live workers, history, and findings
-- **THEN** the default view exposes only the launch workspace in every panel and detail query, and `--all` distinguishes both
+- **WHEN** two workspaces have live workers, history and findings
+- **THEN** the default view exposes only the current workspace in every panel and detail query, and --all distinguishes both
 
 #### Scenario: Separate MCP access
 
@@ -50,6 +50,27 @@ The board SHALL offer confirmed kill, interrupt, and message commands by snapsho
 
 - **WHEN** the operator inspects or controls a worker
 - **THEN** neither its snapshot row nor the board exposes the session handle
+
+### Requirement: Fresh board controls
+
+Each pending detail action, kill confirmation, editor buffer, and queued command SHALL bind to the current connection generation and fresh snapshot instance. Disconnect SHALL immediately invalidate these controls. A new hello SHALL NOT restore controls before a fresh snapshot. Stale actions SHALL be discarded even if a worker number recurs.
+
+#### Scenario: Reconnect rejects stale kill
+
+- **WHEN** the operator arms kill for instance A worker 9, reconnects to instance B worker 9, and presses `y`
+- **THEN** the board sends no control frame
+- **AND** a fresh selection of B worker 9 followed by confirmation sends exactly one approved action
+
+#### Scenario: Editor keys
+
+- **WHEN** the operator types `question` in the message editor and submits it
+- **THEN** the board sends the full word exactly once
+- **AND** printable `q` belongs to the editor, Esc cancels the editor, and Ctrl-C quits
+
+#### Scenario: Stale queued action
+
+- **WHEN** a disconnect occurs with a detail action, editor buffer, or queued command pending
+- **THEN** the board discards it and cannot send it after a new hello or snapshot
 
 ### Requirement: Controller grouping
 

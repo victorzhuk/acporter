@@ -90,9 +90,9 @@ the directory of this call: run 'send', 'status' and 'close' from
 the same directory and copy the full handle from the result.
 
 ROLE selects a role the source advertises, by value in its 'role'
-options or by name in the '@meta' model options. The daemon and
-the source must support selection; a refused role fails the spawn
-before the first prompt.
+options or by the exact name of a model option. The daemon and
+the source must support selection; a refused role fails the
+spawn before the first prompt.
 
   SOURCE         Source name to start.
   PROMPT         First prompt, one argument.
