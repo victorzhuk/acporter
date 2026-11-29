@@ -25,3 +25,5 @@ Scripts that allocate a terminal must use `acporter --json COMMAND`. A pipe reta
 ## Migration Plan
 
 Update CLI help and docs together. Publish the explicit JSON prefix for terminal automation. No data migration or registration rewrite is needed.
+
+Existing checked tasks record historical evidence. Independent revision-matched evidence for ignored CLI and MCP cases remains a pre-archive gate.

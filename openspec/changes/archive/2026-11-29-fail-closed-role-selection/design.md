@@ -10,3 +10,5 @@
 ## Verification
 
 Use a legacy IPC fixture and a deterministic ACP peer. Exercise CLI and MCP without provider credentials. Check that the legacy daemon receives no role-bearing spawn and that a rejected selection receives no prompt.
+
+Existing checked tasks record historical work. Archive only after recording independent revision-matched evidence for the ignored CLI and MCP role cases.

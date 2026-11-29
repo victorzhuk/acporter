@@ -27,3 +27,10 @@
 
 - [x] 4.1 Validate this delta in strict mode.
   Evidence: `openspec validate cli-operator-experience --strict --json` returned `valid: true` with no issues.
+
+## 5. Pre-archive evidence gate
+
+- [x] 5.1 Record revision-matched results for the ignored CLI and MCP acceptance cases using the disposable user manager. Capture terminal and redirected output, explicit JSON, permission routing, and MCP response shape. Keep the gate open for any ignored case without matching evidence.
+  Evidence: `cargo test --locked -j 2 -p acporter --test access --test bridge -- --ignored --test-threads=1` ran under `crates/acporter/tests/support/manager.sh` with a 180-second deadline. All 8 CLI and 12 MCP cases passed, with no skips or failures.
+  CLI assertions covered readable PTY results, compact redirected JSON, `--json status` on a PTY, progress suppression with redirected stderr, and permission routing with and without a terminal. MCP assertions covered text and structured results, permission elicitation, and atomic continuation.
+  Tested HEAD `0a6a53fb67a87be27f52747cae343cbeabb2f33a` plus the worktree diff. SHA-256 of `git diff --binary HEAD -- Cargo.toml Cargo.lock crates` matched before and after: `463a05b2de405e964061a5f0b96d92ecf70a6b46aef43132f3e73959f949324d`.
