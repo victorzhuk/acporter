@@ -111,6 +111,8 @@ pub enum AcpError {
     Rpc { code: i64, message: String },
     #[error("the worker sent an invalid response: {reason}")]
     Protocol { reason: &'static str },
+    #[error("ACP protocol version mismatch: requested {requested}, agent returned {returned}")]
+    ProtocolVersion { requested: u64, returned: String },
     #[error("worker I/O failed: {source}")]
     Io {
         #[source]
@@ -247,13 +249,7 @@ impl Agent {
             "clientInfo": {"name": "acporter", "version": env!("CARGO_PKG_VERSION")},
         });
         let result = self.exchange("initialize", params, &mut PassSink, timeout, cancelled)?;
-        if result["protocolVersion"].as_u64() == Some(1) {
-            Ok(1)
-        } else {
-            Err(AcpError::Protocol {
-                reason: "protocol version",
-            })
-        }
+        negotiated_version(&result)
     }
 
     pub fn new_session(
@@ -915,6 +911,70 @@ mod tests {
         assert_eq!(request(&["allow_once"]).decline(), Decision::Cancel);
         assert_eq!(request(&[]).decline(), Decision::Cancel);
     }
+
+    #[test]
+    fn version_failures_report_requested_and_bounded_returned_text() {
+        assert_eq!(
+            negotiated_version(&json!({"protocolVersion": 1})).ok(),
+            Some(1)
+        );
+        let numeric = negotiated_version(&json!({"protocolVersion": 2})).unwrap_err();
+        let AcpError::ProtocolVersion {
+            requested,
+            returned,
+        } = &numeric
+        else {
+            panic!("numeric version 2 is a protocol version error");
+        };
+        assert_eq!(*requested, 1);
+        assert_eq!(returned, "2");
+        assert_eq!(
+            numeric.to_string(),
+            "ACP protocol version mismatch: requested 1, agent returned 2"
+        );
+
+        let missing = negotiated_version(&json!({})).unwrap_err();
+        let AcpError::ProtocolVersion { returned, .. } = &missing else {
+            panic!("a missing version is a protocol version error");
+        };
+        assert_eq!(returned, "null");
+
+        let noisy = format!("{}{}", "\n".repeat(2), "é".repeat(140));
+        let unclean = negotiated_version(&json!({"protocolVersion": noisy})).unwrap_err();
+        let AcpError::ProtocolVersion {
+            requested,
+            returned,
+        } = &unclean
+        else {
+            panic!("a non-numeric version is a protocol version error");
+        };
+        assert_eq!(*requested, 1);
+        assert_eq!(returned.chars().count(), 128);
+        assert!(returned.chars().all(|character| !character.is_control()));
+        assert!(returned.starts_with("é"));
+    }
+}
+
+/// The negotiated protocol version: only numeric `1` is accepted. Every
+/// other or missing value becomes `ProtocolVersion` carrying a bounded,
+/// control-free rendering of what the agent returned.
+fn negotiated_version(result: &Value) -> Result<u64, AcpError> {
+    if result["protocolVersion"].as_u64() == Some(1) {
+        return Ok(1);
+    }
+    let returned = match result["protocolVersion"].as_str() {
+        Some(text) => text.to_string(),
+        None => result["protocolVersion"].to_string(),
+    };
+    let returned: String = returned
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(128)
+        .collect();
+    Err(AcpError::ProtocolVersion {
+        requested: 1,
+        returned,
+    })
 }
 
 /// The reply confirms the selection only when the applied config
@@ -995,5 +1055,9 @@ mod role_tests {
         assert_eq!(advertised_role(&session, "broken"), None);
         assert_eq!(advertised_role(&session, "missing"), None);
         assert_eq!(advertised_role(&json!({}), "z-architect"), None);
+        let modes = json!({"configOptions": [
+            {"id":"mode","currentValue":"agent-full-access"}
+        ]});
+        assert_eq!(advertised_role(&modes, "agent-full-access"), None);
     }
 }

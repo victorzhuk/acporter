@@ -48,6 +48,7 @@ pub(crate) enum Operation {
     Close,
     Status,
     Claim,
+    Interrupt,
     Unclassified,
 }
 
@@ -59,6 +60,7 @@ impl Operation {
             Self::Close => "close",
             Self::Status => "status",
             Self::Claim => "claim",
+            Self::Interrupt => "interrupt",
             Self::Unclassified => "unclassified",
         }
     }
@@ -408,6 +410,7 @@ struct Worker {
     key: Option<String>,
     source: Option<String>,
     label: Option<String>,
+    controller: Option<String>,
     warm: bool,
     state: WorkerState,
     op: Operation,
@@ -921,6 +924,7 @@ impl Collector {
                     "source": worker.source,
                     "workspace": worker.key,
                     "label": worker.label,
+                    "controller": worker.controller,
                     "state": worker.state.as_str(),
                     "turnAgeMs": worker.began.map(|at| elapsed_ms(at.elapsed())),
                     "permissionWaitMs": worker.permission_since.map(|at| elapsed_ms(at.elapsed())),
@@ -1768,6 +1772,7 @@ impl Observer for Collector {
                     worker,
                     source,
                     workspace,
+                    controller,
                 } => {
                     let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
                     let key = attribute(&mut state, Some(workspace_key(&canonical)));
@@ -1781,6 +1786,7 @@ impl Observer for Collector {
                             key: key.clone(),
                             label: key.as_ref().map(|_| workspace_label(&canonical)),
                             source: source.clone(),
+                            controller,
                             warm: false,
                             state: WorkerState::Starting,
                             op: Operation::Spawn,
@@ -2235,6 +2241,7 @@ mod tests {
             worker: 1,
             source: "peer".into(),
             workspace: canonical.clone(),
+            controller: None,
         });
         collector.fact(Fact::Ready {
             worker: 1,
@@ -2329,6 +2336,7 @@ mod tests {
             worker: 7,
             source: "peer".into(),
             workspace: canonical,
+            controller: None,
         });
         let observation = receiver
             .recv_timeout(Duration::from_secs(1))
@@ -2476,6 +2484,7 @@ mod tests {
             worker: 1,
             source: "peer".into(),
             workspace: canonical.clone(),
+            controller: None,
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
@@ -2666,6 +2675,7 @@ mod tests {
             worker: 1,
             source: "peer".into(),
             workspace: canonical.clone(),
+            controller: None,
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
@@ -2711,6 +2721,7 @@ mod tests {
             worker: 2,
             source: "peer".into(),
             workspace: canonical,
+            controller: None,
         });
         collector.fact(Fact::Closed {
             worker: 2,

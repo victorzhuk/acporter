@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use support::{
     Client, Daemon, Pty, Reply, Screen, close, decision, has_hex64, private_dir, send, spawn,
-    stop_unit, unit_name, wait_screen, wait_until,
+    stop_unit, unit, unit_name, wait_screen, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -1009,5 +1009,152 @@ fn board_live_restart_keeps_history_and_replaces_rows() {
         "the seeded aggregates survived the restart: {turns}"
     );
     press(&pty, b"\x1b");
+    quit_restored(&mut pty);
+}
+
+/// P3: the board's worker controls drive a live worker: a message turn ends
+/// with a note, an interrupt cancels the busy turn and keeps the worker, a
+/// confirmed kill removes the row and stops the unit, and no handle ever
+/// reaches the screen.
+#[ignore]
+#[test]
+fn board_live_control_keys_drive_the_workspace_worker() {
+    require_prerequisites();
+    let base = private_dir();
+    let a = base.path().join("a/proj");
+    fs::create_dir_all(&a).expect("workspace a is created");
+    let label_a = label_of(&a);
+    let daemon = Daemon::start(&[], &[], &[]);
+    let mut client = daemon.client();
+    let (handle, id) = idle_worker(&daemon, &a, &mut client);
+
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+    let (mut pty, mut screen) = board_pty(&daemon, &exe, &a, &[]);
+    let ready = wait_board(&pty, &mut screen, Duration::from_secs(15), |screen| {
+        screen
+            .text()
+            .contains(&format!("acporter board  {label_a}  connected"))
+            && row_of(screen, id).is_some()
+    });
+    assert!(ready, "the workspace board connects: {}", screen.text());
+    assert_no_handle(&mut screen, &pty, "the live view");
+
+    press(&pty, b"\r");
+    let detail = wait_screen(&pty, &mut screen, Duration::from_secs(5), |text| {
+        text.contains(&format!("Worker {id}"))
+            && text.contains("k kill  i interrupt  m message  Esc back  q quit")
+    });
+    assert!(detail, "the control detail renders: {}", screen.text());
+    assert_no_handle(&mut screen, &pty, "the detail view");
+
+    press(&pty, b"m");
+    let editor = wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
+        text.contains("message: _")
+    });
+    assert!(editor, "the message editor opens: {}", screen.text());
+    pty.send(b"notify");
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
+            text.contains("message: notify_")
+        }),
+        "the editor holds the prompt: {}",
+        screen.text()
+    );
+    press(&pty, b"\r");
+    let turn_note = wait_screen(&pty, &mut screen, Duration::from_secs(20), |text| {
+        text.contains("turn: end_turn")
+    });
+    assert!(
+        turn_note,
+        "the message turn notes its outcome: {}",
+        screen.text()
+    );
+    assert_no_handle(&mut screen, &pty, "the message note");
+
+    // The turn must answer the cancel: the `slow` fixture sleeps past the
+    // close grace and ignores `session/cancel`, so the turn would end
+    // released instead of cancelled. `await-cancel` ends the turn with the
+    // cancelled stop reason and leaves the session alive.
+    let ws = a.clone();
+    let slow_handle = handle.clone();
+    let mut slow_client = daemon.client();
+    let slow = thread::spawn(move || {
+        slow_client.call(
+            send(&ws, &slow_handle, "await-cancel"),
+            Duration::from_secs(30),
+        )
+    });
+    let mut reader = daemon.client();
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            snapshot_of(&mut reader, Some(&a))["workers"]
+                .as_array()
+                .is_some_and(|workers| workers.iter().any(|worker| worker["state"] == "busy"))
+        }),
+        "the slow turn never turns busy"
+    );
+    press(&pty, b"i");
+    let interrupted = wait_screen(&pty, &mut screen, Duration::from_secs(10), |text| {
+        text.contains("interrupted")
+    });
+    assert!(interrupted, "the interrupt notes: {}", screen.text());
+    let stop = slow.join().expect("the interrupted turn ends");
+    assert_eq!(
+        ok_of(stop)["stopReason"],
+        "cancelled",
+        "the interrupt cancels the busy turn"
+    );
+    assert_no_handle(&mut screen, &pty, "the interrupt");
+
+    press(&pty, b"k");
+    let confirm = wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
+        text.contains(&format!("Kill worker {id}? y/N"))
+    });
+    assert!(confirm, "the kill confirmation shows: {}", screen.text());
+    pty.send(b"n");
+    assert!(
+        wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
+            !text.contains("Kill worker")
+        }),
+        "a declined kill keeps the detail: {}",
+        screen.text()
+    );
+    press(&pty, b"k");
+    assert!(
+        wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
+            text.contains(&format!("Kill worker {id}? y/N"))
+        }),
+        "the kill confirmation returns: {}",
+        screen.text()
+    );
+    pty.send(b"y");
+    let closed = wait_screen(&pty, &mut screen, Duration::from_secs(10), |text| {
+        text.contains("closed")
+    });
+    assert!(closed, "the kill notes its outcome: {}", screen.text());
+    press(&pty, b"\x1b");
+    let gone = wait_board(&pty, &mut screen, Duration::from_secs(15), |screen| {
+        numeric_rows(screen) == 0
+    });
+    assert!(gone, "the kill removes the row: {}", screen.text());
+    assert_no_handle(&mut screen, &pty, "after the kill");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            snapshot_of(&mut reader, Some(&a))["workers"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        }),
+        "the daemon drops the killed worker"
+    );
+    let dirs = daemon.state_dirs();
+    if let Some(dir) = dirs.first() {
+        let name = unit_name(dir);
+        assert!(
+            wait_until(Duration::from_secs(10), || unit(&name)["ActiveState"]
+                != "active"),
+            "the killed worker unit stops"
+        );
+    }
     quit_restored(&mut pty);
 }

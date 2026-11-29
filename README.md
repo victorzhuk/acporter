@@ -61,6 +61,18 @@ acporter --json close "$handle"
 
 Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, and `omp`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, and dsh. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools.
 
+## agy swarm board
+
+Mirror live acporter workers into agy's native swarm pane:
+
+```sh
+acporter swarm-setup --conversation <ID>
+```
+
+`<ID>` is an agy conversation id (list candidates with `agy conversations list`). The command attaches a swarm anchor and configures the sidecar. It refuses an existing local swarm or foreign file without overwriting it. If the command writes or updates the board definition while the Swarm sidecar is running, restart agy. Then open the conversation and press Alt+S (or run `/swarm board`).
+
+The anchor selects the local daemon. Do not copy it to another machine. The feed carries lifecycle facts, source names, workspace labels, and controller names, never handles, full paths, prompts, or answers.
+
 ## More
 
 [Live board](docs/live-board.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)

@@ -86,12 +86,26 @@ enum PageReply {
     Fault { code: String, message: String },
 }
 
+/// The scripted terminal reply of one control operation.
+#[derive(Clone)]
+enum ControlReply {
+    Ok(Value),
+    /// A permission frame followed by a completed `end_turn` answer.
+    Permission,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
 type HeldPage = (u64, Value, Sender<(u64, Value)>);
 
 #[derive(Default)]
 struct ScriptState {
     snapshot: Option<Value>,
     pages: Vec<(String, PageReply)>,
+    control: Vec<(String, ControlReply)>,
+    worker_control: bool,
     hold: bool,
     held: Vec<HeldPage>,
     requests: Vec<Value>,
@@ -128,6 +142,18 @@ impl Script {
         ));
     }
 
+    /// Whether the fake hello advertises `workerControl`; the default stays
+    /// the flagless daemon every pre-control test relies on.
+    fn set_worker_control(&self, on: bool) {
+        self.lock().worker_control = on;
+    }
+
+    /// Scripts the terminal reply of one control op. An unscripted control
+    /// op answers `ok`.
+    fn set_control(&self, op: &str, reply: ControlReply) {
+        self.lock().control.push((op.to_owned(), reply));
+    }
+
     fn hold_pages(&self, hold: bool) {
         self.lock().hold = hold;
     }
@@ -161,7 +187,16 @@ impl Script {
         };
         let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
         match value.get("op").and_then(Value::as_str) {
-            Some("hello") => write_frame(writer, "{\"ok\":{\"revision\":1,\"build\":\"fake\"}}\n"),
+            Some("hello") => {
+                if self.lock().worker_control {
+                    write_frame(
+                        writer,
+                        "{\"ok\":{\"revision\":1,\"build\":\"fake\",\"workerControl\":true}}\n",
+                    );
+                } else {
+                    write_frame(writer, "{\"ok\":{\"revision\":1,\"build\":\"fake\"}}\n");
+                }
+            }
             Some("snapshot") => {
                 self.lock().requests.push(value);
                 let snapshot = self.lock().snapshot.clone().unwrap_or_else(|| json!({}));
@@ -198,6 +233,31 @@ impl Script {
                         &error_frame(id, "history_unavailable", "no scripted page"),
                     ),
                 }
+            }
+            Some(op @ ("interrupt" | "kill" | "message")) => {
+                self.lock().requests.push(value.clone());
+                let scripted = self
+                    .lock()
+                    .control
+                    .iter()
+                    .find(|(name, _)| name == op)
+                    .map(|(_, reply)| reply.clone());
+                match scripted.unwrap_or(ControlReply::Ok(json!({}))) {
+                    ControlReply::Ok(value) => write_frame(writer, &ok_frame(id, &value)),
+                    ControlReply::Error { code, message } => {
+                        write_frame(writer, &error_frame(id, &code, &message));
+                    }
+                    ControlReply::Permission => {
+                        write_frame(writer, &permission_frame(id));
+                        write_frame(
+                            writer,
+                            &ok_frame(id, &json!({"stopReason": "end_turn", "answer": "ok"})),
+                        );
+                    }
+                }
+            }
+            Some("decision") => {
+                self.lock().requests.push(value);
             }
             _ => write_frame(
                 writer,
@@ -706,6 +766,58 @@ fn assert_no_handle(board: &mut Board) {
         !has_hex64(&text),
         "no session handle reaches the screen: {text}"
     );
+}
+
+/// The permission frame the board declines on a message turn's behalf.
+fn permission_frame(id: u64) -> String {
+    format!(
+        "{{\"id\":{id},\"permission\":{{\"action\":\"act-1\",\"toolCallId\":\"tool-1\",\
+         \"title\":\"Run command?\",\"options\":[{{\"id\":\"opt-allow\",\"name\":\"Allow\",\
+         \"kind\":\"allow_once\"}},{{\"id\":\"opt-reject\",\"name\":\"Reject\",\
+         \"kind\":\"reject_once\"}}],\"expiresInMs\":30000}}}}\n"
+    )
+}
+
+/// The first recorded request of one op, polled until the fake answers it.
+fn request_of(script: &Script, op: &str) -> Value {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(request) = script
+            .requests()
+            .into_iter()
+            .find(|request| request.get("op").and_then(Value::as_str) == Some(op))
+        {
+            return request;
+        }
+        assert!(
+            Instant::now() < end,
+            "the {op} request never reached the fake"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The recorded control and decision frames, in arrival order.
+fn control_ops(script: &Script) -> Vec<Value> {
+    script
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            matches!(
+                request.get("op").and_then(Value::as_str),
+                Some("interrupt" | "kill" | "message" | "decision")
+            )
+        })
+        .collect()
+}
+
+/// The workspace fixture with two host controllers and one unattributed
+/// worker, so the main table groups under three headers.
+fn grouped_snapshot(instance: &str, key: &str, label: &str) -> Value {
+    let mut value = snapshot(instance, key, label);
+    value["workers"][0]["controller"] = json!("agy");
+    value["workers"][1]["controller"] = json!("codex");
+    value
 }
 
 /// P1: the board starts against a missing socket, shows the outage in raw
@@ -1329,6 +1441,12 @@ fn board_narrow_resize_keeps_state_and_wait_age_and_sanitizes_labels() {
                 && text.contains("1m20s")
                 && !text.contains("OUTCOME")
                 && !text.contains("MEM")
+                // The board must have repainted at the narrow size: only a
+                // frame drawn at 50 columns closes the panel border there,
+                // while a wide frame merely loses its right half.
+                && text
+                    .lines()
+                    .any(|line| line.starts_with("\u{250c}Workers") && line.ends_with('\u{2510}'))
         },
     );
     assert!(
@@ -1550,5 +1668,538 @@ fn board_restart_clears_the_selection_and_replaces_old_rows() {
         !line.contains(">9"),
         "the stale selection marker is gone: {line}"
     );
+    quit(board);
+}
+
+/// The control keys address the snapshot worker id: a confirmed kill sends
+/// one worker-addressed frame scoped to the launch workspace, interrupt and
+/// message follow, a declined confirmation and a cancelled editor send
+/// nothing, and a single-controller table stays flat.
+#[test]
+fn board_control_keys_send_worker_addressed_frames() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_control(
+            "message",
+            ControlReply::Ok(json!({"stopReason": "end_turn", "answer": "ok"})),
+        );
+    });
+    let script = board.script();
+    let ready = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("  connected  sample") && text.contains(">7"),
+    );
+    assert!(ready, "the board connects: {}", board.screen.text());
+    assert!(
+        !board.screen.text().contains("\u{25BE} unknown ("),
+        "a single controller renders no header: {}",
+        board.screen.text()
+    );
+    press(&board, b"z");
+    assert!(
+        wait_ready(&mut board, Duration::from_secs(3), |board| {
+            !board.screen.text().contains("\u{25BE} unknown (")
+        }),
+        "the fold key stays a no-op on a flat table: {}",
+        board.screen.text()
+    );
+
+    board.pty.send(b"\r");
+    let detail = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| {
+            text.contains("Worker 7")
+                && text.contains("k kill  i interrupt  m message  Esc back  q quit")
+        },
+    );
+    assert!(
+        detail,
+        "the control detail renders: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"k");
+    let confirm = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 7? y/N"),
+    );
+    assert!(
+        confirm,
+        "the kill confirmation shows: {}",
+        board.screen.text()
+    );
+    press(&board, b"n");
+    assert!(
+        wait_ready(&mut board, Duration::from_secs(3), |board| {
+            !board.screen.text().contains("Kill worker 7")
+        }),
+        "a declined confirmation clears: {}",
+        board.screen.text()
+    );
+    assert!(
+        control_ops(&script).is_empty(),
+        "a declined kill sends nothing: {:?}",
+        control_ops(&script)
+    );
+
+    press(&board, b"k");
+    let confirm = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 7? y/N"),
+    );
+    assert!(
+        confirm,
+        "the kill confirmation returns: {}",
+        board.screen.text()
+    );
+    press(&board, b"y");
+    let kill = request_of(&script, "kill");
+    assert_eq!(
+        kill["worker"],
+        json!(7),
+        "the kill names the worker id: {kill}"
+    );
+    assert_eq!(
+        kill["cwd"],
+        json!(board.canon.as_str()),
+        "the kill is scoped to the launch workspace: {kill}"
+    );
+    let closed = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("closed"),
+    );
+    assert!(
+        closed,
+        "the kill notes its outcome: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"i");
+    let interrupt = request_of(&script, "interrupt");
+    assert_eq!(
+        interrupt["worker"],
+        json!(7),
+        "the interrupt names the worker id: {interrupt}"
+    );
+    assert_eq!(
+        interrupt["cwd"],
+        json!(board.canon.as_str()),
+        "the interrupt is scoped to the launch workspace: {interrupt}"
+    );
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("interrupted") }
+        ),
+        "the interrupt notes its outcome: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"m");
+    let editor = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("message: _"),
+    );
+    assert!(editor, "the message editor opens: {}", board.screen.text());
+    board.pty.send(b"notify");
+    thread::sleep(Duration::from_millis(200));
+    board.pty.send(b"x");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("message: notifyx_") }
+        ),
+        "the editor holds typed text: {}",
+        board.screen.text()
+    );
+    press(&board, b"\x7f");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("message: notify_") }
+        ),
+        "backspace edits the prompt: {}",
+        board.screen.text()
+    );
+    press(&board, b"\r");
+    let message = request_of(&script, "message");
+    assert_eq!(
+        message["worker"],
+        json!(7),
+        "the message names the worker: {message}"
+    );
+    assert_eq!(
+        message["prompt"],
+        json!("notify"),
+        "the message carries the typed prompt: {message}"
+    );
+    assert_eq!(
+        message["cwd"],
+        json!(board.canon.as_str()),
+        "the message is scoped to the launch workspace: {message}"
+    );
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("turn: end_turn \u{2014} ok") }
+        ),
+        "the message notes its turn outcome: {}",
+        board.screen.text()
+    );
+    let ops: Vec<String> = control_ops(&script)
+        .into_iter()
+        .map(|request| request["op"].as_str().expect("the op").to_owned())
+        .collect();
+    assert_eq!(
+        ops,
+        ["kill", "interrupt", "message"],
+        "exactly one frame per accepted control: {ops:?}"
+    );
+    assert_no_handle(&mut board);
+    quit(board);
+}
+
+/// A message turn's permission request is declined on the worker's behalf
+/// and its outcome renders as a note; a control fault renders its own note.
+#[test]
+fn board_control_permission_declines_and_faults_render_notes() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_control("message", ControlReply::Permission);
+        script.set_control(
+            "interrupt",
+            ControlReply::Error {
+                code: "busy".to_owned(),
+                message: "the worker turns".to_owned(),
+            },
+        );
+    });
+    let script = board.script();
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| { text.contains("  connected  sample") && text.contains(">7") }
+        ),
+        "the board connects: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("Worker 7") }
+        ),
+        "the detail opens: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"m");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("message: _") }
+        ),
+        "the message editor opens: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"go");
+    thread::sleep(Duration::from_millis(150));
+    press(&board, b"\r");
+    let decision = request_of(&script, "decision");
+    assert_eq!(
+        decision["action"],
+        json!("act-1"),
+        "the decision names the pending action: {decision}"
+    );
+    assert_eq!(
+        decision["decision"],
+        json!({"option": "opt-reject"}),
+        "the board declines with the reject option: {decision}"
+    );
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(5),
+            |text| { text.contains("turn: end_turn \u{2014} ok") }
+        ),
+        "the turn outcome renders as a note: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"i");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("control failed: the worker turns") }
+        ),
+        "the control fault renders a note: {}",
+        board.screen.text()
+    );
+    assert_no_handle(&mut board);
+    quit(board);
+}
+
+/// Without `workerControl` in the hello the control keys stay inert: no
+/// control frame reaches the daemon and the detail names the upgrade.
+#[test]
+fn board_without_worker_control_sends_no_control_frames() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let script = board.script();
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| { text.contains("  connected  sample") && text.contains(">7") }
+        ),
+        "the board connects: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| {
+                text.contains("Worker 7")
+                    && text.contains("control unavailable: upgrade the daemon")
+            }
+        ),
+        "the detail names the missing control: {}",
+        board.screen.text()
+    );
+    press(&board, b"k");
+    press(&board, b"i");
+    press(&board, b"m");
+    board.pty.send(b"notify");
+    thread::sleep(Duration::from_millis(150));
+    press(&board, b"\r");
+    thread::sleep(Duration::from_millis(600));
+    board.screen.poll(&board.pty);
+    let text = board.screen.text();
+    assert!(
+        !text.contains("Kill worker") && !text.contains("message:"),
+        "the inert keys open no confirmation or editor: {text}"
+    );
+    let ops: Vec<String> = script
+        .requests()
+        .into_iter()
+        .filter_map(|request| request.get("op").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.as_str(), "interrupt" | "kill" | "message" | "decision")),
+        "no control frame reaches the fake: {ops:?}"
+    );
+    assert_no_handle(&mut board);
+    quit(board);
+}
+
+/// Workers under two controllers group under sorted headers with the
+/// unattributed bucket last; folds hide member rows, survive a snapshot
+/// refresh, and Enter on a header toggles the group.
+#[test]
+fn board_groups_workers_by_controller_and_folds_survive_refreshes() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(grouped_snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let script = board.script();
+    let grouped = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| {
+            text.contains("\u{25BE} agy (1)")
+                && text.contains("\u{25BE} codex (1)")
+                && text.contains("\u{25BE} unknown (1)")
+                && text.contains(">7")
+        },
+    );
+    assert!(
+        grouped,
+        "the grouped table renders: {}",
+        board.screen.text()
+    );
+    assert!(
+        !board.screen.text().contains("\u{25B8}"),
+        "every group starts unfolded: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"z");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| {
+                text.contains("\u{25B8} codex (1)")
+                    && text.contains("\u{25BE} agy (1)")
+                    && !text.contains(">7")
+            }
+        ),
+        "the fold hides the member row: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"Z");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| {
+                text.contains("\u{25B8} agy (1)")
+                    && text.contains("\u{25B8} codex (1)")
+                    && text.contains("\u{25B8} unknown (1)")
+                    && !text.contains(">3")
+            }
+        ),
+        "fold all hides every member row: {}",
+        board.screen.text()
+    );
+    press(&board, b"Z");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("\u{25BE} agy (1)") && text.contains(">7") }
+        ),
+        "fold all unfolds every group again: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"z");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("\u{25B8} codex (1)") }
+        ),
+        "the codex group folds again: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("\u{25BE} codex (1)") && text.contains(">7") }
+        ),
+        "enter on a header unfolds the group: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"z");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("\u{25B8} codex (1)") }
+        ),
+        "the codex group folds for the refresh: {}",
+        board.screen.text()
+    );
+    let mut refreshed = grouped_snapshot("a1", &board.canon, "own/proj");
+    refreshed["workers"][2]["state"] = json!("idle");
+    script.set_snapshot(refreshed);
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(5),
+            |text| {
+                text.contains("\u{25B8} codex (1)")
+                    && !text.contains(">7")
+                    && text.contains("idle 1")
+            }
+        ),
+        "the fold survives the snapshot refresh: {}",
+        board.screen.text()
+    );
+
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("\u{25BE} codex (1)") && text.contains(">7") }
+        ),
+        "the refreshed fold unfolds: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| { text.contains("Worker 7") && text.contains("controller codex") }
+        ),
+        "the detail names the controller: {}",
+        board.screen.text()
+    );
+    assert_no_handle(&mut board);
+    press(&board, b"\x1b");
     quit(board);
 }

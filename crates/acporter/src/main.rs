@@ -9,6 +9,7 @@ mod install;
 mod ipc;
 mod mcp;
 mod setup;
+mod swarm;
 mod telemetry;
 
 use std::{env, ffi::OsString, process::ExitCode};
@@ -64,6 +65,7 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 cli::run(name, &rest, json)
             }
         }
+        "swarm" | "swarm-setup" => swarm::run(name, rest),
         _ => Err((2, help::unknown(Some(name)))),
     }
 }

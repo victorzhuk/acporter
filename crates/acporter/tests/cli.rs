@@ -11,6 +11,8 @@ const SEND: &str = "acporter send <HANDLE> <PROMPT>";
 const CLOSE: &str = "acporter close <HANDLE>";
 const STATUS: &str = "acporter status [HANDLE]";
 const BOARD: &str = "acporter board [--all]";
+const SWARM: &str = "acporter swarm [--watch | --roster-only] [--db <PATH>] <ID>...";
+const SWARM_SETUP: &str = "acporter swarm-setup --conversation <ID> [--app-data-dir <PATH>]";
 const BRIDGE: &str = "acporter stdio-bridge";
 const SETUP: &str = "acporter setup <HOST> [--profile <NAME>] [--verify]";
 const INSTALL: &str = "acporter install <TAG> --unit <PATH>";
@@ -143,6 +145,32 @@ fn command_grammar_errors_name_their_syntax() {
         (vec!["board", "--bogus"], BOARD, "board"),
         (vec!["board", "--all", "x"], BOARD, "board"),
         (vec!["board", "all"], BOARD, "board"),
+        (vec!["swarm"], SWARM, "swarm"),
+        (vec!["swarm", "--json"], SWARM, "swarm"),
+        (vec!["swarm", "--bogus"], SWARM, "swarm"),
+        (vec!["swarm", "--watch", "a", "b"], SWARM, "swarm"),
+        (
+            vec!["swarm", "--watch", "--roster-only", "x"],
+            SWARM,
+            "swarm",
+        ),
+        (vec!["swarm", "--db"], SWARM, "swarm"),
+        (vec!["swarm-setup"], SWARM_SETUP, "swarm-setup"),
+        (
+            vec!["swarm-setup", "--conversation"],
+            SWARM_SETUP,
+            "swarm-setup",
+        ),
+        (
+            vec!["swarm-setup", "--conversation", "a", "--conversation", "b"],
+            SWARM_SETUP,
+            "swarm-setup",
+        ),
+        (
+            vec!["swarm-setup", "--bogus", "x"],
+            SWARM_SETUP,
+            "swarm-setup",
+        ),
         (vec!["stdio-bridge", "x"], BRIDGE, "stdio-bridge"),
         (vec!["setup"], SETUP, "setup"),
         (vec!["setup", "omp", "--profile"], SETUP, "setup"),
@@ -246,6 +274,8 @@ fn every_command_has_a_help_page() {
         ("close", CLOSE, "<HANDLE>"),
         ("status", STATUS, "[HANDLE]"),
         ("board", BOARD, "--all"),
+        ("swarm", SWARM, "--roster-only"),
+        ("swarm-setup", SWARM_SETUP, "--conversation <ID>"),
         ("stdio-bridge", BRIDGE, "stdio-bridge"),
         ("setup", SETUP, "--verify"),
         ("install", INSTALL, "--unit <PATH>"),
@@ -287,6 +317,8 @@ fn command_help_with_extra_operands_is_a_usage_error() {
         ("close", CLOSE),
         ("status", STATUS),
         ("board", BOARD),
+        ("swarm", SWARM),
+        ("swarm-setup", SWARM_SETUP),
         ("stdio-bridge", BRIDGE),
         ("setup", SETUP),
         ("install", INSTALL),

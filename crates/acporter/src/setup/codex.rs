@@ -13,6 +13,11 @@ use super::{
     launch_of, not_absolute, read_optional, reader, run_host, shadow,
 };
 
+/// The smallest `tool_timeout_sec` a Codex registration may report: one
+/// 60-second startup, one 1800-second turn, and five seconds of reply
+/// cleanup.
+const TOOL_TIMEOUT_MIN_SECS: u64 = 60 + 1800 + 5;
+
 pub(super) struct Codex {
     destination: PathBuf,
     base: PathBuf,
@@ -132,30 +137,33 @@ fn setter_of(
     }
 }
 
-/// The effective entry and the raw profile-layer entry, in that order.
-type EntryLayers = (Option<Map<String, Value>>, Option<Map<String, Value>>);
+/// The effective entry, the raw profile-layer entry, and whether the base
+/// file holds an acporter entry, in that order.
+type EntryLayers = (Option<Map<String, Value>>, Option<Map<String, Value>>, bool);
 
 impl Codex {
-    /// The effective entry (base overlaid by the profile file) plus the raw
-    /// profile-layer entry, which names the file that set each key.
+    /// The effective entry (base overlaid by the profile file), the raw
+    /// profile-layer entry, and whether the base file holds an acporter
+    /// entry, so shape errors can tell the two files apart.
     fn effective(&self, overlay: Option<&[u8]>) -> Result<EntryLayers, SetupError> {
         let Some(_profile) = &self.profile else {
             let entry = read_entry(overlay, &self.destination)?;
-            return Ok((entry.clone(), entry));
+            let present = entry.is_some();
+            return Ok((entry, None, present));
         };
         let base = read_entry(read_optional(&self.base)?.as_deref(), &self.base)?;
         let overlay_entry = read_entry(overlay, &self.destination)?;
-        let Some(base) = base else {
-            return Ok((overlay_entry.clone(), overlay_entry));
+        let Some(base_entry) = base else {
+            return Ok((overlay_entry.clone(), overlay_entry, false));
         };
         let Some(overlay_entry) = overlay_entry else {
-            return Ok((Some(base), None));
+            return Ok((Some(base_entry), None, true));
         };
-        let mut merged = base;
+        let mut merged = base_entry;
         for (key, value) in &overlay_entry {
             merged.insert(key.clone(), value.clone());
         }
-        Ok((Some(merged), Some(overlay_entry)))
+        Ok((Some(merged), Some(overlay_entry), true))
     }
 
     fn classify_from(
@@ -163,19 +171,23 @@ impl Codex {
         overlay: Option<&[u8]>,
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
-        let (effective, overlay_entry) = self.effective(overlay)?;
+        let (effective, overlay_entry, base_present) = self.effective(overlay)?;
         let Some(entry) = effective else {
             return Ok(Classification::Absent);
         };
         let entry = Value::Object(entry);
         match launch_of(&entry, registration) {
             Launch::Unknown => Err(SetupError::Unrecognized {
-                source: setter_of(
-                    overlay_entry.as_ref(),
-                    &["command"],
-                    &self.destination,
-                    &self.base,
-                ),
+                source: if !base_present && overlay_entry.is_some() {
+                    self.destination.clone()
+                } else {
+                    setter_of(
+                        overlay_entry.as_ref(),
+                        &["command"],
+                        &self.destination,
+                        &self.base,
+                    )
+                },
                 reason: ENTRY_SHAPE.into(),
             }),
             Launch::Mismatch => Err(SetupError::Conflict {
@@ -222,14 +234,16 @@ impl Host for Codex {
 
     fn register(&self, registration: &Registration) -> String {
         let mut text = format!(
-            "1. Register, in a shell:\n\n```sh\ncodex mcp add acporter -- {} stdio-bridge\n```\n\nThis writes {}.",
+            "1. Register, in a shell:\n\n```sh\ncodex mcp add acporter -- {} stdio-bridge\n```\n\nThis writes {}.\nSet tool_timeout_sec = {} on [mcp_servers.acporter] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
             registration.command.to_string_lossy(),
-            self.base.display()
+            self.base.display(),
+            TOOL_TIMEOUT_MIN_SECS,
+            self.destination.display()
         );
         if let Some(profile) = &self.profile {
             text.push_str(&format!(
-                "\nProfile {profile} overlays {}: an acporter entry there replaces the one this command writes.",
-                self.destination.display()
+                "\nProfile {profile} keys overlay {}: a key the profile file sets wins, and keys it omits remain from the base entry.",
+                self.base.display()
             ));
         }
         text
@@ -273,11 +287,14 @@ impl Host for Codex {
                 "the registration is not enabled".into(),
             ));
         }
-        if !value.get("disabled_reason").is_some_and(Value::is_null) {
-            return Err(reader(
-                "codex mcp get",
-                "the registration is disabled".into(),
-            ));
+        match value.get("disabled_reason") {
+            None | Some(Value::Null) => {}
+            Some(_) => {
+                return Err(reader(
+                    "codex mcp get",
+                    "the registration is disabled".into(),
+                ));
+            }
         }
         let Some(transport) = value.get("transport") else {
             return Err(reader(
@@ -298,7 +315,26 @@ impl Host for Codex {
         if !launch_matches {
             return Err(shadow("codex mcp get"));
         }
+        if !timeout_is_sufficient(&value) {
+            return Err(reader(
+                "codex mcp get",
+                format!(
+                    "set tool_timeout_sec to at least {TOOL_TIMEOUT_MIN_SECS} in the effective acporter entry"
+                ),
+            ));
+        }
         Ok("codex mcp get".to_owned())
+    }
+}
+
+/// Whether the readback reports a `tool_timeout_sec` that covers one full
+/// turn: a whole number of seconds at or above `TOOL_TIMEOUT_MIN_SECS`.
+/// Codex serializes the configured integer as a JSON float, so an
+/// integral `1865.0` counts and a fractional value does not.
+fn timeout_is_sufficient(value: &Value) -> bool {
+    match value.get("tool_timeout_sec").and_then(Value::as_f64) {
+        Some(secs) => secs.fract() == 0.0 && secs >= TOOL_TIMEOUT_MIN_SECS as f64,
+        None => false,
     }
 }
 
@@ -480,6 +516,53 @@ mod tests {
             })
         );
         assert_unrecognized(classified("[broken").unwrap_err(), &overlay);
+    }
+
+    #[test]
+    fn the_timeout_readback_requires_a_whole_sufficient_number() {
+        assert!(!timeout_is_sufficient(&json!({})));
+        assert!(!timeout_is_sufficient(&json!({"tool_timeout_sec": 300})));
+        assert!(!timeout_is_sufficient(&json!({"tool_timeout_sec": 1864})));
+        assert!(!timeout_is_sufficient(&json!({"tool_timeout_sec": 1865.5})));
+        assert!(!timeout_is_sufficient(&json!({"tool_timeout_sec": "1865"})));
+        assert!(!timeout_is_sufficient(&json!({"tool_timeout_sec": -1})));
+        assert!(!timeout_is_sufficient(&json!({"tool_timeout_sec": 1864.0})));
+        assert!(timeout_is_sufficient(&json!({"tool_timeout_sec": 1865})));
+        assert!(timeout_is_sufficient(&json!({"tool_timeout_sec": 1865.0})));
+        assert!(timeout_is_sufficient(&json!({"tool_timeout_sec": 2400})));
+    }
+
+    #[test]
+    fn an_unknown_profile_entry_names_the_profile_file_without_a_base_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let base = path.join("config.toml");
+        let overlay = path.join("work.config.toml");
+        let host = host_in(&path, Some("work"));
+        let classified = |overlay_text: &str, base_text: &str| {
+            fs::write(&overlay, overlay_text).unwrap();
+            if base_text.is_empty() {
+                let _ = fs::remove_file(&base);
+            } else {
+                fs::write(&base, base_text).unwrap();
+            }
+            host.classify(&snapshot(&overlay).unwrap(), &test_registration())
+        };
+
+        // Another server in the base file and an acporter profile entry with
+        // no command: the unknown shape can only come from the profile file.
+        let other = "[mcp_servers.other]\ncommand = 'x'\n";
+        assert_unrecognized(
+            classified(&table("enabled = true\n"), other).unwrap_err(),
+            &overlay,
+        );
+
+        // With a base acporter entry the fallback keeps naming the file a
+        // command would have to come from.
+        assert_unrecognized(
+            classified(&table("enabled = true\n"), &table("enabled = false\n")).unwrap_err(),
+            &base,
+        );
     }
 
     #[test]

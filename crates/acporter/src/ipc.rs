@@ -17,7 +17,8 @@ pub const REVISION: u64 = 1;
 /// The daemon build identity reported in the hello reply.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, observe";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, observe, interrupt, kill, message";
+const WORKER_MESSAGE: &str = "worker must be a positive integer";
 const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
 const UPDATE_TEXT_CUT: usize = 256;
 
@@ -78,6 +79,19 @@ pub enum Request {
     Observe {
         cwd: Option<String>,
     },
+    Interrupt {
+        cwd: Option<String>,
+        worker: u64,
+    },
+    Kill {
+        cwd: Option<String>,
+        worker: u64,
+    },
+    Message {
+        cwd: Option<String>,
+        worker: u64,
+        prompt: String,
+    },
 }
 
 /// `Err` carries the message of an `invalid_request` frame.
@@ -99,6 +113,27 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
                 Request::Snapshot { cwd }
             } else {
                 Request::Observe { cwd }
+            };
+            Ok(Input::Request(id, request))
+        }
+        "interrupt" | "kill" | "message" => {
+            let id = id_of(object)?;
+            let cwd = optional_cwd(object)?;
+            let worker = worker_of(object)?;
+            let request = match op {
+                "interrupt" => Request::Interrupt { cwd, worker },
+                "kill" => Request::Kill { cwd, worker },
+                _ => {
+                    let prompt = string_of(object, "prompt", "prompt must be a string")?;
+                    if prompt.is_empty() {
+                        return Err("prompt must be a non-empty string");
+                    }
+                    Request::Message {
+                        cwd,
+                        worker,
+                        prompt,
+                    }
+                }
             };
             Ok(Input::Request(id, request))
         }
@@ -249,6 +284,18 @@ fn optional_u64(
     }
 }
 
+/// The snapshot worker id a control operation addresses; zero and missing
+/// values are refused alike.
+fn worker_of(object: &Map<String, Value>) -> Result<u64, &'static str> {
+    match object.get("worker") {
+        Some(value) => value
+            .as_u64()
+            .filter(|worker| *worker > 0)
+            .ok_or(WORKER_MESSAGE),
+        None => Err(WORKER_MESSAGE),
+    }
+}
+
 fn optional_string(
     object: &Map<String, Value>,
     field: &str,
@@ -269,12 +316,17 @@ pub fn hello(versions: &[u64]) -> String {
     line(&json!({ "op": "hello", "versions": versions }))
 }
 
-/// `{"ok":{"revision":…,"build":…,"spawnRole":…}}` for a shared IPC
-/// revision; `spawnRole` is present only when the daemon selects roles.
-pub fn hello_reply(revision: u64, spawn_role: bool) -> String {
+/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…}}` for a
+/// shared IPC revision; `spawnRole` is present only when the daemon selects
+/// roles, and `workerControl` only when the daemon resolves worker-addressed
+/// control operations.
+pub fn hello_reply(revision: u64, spawn_role: bool, worker_control: bool) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
         ok["spawnRole"] = json!(true);
+    }
+    if worker_control {
+        ok["workerControl"] = json!(true);
     }
     line(&json!({ "ok": ok }))
 }
@@ -354,6 +406,32 @@ impl Request {
             }
             Request::Observe { cwd } => {
                 let mut frame = json!({ "id": id, "op": "observe" });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                line(&frame)
+            }
+            Request::Interrupt { cwd, worker } => {
+                let mut frame = json!({ "id": id, "op": "interrupt", "worker": worker });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                line(&frame)
+            }
+            Request::Kill { cwd, worker } => {
+                let mut frame = json!({ "id": id, "op": "kill", "worker": worker });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                line(&frame)
+            }
+            Request::Message {
+                cwd,
+                worker,
+                prompt,
+            } => {
+                let mut frame =
+                    json!({ "id": id, "op": "message", "worker": worker, "prompt": prompt });
                 if let Some(cwd) = cwd {
                     frame["cwd"] = json!(cwd);
                 }
@@ -1114,12 +1192,109 @@ mod tests {
         assert_eq!(parsed(&hello(&[1])), json!({"op":"hello","versions":[1]}));
         assert!(hello(&[1]).ends_with('\n'));
         assert_eq!(
-            parsed(&hello_reply(REVISION, true)),
-            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true}})
+            parsed(&hello_reply(REVISION, true, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, false)),
+            parsed(&hello_reply(REVISION, false, false)),
             json!({"ok":{"revision":1,"build":BUILD}})
+        );
+    }
+
+    #[test]
+    fn control_requests_round_trip_the_wire() {
+        for (frame, request) in [
+            (
+                json!({"id":2,"op":"interrupt","worker":3}),
+                Request::Interrupt {
+                    cwd: None,
+                    worker: 3,
+                },
+            ),
+            (
+                json!({"id":2,"op":"interrupt","cwd":"/ws","worker":3}),
+                Request::Interrupt {
+                    cwd: Some("/ws".into()),
+                    worker: 3,
+                },
+            ),
+            (
+                json!({"id":2,"op":"kill","cwd":"/ws","worker":4}),
+                Request::Kill {
+                    cwd: Some("/ws".into()),
+                    worker: 4,
+                },
+            ),
+            (
+                json!({"id":2,"op":"message","worker":5,"prompt":"echo"}),
+                Request::Message {
+                    cwd: None,
+                    worker: 5,
+                    prompt: "echo".into(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse(&frame),
+                Ok(Input::Request(2, request)),
+                "frame {frame}"
+            );
+        }
+        assert_eq!(
+            parse(&json!({"id":2,"op":"interrupt","worker":0})),
+            Err(WORKER_MESSAGE)
+        );
+        assert_eq!(
+            parse(&json!({"id":2,"op":"kill","worker":-1})),
+            Err(WORKER_MESSAGE)
+        );
+        assert_eq!(
+            parse(&json!({"id":2,"op":"message","worker":5,"prompt":" "})),
+            Ok(Input::Request(
+                2,
+                Request::Message {
+                    cwd: None,
+                    worker: 5,
+                    prompt: " ".into(),
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":2,"op":"message","worker":5})),
+            Err("prompt must be a string")
+        );
+        assert_eq!(
+            parse(&json!({"id":2,"op":"message","worker":5,"prompt":""})),
+            Err("prompt must be a non-empty string")
+        );
+        assert_eq!(
+            parse(&json!({"id":2,"op":"interrupt","cwd":7,"worker":5})),
+            Err("cwd must be a string")
+        );
+        let message = Request::Message {
+            cwd: Some("/ws".into()),
+            worker: 5,
+            prompt: "notify".into(),
+        };
+        assert_eq!(
+            parsed(&message.frame(9)),
+            json!({"id":9,"op":"message","worker":5,"prompt":"notify","cwd":"/ws"})
+        );
+        let interrupt = Request::Interrupt {
+            cwd: None,
+            worker: 6,
+        };
+        assert_eq!(
+            parsed(&interrupt.frame(9)),
+            json!({"id":9,"op":"interrupt","worker":6})
+        );
+        let kill = Request::Kill {
+            cwd: None,
+            worker: 7,
+        };
+        assert_eq!(
+            parsed(&kill.frame(9)),
+            json!({"id":9,"op":"kill","worker":7})
         );
     }
 

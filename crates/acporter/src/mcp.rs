@@ -90,7 +90,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "acp_spawn",
         title: "Spawn ACP session",
-        description: "Start a session from an ACP source profile in the current workspace, run the first prompt, and return {handle, stopReason, answer}. Keep the handle for acp_send and acp_close. The session closes after 15 idle minutes.",
+        description: "Start a session from an ACP source profile in the current workspace and run the first prompt. Keep the returned {handle, stopReason, answer} for acp_send and acp_close. Optional role selects one source-advertised role or @meta model; it does not select an approval or sandbox mode. Sessions close after 15 idle minutes.",
         fields: &["source", "prompt", "role"],
         required: &["source", "prompt"],
         read_only: false,

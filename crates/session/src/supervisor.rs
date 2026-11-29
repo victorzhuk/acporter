@@ -148,6 +148,8 @@ pub enum Fault {
     Busy,
     #[error("no session matches this handle in the workspace")]
     UnknownHandle,
+    #[error("no worker matches this id in the workspace")]
+    UnknownWorker,
     #[error("the user manager cannot enforce the session limit: {prerequisite}")]
     Isolation { prerequisite: String },
     #[error("the worker failed before it was ready: {reason}")]
@@ -170,6 +172,7 @@ pub enum Fault {
 
 impl Fault {
     /// `invalid_workspace`, `launch_failed`, `unknown_source`, `capacity`, `busy`, `unknown_handle`,
+    /// `unknown_worker`,
     /// `isolation_unavailable`, `start_failed`, `worker_failed`, `worker_error`, `worker_protocol`,
     /// `timeout`, `cancelled`, `output_limit`, `manager_unavailable`.
     pub fn code(&self) -> &'static str {
@@ -182,6 +185,7 @@ impl Fault {
             Fault::Capacity => "capacity",
             Fault::Busy => "busy",
             Fault::UnknownHandle => "unknown_handle",
+            Fault::UnknownWorker => "unknown_worker",
             Fault::Isolation { .. } => "isolation_unavailable",
             Fault::StartFailed { .. } => "start_failed",
             Fault::WorkerFailed { .. } => "worker_failed",
@@ -560,6 +564,7 @@ fn outcome_of(
         }
         Err(AcpError::Rpc { .. }) => Outcome::WorkerError,
         Err(AcpError::Protocol { .. }) => Outcome::Protocol,
+        Err(AcpError::ProtocolVersion { .. }) => Outcome::Protocol,
     }
 }
 
@@ -714,6 +719,27 @@ impl Supervisor {
         })
     }
 
+    /// Resolves a snapshot worker id to its handle and workspace. A
+    /// workspace argument scopes the lookup: the worker must live in that
+    /// directory, so a board launched elsewhere cannot address it.
+    pub fn worker_session(
+        &self,
+        worker: WorkerId,
+        workspace: Option<&Path>,
+    ) -> Result<(String, PathBuf), Fault> {
+        let wanted = match workspace {
+            Some(path) => Some(canonical_dir(path)?),
+            None => None,
+        };
+        let sessions = lock(&self.sessions);
+        let session = sessions
+            .values()
+            .find(|session| session.worker == worker)
+            .filter(|session| wanted.as_ref().is_none_or(|dir| session.workspace == *dir))
+            .ok_or(Fault::UnknownWorker)?;
+        Ok((session.handle.clone(), session.workspace.clone()))
+    }
+
     pub fn spawn(
         &self,
         sink: &mut dyn TurnSink,
@@ -722,11 +748,13 @@ impl Supervisor {
         prompt: &str,
         abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
-        self.spawn_with_role(sink, source, workspace, None, prompt, abort)
+        self.spawn_with_role(sink, source, workspace, None, prompt, abort, None)
     }
 
     /// Spawns one worker and, when `role` is set, selects and confirms it
     /// before the first prompt; a refused selection reclaims the worker.
+    /// `controller` records the parent host the spawning connection came
+    /// from, for the board's grouping only.
     pub fn spawn_with_role(
         &self,
         sink: &mut dyn TurnSink,
@@ -735,6 +763,7 @@ impl Supervisor {
         role: Option<&str>,
         prompt: &str,
         abort: &dyn Fn() -> bool,
+        controller: Option<&str>,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
         let mut rejected = false;
@@ -845,6 +874,7 @@ impl Supervisor {
             worker,
             source: source.to_string(),
             workspace: workspace.clone(),
+            controller: controller.map(str::to_owned),
         });
         let mut child = match self.manager.start(&unit, &gate_argv, &env, &plan) {
             Ok(child) => child,
@@ -1411,6 +1441,11 @@ impl Supervisor {
                 Err(TurnError::Fault(Fault::WorkerRpc { code, message }))
             }
             Err(AcpError::Protocol { reason }) => Err(TurnError::Fault(Fault::Protocol { reason })),
+            // Version negotiation happens only during initialize, so this
+            // arm exists for exhaustiveness and keeps the protocol outcome.
+            Err(AcpError::ProtocolVersion { .. }) => Err(TurnError::Fault(Fault::Protocol {
+                reason: "protocol version",
+            })),
             Err(AcpError::Io { ref source }) => Err(TurnError::Fault(Fault::WorkerFailed {
                 reason: source.to_string(),
             })),

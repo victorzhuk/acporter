@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use support::{
     Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, cancel_op, cgroup_dir, claim, close,
-    decision, hello, parked_bare_unit, parked_worker_unit, private_dir, send, session_bus, spawn,
-    status, status_of, stop_unit, unit, unit_name, wait_until,
+    decision, hello, interrupt, kill, message, parked_bare_unit, parked_worker_unit, private_dir,
+    send, session_bus, spawn, status, status_of, stop_unit, unit, unit_name, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -61,6 +61,179 @@ fn wait_busy(client: &mut Client, workspace: &Path, handle: &str) -> bool {
             Reply::Ok(value) if value["sessions"][0]["state"] == "busy"
         )
     })
+}
+
+/// The snapshot worker id of the workspace's single live worker.
+fn worker_id(daemon: &Daemon, ws: &Path) -> u64 {
+    let mut client = daemon.client();
+    let mut snap = Value::Null;
+    assert!(
+        wait_until(CALL, || {
+            snap = ok_of(client.call(support::snapshot(Some(ws)), CALL));
+            snap["workers"][0]["id"].is_u64()
+        }),
+        "the workspace worker never appeared: {snap}"
+    );
+    snap["workers"][0]["id"]
+        .as_u64()
+        .expect("the worker id is a number")
+}
+
+/// Worker-addressed control: the hello advertises `workerControl`, an
+/// interrupt ends the busy turn and keeps the session, a message runs a
+/// turn and a busy worker refuses one, kill stops the session and its
+/// unit, a foreign workspace and an unknown id are refused, and a spawn
+/// from a test process (no host ancestor) stays unattributed.
+#[ignore]
+#[test]
+fn worker_control_addresses_snapshot_ids() {
+    let ws = private_dir();
+    let other = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+
+    let mut probe = Client::raw(&daemon.socket).expect("the socket accepts a probe");
+    probe.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = probe
+        .read_line(Duration::from_secs(5))
+        .expect("the hello reply arrives");
+    assert!(
+        reply.contains("\"workerControl\":true"),
+        "the hello advertises workerControl: {reply}"
+    );
+
+    let handle_a = handle_of(ok_of(
+        daemon
+            .client()
+            .call(spawn(ws.path(), "peer", "slow 300"), CALL),
+    ));
+    let id_a = worker_id(&daemon, ws.path());
+
+    let snap = ok_of(
+        daemon
+            .client()
+            .call(support::snapshot(Some(ws.path())), CALL),
+    );
+    // The controller attribution reads the spawning connection's ancestry:
+    // the test process has no host of its own, but the harness may run it
+    // under one, so the value is either absent or a known host name — never
+    // a path, a pid, or a handle.
+    let controller = snap["workers"][0]["controller"].clone();
+    match controller.as_str() {
+        Some(name) => assert!(
+            ["codex", "agy", "omp", "dsh", "pi", "gemini"].contains(&name),
+            "the controller carries a known host name only: {controller}"
+        ),
+        None => assert!(
+            controller.is_null(),
+            "the controller is a host name or null: {controller}"
+        ),
+    }
+
+    let ws_path = ws.path().to_path_buf();
+    let handle_for_turn = handle_a.clone();
+    let mut busy_client = daemon.client();
+    let turn = thread::spawn(move || {
+        busy_client.call(send(&ws_path, &handle_for_turn, "await-cancel"), CALL)
+    });
+    assert!(
+        wait_busy(&mut daemon.client(), ws.path(), &handle_a),
+        "the await-cancel turn never turns busy"
+    );
+
+    assert_eq!(
+        ok_of(daemon.client().call(interrupt(ws.path(), id_a), CALL)),
+        json!({}),
+        "the interrupt is acknowledged"
+    );
+    assert_eq!(
+        ok_of(turn.join().expect("the interrupted turn ends"))["stopReason"],
+        "cancelled"
+    );
+    assert_eq!(
+        ok_of(daemon.client().call(status(ws.path()), CALL))["sessions"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "the interrupt keeps the session"
+    );
+
+    assert_eq!(
+        ok_of(
+            daemon
+                .client()
+                .call(message(ws.path(), id_a, "notify"), CALL)
+        )["stopReason"],
+        "end_turn",
+        "the message runs one turn"
+    );
+
+    // The turn must answer the cancel: the `slow` fixture sleeps past the
+    // close grace and ignores `session/cancel`, so the turn would end
+    // released instead of cancelled. `await-cancel` ends the turn with the
+    // cancelled stop reason and leaves the session alive.
+    let ws_path_b = ws.path().to_path_buf();
+    let handle_b_handle = handle_a.clone();
+    let mut slow_client = daemon.client();
+    let slow = thread::spawn(move || {
+        slow_client.call(send(&ws_path_b, &handle_b_handle, "await-cancel"), CALL)
+    });
+    assert!(
+        wait_busy(&mut daemon.client(), ws.path(), &handle_a),
+        "the slow turn never turns busy"
+    );
+    assert_eq!(
+        err_of(daemon.client().call(message(ws.path(), id_a, "echo"), CALL)).0,
+        "busy",
+        "a busy worker refuses a message"
+    );
+    assert_eq!(
+        ok_of(daemon.client().call(interrupt(ws.path(), id_a), CALL)),
+        json!({})
+    );
+    assert_eq!(
+        ok_of(slow.join().expect("the slow turn ends"))["stopReason"],
+        "cancelled"
+    );
+
+    assert_eq!(
+        err_of(daemon.client().call(kill(other.path(), id_a), CALL)).0,
+        "unknown_worker",
+        "a foreign workspace cannot address the worker"
+    );
+    assert_eq!(
+        err_of(daemon.client().call(interrupt(ws.path(), 4096), CALL)).0,
+        "unknown_worker",
+        "an unknown id is refused"
+    );
+    assert_eq!(
+        ok_of(daemon.client().call(status(other.path()), CALL))["sessions"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "the foreign workspace lists no sessions"
+    );
+
+    assert_eq!(
+        ok_of(daemon.client().call(kill(ws.path(), id_a), CALL)),
+        json!({}),
+        "the kill is acknowledged"
+    );
+    assert_eq!(
+        ok_of(daemon.client().call(status(ws.path()), CALL))["sessions"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "the kill removes the session"
+    );
+    let dirs = daemon.state_dirs();
+    if let Some(dir) = dirs.first() {
+        let name = unit_name(dir);
+        assert!(
+            wait_until(Duration::from_secs(10), || unit(&name)["ActiveState"]
+                != "active"),
+            "the killed worker unit stops"
+        );
+    }
 }
 
 fn wait_one_active_worker(daemon: &Daemon) -> String {

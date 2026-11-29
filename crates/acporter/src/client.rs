@@ -205,6 +205,15 @@ pub struct Client {
     build: String,
     // True only when the daemon's hello announced `spawnRole: true`.
     spawn_role: bool,
+    // True only when the daemon's hello announced `workerControl: true`.
+    worker_control: bool,
+}
+
+/// The parsed hello reply.
+struct Hello {
+    build: String,
+    spawn_role: bool,
+    worker_control: bool,
 }
 
 impl Client {
@@ -252,8 +261,8 @@ impl Client {
             }
             Err(error) => return Err(ConnectError::Io(error)),
         };
-        let (build, spawn_role) = Self::handshake_reply(&reply)?;
-        Self::finish(stream, reader, build, spawn_role)
+        let hello = Self::handshake_reply(&reply)?;
+        Self::finish(stream, reader, hello)
     }
 
     /// The handshake phase of `connect_bounded`: the hello write and the
@@ -275,13 +284,13 @@ impl Client {
             }
             Err(error) => return Err(ConnectError::Io(error)),
         };
-        let (build, spawn_role) = Self::handshake_reply(&reply)?;
-        Self::finish(stream, reader, build, spawn_role)
+        let hello = Self::handshake_reply(&reply)?;
+        Self::finish(stream, reader, hello)
     }
 
     /// Validates one hello reply: the shared IPC revision and a non-empty
     /// build identity; a refusal is the daemon's error frame.
-    fn handshake_reply(reply: &str) -> Result<(String, bool), ConnectError> {
+    fn handshake_reply(reply: &str) -> Result<Hello, ConnectError> {
         let value = serde_json::from_str::<Value>(reply).map_err(|_| ConnectError::Closed)?;
         let Some(ok) = value.get("ok") else {
             return match value.get("error") {
@@ -305,8 +314,14 @@ impl Client {
         // Role selection exists only when the daemon says so: any other
         // value, including an absent or non-boolean field, means no.
         let spawn_role = ok.get("spawnRole") == Some(&Value::Bool(true));
+        // Worker-addressed control follows the same capability pattern.
+        let worker_control = ok.get("workerControl") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
-            Some(build) if !build.is_empty() => Ok((build.to_owned(), spawn_role)),
+            Some(build) if !build.is_empty() => Ok(Hello {
+                build: build.to_owned(),
+                spawn_role,
+                worker_control,
+            }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the daemon reports no build identity",
@@ -318,8 +333,7 @@ impl Client {
     fn finish(
         stream: UnixStream,
         reader: FrameReader,
-        build: String,
-        spawn_role: bool,
+        hello: Hello,
     ) -> Result<Client, ConnectError> {
         stream
             .set_read_timeout(Some(READ_TICK))
@@ -335,14 +349,21 @@ impl Client {
         thread::spawn(move || demux(reader, demux_inner));
         Ok(Client {
             inner,
-            build,
-            spawn_role,
+            build: hello.build,
+            spawn_role: hello.spawn_role,
+            worker_control: hello.worker_control,
         })
     }
 
     /// The daemon build identity from the hello reply.
     pub fn build(&self) -> &str {
         &self.build
+    }
+
+    /// True only when the daemon's hello announced `workerControl: true`,
+    /// so the board may send worker-addressed control operations.
+    pub fn worker_control(&self) -> bool {
+        self.worker_control
     }
 
     /// False once the connection failed or the client dropped.

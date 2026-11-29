@@ -558,6 +558,21 @@ pub fn close(cwd: &Path, handle: &str) -> Value {
     json!({"id": 0, "op": "close", "cwd": cwd.to_string_lossy(), "handle": handle})
 }
 
+/// A worker-addressed interrupt of the snapshot id's current turn.
+pub fn interrupt(cwd: &Path, worker: u64) -> Value {
+    json!({"id": 0, "op": "interrupt", "cwd": cwd.to_string_lossy(), "worker": worker})
+}
+
+/// A worker-addressed close of the snapshot id.
+pub fn kill(cwd: &Path, worker: u64) -> Value {
+    json!({"id": 0, "op": "kill", "cwd": cwd.to_string_lossy(), "worker": worker})
+}
+
+/// A worker-addressed turn on the snapshot id.
+pub fn message(cwd: &Path, worker: u64, prompt: &str) -> Value {
+    json!({"id": 0, "op": "message", "cwd": cwd.to_string_lossy(), "worker": worker, "prompt": prompt})
+}
+
 /// The client hello announcing the one IPC revision the harness speaks.
 pub fn hello() -> Value {
     json!({"op": "hello", "versions": [1]})

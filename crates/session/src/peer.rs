@@ -59,9 +59,68 @@ pub(crate) fn parse_control_group(text: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("0::").map(str::trim))
 }
 
+/// The parent hosts the controller attribution knows. `tern` is the shell
+/// the omp host runs under, so it maps to its host.
+const KNOWN_HOSTS: [&str; 7] = ["codex", "agy", "omp", "dsh", "pi", "gemini", "tern"];
+
+/// How many ancestry hops `/proc/<pid>` walk may take before giving up.
+const ANCESTRY_HOPS: usize = 16;
+
+/// The comm of `comm`'s process line mapped to a host name, or `None` for
+/// a name no host owns.
+fn host_name(comm: &str) -> Option<String> {
+    let name = comm
+        .trim_matches(|c| c == '(' || c == ')')
+        .trim()
+        .to_lowercase();
+    let mapped = if name == "tern" {
+        "omp".to_owned()
+    } else {
+        name
+    };
+    KNOWN_HOSTS.contains(&mapped.as_str()).then_some(mapped)
+}
+
+/// The parent pid and comm of one `/proc/<pid>/stat` line: the comm sits
+/// inside the parentheses and may itself contain them, so the split runs
+/// on the last `)`, and the ppid is the field after the state.
+fn parse_stat(text: &str) -> Option<(libc::pid_t, &str)> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let mut fields = text[close + 1..].split_whitespace();
+    fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    Some((ppid, &text[open + 1..close]))
+}
+
+/// The parent host the process belongs to, read from its `/proc` ancestry:
+/// the first process of the connecting pid's line, within `ANCESTRY_HOPS`
+/// hops, whose name is a known host wins. `None` means no attribution;
+/// this stays best-effort and never gates control.
+pub fn controller_name(pid: libc::pid_t) -> Option<String> {
+    let mut current = pid;
+    for _ in 0..ANCESTRY_HOPS {
+        let text = fs::read_to_string(format!("/proc/{current}/stat")).ok()?;
+        let Some((parent, comm)) = parse_stat(&text) else {
+            return None;
+        };
+        if let Some(host) = host_name(comm) {
+            return Some(host);
+        }
+        if parent <= 1 || parent == current {
+            return None;
+        }
+        current = parent;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_control_group;
+    use super::{host_name, parse_control_group, parse_stat};
 
     #[test]
     fn picks_the_first_unified_hierarchy_line() {
@@ -79,5 +138,38 @@ mod tests {
             None
         );
         assert_eq!(parse_control_group(""), None);
+    }
+
+    #[test]
+    fn stat_lines_split_on_the_last_parenthesis() {
+        let (ppid, comm) =
+            parse_stat("123 (name with) spaces) S 45 6 7 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+                .expect("the line parses");
+        assert_eq!(ppid, 45);
+        assert_eq!(comm, "name with) spaces");
+        let (ppid, comm) = parse_stat("7 (omp) S 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+            .expect("the line parses");
+        assert_eq!(ppid, 1);
+        assert_eq!(comm, "omp");
+        assert!(parse_stat("no parentheses here").is_none());
+        assert!(parse_stat("9 (worker) R not-a-number 2").is_none());
+    }
+
+    #[test]
+    fn host_names_map_the_known_set() {
+        assert_eq!(host_name("codex"), Some("codex".to_owned()));
+        assert_eq!(host_name("agy"), Some("agy".to_owned()));
+        assert_eq!(host_name("tern"), Some("omp".to_owned()));
+        assert_eq!(host_name(" GEMINI "), Some("gemini".to_owned()));
+        assert_eq!(host_name("zsh"), None);
+        assert_eq!(host_name("acporter"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_ancestry_walks_end_without_hosts() {
+        use super::controller_name;
+        assert_eq!(controller_name(1), None, "pid 1 is no host");
+        assert_eq!(controller_name(libc::pid_t::MAX - 1), None);
     }
 }

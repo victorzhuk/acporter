@@ -162,6 +162,41 @@ fn write_codex_fixture(home: &Path, text: &str) -> PathBuf {
     destination
 }
 
+/// Writes an executable fake `codex` under `<home>/bin` that prints `body`
+/// for any invocation, and returns its directory for `PATH`.
+fn write_codex_fake(home: &Path, body: &str) -> PathBuf {
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("fake bin directory");
+    let fake = bin.join("codex");
+    fs::write(&fake, body).expect("fake codex written");
+    set_mode(&fake, 0o755);
+    bin
+}
+
+/// One `codex mcp get acporter --json` body carrying the given
+/// `tool_timeout_sec` and `disabled_reason` JSON fragments; `None` omits
+/// the field.
+fn codex_get_body(timeout: Option<&str>, disabled_reason: Option<&str>) -> String {
+    let reason = disabled_reason
+        .map(|value| format!("\"disabled_reason\": {value}, "))
+        .unwrap_or_default();
+    let timeout_field = timeout
+        .map(|value| format!("\"tool_timeout_sec\": {value}, "))
+        .unwrap_or_default();
+    format!(
+        "#!/bin/sh\ncat <<'EOF'\n{{\"enabled\": true, {reason}{timeout_field}\"transport\": {{\"type\": \"stdio\", \"command\": \"{EXE}\", \"args\": [\"stdio-bridge\"]}}}}\nEOF\n"
+    )
+}
+
+/// The test process `PATH` with `dir` prepended.
+fn path_with(dir: &Path) -> String {
+    format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
 /// Creates the dsh profile `acp` so `setup dsh --profile acp` resolves a
 /// destination without the dsh binary.
 fn prepare_dsh(home: &Path) -> PathBuf {
@@ -275,6 +310,13 @@ fn instructions_name_the_registration_and_write_nothing() {
                         home.path().join(".codex/config.toml").display()
                     ),
                 );
+                assert_line(
+                    &output,
+                    &format!(
+                        "Set tool_timeout_sec = 1865 on [mcp_servers.acporter] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
+                        home.path().join(".codex/config.toml").display()
+                    ),
+                );
             }
             "pi" => {
                 assert_line(
@@ -377,8 +419,15 @@ fn profiles_name_their_destination() {
     assert_line(
         &output,
         &format!(
-            "Profile work overlays {}: an acporter entry there replaces the one this command writes.",
+            "Set tool_timeout_sec = 1865 on [mcp_servers.acporter] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
             home.path().join(".codex/work.config.toml").display()
+        ),
+    );
+    assert_line(
+        &output,
+        &format!(
+            "Profile work keys overlay {}: a key the profile file sets wins, and keys it omits remain from the base entry.",
+            home.path().join(".codex/config.toml").display()
         ),
     );
     assert_line(&output, "acporter setup codex --profile work --verify");
@@ -705,6 +754,134 @@ fn verify_refuses_each_bad_state_without_writing() {
 }
 
 #[test]
+fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
+    let refusal = "set tool_timeout_sec to at least 1865 in the effective acporter entry";
+    let enabled_config =
+        format!("[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\"]\n");
+    for (name, timeout) in [
+        ("missing", None),
+        ("too small", Some("300")),
+        ("fractional", Some("300.5")),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        write_codex_fixture(home.path(), &enabled_config);
+        let bin = write_codex_fake(home.path(), &codex_get_body(timeout, Some("null")));
+        let path = path_with(&bin);
+        let before = tree(home.path());
+        let output = run(
+            home.path(),
+            &["setup", "codex", "--verify"],
+            &[("PATH", &path)],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{name} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(
+            text.starts_with("acporter: setup codex: "),
+            "{name}: {text}"
+        );
+        assert!(text.contains(refusal), "{name}: {text}");
+        assert_eq!(&tree(home.path()), &before, "{name} verify wrote");
+    }
+
+    let sufficient_config = format!("{enabled_config}tool_timeout_sec = 1865\n");
+    for (name, body) in [
+        ("null reason", codex_get_body(Some("1865"), Some("null"))),
+        ("absent reason", codex_get_body(Some("1865"), None)),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = write_codex_fixture(home.path(), &sufficient_config);
+        let bin = write_codex_fake(home.path(), &body);
+        let path = path_with(&bin);
+        let before = tree(home.path());
+        let output = run(
+            home.path(),
+            &["setup", "codex", "--verify"],
+            &[("PATH", &path)],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{name}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            json(&output),
+            json!({
+                "host": "codex",
+                "destination": destination.to_string_lossy(),
+                "status": "registered",
+                "evidence": "codex mcp get",
+            })
+        );
+        assert_eq!(tree(home.path()), before, "{name} verify wrote");
+    }
+
+    let home = tempfile::tempdir().expect("temporary home");
+    write_codex_fixture(home.path(), &sufficient_config);
+    let bin = write_codex_fake(
+        home.path(),
+        &codex_get_body(Some("1865"), Some("\"awaiting approval\"")),
+    );
+    let path = path_with(&bin);
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "codex", "--verify"],
+        &[("PATH", &path)],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    let text = stderr_of(&output);
+    assert!(text.starts_with("acporter: setup codex: "), "{text}");
+    assert!(text.contains("the registration is disabled"), "{text}");
+    assert_eq!(&tree(home.path()), &before, "verify wrote");
+
+    // The profile file supplies the timeout over a base entry without one.
+    let home = tempfile::tempdir().expect("temporary home");
+    let codex_home = home.path().join(".codex");
+    fs::create_dir_all(&codex_home).expect("codex home");
+    fs::write(
+        codex_home.join("config.toml"),
+        format!("{enabled_config}[features]\nfoo = \"bar\"\n"),
+    )
+    .expect("base written");
+    let destination = codex_home.join("work.config.toml");
+    fs::write(
+        &destination,
+        "[mcp_servers.acporter]\ntool_timeout_sec = 1865\n",
+    )
+    .expect("profile written");
+    let bin = write_codex_fake(home.path(), &codex_get_body(Some("1865"), Some("null")));
+    let path = path_with(&bin);
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "codex", "--profile", "work", "--verify"],
+        &[
+            ("CODEX_HOME", codex_home.to_str().expect("utf-8 home")),
+            ("PATH", &path),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "codex",
+            "profile": "work",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "codex mcp get",
+        })
+    );
+    assert_eq!(tree(home.path()), before, "verify wrote");
+}
+
+#[test]
 #[ignore]
 fn host_acceptance_matrix() {
     for host in ["pi", "codex", "omp", "dsh", "agy"] {
@@ -794,6 +971,19 @@ fn host_acceptance_matrix() {
             }
             _ => unreachable!(),
         };
+
+        if host == "codex" {
+            // The printed instruction also sets the tool timeout; apply it
+            // to the entry `codex mcp add` just wrote.
+            let text = fs::read_to_string(&destination).expect("codex config written");
+            let updated = text.replacen(
+                "[mcp_servers.acporter]",
+                "[mcp_servers.acporter]\ntool_timeout_sec = 1865",
+                1,
+            );
+            assert_ne!(text, updated, "codex mcp add wrote no acporter entry");
+            fs::write(&destination, updated).expect("codex timeout written");
+        }
 
         let before = stat(&destination);
         let mut verify_args: Vec<&str> = vec!["setup", host, "--verify"];

@@ -114,10 +114,16 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         // Unreadable ancestry is treated as not nested: the guard targets
         // accidental recursion among cooperating same-user programs, and a
         // connection whose cgroup cannot be read is not provably a worker.
-        let nested = peer::credentials(&stream)
-            .ok()
+        let credentials = peer::credentials(&stream).ok();
+        let nested = credentials
+            .as_ref()
             .and_then(|credentials| peer::control_group(credentials.pid))
             .is_some_and(|group| shared.supervisor.owns_worker(&group));
+        // Best-effort host attribution for the board's grouping; it never
+        // gates control.
+        let controller = credentials
+            .as_ref()
+            .and_then(|credentials| peer::controller_name(credentials.pid));
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= shared.limits.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             shared.collector.rejection(Rejection::Connections);
@@ -138,6 +144,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             writer: Mutex::new(writer),
             dead: AtomicBool::new(false),
             nested,
+            controller,
             ops: Mutex::new(HashMap::new()),
             _guard: Guard(Arc::clone(&shared.connections)),
         });
@@ -367,6 +374,9 @@ struct Connection {
     writer: Mutex<UnixStream>,
     dead: AtomicBool,
     nested: bool,
+    /// The parent host the connecting process belongs to, resolved once at
+    /// accept time for the board's grouping; `None` is unattributed.
+    controller: Option<String>,
     ops: Mutex<HashMap<u64, Arc<Op>>>,
     _guard: Guard,
 }
@@ -398,6 +408,7 @@ enum Kind {
         source: String,
         role: Option<String>,
         prompt: String,
+        controller: Option<String>,
     },
     Send {
         handle: String,
@@ -508,7 +519,10 @@ impl Connection {
             Ok(Some(line)) => match parse_line(&line) {
                 Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
                     if self
-                        .write(&ipc::hello_reply(ipc::REVISION, true), Class::Handshake)
+                        .write(
+                            &ipc::hello_reply(ipc::REVISION, true, true),
+                            Class::Handshake,
+                        )
                         .is_err()
                     {
                         return self.end();
@@ -685,6 +699,30 @@ impl Connection {
                 };
                 self.count_class(&class, bytes);
             }
+            Request::Interrupt { cwd, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Interrupt,
+                    key: self.workspace_key_of(cwd.as_deref()),
+                    source: None,
+                };
+                self.count_class(&class, bytes);
+            }
+            Request::Kill { cwd, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Close,
+                    key: self.workspace_key_of(cwd.as_deref()),
+                    source: None,
+                };
+                self.count_class(&class, bytes);
+            }
+            Request::Message { cwd, .. } => {
+                let class = Class::Workload {
+                    op: Operation::Send,
+                    key: self.workspace_key_of(cwd.as_deref()),
+                    source: None,
+                };
+                self.count_class(&class, bytes);
+            }
         }
     }
 
@@ -706,7 +744,36 @@ impl Connection {
         lock(&self.ops).get(&id).map(|op| op.class())
     }
 
+    /// Authorization gate for broker-owned workers. `Some` carries the exact
+    /// error code and message to reply with; `None` lets the request pass.
+    /// Handle-addressed operations stay allowed: the handle is the capability.
+    fn nested_denial(nested: bool, request: &Request) -> Option<(&'static str, &'static str)> {
+        if !nested {
+            return None;
+        }
+        match request {
+            Request::Spawn { .. } => Some((
+                "nested_spawn",
+                "a process inside a broker-owned worker cannot start a session",
+            )),
+            Request::Interrupt { .. } | Request::Kill { .. } | Request::Message { .. } => Some((
+                "nested_control",
+                "a process inside a broker-owned worker cannot control a session",
+            )),
+            Request::Status { .. }
+            | Request::Send { .. }
+            | Request::Close { .. }
+            | Request::Snapshot { .. }
+            | Request::History { .. }
+            | Request::Observe { .. } => None,
+        }
+    }
+
     fn request(self: &Arc<Self>, id: u64, request: Request) {
+        if let Some((code, text)) = Connection::nested_denial(self.nested, &request) {
+            let _ = self.write(&ipc::error(Some(id), code, text), Class::Unclassified);
+            return;
+        }
         let (kind, workspace, handle, key, source) = match request {
             Request::Snapshot { cwd } => {
                 let scope = match self.shared.collector.scope(cwd.as_deref()) {
@@ -820,17 +887,6 @@ impl Connection {
                 thread::spawn(move || connection.observe(id, op, subscriber, receiver));
                 return;
             }
-            Request::Spawn { .. } if self.nested => {
-                let _ = self.write(
-                    &ipc::error(
-                        Some(id),
-                        "nested_spawn",
-                        "a process inside a broker-owned worker cannot start a session",
-                    ),
-                    Class::Unclassified,
-                );
-                return;
-            }
             Request::Status { cwd, handle } => {
                 if self.duplicate(id) {
                     return;
@@ -854,6 +910,98 @@ impl Connection {
                 let _ = self.write(&reply, class);
                 return;
             }
+            Request::Interrupt { cwd, worker } => {
+                if self.duplicate(id) {
+                    return;
+                }
+                let class = Class::Workload {
+                    op: Operation::Interrupt,
+                    key: self.workspace_key_of(cwd.as_deref()),
+                    source: None,
+                };
+                let reply = match self
+                    .shared
+                    .supervisor
+                    .worker_session(worker, cwd.as_deref().map(Path::new))
+                {
+                    Ok((handle, workspace)) => {
+                        match self.shared.supervisor.cancel(&handle, &workspace) {
+                            Ok(()) => ipc::ok(id, json!({})),
+                            Err(fault) => fault_frame(id, &fault),
+                        }
+                    }
+                    Err(fault) => fault_frame(id, &fault),
+                };
+                let _ = self.write(&reply, class);
+                return;
+            }
+            Request::Kill { cwd, worker } => {
+                if self.duplicate(id) {
+                    return;
+                }
+                let resolved = self
+                    .shared
+                    .supervisor
+                    .worker_session(worker, cwd.as_deref().map(Path::new));
+                let (handle, workspace) = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(fault) => {
+                        let class = Class::Workload {
+                            op: Operation::Close,
+                            key: self.workspace_key_of(cwd.as_deref()),
+                            source: None,
+                        };
+                        let _ = self.write(&fault_frame(id, &fault), class);
+                        return;
+                    }
+                };
+                let key = self.workspace_key_of(cwd.as_deref());
+                (
+                    Kind::Close {
+                        handle: handle.clone(),
+                    },
+                    workspace,
+                    Some(handle),
+                    key,
+                    None,
+                )
+            }
+            Request::Message {
+                cwd,
+                worker,
+                prompt,
+            } => {
+                if self.duplicate(id) {
+                    return;
+                }
+                let resolved = self
+                    .shared
+                    .supervisor
+                    .worker_session(worker, cwd.as_deref().map(Path::new));
+                let (handle, workspace) = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(fault) => {
+                        let class = Class::Workload {
+                            op: Operation::Send,
+                            key: self.workspace_key_of(cwd.as_deref()),
+                            source: None,
+                        };
+                        let _ = self.write(&fault_frame(id, &fault), class);
+                        return;
+                    }
+                };
+                let key = self.workspace_key_of(cwd.as_deref());
+                (
+                    Kind::Send {
+                        handle: handle.clone(),
+                        prompt,
+                    },
+                    workspace,
+                    Some(handle),
+                    key,
+                    None,
+                )
+            }
             Request::Spawn {
                 cwd,
                 source,
@@ -867,6 +1015,7 @@ impl Connection {
                         source,
                         role,
                         prompt,
+                        controller: self.controller.clone(),
                     },
                     PathBuf::from(cwd),
                     None,
@@ -1066,6 +1215,7 @@ impl Connection {
                     source,
                     role,
                     prompt,
+                    controller,
                 } => {
                     let abort = || op.abort.load(Ordering::Acquire);
                     match self.shared.supervisor.spawn_with_role(
@@ -1075,6 +1225,7 @@ impl Connection {
                         role.as_deref(),
                         prompt,
                         &abort,
+                        controller.as_deref(),
                     ) {
                         Ok(turn) => Terminal::Turn {
                             handle: turn.handle,
@@ -1563,6 +1714,115 @@ mod tests {
                 ipc::accepted(3, action)
             }
             _ => rejected_action(3, action),
+        }
+    }
+
+    #[test]
+    fn nested_spawn_keeps_its_denial_code() {
+        let request = Request::Spawn {
+            role: None,
+            cwd: ".".into(),
+            source: "codex".into(),
+            prompt: "reply ok".into(),
+        };
+        assert_eq!(
+            Connection::nested_denial(true, &request),
+            Some((
+                "nested_spawn",
+                "a process inside a broker-owned worker cannot start a session",
+            ))
+        );
+    }
+
+    #[test]
+    fn nested_controls_are_denied_with_nested_control() {
+        let controls = [
+            Request::Interrupt {
+                cwd: None,
+                worker: 3,
+            },
+            Request::Kill {
+                cwd: None,
+                worker: 4,
+            },
+            Request::Message {
+                cwd: None,
+                worker: 5,
+                prompt: "reply ok".into(),
+            },
+        ];
+        for request in &controls {
+            assert_eq!(
+                Connection::nested_denial(true, request),
+                Some((
+                    "nested_control",
+                    "a process inside a broker-owned worker cannot control a session",
+                )),
+                "variant {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_connections_allow_every_operation() {
+        let requests = [
+            Request::Spawn {
+                role: None,
+                cwd: ".".into(),
+                source: "codex".into(),
+                prompt: "reply ok".into(),
+            },
+            Request::Interrupt {
+                cwd: None,
+                worker: 3,
+            },
+            Request::Kill {
+                cwd: None,
+                worker: 4,
+            },
+            Request::Message {
+                cwd: None,
+                worker: 5,
+                prompt: "reply ok".into(),
+            },
+            Request::Status {
+                cwd: ".".into(),
+                handle: None,
+            },
+            Request::Send {
+                cwd: ".".into(),
+                handle: "h".into(),
+                prompt: "reply ok".into(),
+            },
+            Request::Close {
+                cwd: ".".into(),
+                handle: "h".into(),
+            },
+        ];
+        for request in &requests {
+            assert_eq!(Connection::nested_denial(false, request), None);
+        }
+    }
+
+    #[test]
+    fn handle_addressed_operations_stay_allowed_when_nested() {
+        let requests = [
+            Request::Status {
+                cwd: ".".into(),
+                handle: None,
+            },
+            Request::Send {
+                cwd: ".".into(),
+                handle: "h".into(),
+                prompt: "reply ok".into(),
+            },
+            Request::Close {
+                cwd: ".".into(),
+                handle: "h".into(),
+            },
+        ];
+        for request in &requests {
+            assert_eq!(Connection::nested_denial(true, request), None);
         }
     }
 }

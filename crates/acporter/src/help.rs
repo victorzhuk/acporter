@@ -26,6 +26,8 @@ Setup and service:
 Integration:
   stdio-bridge  Serve the MCP tools over stdio for an MCP client.
   gate          Start a source under the supervisor's release handshake.
+  swarm         Serve agy's native swarm board as NDJSON documents.
+  swarm-setup   Anchor an agy conversation to the acporter swarm.
 
 Options:
   -h, --help  Show this page; 'acporter help COMMAND' shows one command.
@@ -57,7 +59,7 @@ struct Command {
     body: &'static str,
 }
 
-const COMMANDS: [Command; 10] = [
+const COMMANDS: [Command; 12] = [
     Command {
         name: "daemon",
         synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
@@ -136,10 +138,64 @@ Needs a terminal. Without '--all' the board follows this
 directory; with it, every workspace the daemon serves. Press 'q'
 to quit.
 
+Workers of two or more controllers group under foldable headers:
+Enter on a header toggles its fold, 'z' folds the controller of
+the current row, 'Z' folds or unfolds every controller at once.
+
+When the daemon advertises worker control, a worker's detail view
+answers: 'k' then 'y' closes the worker (any other key cancels),
+'i' interrupts its running turn, 'm' opens a prompt editor whose
+Enter sends one turn. A message turn's permission requests are
+declined with a visible note; approve turns over the CLI instead.
+
   --all  Follow every workspace, not only this directory.
 
 Example:
   acporter board",
+    },
+    Command {
+        name: "swarm",
+        synopsis: "acporter swarm [--watch | --roster-only] [--db <PATH>] <ID>...",
+        body: "Print the acporter swarm as NDJSON documents for agy's
+native swarm board. This is the board CLI the swarm sidecar
+runs; it is normally started by agy, not by hand.
+
+Each ID selects a scope: the daemon-scope swarm id, or a
+workspace key of the running daemon. '--roster-only' prints one
+members document per resolved ID and exits. '--watch' keeps
+running: it prints a full document first and deltas after it
+until stdin closes. Documents carry lifecycle facts only: never
+handles, paths, prompts, or answers.
+
+  --json         Accepted for the board protocol; output is always
+                 NDJSON.
+  --watch        Stream documents until stdin closes.
+  --roster-only  Print one members document per resolved ID.
+  --db <PATH>    Accepted and ignored: the anchor carries no
+                 database.
+
+Example:
+  acporter swarm --json --roster-only \"$id\"",
+    },
+    Command {
+        name: "swarm-setup",
+        synopsis: "acporter swarm-setup --conversation <ID> [--app-data-dir <PATH>]",
+        body: "Anchor an agy conversation to the acporter swarm and print
+how to open the board.
+
+Writes the swarm anchor into the conversation's
+'.system_generated/swarm' directory and the remote board
+definition for the swarm sidecar. A conversation that holds a
+local swarm, a foreign anchor, or a foreign board file is
+refused; nothing the command did not write is replaced.
+
+  --conversation <ID>    The agy conversation to anchor, eight or
+                         more hex digits and dashes.
+  --app-data-dir <PATH>  The agy app data directory; default
+                         ~/.gemini/antigravity-cli.
+
+Example:
+  acporter swarm-setup --conversation 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
     },
     Command {
         name: "stdio-bridge",

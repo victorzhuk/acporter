@@ -1,6 +1,6 @@
 # Live operator board
 
-The board is a read-only, keyboard-only view of live workers, broker traffic, findings, and minute trends. It reads `snapshot` and `history` over the same-user socket. It sends no session commands. Display IDs grant no session control, and the board never shows session handles.
+The board is a keyboard-only operator view of live workers, broker traffic, findings, and minute trends. It reads `snapshot` and `history` over the same-user socket, and when the daemon's hello advertises `workerControl`, it sends worker-addressed control operations (`interrupt`, `kill`, `message`) keyed by display id. Display IDs grant no session control on their own, and the board never shows session handles.
 
 ## Running
 
@@ -12,18 +12,27 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 
 | Key | Main | Detail | History |
 |---|---|---|---|
-| `q`, Ctrl-C | Quit | Quit | Quit |
+| `q`, Ctrl-C | Quit | Quit (also while a prompt is open) | Quit |
 | Up, Down | Move in the focused list | | |
 | Tab, Shift-Tab | Switch between workers and findings | | |
-| Enter | Open selected worker or finding | | |
+| Enter | Open selected worker, or toggle a controller header's fold | | |
+| `z` | Fold or unfold the controller of the current row | | |
+| `Z` | Fold all controllers, or unfold all | | |
+| `k`, then `y` | | Close the worker; any other key cancels | |
+| `i` | | Interrupt the worker's running turn | |
+| `m` | | Open the prompt editor; Enter sends one turn, Esc cancels | |
 | `h` | Open newest history | Open newest history | Reload newest history |
-| Esc | | Back to Main | Back to Main |
+| Esc | | Back to Main (cancels a pending prompt) | Back to Main |
 | Page Up, Left | | | Older page |
 | Page Down, Right | | | Newest page |
 | `w` | | | Next workspace (`--all` only) |
 | `s` | | | Next source |
 
 Workspace and source filters cycle from All through the sorted choices.
+
+## Control
+
+Control keys answer only while the daemon advertises `workerControl`; otherwise the detail footer shows `control unavailable: upgrade the daemon` and the keys do nothing. `k` asks `Kill worker <id>? y/N` in the footer, and only `y` sends. One control operation runs at a time; a second one is refused with a `control busy` note. A message turn's permission requests are declined automatically, shown as a note, and the turn's outcome lands as a `turn: <stop reason> — <answer>` note. Addressing is by the snapshot worker id; a worker of another workspace is refused with `unknown_worker`.
 
 ## Views
 
@@ -45,8 +54,17 @@ A filter or page change discards outstanding replies from the previous selection
 
 - `workers[].workspace` names the worker's workspace key, or is null if unattributed.
 - `workers[].label` gives its workspace display label, or is null if unattributed.
+- `workers[].controller` names the parent host the spawning connection came from (`agy`, `codex`, `omp`, `dsh`, `pi`, `gemini`), resolved from `/proc` ancestry at accept time, or null when unattributed.
 - `workspaces` lists known keys and labels at daemon scope, sorted by key.
 - `sources` lists configured source names in sorted order at either scope.
+
+## Grouping
+
+With two or more distinct controllers among the visible workers, the Main table groups rows under bold controller headers, sorted by name, with unattributed workers last under `unknown`. Each header shows its fold marker (`▾` open, `▸` folded) and member count; `z` toggles the current row's controller, `Z` folds or unfolds all at once, and Enter on a header toggles it. A folded controller keeps its header and count while hiding its member rows. The stored selection survives folds and snapshot refreshes; a selected worker inside a folded controller keeps the selection and parks the cursor on the header. With zero or one distinct controller the table renders flat with no headers, and the fold keys are no-ops.
+
+## agy swarm mirror
+
+`acporter swarm-setup --conversation <ID>` attaches the local daemon's workers to an agy conversation. The anchor selects the local daemon. Do not copy it to another machine. If setup writes or updates the board definition while the Swarm sidecar is running, restart agy before opening the pane with Alt+S.
 
 ## Acceptance record
 

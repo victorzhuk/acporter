@@ -1,5 +1,6 @@
-//! The live operator board: a read-only, keyboard-only terminal view over
-//! the snapshot and history replies of the daemon.
+//! The live operator board: a keyboard-only operator view over the snapshot
+//! and history replies of the daemon, with worker control operations
+//! addressed by display id when the daemon advertises them.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -48,8 +49,12 @@ const BACKOFF: [Duration; 5] = [
     Duration::from_secs(5),
 ];
 const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-const FOOTER_MAIN: &str = "up/down move  Tab switch  Enter open  h history  q quit";
+const FOOTER_MAIN: &str =
+    "up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h history  q quit";
 const FOOTER_DETAIL: &str = "Esc back  q quit";
+const FOOTER_DETAIL_CONTROL: &str = "k kill  i interrupt  m message  Esc back  q quit";
+/// The bucket name workers without controller attribution group under.
+const UNKNOWN_CONTROLLER: &str = "unknown";
 
 pub fn run(args: &[&str]) -> Result<(), (i32, String)> {
     let all = match args {
@@ -152,6 +157,16 @@ enum Demand {
     Connect,
     Snapshot,
     Page(PageDemand),
+    Interrupt(u64),
+    Kill(u64),
+    Message(u64, String),
+}
+
+/// One visible line of the Main workers table: a controller header or one
+/// worker row, addressed by its index into `Model::rows`.
+enum MainLine {
+    Header(String),
+    Worker(usize),
 }
 
 struct WorkerRow {
@@ -159,6 +174,7 @@ struct WorkerRow {
     source: Option<String>,
     workspace: Option<String>,
     label: Option<String>,
+    controller: Option<String>,
     state: String,
     wait_ms: Option<u64>,
     turn_ms: Option<u64>,
@@ -261,6 +277,20 @@ struct Model {
     worker_cursor: usize,
     findings: Vec<Finding>,
     finding_cursor: usize,
+    /// Worker-addressed control is available: the daemon advertised it.
+    control_available: bool,
+    /// A control action a key press produced, sent on the next pass.
+    due_control: Option<Demand>,
+    /// The worker a kill confirmation waits on.
+    confirm_kill: Option<u64>,
+    /// The message editor text while it is open.
+    input: Option<String>,
+    control_note: Option<String>,
+    activity: Option<String>,
+    /// The worker the in-flight control operation addresses.
+    control_target: Option<u64>,
+    /// Controllers whose member rows are folded away.
+    folded: BTreeSet<String>,
     page: Option<Page>,
     page_kind: PageKind,
     filter: Filter,
@@ -306,6 +336,14 @@ impl Model {
             worker_cursor: 0,
             findings: Vec::new(),
             finding_cursor: 0,
+            control_available: false,
+            due_control: None,
+            confirm_kill: None,
+            input: None,
+            control_note: None,
+            activity: None,
+            control_target: None,
+            folded: BTreeSet::new(),
             page: None,
             page_kind: PageKind::Newest,
             filter: Filter {
@@ -442,14 +480,80 @@ impl Model {
         Some(latest.saturating_sub(anchor))
     }
 
+    /// The controller bucket name of one row; unattributed workers share
+    /// the `unknown` bucket.
+    fn bucket_of(row: &WorkerRow) -> String {
+        row.controller
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_CONTROLLER.to_owned())
+    }
+
+    /// The controller names currently present, sorted, `unknown` included
+    /// when unattributed workers exist.
+    fn controller_names(&self) -> BTreeSet<String> {
+        self.rows.iter().map(Self::bucket_of).collect()
+    }
+
+    /// The visible lines of the workers table: controller headers first
+    /// (sorted, `unknown` last; folded controllers emit only the header),
+    /// member rows in snapshot order. One distinct controller renders flat,
+    /// with no header at all.
+    fn visible_lines(&self) -> Vec<MainLine> {
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            groups.entry(Self::bucket_of(row)).or_default().push(index);
+        }
+        let flat = groups.len() <= 1;
+        let mut lines = Vec::new();
+        for (name, members) in groups
+            .iter()
+            .filter(|(name, _)| name.as_str() != UNKNOWN_CONTROLLER)
+        {
+            Self::push_group(&mut lines, name, members, flat, &self.folded);
+        }
+        if let Some(members) = groups.get(UNKNOWN_CONTROLLER) {
+            Self::push_group(&mut lines, UNKNOWN_CONTROLLER, members, flat, &self.folded);
+        }
+        lines
+    }
+
+    fn push_group(
+        lines: &mut Vec<MainLine>,
+        name: &str,
+        members: &[usize],
+        flat: bool,
+        folded: &BTreeSet<String>,
+    ) {
+        if flat {
+            lines.extend(members.iter().map(|index| MainLine::Worker(*index)));
+            return;
+        }
+        lines.push(MainLine::Header(name.to_owned()));
+        if !folded.contains(name) {
+            lines.extend(members.iter().map(|index| MainLine::Worker(*index)));
+        }
+    }
+
     fn resolve_selection(&mut self) {
+        let present = self.controller_names();
+        self.folded.retain(|name| present.contains(name));
+        let lines = self.visible_lines();
         let kept = self
             .selection
             .as_ref()
             .filter(|(instance, _)| instance == &self.instance)
             .and_then(|(_, id)| self.rows.iter().position(|row| row.id == *id));
         let cursor = match kept {
-            Some(index) => index,
+            Some(row_index) => lines
+                .iter()
+                .position(|line| matches!(line, MainLine::Worker(index) if *index == row_index))
+                .or_else(|| {
+                    let controller = Self::bucket_of(&self.rows[row_index]);
+                    lines.iter().position(
+                        |line| matches!(line, MainLine::Header(name) if *name == controller),
+                    )
+                })
+                .unwrap_or(0),
             None => {
                 let picked = self
                     .rows
@@ -460,7 +564,10 @@ impl Model {
                     .rows
                     .get(picked)
                     .map(|row| (self.instance.clone(), row.id));
-                picked
+                lines
+                    .iter()
+                    .position(|line| matches!(line, MainLine::Worker(index) if *index == picked))
+                    .unwrap_or(0)
             }
         };
         self.worker_cursor = cursor;
@@ -529,6 +636,9 @@ impl Model {
             self.pending_snapshot = true;
             due.push(Demand::Snapshot);
         }
+        if let Some(demand) = self.due_control.take() {
+            due.push(demand);
+        }
         if !self.pending_page
             && self.want_page.is_none()
             && self.page_kind == PageKind::Newest
@@ -573,7 +683,8 @@ impl Model {
         }
         match self.view {
             View::Main => self.handle_main(key.code),
-            View::Worker(_) | View::Finding(_) => match key.code {
+            View::Worker(id) => self.handle_worker(id, key.code),
+            View::Finding(_) => match key.code {
                 KeyCode::Esc => self.view = View::Main,
                 KeyCode::Char('h') => self.open_history(),
                 _ => {}
@@ -581,6 +692,55 @@ impl Model {
             View::History => self.handle_history(key.code),
         }
         Action::None
+    }
+
+    /// Detail-view keys. A pending kill confirmation or message input
+    /// swallows every key but its own answer; `q` is answered before this
+    /// dispatch, so quitting stays possible while either is active.
+    fn handle_worker(&mut self, id: u64, code: KeyCode) {
+        if self.confirm_kill.is_some() {
+            if code == KeyCode::Char('y') {
+                self.confirm_kill = None;
+                self.control_note = None;
+                self.due_control = Some(Demand::Kill(id));
+            } else {
+                self.confirm_kill = None;
+            }
+            return;
+        }
+        if let Some(text) = self.input.as_mut() {
+            match code {
+                KeyCode::Esc => self.input = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Enter => {
+                    let prompt = text.clone();
+                    self.input = None;
+                    if !prompt.is_empty() {
+                        self.control_note = None;
+                        self.due_control = Some(Demand::Message(id, prompt));
+                    }
+                }
+                KeyCode::Char(c) => text.push(c),
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KeyCode::Esc => self.view = View::Main,
+            KeyCode::Char('h') => self.open_history(),
+            KeyCode::Char('k') if self.control_available => self.confirm_kill = Some(id),
+            KeyCode::Char('i') if self.control_available => {
+                self.control_note = None;
+                self.due_control = Some(Demand::Interrupt(id));
+            }
+            KeyCode::Char('m') if self.control_available => {
+                self.control_note = None;
+                self.input = Some(String::new());
+            }
+            _ => {}
+        }
     }
 
     fn handle_main(&mut self, code: KeyCode) {
@@ -594,20 +754,62 @@ impl Model {
                 };
             }
             KeyCode::Enter => match self.focus {
-                Focus::Workers => {
-                    if let Some(row) = self.rows.get(self.worker_cursor) {
-                        self.view = View::Worker(row.id);
+                Focus::Workers => match self.visible_lines().get(self.worker_cursor) {
+                    Some(MainLine::Header(_)) => self.toggle_current_fold(),
+                    Some(MainLine::Worker(index)) => {
+                        if let Some(row) = self.rows.get(*index) {
+                            self.view = View::Worker(row.id);
+                        }
                     }
-                }
+                    None => {}
+                },
                 Focus::Findings => {
                     if self.finding_cursor < self.findings.len() {
                         self.view = View::Finding(self.finding_cursor);
                     }
                 }
             },
+            KeyCode::Char('z') if self.focus == Focus::Workers => self.toggle_current_fold(),
+            KeyCode::Char('Z') if self.focus == Focus::Workers => self.fold_all_toggle(),
             KeyCode::Char('h') => self.open_history(),
             _ => {}
         }
+    }
+
+    /// Folds or unfolds the controller of the current line; a no-op while
+    /// the table is flat.
+    fn toggle_current_fold(&mut self) {
+        if self.controller_names().len() <= 1 {
+            return;
+        }
+        let name = match self.visible_lines().get(self.worker_cursor) {
+            Some(MainLine::Header(name)) => Some(name.clone()),
+            Some(MainLine::Worker(index)) => self.rows.get(*index).map(Self::bucket_of),
+            None => None,
+        };
+        if let Some(name) = name {
+            if self.folded.contains(&name) {
+                self.folded.remove(&name);
+            } else {
+                self.folded.insert(name);
+            }
+            self.resolve_selection();
+        }
+    }
+
+    /// Folds every controller while any is unfolded, else unfolds all; a
+    /// no-op while the table is flat.
+    fn fold_all_toggle(&mut self) {
+        let names = self.controller_names();
+        if names.len() <= 1 {
+            return;
+        }
+        if names.iter().any(|name| !self.folded.contains(name)) {
+            self.folded = names;
+        } else {
+            self.folded.clear();
+        }
+        self.resolve_selection();
     }
 
     fn handle_history(&mut self, code: KeyCode) {
@@ -695,12 +897,15 @@ impl Model {
     fn move_cursor(&mut self, delta: isize) {
         match self.focus {
             Focus::Workers => {
+                let lines = self.visible_lines();
                 let next = self.worker_cursor as isize + delta;
                 if next >= 0 {
                     let next = next as usize;
-                    if next < self.rows.len() {
+                    if next < lines.len() {
                         self.worker_cursor = next;
-                        if let Some(row) = self.rows.get(next) {
+                        if let Some(MainLine::Worker(index)) = lines.get(next)
+                            && let Some(row) = self.rows.get(*index)
+                        {
                             self.selection = Some((self.instance.clone(), row.id));
                         }
                     }
@@ -959,38 +1164,76 @@ impl Model {
 
     fn render_workers(&self, frame: &mut Frame, area: Rect, labels: &BTreeMap<String, String>) {
         let (titles, widths) = self.worker_columns(area.width);
-        let rows = self
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| self.worker_row(row, index, area.width, labels))
-            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        let mut headers: Vec<(usize, String)> = Vec::new();
+        let mut cursor_on_worker = false;
+        for (position, line) in self.visible_lines().iter().enumerate() {
+            match line {
+                MainLine::Header(name) => {
+                    let count = self
+                        .rows
+                        .iter()
+                        .filter(|row| Self::bucket_of(row) == *name)
+                        .count();
+                    let marker = if self.folded.contains(name) {
+                        '\u{25B8}'
+                    } else {
+                        '\u{25BE}'
+                    };
+                    headers.push((position, format!("{marker} {name} ({count})")));
+                    rows.push(Row::new(Vec::<Cell>::new()));
+                }
+                MainLine::Worker(index) => {
+                    let row = &self.rows[*index];
+                    let selected = self.focus == Focus::Workers && position == self.worker_cursor;
+                    if selected {
+                        cursor_on_worker = true;
+                    }
+                    rows.push(self.worker_row(row, selected, area.width, labels));
+                }
+            }
+        }
         let mut title = "Workers".to_owned();
         if let Some(stale) = self.stale_for {
             title = format!("Workers (stale {})", age_dur(stale));
         }
-        let selected = (self.focus == Focus::Workers).then_some(self.worker_cursor);
+        let selected = cursor_on_worker.then_some(self.worker_cursor);
         let table = Table::new(rows, widths)
             .header(Row::new(titles.iter().map(|title| Cell::from(*title))))
             .column_spacing(2)
             .block(Block::bordered().title(title));
-        frame.render_stateful_widget(
-            table,
-            area,
-            &mut TableState::default().with_selected(selected),
-        );
+        let mut state = TableState::default().with_selected(selected);
+        frame.render_stateful_widget(table, area, &mut state);
+        // Controller headers are not table cells because their text must
+        // span the full width; the blank rows reserve the vertical space
+        // and the text is drawn over them after the table renders.
+        let offset = state.offset();
+        let left = area.x + 1;
+        let width = area.width.saturating_sub(2);
+        let last_row = area.bottom().saturating_sub(2);
+        for (position, text) in headers {
+            if position < offset || width == 0 {
+                continue;
+            }
+            let y = area.y + 2 + (position - offset) as u16;
+            if y <= last_row {
+                frame.render_widget(
+                    Paragraph::new(text).style(Style::default().bold()),
+                    Rect::new(left, y, width, 1),
+                );
+            }
+        }
     }
 
     fn worker_row(
         &self,
         row: &WorkerRow,
-        index: usize,
+        selected: bool,
         width: u16,
         labels: &BTreeMap<String, String>,
     ) -> Row<'static> {
         let wide = if self.all { 126 } else { 110 };
         let mid = if self.all { 82 } else { 66 };
-        let selected = self.focus == Focus::Workers && index == self.worker_cursor;
         let mut cells = Vec::new();
         cells.push(Cell::from(format!(
             "{}{}",
@@ -1102,6 +1345,7 @@ impl Model {
             Some(row) => {
                 let mut lines = vec![
                     field("source", row.source.clone()),
+                    field("controller", row.controller.clone()),
                     field("state", Some(worker_state(row))),
                     field("turn age", row.turn_ms.map(age_ms)),
                     field("permission wait", row.wait_ms.map(age_ms)),
@@ -1134,11 +1378,28 @@ impl Model {
             "ACP in {}B/{}f  out {}B/{}f",
             self.traffic[4], self.traffic[5], self.traffic[6], self.traffic[7],
         )));
+        if self.control_target == Some(id)
+            && let Some(activity) = &self.activity
+        {
+            lines.push(field("activity", Some(activity.clone())));
+        }
+        if let Some(note) = &self.control_note {
+            lines.push(Line::from(note.clone()));
+        }
+        let footer = if self.confirm_kill.is_some() {
+            format!("Kill worker {id}? y/N")
+        } else if let Some(text) = &self.input {
+            format!("message: {text}_")
+        } else if self.control_available {
+            FOOTER_DETAIL_CONTROL.to_owned()
+        } else {
+            format!("{FOOTER_DETAIL}  control unavailable: upgrade the daemon")
+        };
         let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
         let paragraph =
             Paragraph::new(lines).block(Block::bordered().title(format!("Worker {id}")));
         frame.render_widget(paragraph, chunks[0]);
-        frame.render_widget(Paragraph::new(FOOTER_DETAIL), chunks[1]);
+        frame.render_widget(Paragraph::new(footer), chunks[1]);
     }
 
     fn render_finding(&self, frame: &mut Frame, area: Rect, index: usize) {
@@ -1340,13 +1601,22 @@ fn history_selector(model: &Model, cwd: Option<&str>) -> (Option<String>, Option
     }
 }
 
-/// The connection to the daemon with its two in-flight operations.
+/// The connection to the daemon with its in-flight operations: one
+/// snapshot, one history page, and at most one worker control operation.
 struct Link {
     client: Option<Client>,
     socket: PathBuf,
     snapshot: Option<Op>,
     page: Option<Op>,
     page_generation: u64,
+    control: Option<(ControlKind, Op)>,
+}
+
+/// The worker control operation a `Link::control` slot carries.
+enum ControlKind {
+    Interrupt,
+    Kill,
+    Message,
 }
 
 impl Link {
@@ -1357,12 +1627,14 @@ impl Link {
             snapshot: None,
             page: None,
             page_generation: 0,
+            control: None,
         }
     }
 
     fn connect(&mut self, model: &mut Model, now: Instant) {
         match Client::connect(&self.socket, CONNECT) {
             Ok(client) => {
+                model.control_available = client.worker_control();
                 self.client = Some(client);
                 self.snapshot = None;
                 self.page = None;
@@ -1376,6 +1648,51 @@ impl Link {
         let Some(client) = self.client.as_ref() else {
             return;
         };
+        let kind = match &demand {
+            Demand::Interrupt(_) => Some(ControlKind::Interrupt),
+            Demand::Kill(_) => Some(ControlKind::Kill),
+            Demand::Message(..) => Some(ControlKind::Message),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if self.control.is_some() {
+                model.control_note = Some("control busy".to_owned());
+                return;
+            }
+            let request = match &demand {
+                Demand::Interrupt(worker) => Request::Interrupt {
+                    cwd: cwd.clone(),
+                    worker: *worker,
+                },
+                Demand::Kill(worker) => Request::Kill {
+                    cwd: cwd.clone(),
+                    worker: *worker,
+                },
+                Demand::Message(worker, prompt) => Request::Message {
+                    cwd: cwd.clone(),
+                    worker: *worker,
+                    prompt: prompt.clone(),
+                },
+                _ => return,
+            };
+            match client.request(request) {
+                Ok(op) => {
+                    let interrupt = matches!(kind, ControlKind::Interrupt);
+                    self.control = Some((kind, op));
+                    if let Demand::Interrupt(worker) | Demand::Kill(worker) = &demand {
+                        model.control_target = Some(*worker);
+                    } else if let Demand::Message(worker, _) = &demand {
+                        model.control_target = Some(*worker);
+                    }
+                    model.activity = None;
+                    if interrupt {
+                        model.control_note = Some("interrupt sent".to_owned());
+                    }
+                }
+                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+            }
+            return;
+        }
         let source = match &model.filter.source {
             SourceFilter::All => None,
             SourceFilter::Name(name) => Some(name.clone()),
@@ -1409,7 +1726,9 @@ impl Link {
                     },
                 }
             }
-            Demand::Connect => return,
+            Demand::Connect | Demand::Interrupt(_) | Demand::Kill(_) | Demand::Message(..) => {
+                return;
+            }
         };
         let sent = client.request(request);
         match sent {
@@ -1420,12 +1739,64 @@ impl Link {
                     self.page = Some(op);
                 }
                 Demand::Connect => {}
+                Demand::Interrupt(_) | Demand::Kill(_) | Demand::Message(..) => {}
             },
             Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
         }
     }
 
     fn drain(&mut self, model: &mut Model, now: Instant) {
+        if self.control.is_some() {
+            let (kind, op) = self.control.take().expect("the control op is pending");
+            match op.next(Duration::ZERO) {
+                Ok(Some(Reply::Update(value))) => {
+                    model.activity = Some(activity_text(&value));
+                    self.control = Some((kind, op));
+                }
+                Ok(Some(Reply::Permission {
+                    action, request, ..
+                })) => {
+                    let declined = op.decide(&action, &request.decline()).is_ok();
+                    if declined {
+                        model.control_note =
+                            Some("permission declined (approve via CLI)".to_owned());
+                    }
+                    self.control = Some((kind, op));
+                }
+                Ok(Some(Reply::Ok(value))) => {
+                    model.control_target = None;
+                    match kind {
+                        ControlKind::Message => {
+                            let stop = value
+                                .get("stopReason")
+                                .and_then(serde_json::Value::as_str)
+                                .map(clean)
+                                .unwrap_or_else(|| "-".into());
+                            let answer = value
+                                .get("answer")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|text| clean(text).chars().take(200).collect::<String>())
+                                .filter(|text| !text.is_empty())
+                                .unwrap_or_else(|| "(no answer)".to_owned());
+                            model.control_note = Some(format!("turn: {stop} — {answer}"));
+                        }
+                        ControlKind::Kill => model.control_note = Some("closed".to_owned()),
+                        ControlKind::Interrupt => {
+                            model.control_note = Some("interrupted".to_owned())
+                        }
+                    }
+                }
+                Ok(Some(Reply::Error { message, .. })) => {
+                    model.control_target = None;
+                    model.control_note = Some(format!("control failed: {}", clean(&message)));
+                }
+                Ok(Some(_)) | Ok(None) => self.control = Some((kind, op)),
+                Err(Failure::Closed | Failure::Io(_)) => {
+                    model.control_target = None;
+                    self.failed(model);
+                }
+            }
+        }
         if self.snapshot.is_some() {
             let op = self.snapshot.take().expect("the op is pending");
             match op.next(Duration::ZERO) {
@@ -1470,8 +1841,41 @@ impl Link {
         self.client = None;
         self.snapshot = None;
         self.page = None;
+        self.control = None;
         model.connection_lost(Instant::now());
     }
+}
+
+/// The board's progress line of one turn update, mapped like the CLI's
+/// stderr progress and cut to the activity budget.
+fn activity_text(value: &serde_json::Value) -> String {
+    let text = match value.get("kind").and_then(serde_json::Value::as_str) {
+        Some("thought") => format!(
+            "Thought: {}",
+            value
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        ),
+        Some("tool_call") => {
+            let label = value
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| value.get("toolCallId").and_then(serde_json::Value::as_str))
+                .unwrap_or_default();
+            match value.get("status").and_then(serde_json::Value::as_str) {
+                Some(status) => format!("Tool: {label} [{status}]"),
+                None => format!("Tool: {label}"),
+            }
+        }
+        Some(kind) => value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(|text| format!("{kind}: {text}"))
+            .unwrap_or_else(|| kind.to_owned()),
+        None => String::new(),
+    };
+    clean(&text).chars().take(256).collect()
 }
 
 pub(crate) fn clean(text: &str) -> String {
@@ -1590,6 +1994,7 @@ fn parse_worker(value: &serde_json::Value) -> Option<WorkerRow> {
         source: field_str(value, "source"),
         workspace: field_str(value, "workspace"),
         label: field_str(value, "label"),
+        controller: field_str(value, "controller"),
         state: value
             .get("state")
             .and_then(serde_json::Value::as_str)
@@ -2425,5 +2830,218 @@ mod tests {
         );
         assert_eq!(model.handle(key(KeyCode::Char('q'))), Action::Quit);
         assert_eq!(model.handle(ctrl(KeyCode::Char('c'))), Action::Quit);
+    }
+
+    fn worker_of_controller(
+        id: u64,
+        source: Option<&str>,
+        state: &str,
+        controller: Option<&str>,
+    ) -> Value {
+        let mut worker = worker(id, source, state);
+        worker["controller"] = match controller {
+            Some(name) => json!(name),
+            None => Value::Null,
+        };
+        worker
+    }
+
+    fn grouped() -> Value {
+        let mut value = f8();
+        value["workers"] = json!([
+            worker_of_controller(3, Some("pi"), "busy", Some("agy")),
+            worker_of_controller(7, Some("codex"), "busy", Some("codex")),
+            worker_of_controller(9, None, "starting", None),
+        ]);
+        // resolve_selection prefers the waiting worker 7.
+        value["workers"][1]["permissionWaitMs"] = json!(80000);
+        value
+    }
+
+    fn grouped_model() -> Model {
+        let mut model = Model::new(false);
+        model.connected(Instant::now());
+        model.apply_snapshot(&grouped(), Instant::now());
+        model
+    }
+
+    fn line_names(model: &Model) -> Vec<String> {
+        model
+            .visible_lines()
+            .iter()
+            .map(|line| match line {
+                MainLine::Header(name) => format!("header:{name}"),
+                MainLine::Worker(index) => format!("worker:{}", model.rows[*index].id),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_controllers_group_under_headers_with_unknown_last() {
+        let model = grouped_model();
+        assert_eq!(
+            line_names(&model),
+            [
+                "header:agy",
+                "worker:3",
+                "header:codex",
+                "worker:7",
+                "header:unknown",
+                "worker:9",
+            ]
+        );
+        let text = screen(&model, 120, 40);
+        assert!(text.contains("\u{25BE} agy (1)"), "{text}");
+        assert!(text.contains("\u{25BE} codex (1)"), "{text}");
+        // The ID column clips the longest header at this width.
+        assert!(text.contains("\u{25BE} unknown ("), "{text}");
+    }
+
+    #[test]
+    fn a_single_controller_renders_flat_and_fold_keys_do_nothing() {
+        let (mut model, _) = model_with_f8();
+        assert!(
+            model
+                .visible_lines()
+                .iter()
+                .all(|line| matches!(line, MainLine::Worker(_)))
+        );
+        model.handle(key(KeyCode::Char('z')));
+        model.handle(key(KeyCode::Char('Z')));
+        assert!(model.folded.is_empty());
+        let text = screen(&model, 120, 40);
+        assert!(!text.contains("unknown ("), "{text}");
+    }
+
+    #[test]
+    fn folding_hides_member_rows_and_keeps_the_header_count() {
+        let mut model = grouped_model();
+        // resolve_selection parks the cursor on the waiting worker 7.
+        model.handle(key(KeyCode::Char('z')));
+        assert_eq!(
+            line_names(&model),
+            [
+                "header:agy",
+                "worker:3",
+                "header:codex",
+                "header:unknown",
+                "worker:9"
+            ]
+        );
+        let instance = model.instance.clone();
+        assert_eq!(model.selection, Some((instance, 7)));
+        assert!(matches!(
+            model.visible_lines().get(model.worker_cursor),
+            Some(MainLine::Header(name)) if name == "codex"
+        ));
+        let text = screen(&model, 120, 40);
+        assert!(text.contains("\u{25B8} codex (1)"), "{text}");
+        assert!(text.contains("\u{25BE} agy (1)"), "{text}");
+    }
+
+    #[test]
+    fn fold_all_and_enter_on_a_header_toggle_folds() {
+        let mut model = grouped_model();
+        model.handle(key(KeyCode::Char('Z')));
+        assert_eq!(
+            line_names(&model),
+            ["header:agy", "header:codex", "header:unknown"]
+        );
+        model.handle(key(KeyCode::Char('Z')));
+        assert_eq!(
+            line_names(&model),
+            [
+                "header:agy",
+                "worker:3",
+                "header:codex",
+                "worker:7",
+                "header:unknown",
+                "worker:9"
+            ]
+        );
+        // resolve_selection parks the cursor on the waiting worker 7; one
+        // Up reaches the codex header.
+        model.handle(key(KeyCode::Up));
+        assert!(matches!(
+            model.visible_lines().get(model.worker_cursor),
+            Some(MainLine::Header(name)) if name == "codex"
+        ));
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(
+            line_names(&model),
+            [
+                "header:agy",
+                "worker:3",
+                "header:codex",
+                "header:unknown",
+                "worker:9"
+            ]
+        );
+        model.handle(key(KeyCode::Enter));
+        assert!(model.folded.is_empty());
+    }
+
+    #[test]
+    fn a_selection_survives_a_refresh_while_its_controller_is_folded() {
+        let mut model = grouped_model();
+        model.handle(key(KeyCode::Char('z')));
+        let now = Instant::now();
+        model.apply_snapshot(&grouped(), now);
+        let instance = model.instance.clone();
+        assert_eq!(model.selection, Some((instance, 7)));
+        assert!(matches!(
+            model.visible_lines().get(model.worker_cursor),
+            Some(MainLine::Header(name)) if name == "codex"
+        ));
+    }
+
+    #[test]
+    fn detail_keys_drive_control_only_when_advertised() {
+        let (mut model, _) = model_with_f8();
+        model.view = View::Worker(7);
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, None, "no control without the flag");
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(model.due_control, None);
+        model.handle(key(KeyCode::Char('m')));
+        assert_eq!(model.input, None);
+        let text = screen(&model, 120, 40);
+        assert!(
+            text.contains("control unavailable: upgrade the daemon"),
+            "{text}"
+        );
+
+        model.control_available = true;
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, Some(7));
+        model.handle(key(KeyCode::Char('n')));
+        assert_eq!(
+            model.confirm_kill, None,
+            "a declined confirmation sends nothing"
+        );
+        assert_eq!(model.due_control, None);
+        model.handle(key(KeyCode::Char('k')));
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.due_control, Some(Demand::Kill(7)));
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(model.due_control, Some(Demand::Interrupt(7)));
+        model.handle(key(KeyCode::Char('m')));
+        assert_eq!(model.input, Some(String::new()));
+        for c in "notify".chars() {
+            model.handle(key(KeyCode::Char(c)));
+        }
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.input, None);
+        assert_eq!(model.due_control, Some(Demand::Message(7, "notify".into())));
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        model.handle(key(KeyCode::Esc));
+        assert_eq!(model.input, None, "an empty editor cancels");
+        assert_eq!(
+            model.due_control,
+            Some(Demand::Message(7, "notify".into())),
+            "cancel leaves the earlier demand"
+        );
+        assert_eq!(model.handle(key(KeyCode::Char('q'))), Action::Quit);
     }
 }

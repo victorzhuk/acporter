@@ -30,7 +30,7 @@ For Codex, print the instructions:
 acporter setup codex
 ```
 
-Run the printed `codex mcp add` command. It contains the absolute path of the `acporter` executable that produced the instructions and the `stdio-bridge` argument. Check that this is the installed executable you intend to use. Then verify:
+Run the printed `codex mcp add` command. It contains the absolute path of the `acporter` executable that produced the instructions and the `stdio-bridge` argument. Check that this is the installed executable you intend to use. Set `tool_timeout_sec = 1865` in the printed destination, then verify:
 
 ```sh
 acporter setup codex --verify
@@ -55,6 +55,8 @@ The instruction is `agy mcp add acporter <acporter> stdio-bridge`, which writes 
 
 `agy mcp list` must list `acporter` as an enabled stdio server with the registered command and `stdio-bridge`. Verify checks the bridge tool list independently.
 
+With agy 1.5.20, registration verification succeeded and a print-mode prompt returned `ok`. The native swarm pane, `acp_send`, agy-origin attribution, and tool-call timeout were not exercised.
+
 ## Pi
 
 The instruction is `pi mcp add acporter -- <acporter> stdio-bridge`, which writes `mcpServers.acporter` in `$PI_CODING_AGENT_DIR/mcp.json`, or `$HOME/.pi/agent/mcp.json` when the override is unset.
@@ -63,9 +65,15 @@ The instruction is `pi mcp add acporter -- <acporter> stdio-bridge`, which write
 
 ## Codex
 
-The instruction is `codex mcp add acporter -- <acporter> stdio-bridge`, which writes `[mcp_servers.acporter]` to `$CODEX_HOME/config.toml`. The default Codex home is `$HOME/.codex`. With `--profile <name>` the profile file `$CODEX_HOME/<name>.config.toml` overlays the base keys: an `acporter` entry there replaces the one in the base file.
+The instruction is `codex mcp add acporter -- <acporter> stdio-bridge`, which writes `[mcp_servers.acporter]` to `$CODEX_HOME/config.toml`. The default Codex home is `$HOME/.codex`. With `--profile <name>`, keys in `$CODEX_HOME/<name>.config.toml` overlay the base entry. Keys absent from the profile still come from the base entry.
 
-`codex mcp get acporter --json` with the same profile selection verifies the effective command, arguments, and enabled status. It does not start the server. Codex 0.172.0 `app-server` could not load the bridge tools through `mcpServerStatus/list` in a fresh disposable home. Verify uses native cfg readback and an independent bridge `tools/list` check instead, with or without a profile.
+Set `tool_timeout_sec = 1865` on `[mcp_servers.acporter]` in the destination printed by setup. This covers up to 60 seconds for startup, 1800 seconds for a turn, and five seconds for reply cleanup. `codex mcp get acporter --json` checks the effective command, arguments, enabled status, and minimum timeout with the same profile selection. It does not start the server.
+
+Verify uses native cfg readback and an independent bridge `tools/list` check. It does not prove that Codex can load or call the tools.
+
+In a disposable Codex 0.172.0 `app-server`, the MCP child started without `XDG_RUNTIME_DIR`. The bridge refused a shared fallback and exited before `initialize`. Passing the daemon's private runtime directory as `XDG_RUNTIME_DIR` in `[mcp_servers.acporter.env]` let Codex list all four tools. The thread-scoped bridge inherited the thread workspace. The separate bridge started for global discovery ran in `CODEX_HOME`.
+
+The live `codex exec` probe with the original registration completed without an acporter tool call. End-to-end calls, workspace isolation, permission prompts, and native subagent behavior remain unverified.
 
 ## omp
 

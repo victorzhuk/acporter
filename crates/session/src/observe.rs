@@ -123,6 +123,7 @@ pub enum Fact {
         worker: WorkerId,
         source: String,
         workspace: PathBuf,
+        controller: Option<String>,
     },
     Ready {
         worker: WorkerId,
