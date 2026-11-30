@@ -91,13 +91,41 @@ Select an existing profile with `--profile <name>`. The instruction is one `@dee
 
 `dsh --profile <name> --dump-config` checks that the composed profile contains one matching enabled row. It rewrites `<profile dir>/cordis.yml`, as dsh does at boot. Verify checks the bridge tool list independently.
 
+## droid
+
+The instruction is `droid mcp add acporter <acporter> stdio-bridge`. It writes
+`mcpServers.acporter` in `$HOME/.factory/mcp.json`, or
+`$FACTORY_HOME_OVERRIDE/.factory/mcp.json` when the override is set. A relative
+override resolves against the caller's working directory. droid does not accept
+`--profile`.
+
+Verify refuses any project or folder definition named `acporter`, even an exact
+match. With a Git root, it checks `.factory/mcp.json` from the working directory
+through the nearest Git root. Without one, it checks only the working directory.
+In the droid 1.23.0 probe, nearer folder definitions took precedence over the Git
+root and user definitions. Files above the Git root and `.mcp.json` imports
+were not applied.
+
+Native readback runs `droid mcp list` from `/` with the C locale. It connects to
+configured user servers and requires the `acporter connected user stdio` row.
+The row does not include the launch command, so verify checks the user file
+separately and checks the bridge tool list independently.
+
+Registration verification passed with droid 1.23.0 in a disposable home and on
+the operator installation. An operator `acporter spawn droid` returned an
+authentication-required error before producing a handle. No droid process
+remained. The worker lifecycle and tool-call timeout behavior were not exercised.
+
 ## State
 
 Setup keeps no state and needs no recovery. `acporter install` keeps its own verified backups for the binary and the unit.
 
 ## Acceptance record
 
-Recorded 2026-11-28 on Linux in disposable homes. Each row applied the printed registration, then ran `acporter setup <host> --verify`. Destinations below no longer exist.
+Recorded on Linux in disposable homes on 2026-11-28, with droid recorded on
+2026-11-30. Each row applied the printed registration, then ran
+`acporter setup <host> --verify`. Destinations below no longer exist. The droid
+destination is shown as a placeholder.
 
 ```text
 SETUP_RECORD | pi | 1.7.0 | /tmp/.tmpNlr1ib/.pi/agent/mcp.json | registered | pi mcp list
@@ -105,4 +133,5 @@ SETUP_RECORD | codex | codex-cli 0.172.0 | /tmp/.tmpqEjWul/.codex/config.toml | 
 SETUP_RECORD | omp | omp/19.2.1 | /tmp/.tmpYkbALv/.omp/agent/mcp.json | registered | config readback, bridge tools/list
 SETUP_RECORD | dsh | 0.2.2-rc.5 | /tmp/.tmpY6taA5/.dsh/profiles/acp/cordis.patch.yml | registered | dsh --dump-config, bridge tools/list
 SETUP_RECORD | agy | 1.5.19 | /tmp/.tmpZeoynx/.gemini/config/mcp_config.json | registered | agy mcp list, bridge tools/list
+SETUP_RECORD | droid | 1.23.0 | <disposable-home>/.factory/mcp.json | registered | droid mcp list, bridge tools/list
 ```

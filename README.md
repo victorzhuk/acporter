@@ -1,6 +1,6 @@
 # acporter
 
-A same-user broker for ACP coding agents. A parent agent (Codex, agy, Pi, omp, dsh) hands turns to local ACP sources (`agy`, `dsh`, `omp`) through four MCP tools or the `acporter` CLI. One daemon owns every worker under a memory limit, a workspace scope and a session state.
+A same-user broker for ACP coding agents. A parent agent (Codex, agy, Pi, omp, dsh, droid) hands turns to local ACP sources (`agy`, `dsh`, `omp`, `droid`) through four MCP tools or the `acporter` CLI. One daemon owns every worker under a memory limit, a workspace scope and a session state.
 
 ## Install
 
@@ -59,7 +59,7 @@ acporter --json send "$handle" "list its public API"
 acporter --json close "$handle"
 ```
 
-Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, and `omp`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, and dsh. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools.
+Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, `omp`, and `droid`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, dsh, and droid. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools.
 
 ## agy swarm board
 
