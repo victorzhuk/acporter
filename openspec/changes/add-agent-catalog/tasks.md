@@ -2,49 +2,66 @@
 
 ## 1. Registry
 
-- [ ] 1.1 Add agent definitions, bounds, trusted parsing, lookup, and diagnostics in `crates/session/src/registry.rs`. Verify valid, malformed, duplicate, unknown-key, unknown-source, and limit cases with registry unit tests.
-- [ ] 1.2 Reject `[fleets.*]` until the fleets change. Parse agents without `[sources]`, merge overrides before reference validation, and reject packaged agent definitions.
+- [x] 1.1 Add agent definitions, bounds, trusted parsing, lookup, and diagnostics in `crates/session/src/registry.rs`. Verify valid, malformed, duplicate, unknown-key, unknown-source, and limit cases with registry unit tests.
+- [x] 1.2 Reject `[fleets.*]` until the fleets change. Parse agents without `[sources]`, merge overrides before reference validation, and reject packaged agent definitions.
 
 ## 2. ACP selection
 
-- [ ] 2.1 Verify exact `name` and `value` matching without cross-key fallback. Cover collisions, grouped and flat options, duplicate controls, ambiguity, refusal, and unchanged raw role behavior.
-- [ ] 2.2 Verify fresh control state, complete bundle confirmation after later changes, one absolute deadline, cancellation, cleanup, and no prompt or retry.
+- [x] 2.1 Verify exact `name` and `value` matching without cross-key fallback. Cover collisions, grouped and flat options, duplicate controls, ambiguity, refusal, and unchanged raw role behavior.
+- [x] 2.2 Verify fresh control state, complete bundle confirmation after later changes, one absolute deadline, cancellation, cleanup, and no prompt or retry.
 
 ## 3. Supervisor and fixture
 
-- [ ] 3.1 Replace spawn entry points and migrate all callers in `crates/session/src/supervisor.rs`, `crates/acporter/src/daemon.rs`, and `crates/session/tests/supervisor.rs`. Verify binding priority, missing executables, pinned sources, unknown or disabled agents, and worker cleanup with fixture tests.
-- [ ] 3.2 Add `ACP_PEER_CONTROLS` JSON controls to `crates/session/src/bin/acp_peer.rs`. Accept every advertised control and append `config:<id>=<value>;` to answers in application order. Verify the fixture reports each applied selection in order.
-- [ ] 3.3 Carry agent identity through status and starting facts. Verify selected agents and raw sources produce the specified name or null.
+- [x] 3.1 Replace spawn entry points and migrate all callers in `crates/session/src/supervisor.rs`, `crates/acporter/src/daemon.rs`, and `crates/session/tests/supervisor.rs`. Verify binding priority, missing executables, pinned sources, unknown or disabled agents, and worker cleanup with fixture tests.
+- [x] 3.2 Add `ACP_PEER_CONTROLS` JSON controls to `crates/session/src/bin/acp_peer.rs`. Accept every advertised control and append `config:<id>=<value>;` to answers in application order. Verify the fixture reports each applied selection in order.
+- [x] 3.3 Carry agent identity through status and starting facts. Verify selected agents and raw sources produce the specified name or null.
 - [ ] 3.4 Qualify the trusted Codex read-only bundle with disposable edit and process write-denial tests for creation, modification, and deletion. Cover workspace aliases and descendants. Prove writable control under identical filesystem permissions.
 - [ ] 3.5 Verify namespace mount installation before ACP launch, failed isolation, delegated writes, escalation refusal, changed profiles, unknown coverage, later turns, pinned denial, and no prompt. Keep unqualified candidates and empty seed roles out of runnable discovery.
 
+```text
+P1_OPERATOR | ReadOnlyPaths | DENIED | 1464 1433 0:43 /acp-ro-probe-Bup1Na /tmp/acp-ro-probe-Bup1Na ro,nosuid,nodev shared:1084 master:85 - tmpfs tmpfs rw,nr_inodes=1048576,inode64,huge=advise,usrquota
+P1_DISPOSABLE | ReadOnlyPaths | DENIED | 1464 1433 0:43 /acp-ro-probe-aMvSrW /tmp/acp-ro-probe-aMvSrW ro,nosuid,nodev shared:1084 master:85 - tmpfs tmpfs rw,nr_inodes=1048576,inode64,huge=advise,usrquota
+```
+
+Both positive controls wrote successfully. Fixture tests covered the writable path and rejected unqualified requests with and without a pin. The operator skipped the live Codex proof, so there is no `READONLY_RECORD` and the qualification table is empty. Tasks 3.4 and 3.5 remain open for positive launch enforcement and provider qualification, including delegated writes, escalation and later turns.
+
 ## 4. IPC, daemon, client
 
-- [ ] 4.1 Add agent spawn fields, validation, catalog reply, and hello capability to `crates/acporter/src/ipc.rs`, `crates/acporter/src/daemon.rs`, and `crates/acporter/src/client.rs`. Verify IPC parsing, ordered catalog output, and refusal before writes to legacy daemons.
-- [ ] 4.2 Verify exact launch executable search, non-executable candidates, empty and conflicting fields, no preflight process or prompt, and boolean-only legacy negotiation.
-- [ ] 4.3 Verify sorted safe source names, newline and control rejection, disabled rows, maximal escaped and multibyte inventories, and startup rejection above the complete 1-MiB response budget.
+- [x] 4.1 Add agent spawn fields, validation, catalog reply, and hello capability to `crates/acporter/src/ipc.rs`, `crates/acporter/src/daemon.rs`, and `crates/acporter/src/client.rs`. Verify IPC parsing, ordered catalog output, and refusal before writes to legacy daemons.
+- [x] 4.2 Verify exact launch executable search, non-executable candidates, empty and conflicting fields, no preflight process or prompt, and boolean-only legacy negotiation.
+- [x] 4.3 Verify sorted safe source names, newline and control rejection, disabled rows, maximal escaped and multibyte inventories, and startup rejection above the complete 1-MiB response budget.
 
 ## 5. MCP and CLI
 
-- [ ] 5.1 Add `acp_spawn` agent validation and catalog descriptions in `crates/acporter/src/mcp.rs`. Verify invalid arguments do not contact the daemon and an unavailable catalog preserves the base tools.
-- [ ] 5.2 Add agent spawning, `agents`, JSON, status columns, and help in `crates/acporter/src/cli.rs`, `crates/acporter/src/help.rs`, and `crates/acporter/src/main.rs`. Verify parsing, human output, JSON output, and legacy daemon diagnostics.
-- [ ] 5.3 Verify eligible discovery excludes disabled and unqualified agents, preserves raw sources for an empty catalog, and hides values, paths, and policy. Cover Unicode-safe 6,000-character complete-line truncation and exact omitted counts.
-- [ ] 5.4 Verify discovery timeout does not block pending requests. Verify fresh discovery after recovery and no caching of dynamic or fallback lists.
-- [ ] 5.5 Verify global `--json`, existing help scenarios, flag-looking prompt data, duplicate prefixes and options, terminal, redirected and explicit JSON, and legacy and current status shapes.
+- [x] 5.1 Add `acp_spawn` agent validation and catalog descriptions in `crates/acporter/src/mcp.rs`. Verify invalid arguments do not contact the daemon and an unavailable catalog preserves the base tools.
+- [x] 5.2 Add agent spawning, `agents`, JSON, status columns, and help in `crates/acporter/src/cli.rs`, `crates/acporter/src/help.rs`, and `crates/acporter/src/main.rs`. Verify parsing, human output, JSON output, and legacy daemon diagnostics.
+- [x] 5.3 Verify eligible discovery excludes disabled and unqualified agents, preserves raw sources for an empty catalog, and hides values, paths, and policy. Cover Unicode-safe 6,000-character complete-line truncation and exact omitted counts.
+- [x] 5.4 Verify discovery timeout does not block pending requests. Verify fresh discovery after recovery and no caching of dynamic or fallback lists.
+- [x] 5.5 Verify global `--json`, existing help scenarios, flag-looking prompt data, duplicate prefixes and options, terminal, redirected and explicit JSON, and legacy and current status shapes.
 
 ## 6. Telemetry label
 
-- [ ] 6.1 Add worker agent labels to telemetry observations and snapshot rows. Update shape assertions in `crates/acporter/tests/telemetry.rs`, `crates/acporter/tests/board.rs`, and `crates/acporter/tests/swarm.rs`. Verify name and null cases.
-- [ ] 6.2 Verify matched model display name against the local approved list across status, snapshot, catalog selection, and swarm. A known multiword label is published and an unapproved path is not. Verify null attribution differs from the board `unknown` bucket and swarm poster identity remains unchanged.
+- [x] 6.1 Add worker agent labels to telemetry observations and snapshot rows. Update shape assertions in `crates/acporter/tests/telemetry.rs`, `crates/acporter/tests/board.rs`, and `crates/acporter/tests/swarm.rs`. Verify name and null cases.
+- [x] 6.2 Verify matched model display name against the local approved list across status, snapshot, catalog selection, and swarm. A known multiword label is published and an unapproved path is not. Verify null attribution differs from the board `unknown` bucket and swarm poster identity remains unchanged.
 
 ## 7. Documentation
 
-- [ ] 7.1 Document agent catalog configuration and selection in `docs/agents.md` and `README.md`. Verify examples against the implemented registry and CLI.
+- [x] 7.1 Document agent catalog configuration and selection in `docs/agents.md` and `README.md`. Verify examples against the implemented registry and CLI.
 - [ ] 7.2 Update seed roles, aliases, and imported descriptions. Omit unqualified read-only bindings and roles without eligible bindings. Retain positive selection examples for writable or qualified roles and pinned denial examples for unqualified roles.
+
+The writable selection and unqualified pin examples passed the registry parser test. Task 7.2 remains open. This change has no seed artifact to update, and there is no qualified read-only example.
 
 ## 8. Verification
 
-- [ ] 8.1 Run `make test` and record its result.
+- [x] 8.1 Run `make test` and record its result.
 - [ ] 8.2 Run fixture cases for every agent catalog scenario. Record results for binding order, selection confirmation, failures, listing, and identity.
-- [ ] 8.3 Run relevant IPC and MCP cases in `crates/acporter/tests/access.rs` and `crates/acporter/tests/daemon.rs`. Verify legacy daemon refusal and record results.
-- [ ] 8.4 Run `openspec validate add-agent-catalog --type change --strict --no-interactive` and record the result.
+- [x] 8.3 Run relevant IPC and MCP cases in `crates/acporter/tests/access.rs` and `crates/acporter/tests/daemon.rs`. Verify legacy daemon refusal and record results.
+- [x] 8.4 Run `openspec validate add-agent-catalog --type change --strict --no-interactive` and record the result.
+
+`make test` exited 0 with 417 passing tests, including all 15 board cases. Strict OpenSpec validation reported the change valid. Formatting passed. Workspace Clippy reported only the four remaining baseline warnings.
+
+The disposable manager passed supervisor (21/21), access (17/17), bridge (21/21), daemon (35/35), nested (5/5), and swarm (6/6). These cases verified binding order and pins, confirmation before the first prompt, cleanup on refusal, catalog discovery and legacy refusal, and worker identity.
+
+Telemetry passed 18 of 19 manager cases. `snapshot_scopes_split_workspaces_and_report_samples` expected `["agy","dsh","omp","peer"]` but received `["agy","droid","dsh","omp","peer"]`. The same failure reproduced on the unchanged `d22f66d` baseline. After the review fixes, the targeted catalog snapshot case also passed with approved, unapproved and absent model labels.
+
+Task 8.2 remains open for the qualified read-only fixture. The change remains unarchived.
