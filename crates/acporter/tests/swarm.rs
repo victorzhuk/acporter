@@ -8,11 +8,12 @@ mod support;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write as _};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -140,6 +141,82 @@ fn spawn_bare_watch(runtime: &Path, id: &str) -> (Child, Receiver<String>) {
     (child, rx)
 }
 
+/// The scripted-socket watcher with the reader side of stdout left in the
+/// test's hands, so the test controls exactly when that side closes.
+fn spawn_bare_watch_holding_stdout(runtime: &Path, id: &str) -> (Child, BufReader<ChildStdout>) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .arg("swarm")
+        .args(["--json", "--watch", id])
+        .env("XDG_RUNTIME_DIR", runtime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the watcher starts");
+    let stdout = child.stdout.take().expect("stdout is piped");
+    (child, BufReader::new(stdout))
+}
+
+/// One line or `None` past the deadline: the child's stdout descriptor is
+/// polled nonblocking, so a silent watcher cannot hang the scenario.
+fn read_line_bounded(reader: &mut BufReader<ChildStdout>, deadline: Duration) -> Option<String> {
+    let fd = reader.get_ref().as_raw_fd();
+    // SAFETY: `fd` is the reader's own descriptor and stays valid for the
+    // whole call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "the stdout flags are readable");
+    // SAFETY: the same descriptor, with the flags just read.
+    assert!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
+        "the stdout descriptor turns nonblocking"
+    );
+    let end = Instant::now() + deadline;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => return Some(line),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::Interrupted =>
+            {
+                assert!(
+                    Instant::now() < end,
+                    "the watcher wrote no document in time"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the watcher stdout cannot be read: {error}"),
+        }
+    }
+}
+
+/// Reads the scripted socket to EOF, proving the watcher released its
+/// observation; false when the connection outlives the deadline.
+fn read_to_eof(conn: &mut Conn, deadline: Duration) -> bool {
+    let end = Instant::now() + deadline;
+    loop {
+        conn.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("the read timeout is set");
+        let mut line = String::new();
+        match conn.reader.read_line(&mut line) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= end {
+                    return false;
+                }
+            }
+            Err(error) => panic!("the scripted server cannot read: {error}"),
+        }
+    }
+}
+
 fn next_doc(
     rx: &Receiver<String>,
     deadline: Duration,
@@ -211,6 +288,36 @@ fn watch_exit_and_stop(child: Child) {
     assert_eq!(code, 0, "stdin EOF exits cleanly");
 }
 
+/// The spawn frame carrying a `--role` selection over the socket.
+fn role_spawn(ws: &Path, role: &str) -> Value {
+    let mut frame = spawn(ws, "peer", "notify");
+    frame["role"] = json!(role);
+    frame
+}
+
+/// One roster snapshot of the daemon scope: the viewer's stdout, asserted
+/// to have exited cleanly.
+fn roster_stdout(daemon: &Daemon, id: &str) -> String {
+    let output = daemon
+        .command(&["swarm", "--json", "--roster-only", id])
+        .output()
+        .expect("the viewer runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Parses the one roster line into its document.
+fn roster_doc(stdout: &str) -> Value {
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    serde_json::from_str(lines[0]).expect("the roster parses")
+}
+
 #[test]
 fn swarm_usage_errors_point_at_the_synopses() {
     let swarm = "acporter swarm [--watch | --roster-only] [--db <PATH>] <ID>...";
@@ -269,9 +376,20 @@ fn setup_anchors_a_conversation_idempotently() {
         stdout.contains(&format!("acporter swarm --json --roster-only {id}")),
         "{stdout}"
     );
+    assert!(
+        stdout.contains(&format!("acporter swarm --json --watch {id}")),
+        "{stdout}"
+    );
     assert!(stdout.contains("anchor: written"), "{stdout}");
     assert!(stdout.contains("board: written"), "{stdout}");
-    assert!(stdout.contains("Alt+S"), "{stdout}");
+    assert!(
+        stdout.contains("native board: agy 1.5.20 rejects this backend"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Alt+S"),
+        "setup promises no hotkey success: {stdout}"
+    );
 
     let anchor = app
         .path()
@@ -712,6 +830,91 @@ fn a_snapshot_error_reconnects_and_replays_a_full_document() {
     server.join().expect("the scripted server joins");
 }
 
+/// A broken stdout must end the watcher and release its observation: with
+/// the reader side of the pipe closed, the next delta write fails, the
+/// process exits, and the scripted socket reads EOF.
+#[test]
+fn a_broken_stdout_ends_the_watcher_and_releases_the_socket() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let id = daemon_swarm_id();
+    let (child, mut stdout) = spawn_bare_watch_holding_stdout(runtime.path(), &id);
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut conn = Conn::accept(&listener);
+        conn.handshake();
+        let observe_id = conn.request_id("observe");
+        let snapshot_id = conn.request_id("snapshot");
+        conn.write(&format!(
+            "{}\n",
+            json!({ "id": snapshot_id, "ok": {
+                "v": 1, "instance": "scripted", "workers": [], "workspaces": [],
+            }})
+        ));
+        assert!(
+            closed_rx.recv_timeout(AWAIT).is_ok(),
+            "the reader side never closed"
+        );
+        conn.write(&observation_frame(observe_id, "capacity"));
+        assert!(
+            read_to_eof(&mut conn, AWAIT),
+            "the watcher held the observation open past a broken stdout"
+        );
+    });
+
+    let line =
+        read_line_bounded(&mut stdout, AWAIT).expect("the watcher emits the opening document");
+    let doc: Value = serde_json::from_str(line.trim_end()).expect("the document parses");
+    assert_eq!(doc["since"], json!(0), "{doc}");
+
+    drop(stdout);
+    assert!(closed_tx.send(()).is_ok(), "the scripted server is gone");
+    let code = wait_exit(child, Duration::from_secs(10));
+    assert_eq!(code, 0, "a broken stdout exits cleanly");
+    server.join().expect("the scripted server joins");
+}
+
+/// stdin EOF must release the watcher: the process exits cleanly and the
+/// scripted socket reads EOF, so no orphan observation survives.
+#[test]
+fn stdin_eof_releases_the_watcher_socket() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let id = daemon_swarm_id();
+    let (mut child, rx) = spawn_bare_watch(runtime.path(), &id);
+    let (eof_tx, eof_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut conn = Conn::accept(&listener);
+        conn.handshake();
+        let _ = conn.request_id("observe");
+        let snapshot_id = conn.request_id("snapshot");
+        conn.write(&format!(
+            "{}\n",
+            json!({ "id": snapshot_id, "ok": {
+                "v": 1, "instance": "scripted", "workers": [], "workspaces": [],
+            }})
+        ));
+        assert!(
+            eof_rx.recv_timeout(AWAIT).is_ok(),
+            "the watcher never exited"
+        );
+        assert!(
+            read_to_eof(&mut conn, AWAIT),
+            "the watcher held the observation open past stdin EOF"
+        );
+    });
+
+    let first = next_doc(&rx, AWAIT, |_| true);
+    assert_eq!(first["since"], json!(0));
+    drop(rx);
+    drop(child.stdin.take());
+    watch_exit_and_stop(child);
+    assert!(eof_tx.send(()).is_ok(), "the scripted server is gone");
+    server.join().expect("the scripted server joins");
+}
+
 #[test]
 fn the_roster_refuses_an_unreachable_daemon_in_one_line() {
     let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
@@ -811,6 +1014,73 @@ fn the_roster_lists_the_live_member() {
     client.call(close(ws.path(), &handle), CALL);
 }
 
+/// The roster publishes only the approved display label: a confirmed
+/// `Gemini 3.8 Flash` selection shows under its approved name, while a
+/// source-confirmed unapproved path stays empty and its name never
+/// reaches the roster.
+#[ignore]
+#[test]
+fn the_roster_publishes_the_approved_model_and_hides_the_unapproved() {
+    let id = daemon_swarm_id();
+
+    let approved = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[("ACP_PEER_META_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash")],
+        &[],
+    );
+    let ws = private_dir();
+    let mut client = approved.client();
+    let handle = handle_of(ok_of(
+        client.call(role_spawn(ws.path(), "Gemini 3.8 Flash"), CALL),
+    ));
+    wait_state(&mut client, ws.path(), &handle, "idle");
+
+    let stdout = roster_stdout(&approved, &id);
+    let doc = roster_doc(&stdout);
+    assert_eq!(doc["swarm_id"], json!(id));
+    assert!(
+        !has_hex64(&stdout),
+        "no handle reaches the roster: {stdout}"
+    );
+    let members = doc["members"].as_object().expect("members is an object");
+    assert_eq!(members.len(), 1, "{members:?}");
+    let member = members.values().next().expect("one member");
+    assert_eq!(member["model"], json!("Gemini 3.8 Flash"), "{member}");
+    assert!(
+        member["controller"].is_null() || member["controller"].is_string(),
+        "the controller stays data: {member}"
+    );
+    client.call(close(ws.path(), &handle), CALL);
+
+    let secret = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[("ACP_PEER_META_MODELS", "secret/model=secret/model")],
+        &[],
+    );
+    let ws = private_dir();
+    let mut client = secret.client();
+    let handle = handle_of(ok_of(
+        client.call(role_spawn(ws.path(), "secret/model"), CALL),
+    ));
+    wait_state(&mut client, ws.path(), &handle, "idle");
+
+    let stdout = roster_stdout(&secret, &id);
+    let doc = roster_doc(&stdout);
+    assert!(
+        !has_hex64(&stdout),
+        "no handle reaches the roster: {stdout}"
+    );
+    let members = doc["members"].as_object().expect("members is an object");
+    assert_eq!(members.len(), 1, "{members:?}");
+    let member = members.values().next().expect("one member");
+    assert_eq!(member["model"], json!(""), "{member}");
+    assert!(
+        !stdout.contains("secret/model"),
+        "the unapproved path never reaches the roster: {stdout}"
+    );
+    client.call(close(ws.path(), &handle), CALL);
+}
+
 /// The watch stream opens with a full document, follows the lifecycle as
 /// deltas whose `since` chains the previous `head`, and exits on stdin
 /// EOF.
@@ -878,6 +1148,43 @@ fn the_watch_stream_opens_full_and_follows_the_lifecycle() {
 
     drop(child.stdin.take());
     watch_exit_and_stop(child);
+}
+
+/// One input byte with stdin held open must not end the watch: the
+/// watcher stays live, emits the new worker's delta, and only stdin EOF
+/// releases it.
+#[ignore]
+#[test]
+fn one_stdin_byte_keeps_the_watch_live_for_a_new_worker() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let id = daemon_swarm_id();
+    let (mut child, rx) = spawn_watch(&daemon, &id);
+
+    let first = next_doc(&rx, AWAIT, |_| true);
+    assert_eq!(first["since"], json!(0));
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin is piped")
+        .write_all(b"x")
+        .expect("the input byte is written");
+
+    let ws = private_dir();
+    let mut client = daemon.client();
+    let handle = handle_of(ok_of(
+        client.call(spawn(ws.path(), "peer", "slow 300"), CALL),
+    ));
+    let mut last_head = first["head"].as_u64().expect("a numeric head");
+    next_chained(&rx, AWAIT, &mut last_head, |doc| {
+        doc["members"]
+            .as_object()
+            .is_some_and(|members| !members.is_empty())
+    });
+
+    drop(child.stdin.take());
+    watch_exit_and_stop(child);
+    client.call(close(ws.path(), &handle), CALL);
 }
 
 /// An id that names no scope still streams: an empty swarm that stays

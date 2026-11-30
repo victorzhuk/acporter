@@ -63,7 +63,7 @@ Sessions belong to the working directory of the call and close after 15 idle min
 
 ## agy swarm board
 
-Mirror live acporter workers into agy's native swarm pane:
+Set up a local mirror of live acporter workers for an agy conversation:
 
 ```sh
 acporter swarm-setup --conversation <ID>
@@ -77,7 +77,7 @@ From the parent agy conversation, call `acp_spawn` with source `agy`, role `Gemi
 acporter spawn --role 'Gemini 3.8 Flash' agy "<task>"
 ```
 
-The role selects the model, not its reasoning effort. `acp_status` and CLI status report the confirmed model. Keep the spawn handle for `acp_close`.
+The role selects the model, not its reasoning effort. `acp_status` and CLI status publish a model name only when the source confirms it and the local model list approves it. Keep the spawn handle for `acp_close`.
 
 In agy CLI 1.5.20, Alt+S invokes `/swarm board`, which rejects the `acporter` backend. Use the mirror directly to view the live roster and lifecycle feed:
 
@@ -85,7 +85,7 @@ In agy CLI 1.5.20, Alt+S invokes `/swarm board`, which rejects the `acporter` ba
 acporter swarm --json --watch <swarm_id>
 ```
 
-Use the swarm ID printed by setup. The anchor selects the local daemon. Do not copy it to another machine or run `/swarm on` in the anchored conversation. The feed carries lifecycle facts, source names, confirmed model names, workspace labels, and controller names. It never carries handles, full paths, prompts, or answers.
+Use the swarm ID printed by setup. The anchor selects the local daemon. Do not copy it to another machine or run `/swarm on` in the anchored conversation. The feed carries lifecycle facts, source names, locally approved model names confirmed by the source, workspace labels, and controller names. It never carries handles, full paths, prompts, or answers.
 
 ## More
 

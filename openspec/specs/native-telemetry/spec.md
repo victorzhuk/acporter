@@ -8,7 +8,7 @@ Operators can observe broker workload during a run and compare workspace and sou
 
 ### Requirement: Always-on workload measurements
 
-The daemon SHALL collect live measurements from startup, including worker state, turn and permission age, last ACP activity, outcomes, session slots, capacity rejections, backpressure, CPU, memory and effective limits.
+The daemon SHALL collect live measurements from startup: worker state, turn and permission age, last ACP activity, outcomes, session slots, capacity rejections, backpressure, CPU, memory and effective limits. A snapshot worker's `model` SHALL be a bounded safe display label both confirmed by the source and approved by a local model list, or null. Structured null attribution SHALL remain distinct from the board's `unknown` display bucket.
 
 #### Scenario: Unattended work
 
@@ -19,6 +19,17 @@ The daemon SHALL collect live measurements from startup, including worker state,
 
 - **WHEN** a worker accounting read fails
 - **THEN** the measurement is unavailable and carries freshness information instead of a fabricated zero
+
+#### Scenario: Worker model in snapshot
+
+- **WHEN** the daemon reports a worker in a snapshot
+- **THEN** its row contains the confirmed, locally approved model display name in `model`, or `null` when unavailable
+
+#### Scenario: Model publication policy
+
+- **WHEN** a known multiword model label and an unapproved path are confirmed by their sources
+- **THEN** the snapshot publishes the approved label and reports null for the path
+- **AND** it never publishes arbitrary tool names, model values, paths, or handles as model labels
 
 ### Requirement: Broker traffic and turn timing
 

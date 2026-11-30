@@ -75,7 +75,9 @@ Verify uses native cfg readback and an independent bridge `tools/list` check. It
 
 In a disposable Codex 0.172.0 `app-server`, the MCP child started without `XDG_RUNTIME_DIR`. The bridge refused a shared fallback and exited before `initialize`. Passing the daemon's private runtime directory as `XDG_RUNTIME_DIR` in `[mcp_servers.acporter.env]` let Codex list all four tools. The thread-scoped bridge inherited the thread workspace. The separate bridge started for global discovery ran in `CODEX_HOME`.
 
-The live `codex exec` probe with the original registration completed without an acporter tool call. End-to-end calls, workspace isolation, permission prompts, and native subagent behavior remain unverified.
+The original live `codex exec` probe completed without an acporter tool call. A later disposable Codex 0.172.0 run called all four tools against one brokered session. Sending, querying status by handle, and closing from a second workspace each returned `unknown_handle`.
+
+A separate brokered run created a native subagent, confirmed by its parent-child thread edge. A separate adapter turn completed through `codex-acp` 2.9.0 with bundled Codex 0.171.0 and appeared in the Codex App Server thread store. The `codex agents` terminal view and permission prompts were not verified.
 
 ## omp
 

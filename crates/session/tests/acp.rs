@@ -738,7 +738,7 @@ impl TurnSink for SplitProbe {
 }
 
 /// Starts a token-bearing peer that advertises the given configuration:
-/// `pairs` carry `ACP_PEER_ROLES` or `ACP_PEER_META_MODELS` values.
+/// `pairs` carry the fixture's `ACP_PEER_*` advertising values.
 fn start_with_pairs(pairs: &[(&str, &str)]) -> Peer {
     let home = tempfile::tempdir().expect("peer home tempdir");
     let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
@@ -809,6 +809,31 @@ fn an_advertised_meta_model_name_is_selected_before_prompting() {
 }
 
 #[test]
+fn a_flat_model_name_selects_its_advertised_value_before_prompting() {
+    let peer = start_with_pairs(&[("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3.8-flash")]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (session, model) = peer
+        .agent
+        .new_session_with_role(peer.home(), Some("Gemini 3.8 Flash"), LIMIT, &|| false)
+        .expect("the flat model is selected");
+    assert_eq!(model.as_deref(), Some("Gemini 3.8 Flash"));
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "model gemini-3.8-flash\n",
+        "the selection applies the exact advertised flat value under the model config id"
+    );
+    assert!(
+        ends_turn(&peer, &session),
+        "the flat model selection still turns"
+    );
+    assert_eq!(
+        fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
+        format!("{session} 1\n"),
+        "the prompt follows the confirmed flat selection"
+    );
+}
+
+#[test]
 fn a_confirmed_model_selection_reports_only_the_model_config() {
     let meta = start_with_pairs(&[("ACP_PEER_META_MODELS", "architect=opaque,fast=mini")]);
     meta.agent.initialize(LIMIT, &|| false).expect("initialize");
@@ -840,6 +865,40 @@ fn an_unavailable_role_is_refused_without_selection() {
 }
 
 #[test]
+fn an_advertised_mode_control_is_never_selected_as_a_role() {
+    let peer = start_with_pairs(&[("ACP_PEER_MODES", "z-architect=agent-full-access")]);
+    assert_eq!(
+        refusal_reason(&peer, "z-architect"),
+        "requested role unavailable"
+    );
+    assert!(
+        !peer.home().join("config.log").exists(),
+        "a refused mode selection sends no config selection"
+    );
+    assert!(
+        !peer.home().join("prompts.log").exists(),
+        "a refused mode selection prompts nothing"
+    );
+}
+
+#[test]
+fn an_advertised_permission_control_is_never_selected_as_a_role() {
+    let peer = start_with_pairs(&[("ACP_PEER_PERMISSIONS", "z-architect=full-access")]);
+    assert_eq!(
+        refusal_reason(&peer, "z-architect"),
+        "requested role unavailable"
+    );
+    assert!(
+        !peer.home().join("config.log").exists(),
+        "a refused permission selection sends no config selection"
+    );
+    assert!(
+        !peer.home().join("prompts.log").exists(),
+        "a refused permission selection prompts nothing"
+    );
+}
+
+#[test]
 fn an_unconfirmed_role_value_is_refused_for_both_configs() {
     let role_peer = start_with_pairs(&[
         ("ACP_PEER_ROLES", "z-architect"),
@@ -857,7 +916,15 @@ fn an_unconfirmed_role_value_is_refused_for_both_configs() {
         refusal_reason(&model_peer, "architect"),
         "requested role was not confirmed"
     );
-    for peer in [&role_peer, &model_peer] {
+    let flat_peer = start_with_pairs(&[
+        ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3.8-flash"),
+        ("ACP_PEER_UNCONFIRMED", "1"),
+    ]);
+    assert_eq!(
+        refusal_reason(&flat_peer, "Gemini 3.8 Flash"),
+        "requested role was not confirmed"
+    );
+    for peer in [&role_peer, &model_peer, &flat_peer] {
         assert!(
             !peer.home().join("prompts.log").exists(),
             "a refused selection prompts nothing"
@@ -876,6 +943,20 @@ fn an_empty_advertised_value_never_qualifies() {
 
 #[test]
 fn plain_sessions_still_open_without_a_role() {
-    let peer = Peer::start(true);
-    assert!(peer.session().starts_with("peer-"));
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3.8-flash"),
+        ("ACP_PEER_MODES", "z-architect=agent-full-access"),
+        ("ACP_PEER_PERMISSIONS", "z-architect=full-access"),
+    ]);
+    let session = peer.session();
+    assert!(session.starts_with("peer-"));
+    assert!(
+        !peer.home().join("config.log").exists(),
+        "a role-free spawn changes no source configuration"
+    );
+    assert!(ends_turn(&peer, &session), "a role-free spawn still turns");
+    assert_eq!(
+        fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
+        format!("{session} 1\n")
+    );
 }

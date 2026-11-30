@@ -135,18 +135,20 @@ Example:
         body: "Open the live terminal board.
 
 Needs a terminal. Without '--all' the board follows this
-directory; with it, every workspace the daemon serves. Press 'q'
-to quit.
+directory; with it, every workspace the daemon serves. 'q' quits
+outside the editor, Ctrl-C quits from the editor, and Esc cancels
+the editor.
 
 Workers of two or more controllers group under foldable headers:
 Enter on a header toggles its fold, 'z' folds the controller of
 the current row, 'Z' folds or unfolds every controller at once.
 
-When the daemon advertises worker control, a worker's detail view
-answers: 'k' then 'y' closes the worker (any other key cancels),
-'i' interrupts its running turn, 'm' opens a prompt editor whose
-Enter sends one turn. A message turn's permission requests are
-declined with a visible note; approve turns over the CLI instead.
+Worker control needs the daemon's 'workerControl' capability and
+a fresh snapshot. A worker's detail view then answers: 'k' then
+'y' closes the worker (any other key cancels), 'i' interrupts
+its running turn, 'm' opens a prompt editor whose Enter sends
+one turn. A message turn's permission requests are declined with
+a visible note; approve turns over the CLI instead.
 
   --all  Follow every workspace, not only this directory.
 
@@ -163,13 +165,13 @@ runs; it is normally started by agy, not by hand.
 Each ID selects a scope: the daemon-scope swarm id, or a
 workspace key of the running daemon. '--roster-only' prints one
 members document per resolved ID and exits. '--watch' keeps
-running: it prints a full document first and deltas after it
-until stdin closes. Documents carry lifecycle facts only: never
-handles, paths, prompts, or answers.
+running: it prints a full document first and deltas after it,
+and stdin EOF or a failed stdout ends it. Documents carry
+lifecycle facts only: never handles, paths, prompts, or answers.
 
   --json         Accepted for the board protocol; output is always
                  NDJSON.
-  --watch        Stream documents until stdin closes.
+  --watch        Stream until stdin EOF or a stdout failure.
   --roster-only  Print one members document per resolved ID.
   --db <PATH>    Accepted and ignored: the anchor carries no
                  database.
@@ -181,7 +183,8 @@ Example:
         name: "swarm-setup",
         synopsis: "acporter swarm-setup --conversation <ID> [--app-data-dir <PATH>]",
         body: "Anchor an agy conversation to the acporter swarm and print
-how to open the board.
+how to open the board: the direct-watch command, with native
+rendering where the host backend supports it.
 
 Writes the swarm anchor into the conversation's
 '.system_generated/swarm' directory and the remote board

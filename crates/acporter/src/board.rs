@@ -297,6 +297,9 @@ struct Model {
     generation: u64,
     pending_snapshot: bool,
     pending_page: bool,
+    /// Whether the current connection has applied a snapshot: control keys
+    /// wait for it, and a disconnect or instance change revokes pending ones.
+    snapshot_fresh: bool,
     want_page: Option<PageDemand>,
     page_note: Option<String>,
     page_error: Option<String>,
@@ -353,6 +356,7 @@ impl Model {
             generation: 0,
             pending_snapshot: false,
             pending_page: false,
+            snapshot_fresh: false,
             want_page: None,
             page_note: None,
             page_error: None,
@@ -373,6 +377,8 @@ impl Model {
     fn connected(&mut self, now: Instant) {
         self.connected = true;
         self.generation += 1;
+        self.snapshot_fresh = false;
+        self.discard_controls();
         self.pending_snapshot = false;
         self.pending_page = false;
         self.want_page = Some(PageDemand::Newest);
@@ -393,6 +399,9 @@ impl Model {
 
     fn connection_lost(&mut self, now: Instant) {
         self.connected = false;
+        self.snapshot_fresh = false;
+        self.discard_controls();
+        self.close_stale_detail();
         self.connect_error = None;
         self.snapshot_error = None;
         self.schedule_reconnect(now);
@@ -409,6 +418,24 @@ impl Model {
             .map(|at| now.checked_duration_since(at).unwrap_or_default());
     }
 
+    /// Drops every pending control: each one belongs to the connection it
+    /// was armed on, and a recurring worker number never revives it.
+    fn discard_controls(&mut self) {
+        self.due_control = None;
+        self.confirm_kill = None;
+        self.input = None;
+        self.control_target = None;
+    }
+
+    /// A worker detail binds to one instance's rows: a disconnect or an
+    /// instance change voids its id, so the view returns to the table and
+    /// waits for an explicit fresh selection.
+    fn close_stale_detail(&mut self) {
+        if matches!(self.view, View::Worker(_)) {
+            self.view = View::Main;
+        }
+    }
+
     fn tick(&mut self, now: Instant) {
         self.stale_for = if self.connected {
             None
@@ -419,13 +446,21 @@ impl Model {
         self.rate = self.turns_per_minute(now);
     }
 
-    fn apply_snapshot(&mut self, value: &serde_json::Value, now: Instant) {
+    /// Applies one accepted snapshot and reports whether it replaced the
+    /// previous daemon instance, so the caller retires that instance's
+    /// in-flight control op before any of its frames render.
+    fn apply_snapshot(&mut self, value: &serde_json::Value, now: Instant) -> bool {
         let Some(parsed) = parse_snapshot(value) else {
-            return;
+            return false;
         };
-        if parsed.instance != self.instance {
+        let replaced = parsed.instance != self.instance;
+        if replaced {
             self.series.clear();
             self.selection = None;
+            self.control_note = None;
+            self.activity = None;
+            self.discard_controls();
+            self.close_stale_detail();
         } else if parsed.turns_completed < self.turns_completed {
             self.series.clear();
         }
@@ -448,7 +483,9 @@ impl Model {
             self.series.push_back((now, completed));
         }
         self.trim_series(now);
+        self.snapshot_fresh = true;
         self.resolve_selection();
+        replaced
     }
 
     fn trim_series(&mut self, now: Instant) {
@@ -637,7 +674,9 @@ impl Model {
             due.push(Demand::Snapshot);
         }
         if let Some(demand) = self.due_control.take() {
-            due.push(demand);
+            if self.snapshot_fresh {
+                due.push(demand);
+            }
         }
         if !self.pending_page
             && self.want_page.is_none()
@@ -678,7 +717,7 @@ impl Model {
         if key.code == KeyCode::Esc {
             self.page_note = None;
         }
-        if key.code == KeyCode::Char('q') {
+        if key.code == KeyCode::Char('q') && self.input.is_none() {
             return Action::Quit;
         }
         match self.view {
@@ -695,8 +734,8 @@ impl Model {
     }
 
     /// Detail-view keys. A pending kill confirmation or message input
-    /// swallows every key but its own answer; `q` is answered before this
-    /// dispatch, so quitting stays possible while either is active.
+    /// swallows every key but its own answer; `q` quits outside the editor
+    /// and types into it, and arming waits for a fresh snapshot.
     fn handle_worker(&mut self, id: u64, code: KeyCode) {
         if self.confirm_kill.is_some() {
             if code == KeyCode::Char('y') {
@@ -730,12 +769,14 @@ impl Model {
         match code {
             KeyCode::Esc => self.view = View::Main,
             KeyCode::Char('h') => self.open_history(),
-            KeyCode::Char('k') if self.control_available => self.confirm_kill = Some(id),
-            KeyCode::Char('i') if self.control_available => {
+            KeyCode::Char('k') if self.control_available && self.snapshot_fresh => {
+                self.confirm_kill = Some(id)
+            }
+            KeyCode::Char('i') if self.control_available && self.snapshot_fresh => {
                 self.control_note = None;
                 self.due_control = Some(Demand::Interrupt(id));
             }
-            KeyCode::Char('m') if self.control_available => {
+            KeyCode::Char('m') if self.control_available && self.snapshot_fresh => {
                 self.control_note = None;
                 self.input = Some(String::new());
             }
@@ -1541,8 +1582,8 @@ impl Model {
     }
 }
 
-/// One pass of the board loop: connect, send, poll one slice, drain the
-/// replies and draw.
+/// One pass of the board loop: drain the replies, connect and send the due
+/// requests, poll one slice and draw.
 fn drive(
     screen: &mut Screen,
     cwd: Option<String>,
@@ -1557,6 +1598,10 @@ fn drive(
     let mut model = Model::new(all);
     loop {
         let now = Instant::now();
+        // The replies are drained before any queued request is written, so
+        // an observable disconnect or instance change revokes the queued
+        // control instead of writing it to a dead or replaced backend.
+        link.drain(&mut model, now);
         for demand in model.due_requests(now) {
             match demand {
                 Demand::Connect => link.connect(&mut model, now),
@@ -1577,7 +1622,6 @@ fn drive(
         if quit {
             return Ok(());
         }
-        link.drain(&mut model, now);
         model.tick(now);
         terminal
             .draw(|frame| model.render(frame))
@@ -1745,7 +1789,28 @@ impl Link {
         }
     }
 
+    /// Polls every in-flight op once. The snapshot drains first: an
+    /// accepted snapshot that replaces the daemon instance retires the
+    /// old instance's control op before any of its frames render or
+    /// block a fresh one.
     fn drain(&mut self, model: &mut Model, now: Instant) {
+        if self.snapshot.is_some() {
+            let op = self.snapshot.take().expect("the op is pending");
+            match op.next(Duration::ZERO) {
+                Ok(Some(Reply::Ok(value))) => {
+                    model.pending_snapshot = false;
+                    if model.apply_snapshot(&value, now) {
+                        self.control = None;
+                    }
+                }
+                Ok(Some(Reply::Error { message, .. })) => {
+                    model.pending_snapshot = false;
+                    model.snapshot_refused(&message);
+                }
+                Ok(Some(_)) | Ok(None) => self.snapshot = Some(op),
+                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+            }
+        }
         if self.control.is_some() {
             let (kind, op) = self.control.take().expect("the control op is pending");
             match op.next(Duration::ZERO) {
@@ -1795,21 +1860,6 @@ impl Link {
                     model.control_target = None;
                     self.failed(model);
                 }
-            }
-        }
-        if self.snapshot.is_some() {
-            let op = self.snapshot.take().expect("the op is pending");
-            match op.next(Duration::ZERO) {
-                Ok(Some(Reply::Ok(value))) => {
-                    model.pending_snapshot = false;
-                    model.apply_snapshot(&value, now);
-                }
-                Ok(Some(Reply::Error { message, .. })) => {
-                    model.pending_snapshot = false;
-                    model.snapshot_refused(&message);
-                }
-                Ok(Some(_)) | Ok(None) => self.snapshot = Some(op),
-                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
             }
         }
         if self
@@ -2399,6 +2449,28 @@ mod tests {
         let cleaned = clean(text);
         assert_eq!(cleaned, "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e");
         assert!(!cleaned.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn an_instance_change_drops_the_stale_control_note_activity_and_arming() {
+        let (mut model, now) = model_with_f8();
+        model.control_note = Some("closed".to_owned());
+        model.activity = Some("Thought: stale".to_owned());
+        model.due_control = Some(Demand::Message(7, "stale".to_owned()));
+        model.confirm_kill = Some(7);
+        model.control_target = Some(7);
+        let mut next = f8();
+        next["instance"] = json!("b2");
+        assert!(model.apply_snapshot(&next, now));
+        assert_eq!(model.control_note, None);
+        assert_eq!(model.activity, None);
+        assert_eq!(model.due_control, None);
+        assert_eq!(model.confirm_kill, None);
+        assert_eq!(model.control_target, None);
+        let mut same = f8();
+        same["instance"] = json!("b2");
+        assert!(!model.apply_snapshot(&same, now));
+        assert_eq!(model.instance, "b2");
     }
 
     #[test]
@@ -3043,5 +3115,103 @@ mod tests {
             "cancel leaves the earlier demand"
         );
         assert_eq!(model.handle(key(KeyCode::Char('q'))), Action::Quit);
+    }
+
+    #[test]
+    fn pending_controls_die_with_the_connection_and_wait_for_a_fresh_snapshot() {
+        let (mut model, now) = model_with_f8();
+        model.control_available = true;
+        model.view = View::Worker(9);
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, Some(9));
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        model.connection_lost(now);
+        assert_eq!(
+            model.confirm_kill, None,
+            "a disconnect drops the armed confirmation"
+        );
+        assert_eq!(model.input, None, "a disconnect drops the editor buffer");
+        assert_eq!(
+            model.view,
+            View::Main,
+            "the stale detail closes with the connection"
+        );
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.due_control, None, "the stale y queues nothing");
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(model.due_control, None, "the stale i queues nothing");
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.due_control, None, "a table Enter queues nothing");
+        assert!(
+            matches!(model.view, View::Worker(7)),
+            "the Enter is a fresh selection of the live row"
+        );
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, None, "arming waits for the snapshot");
+        model.connected(now);
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.due_control, None, "the hello restores no control");
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, None, "arming waits for the snapshot");
+        model.apply_snapshot(&f8(), now);
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.confirm_kill,
+            Some(7),
+            "a fresh snapshot re-arms controls"
+        );
+        model.handle(key(KeyCode::Char('n')));
+        model.handle(key(KeyCode::Char('m')));
+        assert_eq!(
+            model.handle(key(KeyCode::Char('q'))),
+            Action::None,
+            "q types into the editor"
+        );
+        assert_eq!(model.input, Some("q".to_owned()));
+        assert_eq!(model.handle(ctrl(KeyCode::Char('c'))), Action::Quit);
+        model.handle(key(KeyCode::Esc));
+        assert_eq!(
+            model.handle(key(KeyCode::Char('q'))),
+            Action::Quit,
+            "q quits once the editor is closed"
+        );
+    }
+
+    #[test]
+    fn an_instance_change_on_the_same_link_discards_pending_controls() {
+        let (mut model, now) = model_with_f8();
+        model.control_available = true;
+        model.view = View::Worker(9);
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, Some(9));
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        let mut moved = f8();
+        moved["instance"] = json!("moved");
+        model.apply_snapshot(&moved, now);
+        assert_eq!(
+            model.confirm_kill, None,
+            "the instance change drops the armed confirmation"
+        );
+        assert_eq!(
+            model.input, None,
+            "the instance change drops the editor buffer"
+        );
+        assert_eq!(
+            model.view,
+            View::Main,
+            "the stale detail closes on the instance change"
+        );
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.due_control, None, "the stale y queues nothing");
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(model.due_control, None, "the stale i queues nothing");
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.due_control, None, "a table Enter queues nothing");
+        assert!(
+            matches!(model.view, View::Worker(7)),
+            "the Enter is a fresh selection of the live row"
+        );
     }
 }

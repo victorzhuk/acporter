@@ -40,11 +40,28 @@ Setup SHALL support Pi, Codex, omp, dsh, and agy, honor the selected profile, an
 - **WHEN** `agy mcp add acporter <command> stdio-bridge` has run and `agy mcp list` reports the `acporter` row as enabled stdio with the registered command and `stdio-bridge`
 - **THEN** `--verify` reports `registered`, and a `disabled` entry or a file that is not strict JSON makes it exit 1 without writing
 
+#### Scenario: Codex timeout preview
+
+- **WHEN** the operator previews Codex setup
+- **THEN** the output names `tool_timeout_sec = 1865` in the destination entry
+- **AND** a profile preview explains that profile keys overlay base keys and missing keys remain from the base entry
+
+#### Scenario: Codex timeout readback
+
+- **WHEN** the effective Codex entry omits `tool_timeout_sec` or sets it below `1865`
+- **THEN** `--verify` exits 1 and states the minimum timeout
+
 ### Requirement: Nested host startup
 
-The broker SHALL prevent accidental recursive delegation from its own workers when they discover a parent registration.
+The broker SHALL prevent accidental recursive delegation and deny worker-addressed controls from its own workers.
 
 #### Scenario: Child imports registration
 
 - **WHEN** a supervised omp, dsh or agy child automatically loads acporter through its host configuration
 - **THEN** it cannot start another broker session through that registration while independent parent calls still work
+
+#### Scenario: Child requests worker-addressed control
+
+- **WHEN** a broker-owned worker sends interrupt, kill, or message by snapshot worker id
+- **THEN** the daemon returns `nested_control` and changes no session
+- **AND** independent parent controls still work

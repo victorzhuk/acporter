@@ -1279,6 +1279,87 @@ fn mixed_connection_counts_only_the_turn() {
 
 #[ignore]
 #[test]
+fn model_publication_follows_the_local_allowlist() {
+    require_prerequisites();
+    let base = private_dir();
+    let a = base.path().join("ws-ok");
+    let b = base.path().join("ws-off");
+    fs::create_dir(&a).expect("workspace a is created");
+    fs::create_dir(&b).expect("workspace b is created");
+    let daemon = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[(
+            "ACP_PEER_META_MODELS",
+            "Gemini 3.8 Flash=gemini-3-8-flash,secret/model=q",
+        )],
+        &[],
+    );
+    let mut client = daemon.client();
+    let approved = {
+        let mut frame = spawn(&a, "peer", "notify");
+        frame["role"] = json!("Gemini 3.8 Flash");
+        ok_of(client.call(frame, Duration::from_secs(30)))
+    };
+    assert!(
+        approved.get("handle").is_some(),
+        "approved spawn result: {approved}"
+    );
+    let unapproved = {
+        let mut frame = spawn(&b, "peer", "notify");
+        frame["role"] = json!("secret/model");
+        ok_of(client.call(frame, Duration::from_secs(30)))
+    };
+    assert!(
+        unapproved.get("handle").is_some(),
+        "confirmed but unapproved spawn result: {unapproved}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snap = loop {
+        let snap = snapshot_of(&mut client, None);
+        let settled = snap["workers"].as_array().is_some_and(|rows| {
+            rows.len() == 2 && rows.iter().all(|row| row["state"] == json!("idle"))
+        });
+        if settled || Instant::now() >= deadline {
+            break snap;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let rows = snap["workers"].as_array().expect("snapshot workers");
+    assert_eq!(rows.len(), 2, "both workers listed: {snap}");
+    let row_of = |suffix: &str| {
+        rows.iter()
+            .find(|row| {
+                row["label"]
+                    .as_str()
+                    .is_some_and(|key| key.ends_with(suffix))
+            })
+            .unwrap_or_else(|| panic!("the {suffix} worker row is listed: {snap}"))
+    };
+    assert_eq!(
+        row_of("ws-ok")["model"],
+        json!("Gemini 3.8 Flash"),
+        "the approved multiword label publishes: {snap}"
+    );
+    assert_eq!(
+        row_of("ws-off")["model"],
+        Value::Null,
+        "the confirmed unapproved path stays undisclosed: {snap}"
+    );
+    for row in [row_of("ws-ok"), row_of("ws-off")] {
+        assert_ne!(
+            row["controller"],
+            json!("unknown"),
+            "the display bucket must not leak into telemetry: {row}"
+        );
+        assert!(
+            row["controller"].is_null() || row["controller"].is_string(),
+            "structured controller attribution: {row}"
+        );
+    }
+}
+
+#[ignore]
+#[test]
 fn snapshot_scopes_split_workspaces_and_report_samples() {
     require_prerequisites();
     let base = private_dir();

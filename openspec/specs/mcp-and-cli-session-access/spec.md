@@ -8,7 +8,7 @@ CLI users and MCP hosts can submit turns, observe progress, and decide permissio
 
 ### Requirement: Public operations
 
-The CLI SHALL expose spawn, send, close, and status. The MCP bridge SHALL expose the corresponding acp_spawn, acp_send, acp_close, and acp_status tools with validated input schemas.
+The CLI SHALL expose spawn, send, close, and status. The MCP bridge SHALL expose the corresponding acp_spawn, acp_send, acp_close, and acp_status tools with validated input schemas. Status SHALL add `model`: a confirmed model display name on the bounded safe local list, or null if unconfirmed or unapproved. Legacy peers MAY omit it. No new handle fields SHALL appear. Other session results SHALL remain unchanged.
 
 #### Scenario: First terminal result
 
@@ -24,6 +24,16 @@ The CLI SHALL expose spawn, send, close, and status. The MCP bridge SHALL expose
 
 - **WHEN** a valid tool invocation targets an expired handle
 - **THEN** the caller receives an operation failure, with a nonzero CLI exit or a failed MCP tool result
+
+#### Scenario: Confirmed model in status
+
+- **WHEN** a session confirmed a model selection whose display name is on the safe local approved model list
+- **THEN** `acp_status` and CLI status report that name
+
+#### Scenario: Unapproved model in status
+
+- **WHEN** a confirmed model name is an unapproved path or no model is confirmed
+- **THEN** status reports `model` as null and does not disclose the name
 
 ### Requirement: MCP revision compatibility
 
@@ -108,7 +118,7 @@ The bridge and daemon SHALL bound input and output and remain responsive to canc
 
 ### Requirement: Offline CLI help
 
-The CLI SHALL offer root and command help on stdout without access to the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known.
+The CLI SHALL offer root and command help on stdout without access to the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known. Command help SHALL include `board`, `swarm`, and `swarm-setup`. The mirror's existing command-specific `--json` form SHALL NOT introduce a global alias.
 
 #### Scenario: Root and command help
 
@@ -125,9 +135,15 @@ The CLI SHALL offer root and command help on stdout without access to the daemon
 - **WHEN** a prompt operand equals `--help` or a forwarded gate argument equals `--help` or `--json`
 - **THEN** the CLI preserves that operand as data
 
+#### Scenario: Board and mirror command help
+
+- **WHEN** an operator requests help for `board`, `swarm`, or `swarm-setup` without a daemon, parent host, or terminal
+- **THEN** the CLI prints the applicable synopsis on stdout and exits 0 without stderr
+- **AND** the existing `swarm --json` form remains command-specific and does not create a global alias
+
 ### Requirement: CLI result destinations
 
-The four one-shot session commands SHALL print readable results on terminal stdout and compact JSON on redirected stdout. A global `--json` prefix SHALL select compact JSON on either destination. MCP and IPC results SHALL remain unchanged.
+The four one-shot session commands SHALL print readable results on terminal stdout and compact JSON on redirected stdout. A global `--json` prefix SHALL select compact JSON on either destination. MCP and IPC results SHALL remain unchanged, except for the additive status `model` field.
 
 #### Scenario: Terminal session lifecycle
 
@@ -147,6 +163,11 @@ The four one-shot session commands SHALL print readable results on terminal stdo
 - **WHEN** the operator repeats the global prefix or applies it to an unsupported command
 - **THEN** the CLI rejects the invocation with exit 2 before attempting the operation
 
+#### Scenario: Mixed daemon status shapes
+
+- **WHEN** terminal, redirected, explicit JSON, and MCP callers query newer and legacy peers
+- **THEN** newer status includes the additive string or null `model`, legacy status may omit it, and no new handle field appears
+
 ### Requirement: CLI interactive output isolation
 
 The CLI SHALL send progress only to terminal stderr and prompt for permission on the controlling terminal. Terminal display SHALL neutralize control characters in external text and preserve line feeds within answer text.
@@ -165,7 +186,7 @@ The CLI SHALL send progress only to terminal stderr and prompt for permission on
 
 ### Requirement: Confirmed spawn role
 
-The CLI and MCP bridge SHALL accept an optional non-empty spawn role. A role-bearing spawn SHALL fail before the first prompt unless the daemon supports role selection and the source confirms the requested setting. The broker SHALL NOT retry without the role.
+The CLI and MCP bridge SHALL accept an optional non-empty spawn role. A role-bearing spawn SHALL fail before the first prompt unless the daemon supports role selection and the source confirms the requested setting. The broker SHALL NOT retry without the role. A role SHALL select only a source-advertised role or an exact advertised model display name in flat options or an `@meta` group. Permission and mode controls SHALL NOT be selected as roles.
 
 #### Scenario: Legacy daemon
 
@@ -187,3 +208,18 @@ The CLI and MCP bridge SHALL accept an optional non-empty spawn role. A role-bea
 
 - **WHEN** a caller omits the role
 - **THEN** the broker sends the initial prompt without changing the source's configuration
+
+#### Scenario: Later catalog identity
+
+- **WHEN** a later catalog adds optional agent identity
+- **THEN** a raw spawn without role or agent retains its existing behavior
+
+#### Scenario: Flat model selection
+
+- **WHEN** the caller supplies the exact name of a flat `model` option
+- **THEN** the broker applies its advertised value and requires source confirmation before sending the first prompt
+
+#### Scenario: Mode and permission are not roles
+
+- **WHEN** the caller supplies a mode or permission control as `acp_spawn.role`
+- **THEN** the broker refuses the value before sending the first prompt

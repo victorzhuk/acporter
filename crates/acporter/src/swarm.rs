@@ -133,8 +133,18 @@ fn call_error(error: CallError) -> (i32, String) {
 fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
     let daemon_id = daemon_swarm_id();
     thread::spawn(|| {
+        let mut stdin = io::stdin().lock();
         let mut buf = [0_u8; 4096];
-        let _ = io::stdin().lock().read(&mut buf);
+        // Non-EOF input stays ignored; only stdin EOF (or an unusable
+        // stdin) ends the watcher.
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+                Ok(_) => {}
+            }
+        }
         process::exit(0);
     });
     let mut watcher = Watcher::new(id.to_owned(), daemon_id);
@@ -350,7 +360,9 @@ fn member_from_row(row: &Value) -> Option<(String, Member)> {
         Member {
             phase,
             controller: row["controller"].as_str().map(str::to_owned),
-            model: row["model"].as_str().unwrap_or("").to_owned(),
+            model: session::supervisor::approved_model(row["model"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
             updated_at: String::new(),
         },
     ))
@@ -856,7 +868,9 @@ fn setup(name: &str, args: &[OsString]) -> Result<(), (i32, String)> {
 }
 
 /// The setup summary: the three board branches, with the sidecar restart
-/// note whenever the board moved under a possibly running agy.
+/// note whenever the board moved under a possibly running agy. The report
+/// names the direct watch commands and the agy 1.5.20 backend rejection; it
+/// never promises the agy board hotkey works.
 fn setup_report(
     swarm_id: &str,
     anchor_written: bool,
@@ -870,13 +884,13 @@ fn setup_report(
     } else {
         "unchanged"
     };
-    let open = if board_written || board_updated {
-        "restart agy if its Swarm sidecar was already running, then open this conversation and press Alt+S"
+    let restart = if board_written || board_updated {
+        " (restart agy if its Swarm sidecar was already running)"
     } else {
-        "open this conversation in agy and press Alt+S (or /swarm board)"
+        ""
     };
     format!(
-        "swarm id: {swarm_id}\nanchor: {}\nboard: {board}\nself-check: acporter swarm --json --roster-only {swarm_id}\n{open}",
+        "swarm id: {swarm_id}\nanchor: {}\nboard: {board}\nwatch: acporter swarm --json --watch {swarm_id}\nself-check: acporter swarm --json --roster-only {swarm_id}\nnative board: agy 1.5.20 rejects this backend; the watch commands above are the supported path.{restart}",
         if anchor_written {
             "written"
         } else {
@@ -1084,16 +1098,22 @@ mod tests {
         waiting["permissionWaitMs"] = json!(500);
         let mut modeled = worker(1, json!("peer"), "busy", json!("agy"));
         modeled["model"] = json!("Gemini 3.8 Flash");
+        let mut legacy = worker(4, json!("agy"), "busy", json!("omp"));
+        legacy["model"] = json!("models/gemini-3.8-flash");
+        let mut blank = worker(5, json!("dsh"), "starting", Value::Null);
+        blank["model"] = json!("");
         let rows = json!([
             modeled,
             worker(2, Value::Null, "starting", Value::Null),
             waiting,
+            legacy,
+            blank,
         ]);
         watcher.apply(&snapshot("i1", rows));
         let doc = watcher.take_emit().expect("the first document is full");
         assert_eq!(doc["since"], json!(0));
         let members = doc["members"].as_object().expect("members is an object");
-        assert_eq!(members.len(), 3, "{members:?}");
+        assert_eq!(members.len(), 5, "{members:?}");
         assert_eq!(members["peer-1"]["phase"], json!("BUSY"));
         assert_eq!(members["peer-1"]["controller"], json!("agy"));
         assert_eq!(members["peer-1"]["model"], json!("Gemini 3.8 Flash"));
@@ -1103,6 +1123,8 @@ mod tests {
         assert_eq!(members["dsh-3"]["phase"], json!("PERMISSION"));
         assert_eq!(members["dsh-3"]["controller"], Value::Null);
         assert_eq!(members["dsh-3"]["model"], json!(""));
+        assert_eq!(members["agy-4"]["model"], json!(""), "{members:?}");
+        assert_eq!(members["dsh-5"]["model"], json!(""), "{members:?}");
         for member in members.values() {
             assert_eq!(member["role"], json!("worker"));
             assert_eq!(member["wake_mode"], json!("working"), "{member}");
@@ -1444,21 +1466,36 @@ mod tests {
             written.contains("restart agy if its Swarm sidecar"),
             "{written}"
         );
-        assert!(written.contains("Alt+S"), "{written}");
         assert!(written.contains("self-check: acporter swarm --json --roster-only abc12345"));
+        assert!(
+            written.contains("watch: acporter swarm --json --watch abc12345"),
+            "{written}"
+        );
+        assert!(
+            written.contains("native board: agy 1.5.20 rejects this backend"),
+            "{written}"
+        );
+        assert!(
+            !written.contains("Alt+S"),
+            "the report promises no hotkey success: {written}"
+        );
         let updated = setup_report("abc12345", false, false, true);
         assert!(updated.contains("board: updated"), "{updated}");
         assert!(
             updated.contains("restart agy if its Swarm sidecar"),
             "{updated}"
         );
+        assert!(!updated.contains("Alt+S"), "{updated}");
         let unchanged = setup_report("abc12345", false, false, false);
         assert!(unchanged.contains("board: unchanged"), "{unchanged}");
         assert!(
             !unchanged.contains("restart agy"),
             "an unchanged board keeps the plain open note: {unchanged}"
         );
-        assert!(unchanged.contains("Alt+S"), "{unchanged}");
+        assert!(
+            !unchanged.contains("Alt+S"),
+            "the report promises no hotkey success: {unchanged}"
+        );
     }
 
     #[test]

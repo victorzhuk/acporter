@@ -12,7 +12,7 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 
 | Key | Main | Detail | History |
 |---|---|---|---|
-| `q`, Ctrl-C | Quit | Quit (also while a prompt is open) | Quit |
+| `q`, Ctrl-C | Quit | Quit (`q` enters text in the prompt editor) | Quit |
 | Up, Down | Move in the focused list | | |
 | Tab, Shift-Tab | Switch between workers and findings | | |
 | Enter | Open selected worker, or toggle a controller header's fold | | |
@@ -20,7 +20,7 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 | `Z` | Fold all controllers, or unfold all | | |
 | `k`, then `y` | | Close the worker; any other key cancels | |
 | `i` | | Interrupt the worker's running turn | |
-| `m` | | Open the prompt editor; Enter sends one turn, Esc cancels | |
+| `m` | | Open the prompt editor; printable keys enter text, Enter sends one turn, Esc cancels, and Ctrl-C quits | |
 | `h` | Open newest history | Open newest history | Reload newest history |
 | Esc | | Back to Main (cancels a pending prompt) | Back to Main |
 | Page Up, Left | | | Older page |
@@ -32,11 +32,11 @@ Workspace and source filters cycle from All through the sorted choices.
 
 ## Control
 
-Control keys answer only while the daemon advertises `workerControl`; otherwise the detail footer shows `control unavailable: upgrade the daemon` and the keys do nothing. `k` asks `Kill worker <id>? y/N` in the footer, and only `y` sends. One control operation runs at a time; a second one is refused with a `control busy` note. A message turn's permission requests are declined automatically, shown as a note, and the turn's outcome lands as a `turn: <stop reason> — <answer>` note. Addressing is by the snapshot worker id; a worker of another workspace is refused with `unknown_worker`.
+Control keys answer only while the daemon advertises `workerControl` and a fresh snapshot is available; without `workerControl`, the detail footer shows `control unavailable: upgrade the daemon` and the keys do nothing. Disconnect discards pending detail actions, kill confirmations, editor buffers, and queued commands. A new hello does not restore controls until a fresh snapshot arrives; select the worker and request the action again. `k` asks `Kill worker <id>? y/N` in the footer, and only `y` sends. One control operation runs at a time; a second one is refused with a `control busy` note. A message turn's permission requests are declined automatically, shown as a note, and the turn's outcome lands as a `turn: <stop reason> — <answer>` note. Addressing is by the snapshot worker id; a worker of another workspace is refused with `unknown_worker`.
 
 ## Views
 
-The header shows connection state, sample age, worker and slot counts, completed turns, turns in the trailing minute once enough data exists, and directional IPC and ACP traffic. Traffic shows bytes and, at 80 columns or more, frames. History, export, and detector degradation appear as text. On disconnect the board keeps the last worker rows and marks them stale.
+The header shows connection state, sample age, worker and slot counts, completed turns, turns in the trailing minute once enough data exists, and directional IPC and ACP traffic. Traffic shows bytes and, at 80 columns or more, frames. History, export, and detector degradation appear as text. On disconnect the board keeps the last worker rows and marks them stale; controls require a fresh snapshot after reconnect.
 
 Full worker columns are ID, workspace (`--all` only), source, state, wait age, turn age, last activity, last outcome, CPU, and memory. Below 110 columns (126 with `--all`), the table drops CPU and memory. Below 66 columns (82 with `--all`), it also drops last activity and outcome. State and wait age stay visible. The minimum size is 46x10, or 52x10 with `--all`. Findings appear on Main at 14 rows or more.
 
@@ -55,7 +55,7 @@ A filter or page change discards outstanding replies from the previous selection
 - `workers[].workspace` names the worker's workspace key, or is null if unattributed.
 - `workers[].label` gives its workspace display label, or is null if unattributed.
 - `workers[].controller` names the parent host the spawning connection came from (`agy`, `codex`, `omp`, `dsh`, `pi`, `gemini`), resolved from `/proc` ancestry at accept time, or null when unattributed.
-- `workers[].model` gives the source-confirmed model name, or is null when no model was confirmed.
+- `workers[].model` gives a source-confirmed model display name approved by the local model list, or is null if unconfirmed or unapproved.
 - `workspaces` lists known keys and labels at daemon scope, sorted by key.
 - `sources` lists configured source names in sorted order at either scope.
 

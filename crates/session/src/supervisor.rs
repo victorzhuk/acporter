@@ -91,6 +91,16 @@ pub const MAX_ANSWER: usize = 128 * 1024;
 
 const TOOL_CAP: usize = 256;
 
+/// The local allowlist of confirmed model display labels eligible for
+/// publication; source confirmation alone does not approve a label.
+const APPROVED_MODELS: [&str; 1] = ["Gemini 3.8 Flash"];
+
+/// The publication copy of a confirmed model selection; the swarm mirror
+/// applies the same predicate at its serialization boundary.
+pub fn approved_model(model: Option<&str>) -> Option<&str> {
+    model.filter(|name| APPROVED_MODELS.contains(name))
+}
+
 /// `wait_active` is polled in slices of at most this long so spawn can react
 /// to cancellation between slices.
 const START_SLICE: Duration = Duration::from_millis(250);
@@ -1014,6 +1024,7 @@ impl Supervisor {
         {
             Ok((session_id, model)) => {
                 *lock(&control.acp_session) = Some(session_id);
+                let model = model.filter(|name| approved_model(Some(name.as_str())).is_some());
                 if let Some(name) = model.as_deref() {
                     let _ = session.model.set(name.to_owned());
                 }

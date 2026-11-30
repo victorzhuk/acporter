@@ -6,9 +6,13 @@
 mod support;
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -398,7 +402,13 @@ fn script(base: &Command, line: String) -> Command {
 fn pty(daemon: &Daemon, ws: &Path, args: &[&str]) -> String {
     let mut base = daemon.command(args);
     base.current_dir(ws);
-    let mut command = script(&base, script_line(&base));
+    pty_command(&base)
+}
+
+/// Runs one prepared command on a pty and returns its output with CRLF
+/// line endings normalized.
+fn pty_command(base: &Command) -> String {
+    let mut command = script(base, script_line(base));
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -411,6 +421,97 @@ fn pty(daemon: &Daemon, ws: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stdout)
     );
     String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n")
+}
+
+/// Splits one table row into its trimmed cells: columns separate on two
+/// or more spaces, so a cell keeps single spaces inside itself.
+fn table_cells(row: &str) -> Vec<&str> {
+    row.split("  ")
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect()
+}
+
+/// Builds one acporter command whose daemon socket lives in `runtime`:
+/// the client environment reduces to HOME, PATH, LANG, and the runtime
+/// directory, the way the harness prepares daemon children.
+fn legacy_command(runtime: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_acporter")));
+    command.args(args);
+    command.env_clear();
+    command.env("HOME", std::env::var_os("HOME").expect("HOME is not set"));
+    command.env("PATH", std::env::var_os("PATH").expect("PATH is not set"));
+    command.env("LANG", "C");
+    command.env("XDG_RUNTIME_DIR", runtime);
+    command
+}
+
+/// Runs one acporter command against the legacy socket with no terminal
+/// attached, so redirected stdout carries the machine output.
+fn legacy_cli(runtime: &Path, ws: &Path, args: &[&str]) -> Output {
+    let mut command = legacy_command(runtime, args);
+    command.current_dir(ws);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.output().expect("the acporter command runs")
+}
+
+/// Answers one connection the way a daemon built before the additive
+/// `model` status field: every hello is accepted and every other frame
+/// is answered with the canned session entry under the request id,
+/// until the client disconnects.
+fn serve_legacy(stream: UnixStream, entry: &Value) {
+    let mut writer = stream
+        .try_clone()
+        .expect("the legacy connection is duplicated");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let frame: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        let reply = if frame.get("op").and_then(Value::as_str) == Some("hello") {
+            json!({"ok": {"revision": 1, "build": "legacy-shape"}})
+        } else {
+            json!({
+                "id": frame.get("id").cloned().unwrap_or(json!(0)),
+                "ok": {"sessions": [entry]},
+            })
+        };
+        writeln!(writer, "{reply}").expect("the legacy reply is written");
+        line.clear();
+    }
+}
+
+/// A private runtime directory whose socket serves `entry` the way a
+/// legacy daemon would, until `stop` flips. The caller stops the server
+/// thread before the directory drops.
+fn legacy_runtime(entry: Value) -> (tempfile::TempDir, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let dir = private_dir();
+    let listener =
+        UnixListener::bind(dir.path().join("acporter.sock")).expect("the legacy socket binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the socket turns nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                // One thread per connection: a client that stays
+                // connected must not block the stop check.
+                Ok((stream, _)) => {
+                    let entry = entry.clone();
+                    thread::spawn(move || serve_legacy(stream, &entry));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (dir, stop, server)
 }
 
 #[ignore]
@@ -579,4 +680,235 @@ fn cli_an_unconfirmed_role_is_refused_and_reclaims_the_worker() {
     let prompts = fs::read_to_string(state_dir(&daemon).join("prompts.log"))
         .expect("the ordinary spawn prompts");
     assert!(prompts.ends_with(" 1\n"), "prompts: {prompts}");
+}
+
+/// A daemon built before the additive `model` status field omits it:
+/// the terminal renders a `-` model cell, redirected stdout and the
+/// explicit JSON prefix pass the legacy shape through untouched, and no
+/// handle field appears anywhere.
+#[ignore]
+#[test]
+fn cli_status_keeps_legacy_shapes_without_model() {
+    require_prerequisites();
+    let legacy = json!({
+        "source": "peer",
+        "state": "idle",
+        "memoryBytes": 4096,
+        "cpuUsec": 1500,
+    });
+    let (runtime, stop, server) = legacy_runtime(legacy.clone());
+    let ws = private_dir();
+
+    let pty_out = {
+        let mut base = legacy_command(runtime.path(), &["status"]);
+        base.current_dir(ws.path());
+        pty_command(&base)
+    };
+    assert!(
+        pty_out
+            .lines()
+            .any(|line| line == "SOURCE  STATE  MODEL  MEMORY (B)  CPU (us)"),
+        "{pty_out}"
+    );
+    let session_row = pty_out
+        .lines()
+        .find(|line| line.starts_with("peer "))
+        .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
+    assert_eq!(
+        table_cells(session_row),
+        ["peer", "idle", "-", "4096", "1500"],
+        "the legacy session renders the missing model as -: {session_row}"
+    );
+
+    let output = legacy_cli(runtime.path(), ws.path(), &["status"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = result(&output);
+    assert_eq!(
+        listed,
+        json!({"sessions": [legacy]}),
+        "the legacy reply passes through without a model field: {listed}"
+    );
+    let session = listed["sessions"][0].as_object().expect("the session");
+    assert!(
+        !session.contains_key("model"),
+        "the legacy session omits model: {session:?}"
+    );
+    assert!(
+        !session.contains_key("handle"),
+        "the legacy session grows no handle field: {session:?}"
+    );
+
+    let pty_out = {
+        let mut base = legacy_command(runtime.path(), &["--json", "status"]);
+        base.current_dir(ws.path());
+        pty_command(&base)
+    };
+    assert_eq!(
+        json_result(&pty_out),
+        json!({"sessions": [legacy]}),
+        "the explicit JSON prefix keeps the legacy shape: {pty_out}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the legacy server stops");
+}
+
+/// The approved multiword display label publishes under status on every
+/// CLI surface; a confirmed unapproved path stays null and the name is
+/// never disclosed. Filtered status carries no handle field.
+#[ignore]
+#[test]
+fn cli_status_publishes_approved_and_hides_unapproved_models() {
+    require_prerequisites();
+    let approved = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[("ACP_PEER_META_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash")],
+        &[],
+    );
+    let ws = private_dir();
+
+    let output = cli(
+        &approved,
+        ws.path(),
+        &["spawn", "--role", "Gemini 3.8 Flash", "peer", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spawned = result(&output);
+    assert_eq!(
+        spawned,
+        json!({"answer": "hello world", "handle": spawned["handle"], "stopReason": "end_turn"}),
+    );
+    let handle = spawned["handle"].as_str().expect("the handle").to_owned();
+
+    let output = cli(&approved, ws.path(), &["status"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = result(&output);
+    assert_eq!(
+        listed["sessions"][0]["model"],
+        json!("Gemini 3.8 Flash"),
+        "{listed}"
+    );
+    assert!(
+        listed["sessions"][0]
+            .as_object()
+            .expect("the session")
+            .keys()
+            .all(|key| key != "handle"),
+        "status grows no handle field: {listed}"
+    );
+
+    let pty_out = pty(&approved, ws.path(), &["status"]);
+    let session_row = pty_out
+        .lines()
+        .find(|line| line.starts_with("peer "))
+        .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
+    let cells = table_cells(session_row);
+    assert_eq!(cells.len(), 5, "the row keeps its columns: {session_row}");
+    assert_eq!(
+        cells[2], "Gemini 3.8 Flash",
+        "the model cell: {session_row}"
+    );
+
+    let pty_out = pty(&approved, ws.path(), &["--json", "status"]);
+    assert_eq!(
+        json_result(&pty_out)["sessions"][0]["model"],
+        json!("Gemini 3.8 Flash"),
+        "{pty_out}"
+    );
+
+    let output = cli(&approved, ws.path(), &["status", &handle]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let listed = json_result(&stdout);
+    assert_eq!(
+        listed["sessions"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    assert_eq!(listed["sessions"][0]["model"], json!("Gemini 3.8 Flash"));
+    assert!(
+        !stdout.contains(&handle),
+        "the filtered status leaks the handle: {stdout}"
+    );
+
+    let unapproved = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[("ACP_PEER_META_MODELS", "secret/model=secret/model")],
+        &[],
+    );
+    let ws = private_dir();
+
+    let output = cli(
+        &unapproved,
+        ws.path(),
+        &["spawn", "--role", "secret/model", "peer", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result(&output)["stopReason"], "end_turn");
+
+    let output = cli(&unapproved, ws.path(), &["status"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let listed = json_result(&stdout);
+    assert_eq!(
+        listed["sessions"][0]["model"],
+        Value::Null,
+        "the unapproved path stays null: {listed}"
+    );
+    assert!(
+        !stdout.contains("secret/model"),
+        "the unapproved name is disclosed: {stdout}"
+    );
+
+    let pty_out = pty(&unapproved, ws.path(), &["status"]);
+    let session_row = pty_out
+        .lines()
+        .find(|line| line.starts_with("peer "))
+        .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
+    let cells = table_cells(session_row);
+    assert_eq!(cells.len(), 5, "the row keeps its columns: {session_row}");
+    assert_eq!(cells[2], "-", "the unapproved model cell: {session_row}");
+    assert!(
+        !pty_out.contains("secret/model"),
+        "the terminal discloses the unapproved name: {pty_out}"
+    );
+
+    let pty_out = pty(&unapproved, ws.path(), &["--json", "status"]);
+    let stdout = pty_out.clone();
+    let listed = json_result(&pty_out);
+    assert_eq!(listed["sessions"][0]["model"], Value::Null, "{listed}");
+    assert!(
+        !stdout.contains("secret/model"),
+        "the explicit JSON discloses the unapproved name: {stdout}"
+    );
 }

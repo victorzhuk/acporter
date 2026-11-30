@@ -187,7 +187,7 @@ fn idle_session_closes_after_its_ttl() {
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
-fn a_role_spawn_reports_the_confirmed_model() {
+fn a_confirmed_but_unapproved_model_stays_unpublished() {
     let (bench, facts) =
         setup_observed(Limits::default(), &[("ACP_PEER_META_MODELS", "fast=mini")]);
     let ws = tempfile::tempdir().unwrap();
@@ -206,13 +206,45 @@ fn a_role_spawn_reports_the_confirmed_model() {
     assert!(spawned.handle.is_some());
     let status = bench.supervisor.status(ws.path(), None).unwrap();
     assert_eq!(status.len(), 1);
-    assert_eq!(status[0].model.as_deref(), Some("fast"));
+    assert_eq!(status[0].model, None);
+    assert!(
+        !facts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|fact| matches!(fact, Fact::Ready { model: Some(_), .. })),
+        "no Ready fact may carry an unapproved model"
+    );
+}
+
+fn the_approved_multiword_model_publishes() {
+    let (bench, facts) = setup_observed(
+        Limits::default(),
+        &[("ACP_PEER_META_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash")],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn_with_role(
+            &mut Quiet,
+            "peer",
+            ws.path(),
+            Some("Gemini 3.8 Flash"),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn");
+    assert!(spawned.handle.is_some());
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].model.as_deref(), Some("Gemini 3.8 Flash"));
     assert!(
         facts.lock().unwrap().iter().any(|fact| matches!(
             fact,
-            Fact::Ready { model: Some(model), .. } if model == "fast"
+            Fact::Ready { model: Some(model), .. } if model == "Gemini 3.8 Flash"
         )),
-        "expected Ready carrying the confirmed model"
+        "expected Ready carrying the approved multiword label"
     );
 }
 
@@ -1007,10 +1039,10 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 9] = [
+    let scenarios: [(&str, fn()); 10] = [
         (
-            "a_role_spawn_reports_the_confirmed_model",
-            a_role_spawn_reports_the_confirmed_model,
+            "a_confirmed_but_unapproved_model_stays_unpublished",
+            a_confirmed_but_unapproved_model_stays_unpublished,
         ),
         (
             "answer_budget_terminates_the_turn",
@@ -1033,6 +1065,10 @@ fn main() {
         (
             "start_deadline_fails_and_reclaims",
             start_deadline_fails_and_reclaims,
+        ),
+        (
+            "the_approved_multiword_model_publishes",
+            the_approved_multiword_model_publishes,
         ),
         ("deadlines_report_their_phase", deadlines_report_their_phase),
     ];

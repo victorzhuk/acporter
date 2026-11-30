@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, StdinLock, StdoutLock, Write},
     path::Path,
@@ -778,8 +779,10 @@ fn failure(id: &Value, (code, message): (i64, &str)) -> Value {
 }
 
 /// The `configOptions` the session/new reply advertises: role values
-/// from `ACP_PEER_ROLES`, and model names with values from
-/// `ACP_PEER_META_MODELS` entries shaped `name=value`. `1` in
+/// from `ACP_PEER_ROLES`, `@meta` model options from
+/// `ACP_PEER_META_MODELS`, flat model options from `ACP_PEER_MODELS`,
+/// mode options from `ACP_PEER_MODES`, and permission options from
+/// `ACP_PEER_PERMISSIONS`; every shaped entry is `name=value`. `1` in
 /// `ACP_PEER_UNCONFIRMED` makes `session/set_config_option` report a
 /// stale value so the broker's confirmation must refuse it.
 fn advertised_config() -> Option<Value> {
@@ -795,25 +798,43 @@ fn advertised_config() -> Option<Value> {
             controls.push(json!({"id": "role", "options": options}));
         }
     }
-    if let Some(metas) = env::var_os("ACP_PEER_META_MODELS") {
-        let options: Vec<Value> = metas
-            .to_string_lossy()
-            .split(',')
-            .filter_map(|entry| entry.split_once('='))
-            .map(|(name, value)| json!({"name": name, "value": value}))
-            .collect();
-        if !options.is_empty() {
-            controls.push(json!({
-                "id": "model",
-                "options": [{"group": "@meta", "options": options}],
-            }));
-        }
+    let metas = named_options(env::var_os("ACP_PEER_META_MODELS"));
+    if !metas.is_empty() {
+        controls.push(json!({
+            "id": "model",
+            "options": [{"group": "@meta", "options": metas}],
+        }));
+    }
+    let flat = named_options(env::var_os("ACP_PEER_MODELS"));
+    if !flat.is_empty() {
+        controls.push(json!({"id": "model", "options": flat}));
+    }
+    let modes = named_options(env::var_os("ACP_PEER_MODES"));
+    if !modes.is_empty() {
+        controls.push(json!({"id": "mode", "options": modes}));
+    }
+    let permissions = named_options(env::var_os("ACP_PEER_PERMISSIONS"));
+    if !permissions.is_empty() {
+        controls.push(json!({"id": "permission", "options": permissions}));
     }
     if controls.is_empty() {
         None
     } else {
         Some(Value::Array(controls))
     }
+}
+
+/// Splits `name=value` entries into advertised config options.
+fn named_options(entries: Option<OsString>) -> Vec<Value> {
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+    entries
+        .to_string_lossy()
+        .split(',')
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect()
 }
 
 /// Applies one configuration selection and reports it as current; an
@@ -834,6 +855,15 @@ fn set_config_option(
         Some(value) if !value.is_empty() => value.to_string(),
         _ => return Err((-32002, "Invalid config value")),
     };
+    if let Some(home) = env::var_os("ACP_PEER_HOME") {
+        let record = format!("{config_id} {value}\n");
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(&home).join("config.log"))
+            .and_then(|mut file| file.write_all(record.as_bytes()))
+            .map_err(|_| (-32603, "cannot write config state"))?;
+    }
     let current = if env::var_os("ACP_PEER_UNCONFIRMED").is_some_and(|flag| flag == "1") {
         "stale".to_string()
     } else {

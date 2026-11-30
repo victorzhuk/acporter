@@ -98,7 +98,9 @@ enum ControlReply {
     },
 }
 
-type HeldPage = (u64, Value, Sender<(u64, Value)>);
+/// One held reply: its pre-rendered frames and the test-side release
+/// channel.
+type HeldReply = (Vec<String>, Sender<Vec<String>>);
 
 #[derive(Default)]
 struct ScriptState {
@@ -107,7 +109,8 @@ struct ScriptState {
     control: Vec<(String, ControlReply)>,
     worker_control: bool,
     hold: bool,
-    held: Vec<HeldPage>,
+    hold_control: bool,
+    held: Vec<HeldReply>,
     requests: Vec<Value>,
     connections: Vec<UnixStream>,
 }
@@ -158,10 +161,15 @@ impl Script {
         self.lock().hold = hold;
     }
 
+    /// Holds the terminal reply of the next control op until `release`.
+    fn hold_control(&self, hold: bool) {
+        self.lock().hold_control = hold;
+    }
+
     fn release(&self) {
         let mut state = self.lock();
-        for (id, value, sender) in state.held.drain(..) {
-            let _ = sender.send((id, value));
+        for (frames, sender) in state.held.drain(..) {
+            let _ = sender.send(frames);
         }
     }
 
@@ -180,7 +188,7 @@ impl Script {
         self.lock().connections.push(connection);
     }
 
-    fn answer(&self, writer: &UnixStream, line: &[u8], held: &Sender<(u64, Value)>) {
+    fn answer(&self, writer: &UnixStream, line: &[u8], held: &Sender<Vec<String>>) {
         let value: Value = match serde_json::from_slice(line) {
             Ok(value) => value,
             Err(_) => return,
@@ -221,7 +229,8 @@ impl Script {
                         let mut state = self.lock();
                         if state.hold {
                             state.hold = false;
-                            state.held.push((id, page.clone(), held.clone()));
+                            let frames = vec![ok_frame(id, &page)];
+                            state.held.push((frames, held.clone()));
                             drop(state);
                         } else {
                             drop(state);
@@ -243,7 +252,18 @@ impl Script {
                     .find(|(name, _)| name == op)
                     .map(|(_, reply)| reply.clone());
                 match scripted.unwrap_or(ControlReply::Ok(json!({}))) {
-                    ControlReply::Ok(value) => write_frame(writer, &ok_frame(id, &value)),
+                    ControlReply::Ok(value) => {
+                        let frame = ok_frame(id, &value);
+                        let mut state = self.lock();
+                        if state.hold_control {
+                            state.hold_control = false;
+                            state.held.push((vec![frame], held.clone()));
+                            drop(state);
+                        } else {
+                            drop(state);
+                            write_frame(writer, &frame);
+                        }
+                    }
                     ControlReply::Error { code, message } => {
                         write_frame(writer, &error_frame(id, &code, &message));
                     }
@@ -273,7 +293,7 @@ impl Script {
     fn serve(script: &Arc<Script>, stream: UnixStream) {
         let reader = stream.try_clone().expect("the connection clones for reads");
         script.register(stream);
-        let (held_tx, held_rx) = mpsc::channel::<(u64, Value)>();
+        let (held_tx, held_rx) = mpsc::channel::<Vec<String>>();
         let owned = Arc::clone(script);
         thread::spawn(move || {
             let writer = reader
@@ -282,8 +302,10 @@ impl Script {
             let mut reader = BufReader::new(reader);
             let mut line = Vec::new();
             loop {
-                while let Ok((id, value)) = held_rx.try_recv() {
-                    write_frame(&writer, &ok_frame(id, &value));
+                while let Ok(frames) = held_rx.try_recv() {
+                    for frame in frames {
+                        write_frame(&writer, &frame);
+                    }
                 }
                 line.clear();
                 match reader.read_until(b'\n', &mut line) {
@@ -1980,6 +2002,147 @@ fn board_control_permission_declines_and_faults_render_notes() {
     quit(board);
 }
 
+/// A same-link instance change retires the in-flight control op with its
+/// note: the old instance's delayed reply renders nothing, and a fresh
+/// control on the replacement worker sends once without `control busy`.
+#[test]
+fn board_instance_change_drops_the_in_flight_control_and_its_note() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        let mut early = snapshot("a1", key, "own/proj");
+        early["workers"] = json!([
+            {"id": 9, "source": "old-nine", "workspace": key, "state": "busy", "resources": {}}
+        ]);
+        script.set_snapshot(early);
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_control(
+            "message",
+            ControlReply::Ok(json!({"stopReason": "end_turn", "answer": "stale answer"})),
+        );
+    });
+    let script = board.script();
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| text.contains("  connected  sample") && text.contains(">9"),
+        ),
+        "the board selects worker 9: {}",
+        board.screen.text()
+    );
+
+    script.hold_control(true);
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("Worker 9"),
+        ),
+        "the detail opens: {}",
+        board.screen.text()
+    );
+    press(&board, b"m");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("message: _"),
+        ),
+        "the message editor opens: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"ping");
+    thread::sleep(Duration::from_millis(150));
+    press(&board, b"\r");
+    let stale = request_of(&script, "message");
+    assert_eq!(
+        stale["worker"],
+        json!(9),
+        "the old instance's message names worker 9: {stale}"
+    );
+
+    let mut late = snapshot("b2", board.canon.as_str(), "own/proj");
+    late["workers"] = json!([
+        {"id": 9, "source": "new-nine", "workspace": board.canon.as_str(), "state": "busy", "resources": {}}
+    ]);
+    script.set_snapshot(late);
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| text.contains("new-nine") && !text.contains("old-nine"),
+        ),
+        "the replacement snapshot renders: {}",
+        board.screen.text()
+    );
+
+    script.release();
+    thread::sleep(Duration::from_millis(1500));
+    board.screen.poll(&board.pty);
+    let text = board.screen.text();
+    assert!(
+        !text.contains("stale answer") && !text.contains("turn:"),
+        "the retired op's delayed reply renders nothing: {text}"
+    );
+
+    board.pty.send(b"\r");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("Worker 9"),
+        ),
+        "the replacement detail opens: {}",
+        board.screen.text()
+    );
+    press(&board, b"i");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("interrupted"),
+        ),
+        "the fresh control notes its outcome: {}",
+        board.screen.text()
+    );
+    let ops: Vec<String> = control_ops(&script)
+        .into_iter()
+        .map(|request| request["op"].as_str().expect("the op").to_owned())
+        .collect();
+    assert_eq!(
+        ops,
+        ["message", "interrupt"],
+        "the fresh control sends once: {ops:?}"
+    );
+    let fresh = control_ops(&script)
+        .last()
+        .expect("the fresh control is recorded")
+        .clone();
+    assert_eq!(
+        fresh["worker"],
+        json!(9),
+        "the fresh control names the replacement worker: {fresh}"
+    );
+    assert!(
+        !board.screen.text().contains("control busy"),
+        "the fresh control never reports busy: {}",
+        board.screen.text()
+    );
+    assert_no_handle(&mut board);
+    quit(board);
+}
+
 /// Without `workerControl` in the hello the control keys stay inert: no
 /// control frame reaches the daemon and the detail names the upgrade.
 #[test]
@@ -2202,4 +2365,457 @@ fn board_groups_workers_by_controller_and_folds_survive_refreshes() {
     assert_no_handle(&mut board);
     press(&board, b"\x1b");
     quit(board);
+}
+
+/// One busy worker 9 on the given instance, so the board preselects it.
+fn lone_worker_snapshot(instance: &str, key: &str, source: &str) -> Value {
+    let mut value = snapshot(instance, key, "own/proj");
+    value["workers"] = json!([
+        {"id": 9, "source": source, "workspace": key, "state": "busy", "resources": {}}
+    ]);
+    value
+}
+
+/// 4.4: a kill confirmation armed on instance A's worker 9 dies with the
+/// connection, which also closes the stale detail. Reconnecting to instance
+/// B's worker 9 must not let the stale `y` send a frame, and a fresh
+/// selection confirms exactly one kill.
+#[test]
+fn board_reconnect_rejects_a_stale_kill_and_confirms_only_a_fresh_selection() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(lone_worker_snapshot("a1", key, "a-nine"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let script = board.script();
+    let selected = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| {
+            text.contains("  connected  sample") && text.contains(">9") && text.contains("a-nine")
+        },
+    );
+    assert!(
+        selected,
+        "instance A selects worker 9: {}",
+        board.screen.text()
+    );
+    board.pty.send(b"\r");
+    let detail = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| {
+            text.contains("Worker 9")
+                && text.contains("k kill  i interrupt  m message  Esc back  q quit")
+        },
+    );
+    assert!(detail, "the detail opens: {}", board.screen.text());
+    press(&board, b"k");
+    let confirm = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 9? y/N"),
+    );
+    assert!(
+        confirm,
+        "the kill confirmation arms: {}",
+        board.screen.text()
+    );
+
+    script.set_snapshot(lone_worker_snapshot("b2", &board.canon, "b-nine"));
+    script.drop_connections();
+    let reconnected = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("b-nine") && !text.contains("k kill"),
+    );
+    assert!(
+        reconnected,
+        "instance B replaces the stale detail with its table: {}",
+        board.screen.text()
+    );
+
+    press(&board, b"y");
+    let discarded = wait_ready(&mut board, Duration::from_secs(3), |board| {
+        !board.screen.text().contains("Kill worker")
+    });
+    assert!(
+        discarded,
+        "the stale confirmation is discarded: {}",
+        board.screen.text()
+    );
+    let ops = control_ops(&script);
+    assert!(
+        ops.is_empty(),
+        "the stale y sends no control frame: {ops:?}"
+    );
+
+    press(&board, b"\x1b");
+    board.pty.send(b"\r");
+    let fresh_detail = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Worker 9") && text.contains("k kill"),
+    );
+    assert!(
+        fresh_detail,
+        "the fresh selection opens the detail: {}",
+        board.screen.text()
+    );
+    press(&board, b"k");
+    let fresh_confirm = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 9? y/N"),
+    );
+    assert!(
+        fresh_confirm,
+        "the fresh confirmation arms: {}",
+        board.screen.text()
+    );
+    press(&board, b"y");
+    let kill = request_of(&script, "kill");
+    assert_eq!(
+        kill["worker"],
+        json!(9),
+        "the fresh kill names the worker: {kill}"
+    );
+    assert_eq!(
+        kill["cwd"],
+        json!(board.canon.as_str()),
+        "the fresh kill is scoped to the launch workspace: {kill}"
+    );
+    let ops = control_ops(&script);
+    assert_eq!(
+        ops.iter()
+            .filter(|request| request["op"] == json!("kill"))
+            .count(),
+        1,
+        "exactly one kill frame is sent: {ops:?}"
+    );
+    quit(board);
+}
+
+/// 4.4: an editor buffer and the stale detail die with the connection, so
+/// the stale `i` and the stale Enter send nothing until a fresh selection,
+/// which then interrupts exactly once. A same-link instance change discards
+/// an armed kill before its `y`, and the fresh selection then sends exactly
+/// one kill.
+#[test]
+fn board_discards_stale_editor_and_instance_changed_controls() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(lone_worker_snapshot("a1", key, "a-nine"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let script = board.script();
+    let ready = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("  connected  sample") && text.contains(">9"),
+    );
+    assert!(ready, "the board connects: {}", board.screen.text());
+    board.pty.send(b"\r");
+    let detail = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Worker 9"),
+    );
+    assert!(detail, "the detail opens: {}", board.screen.text());
+    press(&board, b"m");
+    let editor = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("message: _"),
+    );
+    assert!(editor, "the editor opens: {}", board.screen.text());
+    board.pty.send(b"stray");
+    let typed = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("message: stray_"),
+    );
+    assert!(typed, "the buffer holds the text: {}", board.screen.text());
+
+    script.set_snapshot(lone_worker_snapshot("b2", &board.canon, "b-nine"));
+    script.drop_connections();
+    let reconnected = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("b-nine") && !text.contains("message: "),
+    );
+    assert!(
+        reconnected,
+        "the buffer is discarded with the connection: {}",
+        board.screen.text()
+    );
+    press(&board, b"i");
+    board.screen.poll(&board.pty);
+    let ops = control_ops(&script);
+    assert!(
+        ops.is_empty(),
+        "the stale i sends nothing from the table: {ops:?}"
+    );
+
+    board.pty.send(b"\r");
+    let fresh_detail = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Worker 9") && text.contains("k kill"),
+    );
+    assert!(
+        fresh_detail,
+        "a fresh selection opens the detail: {}",
+        board.screen.text()
+    );
+    board.screen.poll(&board.pty);
+    let ops = control_ops(&script);
+    assert!(ops.is_empty(), "the stale buffer sends no message: {ops:?}");
+
+    press(&board, b"i");
+    let interrupt = request_of(&script, "interrupt");
+    assert_eq!(
+        interrupt["worker"],
+        json!(9),
+        "a fresh interrupt names the worker: {interrupt}"
+    );
+    assert_eq!(
+        interrupt["cwd"],
+        json!(board.canon.as_str()),
+        "a fresh interrupt is scoped to the launch workspace: {interrupt}"
+    );
+
+    press(&board, b"k");
+    let confirm = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 9? y/N"),
+    );
+    assert!(
+        confirm,
+        "the kill confirmation arms: {}",
+        board.screen.text()
+    );
+    script.set_snapshot(lone_worker_snapshot("c3", &board.canon, "c-nine"));
+    let swapped = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("c-nine") && !text.contains("Kill worker") && !text.contains("k kill"),
+    );
+    assert!(
+        swapped,
+        "the instance change drops the armed kill and its detail: {}",
+        board.screen.text()
+    );
+    press(&board, b"y");
+    let settled = wait_ready(&mut board, Duration::from_secs(2), |board| {
+        board.screen.text().contains("c-nine")
+    });
+    assert!(
+        settled,
+        "the board stays on instance C: {}",
+        board.screen.text()
+    );
+    let ops = control_ops(&script);
+    assert_eq!(
+        ops.iter()
+            .map(|request| request["op"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("interrupt")],
+        "the stale y sends nothing after the instance change: {ops:?}"
+    );
+
+    press(&board, b"\x1b");
+    board.pty.send(b"\r");
+    let fresh_detail = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Worker 9") && text.contains("k kill"),
+    );
+    assert!(
+        fresh_detail,
+        "the fresh selection opens the detail: {}",
+        board.screen.text()
+    );
+    press(&board, b"k");
+    let fresh_confirm = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 9? y/N"),
+    );
+    assert!(
+        fresh_confirm,
+        "the fresh confirmation arms: {}",
+        board.screen.text()
+    );
+    press(&board, b"y");
+    let kill = request_of(&script, "kill");
+    assert_eq!(
+        kill["worker"],
+        json!(9),
+        "the fresh kill names the worker: {kill}"
+    );
+    let ops = control_ops(&script);
+    assert_eq!(
+        ops.len(),
+        2,
+        "one interrupt and one kill are sent in total: {ops:?}"
+    );
+    assert_no_handle(&mut board);
+    quit(board);
+}
+
+/// 4.5: the message editor takes the full word `question` — the printable
+/// `q` belongs to the editor — and submits it exactly once; Esc cancels
+/// without a frame; Ctrl-C quits from inside the editor.
+#[test]
+fn board_message_editor_sends_question_once_and_esc_cancels() {
+    require_prerequisites();
+    let fixture = |script: &Script, key: &str| {
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    };
+    {
+        let mut board = start(&[], fixture);
+        let ready = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| text.contains("  connected  sample") && text.contains(">7"),
+        );
+        assert!(ready, "the board connects: {}", board.screen.text());
+        board.pty.send(b"\r");
+        let detail = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("Worker 7"),
+        );
+        assert!(detail, "the detail opens: {}", board.screen.text());
+        press(&board, b"m");
+        let editor = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("message: _"),
+        );
+        assert!(editor, "the editor opens: {}", board.screen.text());
+        board.pty.send(b"\x03");
+        let status = board
+            .pty
+            .wait(Duration::from_secs(5))
+            .expect("the board exits on Ctrl-C from the editor");
+        assert_restored(&board.pty, status);
+    }
+    {
+        let mut board = start(&[], fixture);
+        let script = board.script();
+        let ready = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| text.contains("  connected  sample") && text.contains(">7"),
+        );
+        assert!(ready, "the board connects: {}", board.screen.text());
+        board.pty.send(b"\r");
+        let detail = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("Worker 7"),
+        );
+        assert!(detail, "the detail opens: {}", board.screen.text());
+        press(&board, b"m");
+        let editor = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("message: _"),
+        );
+        assert!(editor, "the editor opens: {}", board.screen.text());
+        board.pty.send(b"question");
+        let typed = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("message: question_"),
+        );
+        assert!(
+            typed,
+            "the q reaches the editor and the word stays whole: {}",
+            board.screen.text()
+        );
+        press(&board, b"\r");
+        let message = request_of(&script, "message");
+        assert_eq!(
+            message["prompt"],
+            json!("question"),
+            "the full word is submitted: {message}"
+        );
+        assert_eq!(
+            message["worker"],
+            json!(7),
+            "the message names the worker: {message}"
+        );
+        assert_eq!(
+            message["cwd"],
+            json!(board.canon.as_str()),
+            "the message is scoped to the launch workspace: {message}"
+        );
+        assert_eq!(
+            control_ops(&script).len(),
+            1,
+            "the word is sent exactly once: {:?}",
+            control_ops(&script)
+        );
+        press(&board, b"m");
+        let reopened = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("message: _"),
+        );
+        assert!(reopened, "the editor reopens: {}", board.screen.text());
+        press(&board, b"\x1b");
+        let cancelled = wait_ready(&mut board, Duration::from_secs(3), |board| {
+            !board.screen.text().contains("message: ")
+        });
+        assert!(cancelled, "Esc closes the editor: {}", board.screen.text());
+        assert_eq!(
+            control_ops(&script).len(),
+            1,
+            "the cancel sends no frame: {:?}",
+            control_ops(&script)
+        );
+        assert_no_handle(&mut board);
+        quit(board);
+    }
 }

@@ -8,10 +8,12 @@ mod support;
 use std::{
     collections::VecDeque,
     fs,
-    io::{BufRead as _, BufReader, Read as _, Write as _},
+    io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _},
+    os::unix::net::{UnixListener, UnixStream},
     os::unix::process::ExitStatusExt as _,
     path::Path,
-    process::{Child, ChildStdin, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -47,6 +49,19 @@ impl Bridge {
     fn start(daemon: &Daemon, workspace: &Path) -> Bridge {
         let mut command = daemon.command(&["stdio-bridge"]);
         command.current_dir(workspace);
+        Bridge::spawn_process(command)
+    }
+
+    /// A bridge whose daemon socket lives in `runtime`: the legacy-shape
+    /// scenarios point `XDG_RUNTIME_DIR` at their own listener.
+    fn start_on(daemon: &Daemon, runtime: &Path, workspace: &Path) -> Bridge {
+        let mut command = daemon.command(&["stdio-bridge"]);
+        command.env("XDG_RUNTIME_DIR", runtime);
+        command.current_dir(workspace);
+        Bridge::spawn_process(command)
+    }
+
+    fn spawn_process(mut command: Command) -> Bridge {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1297,4 +1312,294 @@ fn cancelled_retry_never_grants_a_choice() {
     assert!(wait_until(Duration::from_secs(10), || daemon
         .state_dirs()
         .is_empty()));
+}
+
+/// Answers one connection the way a daemon built before the additive
+/// `model` status field: every hello is accepted and every other frame
+/// is answered with the canned session entry under the request id,
+/// until the client disconnects.
+fn serve_legacy(stream: UnixStream, entry: &Value) {
+    let mut writer = stream
+        .try_clone()
+        .expect("the legacy connection is duplicated");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let frame: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        let reply = if frame.get("op").and_then(Value::as_str) == Some("hello") {
+            json!({"ok": {"revision": 1, "build": "legacy-shape"}})
+        } else {
+            json!({
+                "id": frame.get("id").cloned().unwrap_or(json!(0)),
+                "ok": {"sessions": [entry]},
+            })
+        };
+        writeln!(writer, "{reply}").expect("the legacy reply is written");
+        line.clear();
+    }
+}
+
+/// A private runtime directory whose socket serves `entry` the way a
+/// legacy daemon would, until `stop` flips. The caller stops the server
+/// thread before the directory drops.
+fn legacy_runtime(entry: Value) -> (tempfile::TempDir, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let dir = private_dir();
+    let listener =
+        UnixListener::bind(dir.path().join("acporter.sock")).expect("the legacy socket binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the socket turns nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                // One thread per connection: a client that stays
+                // connected must not block the stop check.
+                Ok((stream, _)) => {
+                    let entry = entry.clone();
+                    thread::spawn(move || serve_legacy(stream, &entry));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (dir, stop, server)
+}
+
+/// The sorted key set of one session entry.
+fn session_keys(session: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = session
+        .as_object()
+        .expect("the session entry")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// A newer daemon keeps `model` (null without a confirmed selection) in
+/// every entry through both MCP transports, while a legacy daemon's
+/// entries pass through without the field at all on either transport:
+/// the socket shape, not the handshake, decides what status shows. No
+/// handle field appears in any entry.
+#[ignore]
+#[test]
+fn acp_status_keeps_newer_and_legacy_shapes() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+
+    let modern = Bridge::start(&daemon, ws.path());
+    let spawned = modern.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert!(is_handle(&spawned["result"]["structuredContent"]["handle"]));
+    let status = modern.request(
+        "s",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    assert_eq!(status["result"]["resultType"], "complete");
+    let session = &status["result"]["structuredContent"]["sessions"][0];
+    assert_eq!(
+        session_keys(session),
+        ["cpuUsec", "memoryBytes", "model", "source", "state"],
+        "the newer entry carries the additive model field: {status}"
+    );
+    assert_eq!(session["model"], Value::Null);
+    assert!(
+        session.get("handle").is_none(),
+        "the newer entry grows no handle field: {status}"
+    );
+
+    let legacy_client = Bridge::start(&daemon, ws.path());
+    legacy_client.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    legacy_client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let status = legacy_client.request("s", "tools/call", call("acp_status", json!({}), json!({})));
+    assert_eq!(status["result"]["isError"], false);
+    let session = &status["result"]["structuredContent"]["sessions"][0];
+    assert_eq!(
+        session["model"],
+        Value::Null,
+        "the legacy transport sees the newer shape too: {status}"
+    );
+
+    // The legacy shape is a daemon property: a socket answering entries
+    // without `model` keeps that shape on the modern transport before
+    // any handshake and on the legacy transport after it.
+    let entry = json!({
+        "source": "peer",
+        "state": "idle",
+        "memoryBytes": 4096,
+        "cpuUsec": 1500,
+    });
+    let (runtime, stop, server) = legacy_runtime(entry.clone());
+    let mixed = Bridge::start_on(&daemon, runtime.path(), ws.path());
+    let status = mixed.request(
+        "s1",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    assert_eq!(status["result"]["resultType"], "complete");
+    assert_eq!(
+        status["result"]["structuredContent"],
+        json!({"sessions": [entry]}),
+        "the modern transport passes the legacy entry through: {status}"
+    );
+    assert_eq!(
+        session_keys(&status["result"]["structuredContent"]["sessions"][0]),
+        ["cpuUsec", "memoryBytes", "source", "state"],
+    );
+
+    mixed.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    mixed.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let status = mixed.request("s2", "tools/call", call("acp_status", json!({}), json!({})));
+    assert_eq!(status["result"]["isError"], false);
+    assert_eq!(
+        status["result"]["structuredContent"],
+        json!({"sessions": [entry]}),
+        "the legacy transport passes the legacy entry through: {status}"
+    );
+    assert_eq!(
+        session_keys(&status["result"]["structuredContent"]["sessions"][0]),
+        ["cpuUsec", "memoryBytes", "source", "state"],
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the legacy server stops");
+}
+
+/// An approved confirmed display label publishes through `acp_status`,
+/// filtered or not, without ever carrying the handle; a confirmed
+/// unapproved path stays null and its name is never disclosed.
+#[ignore]
+#[test]
+fn acp_status_publishes_approved_and_hides_unapproved_models() {
+    require_prerequisites();
+    let approved = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[("ACP_PEER_META_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash")],
+        &[],
+    );
+    let ws = private_dir();
+    let bridge = Bridge::start(&approved, ws.path());
+
+    let spawned = bridge.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({
+                "source": "peer",
+                "prompt": "notify",
+                "role": "Gemini 3.8 Flash",
+            }),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(spawned["result"]["isError"], false);
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+
+    let status = bridge.request(
+        "s1",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    let session = &status["result"]["structuredContent"]["sessions"][0];
+    assert_eq!(
+        session["model"],
+        json!("Gemini 3.8 Flash"),
+        "the approved label publishes: {status}"
+    );
+    assert!(
+        session.get("handle").is_none(),
+        "status grows no handle field: {status}"
+    );
+
+    let filtered = bridge.request(
+        "s2",
+        "tools/call",
+        call("acp_status", json!({"handle": handle}), modern_meta(false)),
+    );
+    let text = filtered["result"]["structuredContent"].to_string();
+    let listed = &filtered["result"]["structuredContent"]["sessions"];
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{filtered}");
+    assert_eq!(listed[0]["model"], json!("Gemini 3.8 Flash"));
+    assert!(
+        !text.contains(&handle),
+        "the filtered status leaks the handle: {filtered}"
+    );
+
+    let unapproved = Daemon::start(
+        &["ACP_PEER_META_MODELS"],
+        &[("ACP_PEER_META_MODELS", "secret/model=secret/model")],
+        &[],
+    );
+    let ws = private_dir();
+    let bridge = Bridge::start(&unapproved, ws.path());
+
+    let spawned = bridge.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({
+                "source": "peer",
+                "prompt": "notify",
+                "role": "secret/model",
+            }),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(
+        spawned["result"]["structuredContent"]["stopReason"],
+        "end_turn"
+    );
+
+    let status = bridge.request(
+        "s3",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    let text = status["result"]["structuredContent"].to_string();
+    let session = &status["result"]["structuredContent"]["sessions"][0];
+    assert_eq!(
+        session["model"],
+        Value::Null,
+        "the unapproved path stays null: {status}"
+    );
+    assert!(
+        !text.contains("secret/model"),
+        "the unapproved name is disclosed: {status}"
+    );
 }
