@@ -16,7 +16,7 @@ Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected prof
 
 #### Scenario: Already registered
 
-- **WHEN** the effective registration already matches, including through supported config imports
+- **WHEN** the effective registration already matches in a scope that setup verifies for that host
 - **THEN** `--verify` reports `registered` without rewriting the configuration
 
 #### Scenario: Refused registration
@@ -36,15 +36,15 @@ Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected prof
 
 #### Scenario: Droid effective registration
 
-- **WHEN** the operator applies the P1-proven droid registration and requests verification
-- **THEN** setup verifies the effective file, exact executable and arguments, enabled state, exact native list state, and bridge tools
-- **AND** setup reports `registered` only when all checks succeed without writing host settings
+- **WHEN** the operator applies the P1-proven droid user registration and requests verification
+- **THEN** setup verifies the user file, exact executable and arguments, enabled state, the native `connected user stdio` row, and bridge tools
+- **AND** setup runs native readback from a neutral directory without writing host settings or launching the caller's project MCP servers
 
 #### Scenario: Droid registration cannot be established
 
-- **WHEN** an imported or project override shadows a matching entry, or the effective launch cannot be established
-- **THEN** setup reports a conflict or unverified result, not `registered`
-- **AND** a same-named connected row and a matching shadowed file are insufficient evidence
+- **WHEN** a project or folder entry defines `acporter`, even with a matching launch
+- **THEN** setup refuses verification before running native readback
+- **AND** a connected row from a source other than `user` cannot establish registration
 
 #### Scenario: Droid source and host
 
@@ -92,13 +92,13 @@ The broker SHALL prevent accidental recursive delegation and deny worker-address
 
 #### Scenario: Droid child imports registration
 
-- **WHEN** a droid-shaped nested fixture reaches the same daemon as its parent and requests a spawn, including a fleet-scoped spawn
+- **WHEN** a droid-shaped nested fixture still inside its broker-owned worker cgroup reaches the same daemon as its parent and requests a spawn
 - **THEN** the daemon returns `nested_spawn` without changing state
 - **AND** an independent parent request to that endpoint succeeds
 - **AND** failure to find the socket is not evidence of nested denial
 
 #### Scenario: Droid child requests worker-addressed control
 
-- **WHEN** a droid-shaped nested fixture reaches that same daemon and requests interrupt, kill, or message by worker id
+- **WHEN** a droid-shaped nested fixture still inside its broker-owned worker cgroup reaches that same daemon and requests interrupt, kill, or message by worker id
 - **THEN** the daemon returns `nested_control` without changing state
 - **AND** existing handle-addressed semantics and the worker environment allowlist remain unchanged
