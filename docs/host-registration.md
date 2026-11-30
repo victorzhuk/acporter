@@ -124,8 +124,7 @@ Setup keeps no state and needs no recovery. `acporter install` keeps its own ver
 
 Recorded on Linux in disposable homes on 2026-11-28, with droid recorded on
 2026-11-30. Each row applied the printed registration, then ran
-`acporter setup <host> --verify`. Destinations below no longer exist. The droid
-destination is shown as a placeholder.
+`acporter setup <host> --verify`. Destinations below no longer exist.
 
 ```text
 SETUP_RECORD | pi | 1.7.0 | /tmp/.tmpNlr1ib/.pi/agent/mcp.json | registered | pi mcp list
@@ -133,5 +132,5 @@ SETUP_RECORD | codex | codex-cli 0.172.0 | /tmp/.tmpqEjWul/.codex/config.toml | 
 SETUP_RECORD | omp | omp/19.2.1 | /tmp/.tmpYkbALv/.omp/agent/mcp.json | registered | config readback, bridge tools/list
 SETUP_RECORD | dsh | 0.2.2-rc.5 | /tmp/.tmpY6taA5/.dsh/profiles/acp/cordis.patch.yml | registered | dsh --dump-config, bridge tools/list
 SETUP_RECORD | agy | 1.5.19 | /tmp/.tmpZeoynx/.gemini/config/mcp_config.json | registered | agy mcp list, bridge tools/list
-SETUP_RECORD | droid | 1.23.0 | <disposable-home>/.factory/mcp.json | registered | droid mcp list, bridge tools/list
+SETUP_RECORD | droid | 1.23.0 | /tmp/.tmpzgdPtk/.factory/mcp.json | registered | droid mcp list, bridge tools/list
 ```

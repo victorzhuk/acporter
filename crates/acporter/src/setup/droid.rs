@@ -5,7 +5,8 @@
 use std::{
     ffi::OsString,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -14,7 +15,7 @@ use serde_json::Value;
 
 use super::{
     Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    launch_of, omp, parse_mcp_json, process, read_optional, reader,
+    launch_of, omp, parse_mcp_json, process, reader,
 };
 
 #[derive(Debug)]
@@ -107,39 +108,28 @@ fn launch_matches(entry: &Value, registration: &Registration) -> Launch {
 
 impl Droid {
     /// Refuses every acporter entry a project layer applies, and every
-    /// applicable project file that is not a JSON object or not a regular
-    /// file, before the native readback runs; the user destination is
-    /// skipped there because `classify` reads it itself.
+    /// applicable project file that is not a regular file within the read
+    /// cap, is not a JSON object, or holds a malformed acporter entry,
+    /// before the native readback runs; the user destination is skipped
+    /// there because `classify` reads it itself.
     fn refuse_project_override(&self, registration: &Registration) -> Result<(), SetupError> {
         for dir in scan_dirs(&self.cwd) {
             let path = dir.join(".factory/mcp.json");
             if path == self.destination {
                 continue;
             }
-            let meta = match fs::metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(SetupError::Unrecognized {
-                        source: path,
-                        reason: format!("cannot be inspected ({error})"),
-                    });
-                }
-            };
-            if !meta.is_file() {
-                return Err(SetupError::Unrecognized {
-                    source: path,
-                    reason: "is not a regular file".into(),
-                });
-            }
-            let bytes = read_optional(&path)?;
+            let bytes = read_capped(&path)?;
             let root = parse_mcp_json(bytes.as_deref(), &path)?;
             let Some(entry) = omp::json_entry(&root, &path)? else {
                 continue;
             };
             return match launch_of(&entry, registration) {
+                Launch::Unknown => Err(SetupError::Unrecognized {
+                    source: path,
+                    reason: ENTRY_SHAPE.into(),
+                }),
                 Launch::Match => Err(SetupError::Shadowed { source: path }),
-                _ => Err(SetupError::Conflict { source: path }),
+                Launch::Mismatch => Err(SetupError::Conflict { source: path }),
             };
         }
         Ok(())
@@ -187,7 +177,7 @@ impl Host for Droid {
     fn register(&self, registration: &Registration) -> String {
         format!(
             "1. Register, in a shell:\n\n```sh\ndroid mcp add acporter {} stdio-bridge\n```\n\nThis writes {}.",
-            registration.command.to_string_lossy(),
+            shell_word(&registration.command.to_string_lossy()),
             self.destination.display()
         )
     }
@@ -209,12 +199,22 @@ impl Host for Droid {
         _expected_source: &Path,
     ) -> Result<String, SetupError> {
         // Stats without following links, so a dangling config symlink at
-        // the neutral root is refused without reading anything.
-        if fs::symlink_metadata("/.factory/mcp.json").is_ok() {
-            return Err(SetupError::Unrecognized {
-                source: PathBuf::from("/.factory/mcp.json"),
-                reason: "exists, and the readback from / would read it".into(),
-            });
+        // the neutral root is refused without reading anything; only
+        // absence proceeds, every other stat failure is refused too.
+        match fs::symlink_metadata("/.factory/mcp.json") {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SetupError::Unrecognized {
+                    source: PathBuf::from("/.factory/mcp.json"),
+                    reason: format!("cannot be inspected ({error})"),
+                });
+            }
+            Ok(_) => {
+                return Err(SetupError::Unrecognized {
+                    source: PathBuf::from("/.factory/mcp.json"),
+                    reason: "exists, and the readback from / would read it".into(),
+                });
+            }
         }
         let output = process::run_host_c_locale(
             "droid",
@@ -235,6 +235,89 @@ impl Host for Droid {
         }
         listed_row(&output.stdout)
     }
+}
+
+/// The largest project `mcp.json` the scan reads; a larger file is
+/// refused without parsing any of its content.
+const PROJECT_READ_MAX: usize = 64 * 1024;
+
+/// The POSIX single-quoted form of `word`, bare when every character is
+/// plain.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word.chars().all(|glyph| {
+            glyph.is_ascii_alphanumeric()
+                || matches!(
+                    glyph,
+                    '/' | '.' | '_' | '-' | ':' | '@' | '+' | '=' | '%' | ','
+                )
+        })
+    {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Reads a regular file without following a symlink planted at its final
+/// component, without waiting on a FIFO swapped in after the check, and
+/// without reading past the cap: the descriptor, not the path, decides
+/// what was opened.
+fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, SetupError> {
+    let inspected = |error| SetupError::Unrecognized {
+        source: path.to_path_buf(),
+        reason: format!("cannot be inspected ({error})"),
+    };
+    let unreadable = |error| SetupError::Unrecognized {
+        source: path.to_path_buf(),
+        reason: format!("cannot be read ({error})"),
+    };
+    let not_regular = || SetupError::Unrecognized {
+        source: path.to_path_buf(),
+        reason: "is not a regular file".into(),
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // The final symlink is never followed into a read: a dangling
+            // one is as good as absent, a resolvable one is refused.
+            match fs::metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                _ => return Err(not_regular()),
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(inspected(error)),
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // The entry was swapped for a symlink between the metadata check
+        // and the open.
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(not_regular()),
+        Err(error) => return Err(unreadable(error)),
+    };
+    // The descriptor, not the path, decides what was opened: a swap for a
+    // FIFO or directory after the check is still refused, and O_NONBLOCK
+    // keeps the open itself from waiting on a FIFO.
+    if !file.metadata().map_err(inspected)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take((PROJECT_READ_MAX + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() > PROJECT_READ_MAX {
+        return Err(SetupError::Unrecognized {
+            source: path.to_path_buf(),
+            reason: format!("is larger than {PROJECT_READ_MAX} bytes"),
+        });
+    }
+    Ok(Some(bytes))
 }
 
 /// Reads the one `acporter` row of `droid mcp list`: the native columns
@@ -273,14 +356,12 @@ fn clean_line(line: &str) -> String {
         .collect()
 }
 
-/// Whether the tokens of `line` hold `acporter` and then `stdio`.
+/// Whether `line` names `acporter` in its first column, so a row that
+/// only mentions it elsewhere is not matched.
 fn is_acporter_row(line: &str) -> bool {
     let cleaned = clean_line(line);
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    tokens
-        .iter()
-        .position(|token| *token == "acporter")
-        .is_some_and(|name| tokens[name + 1..].contains(&"stdio"))
+    tokens.first() == Some(&"acporter")
 }
 
 #[cfg(test)]
@@ -592,6 +673,12 @@ mod tests {
                 mismatched.display()
             )
         );
+
+        write_layer(&cwd, &table(json!({"command": 3})));
+        match project_error(&cwd, home.path()) {
+            SetupError::Unrecognized { reason, .. } => assert_eq!(reason, ENTRY_SHAPE),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
@@ -628,6 +715,10 @@ mod tests {
                 "wrong transport",
                 format!("{header}acporter  connected  user    sse          4  2025-11-25\n"),
             ),
+            (
+                "name not in the first column",
+                format!("{header}other  connected  user  stdio  acporter\n"),
+            ),
         ] {
             match listed_row(output.as_bytes()) {
                 Err(SetupError::Reader { program, detail }) => {
@@ -641,5 +732,46 @@ mod tests {
                 other => panic!("{name}: unexpected {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_project_file_is_read_only_within_the_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("proj/sub");
+        fs::create_dir_all(&cwd).unwrap();
+
+        write_layer(&cwd, &" ".repeat(PROJECT_READ_MAX));
+        assert_eq!(
+            classified(&cwd, home.path(), ""),
+            Ok(Classification::Absent),
+            "a blank file of exactly the cap applies as nothing"
+        );
+
+        write_layer(&cwd, &" ".repeat(PROJECT_READ_MAX + 1));
+        match project_error(&cwd, home.path()) {
+            SetupError::Unrecognized { reason, .. } => {
+                assert!(reason.contains("larger than"), "{reason}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn register_quotes_only_a_command_the_shell_would_split() {
+        let cwd = tempfile::tempdir().unwrap();
+        let droid = droid_in(cwd.path(), cwd.path());
+        let mut registration = test_registration();
+        registration.command = OsString::from("/opt/my tools/acporter's");
+        assert!(
+            droid
+                .register(&registration)
+                .contains("droid mcp add acporter '/opt/my tools/acporter'\\''s' stdio-bridge",)
+        );
+        assert!(
+            droid
+                .register(&test_registration())
+                .contains("droid mcp add acporter /bin/acporter stdio-bridge")
+        );
     }
 }

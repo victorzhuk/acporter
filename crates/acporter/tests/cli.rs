@@ -243,6 +243,7 @@ fn setup_help_names_droid() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("droid"), "{stdout}");
+    assert!(stdout.contains("\n  acporter setup droid\n"), "{stdout}");
 }
 
 #[test]

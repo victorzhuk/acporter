@@ -231,7 +231,8 @@ result.
   --verify          Check an applied registration.
 
 Example:
-  acporter setup codex --verify",
+  acporter setup codex --verify
+  acporter setup droid",
     },
     Command {
         name: "install",

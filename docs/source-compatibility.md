@@ -21,4 +21,4 @@ configuration IDs. The two ACP initialization calls passed.
 - agy 1.5.14: none
 - omp omp/19.2.0: none
 - dsh 0.2.2-rc.5: none
-- droid 1.23.0: none
+- droid 1.23.0: ACP `initialize` needs no credentials. `session/new` needs Factory authentication. Authenticated use of the packaged source was not verified.
