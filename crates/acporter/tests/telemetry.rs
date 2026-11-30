@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use support::{
     Client, Daemon, Reply, close, decision, hello, history, observe, private_dir, send, snapshot,
-    spawn, status_of, wait_until,
+    spawn, spawn_agent, status_of, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -1049,6 +1049,75 @@ fn cold_readiness_partial_timing_and_split_frames() {
         Some(sums.3)
     );
     let _ = fs::remove_file(&wire);
+}
+
+#[ignore]
+#[test]
+fn snapshot_rows_and_observations_carry_the_agent() {
+    require_prerequisites();
+    let ws_agent = private_dir();
+    let ws_raw = private_dir();
+    let runtime = private_dir();
+    let toml = "
+[[agent]]
+name = \"z-review-general\"
+description = \"Reviews a change.\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(runtime.path()),
+        toml,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+    let observations = observe_stream(&daemon, None, Duration::from_secs(40));
+
+    let spawned = ok_of(client.call(
+        spawn_agent(ws_agent.path(), "z-review-general", None, "notify"),
+        CALL,
+    ));
+    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
+    let listed = snapshot_of(&mut client, Some(ws_agent.path()));
+    let rows = listed["workers"].as_array().expect("the workers list");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["agent"], json!("z-review-general"), "{listed}");
+
+    let raw = ok_of(client.call(spawn(ws_raw.path(), "peer", "notify"), CALL));
+    assert_eq!(raw["stopReason"], "end_turn", "{raw}");
+    let listed = snapshot_of(&mut client, Some(ws_raw.path()));
+    let rows = listed["workers"].as_array().expect("the workers list");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["agent"], Value::Null, "{listed}");
+
+    let agent_handle = spawned["handle"].as_str().expect("the handle").to_owned();
+    let raw_handle = raw["handle"].as_str().expect("the handle").to_owned();
+    ok_of(client.call(close(ws_agent.path(), &agent_handle), CALL));
+    ok_of(client.call(close(ws_raw.path(), &raw_handle), CALL));
+    let frames = observations.stop();
+    let started: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["kind"] == json!("worker_started"))
+        .collect();
+    assert!(
+        started
+            .iter()
+            .any(|frame| frame["agent"] == json!("z-review-general")),
+        "the agent start names the agent: {started:?}"
+    );
+    assert!(
+        started.iter().any(|frame| frame["agent"].is_null()),
+        "the raw start leaves the agent null: {started:?}"
+    );
 }
 
 #[ignore]

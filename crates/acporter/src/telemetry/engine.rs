@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     fn observation(seq: u64, key: Option<&str>) -> Value {
-        let mut value = observation_base("tool_call", key, Some("peer"), Some(1));
+        let mut value = observation_base("tool_call", key, Some("peer"), Some(1), None);
         value["seq"] = json!(seq);
         value
     }

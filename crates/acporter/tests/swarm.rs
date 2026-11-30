@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, Reply, close, has_hex64, private_dir, send, spawn, status_of, wait_until,
+    Client, Daemon, Reply, close, has_hex64, private_dir, send, spawn, spawn_agent, status_of,
+    wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -1012,6 +1013,125 @@ fn the_roster_lists_the_live_member() {
 
     let _ = sender.join().expect("the sender joins");
     client.call(close(ws.path(), &handle), CALL);
+}
+
+/// The catalog agent never reaches the roster or the message poster: the
+/// member keeps its key set and the posts name the member itself.
+#[ignore]
+#[test]
+fn roster_and_poster_ignore_the_catalog_agent() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let toml = "
+[[agent]]
+name = \"z-review-general\"
+description = \"Reviews a change.\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        toml,
+    );
+    daemon.await_ready();
+    let id = daemon_swarm_id();
+    let (mut child, rx) = spawn_watch(&daemon, &id);
+    let first = next_doc(&rx, AWAIT, |_| true);
+    assert_eq!(first["swarm_id"], json!(id));
+    assert_eq!(first["members"], json!({}));
+    let mut last_head = first["head"].as_u64().expect("a numeric head");
+
+    let mut client = daemon.client();
+    let spawned = ok_of(client.call(
+        spawn_agent(ws.path(), "z-review-general", None, "notify"),
+        CALL,
+    ));
+    let handle = handle_of(spawned);
+    let sender = {
+        let ws = ws.path().to_path_buf();
+        let handle = handle.clone();
+        let mut client = daemon.client();
+        thread::spawn(move || client.call(send(&ws, &handle, "slow 5000"), CALL))
+    };
+    wait_state(&mut client, ws.path(), &handle, "busy");
+
+    let doc = roster_doc(&roster_stdout(&daemon, &id));
+    let members = doc["members"].as_object().expect("members is an object");
+    assert_eq!(members.len(), 1, "{members:?}");
+    let (name, member) = members.iter().next().expect("one member");
+    assert!(name.starts_with("peer-"), "member name {name}");
+    let mut keys: Vec<&str> = member
+        .as_object()
+        .expect("the member is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "controller",
+            "conversation_id",
+            "killed",
+            "model",
+            "owner_kind",
+            "owner_label",
+            "phase",
+            "role",
+            "updated_at",
+            "wake_mode"
+        ],
+        "the member keeps its key set without the catalog agent: {member}"
+    );
+    assert_eq!(member["phase"], json!("BUSY"), "{member}");
+    assert_eq!(member["role"], json!("worker"));
+    assert_eq!(member["model"], json!(""), "{member}");
+    assert_eq!(member["killed"], json!(false));
+    assert_eq!(member["wake_mode"], json!("working"), "{member}");
+    assert_eq!(member["owner_label"], json!("acporter"), "{member}");
+
+    let _ = sender.join().expect("the sender joins");
+    let doc = next_chained(&rx, AWAIT, &mut last_head, |doc| {
+        doc["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[done]"))
+            })
+        })
+    });
+    let messages = doc["messages"].as_array().expect("messages is a list");
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["agent"] == json!(name)),
+        "the turn post names the member: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|message| message["agent"] != json!("z-review-general")),
+        "no post carries the catalog agent: {messages:?}"
+    );
+
+    client.call(close(ws.path(), &handle), CALL);
+    next_chained(&rx, AWAIT, &mut last_head, |doc| {
+        doc["members"]
+            .as_object()
+            .is_some_and(|members| members.is_empty())
+    });
+
+    drop(child.stdin.take());
+    watch_exit_and_stop(child);
 }
 
 /// The roster publishes only the approved display label: a confirmed

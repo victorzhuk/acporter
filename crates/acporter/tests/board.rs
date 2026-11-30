@@ -583,6 +583,7 @@ fn snapshot(instance: &str, key: &str, label: &str) -> Value {
                 "workspace": key.clone(),
                 "label": label.clone(),
                 "state": "busy",
+                "agent": null,
                 "turnAgeMs": 80000,
                 "lastActivityMs": 5000,
                 "lastOutcome": "end_turn",
@@ -600,6 +601,7 @@ fn snapshot(instance: &str, key: &str, label: &str) -> Value {
                 "workspace": key.clone(),
                 "label": label.clone(),
                 "state": "busy",
+                "agent": null,
                 "turnAgeMs": 95000,
                 "permissionWaitMs": 80000,
                 "lastActivityMs": 90000,
@@ -611,6 +613,7 @@ fn snapshot(instance: &str, key: &str, label: &str) -> Value {
                 "workspace": null,
                 "label": null,
                 "state": "starting",
+                "agent": null,
                 "resources": {}
             }
         ],

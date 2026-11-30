@@ -412,6 +412,7 @@ struct Worker {
     label: Option<String>,
     controller: Option<String>,
     model: Option<String>,
+    agent: Option<String>,
     warm: bool,
     state: WorkerState,
     op: Operation,
@@ -928,6 +929,7 @@ impl Collector {
                     "controller": worker.controller,
                     "state": worker.state.as_str(),
                     "model": worker.model,
+                    "agent": worker.agent,
                     "turnAgeMs": worker.began.map(|at| elapsed_ms(at.elapsed())),
                     "permissionWaitMs": worker.permission_since.map(|at| elapsed_ms(at.elapsed())),
                     "lastActivityMs": worker.last_activity.map(|at| elapsed_ms(at.elapsed())),
@@ -1695,6 +1697,7 @@ fn observation_base(
     workspace: Option<&str>,
     source: Option<&str>,
     worker: Option<WorkerId>,
+    agent: Option<&str>,
 ) -> Value {
     json!({
         "seq": 0,
@@ -1703,6 +1706,7 @@ fn observation_base(
         "workspace": workspace,
         "source": source,
         "worker": worker,
+        "agent": agent,
         "measure": {},
         "outcome": Value::Null,
         "tool": Value::Null,
@@ -1712,11 +1716,14 @@ fn observation_base(
 /// Updates one worker and its group aggregates under the state lock: the
 /// worker snapshot is taken first, so the aggregate maps never alias the
 /// worker entry.
-fn worker_context(state: &State, worker: WorkerId) -> Option<(Option<String>, Option<String>)> {
+fn worker_context(
+    state: &State,
+    worker: WorkerId,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
     state
         .workers
         .get(&worker)
-        .map(|entry| (entry.key.clone(), entry.source.clone()))
+        .map(|entry| (entry.key.clone(), entry.source.clone(), entry.agent.clone()))
 }
 
 fn group_update(
@@ -1752,21 +1759,27 @@ impl Observer for Collector {
                         .or_default()
                         .rejections[index] += 1;
                     observation = Some((
-                        observation_base("capacity", key.as_deref(), None, None),
+                        observation_base("capacity", key.as_deref(), None, None, None),
                         key,
                     ));
                 }
                 Fact::Busy { worker } => {
                     let context = worker_context(&state, worker);
-                    if let Some((key, source)) = &context {
+                    if let Some((key, source, _)) = &context {
                         let index = Rejection::Busy.index();
                         group_update(&mut state, key, source, |group| {
                             group.rejections[index] += 1;
                         });
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     observation = Some((
-                        observation_base("busy", key.as_deref(), source.as_deref(), Some(worker)),
+                        observation_base(
+                            "busy",
+                            key.as_deref(),
+                            source.as_deref(),
+                            Some(worker),
+                            agent.as_deref(),
+                        ),
                         key,
                     ));
                 }
@@ -1775,7 +1788,7 @@ impl Observer for Collector {
                     source,
                     workspace,
                     controller,
-                    agent: _,
+                    agent,
                 } => {
                     let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
                     let key = attribute(&mut state, Some(workspace_key(&canonical)));
@@ -1791,6 +1804,7 @@ impl Observer for Collector {
                             source: source.clone(),
                             controller,
                             model: None,
+                            agent: agent.clone(),
                             warm: false,
                             state: WorkerState::Starting,
                             op: Operation::Spawn,
@@ -1807,6 +1821,7 @@ impl Observer for Collector {
                             key.as_deref(),
                             source.as_deref(),
                             Some(worker),
+                            agent.as_deref(),
                         ),
                         key,
                     ));
@@ -1818,7 +1833,7 @@ impl Observer for Collector {
                 } => {
                     let context = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
-                    if let Some((key, source)) = &context {
+                    if let Some((key, source, _)) = &context {
                         group_update(&mut state, key, source, |group| {
                             record_hist(&mut group.cold, ms);
                         });
@@ -1827,12 +1842,13 @@ impl Observer for Collector {
                         entry.state = WorkerState::Idle;
                         entry.model = model;
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "worker_ready",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
@@ -1850,12 +1866,13 @@ impl Observer for Collector {
                         };
                     }
                     state.loops.turn_began(worker);
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "turn_started",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({ "warm": warm });
                     observation = Some((value, key));
@@ -1867,18 +1884,19 @@ impl Observer for Collector {
                         .map(|entry| entry.warm)
                         .unwrap_or(false);
                     let context = worker_context(&state, worker);
-                    if warm && let Some((key, source)) = &context {
+                    if warm && let Some((key, source, _)) = &context {
                         let ms = elapsed.as_secs_f64() * 1000.0;
                         group_update(&mut state, key, source, |group| {
                             record_hist(&mut group.first_answer, ms);
                         });
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "first_answer",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
@@ -1888,13 +1906,14 @@ impl Observer for Collector {
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.permission_since = Some(Instant::now());
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     observation = Some((
                         observation_base(
                             "permission_wait",
                             key.as_deref(),
                             source.as_deref(),
                             Some(worker),
+                            agent.as_deref(),
                         ),
                         key,
                     ));
@@ -1902,7 +1921,7 @@ impl Observer for Collector {
                 Fact::PermissionEnded { worker, elapsed } => {
                     let context = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
-                    if let Some((key, source)) = &context {
+                    if let Some((key, source, _)) = &context {
                         group_update(&mut state, key, source, |group| {
                             record_hist(&mut group.permission, ms);
                         });
@@ -1910,12 +1929,13 @@ impl Observer for Collector {
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.permission_since = None;
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "permission_decided",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
@@ -1926,13 +1946,14 @@ impl Observer for Collector {
                     kind,
                     status,
                 } => {
-                    let (workspace, source) =
-                        worker_context(&state, worker).unwrap_or((None, None));
+                    let (workspace, source, agent) =
+                        worker_context(&state, worker).unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "tool_call",
                         workspace.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["tool"] = json!({
                         "key": key,
@@ -1955,18 +1976,19 @@ impl Observer for Collector {
                 }
                 Fact::Backpressure { worker } => {
                     let context = worker_context(&state, worker);
-                    if let Some((key, source)) = &context {
+                    if let Some((key, source, _)) = &context {
                         group_update(&mut state, key, source, |group| {
                             group.backpressure[1] += 1;
                         });
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     observation = Some((
                         observation_base(
                             "backpressure",
                             key.as_deref(),
                             source.as_deref(),
                             Some(worker),
+                            agent.as_deref(),
                         ),
                         key,
                     ));
@@ -1980,7 +2002,7 @@ impl Observer for Collector {
                     state.loops.turn_ended(worker);
                     let context = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
-                    if let Some((key, source)) = &context {
+                    if let Some((key, source, _)) = &context {
                         group_update(&mut state, key, source, |group| {
                             record_hist(&mut group.turn, ms);
                             group.turns += 1;
@@ -1992,12 +2014,13 @@ impl Observer for Collector {
                         entry.began = None;
                         entry.last_outcome = Some(outcome_name(outcome));
                     }
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "turn_ended",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({
                         "elapsedMs": elapsed_ms(elapsed),
@@ -2015,14 +2038,15 @@ impl Observer for Collector {
                     let context = state
                         .workers
                         .remove(&worker)
-                        .map(|entry| (entry.key, entry.source))
-                        .unwrap_or((None, None));
-                    let (key, source) = context;
+                        .map(|entry| (entry.key, entry.source, entry.agent))
+                        .unwrap_or((None, None, None));
+                    let (key, source, agent) = context;
                     let mut value = observation_base(
                         "worker_closed",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({
                         "expected": expected,
@@ -2041,7 +2065,7 @@ impl Observer for Collector {
                     elapsed,
                 } => {
                     let context = worker_context(&state, worker);
-                    let (key, source) = context.unwrap_or((None, None));
+                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let limit = match phase {
                         DeadlinePhase::Startup => self.limits.start_timeout,
                         DeadlinePhase::Turn => self.limits.turn_timeout,
@@ -2057,6 +2081,7 @@ impl Observer for Collector {
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
+                        agent.as_deref(),
                     );
                     value["measure"] = json!({
                         "elapsedMs": elapsed_ms(elapsed),
@@ -2362,6 +2387,7 @@ mod tests {
         assert_eq!(
             fields,
             [
+                "agent",
                 "at",
                 "kind",
                 "measure",
@@ -2379,7 +2405,38 @@ mod tests {
         assert_eq!(observation["workspace"], json!(key));
         assert_eq!(observation["source"], json!("peer"));
         assert_eq!(observation["worker"], json!(7));
+        assert_eq!(observation["agent"], Value::Null);
         assert_eq!(observation["measure"], json!({}));
+    }
+
+    #[test]
+    fn observations_carry_the_agent() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let (_, receiver) = collector
+            .subscribe(Some(key.clone()))
+            .expect("the subscriber registers");
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.fact(Fact::Starting {
+            worker: 9,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: Some("z-review-general".into()),
+        });
+        let observation = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the observation arrives");
+        assert_eq!(observation["agent"], json!("z-review-general"));
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        let snapshot = collector.snapshot(&scope);
+        let row = snapshot["workers"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .expect("the worker is listed");
+        assert_eq!(row["agent"], json!("z-review-general"), "{snapshot}");
     }
 
     #[test]
@@ -2387,7 +2444,7 @@ mod tests {
         let collector = noop_collector();
         let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
         for worker in 1..=300u64 {
-            let mut value = observation_base("tool_call", None, None, Some(worker));
+            let mut value = observation_base("tool_call", None, None, Some(worker), None);
             collector.publish(&mut value, None);
         }
         for _ in 0..QUEUE_CAP {
@@ -2396,7 +2453,7 @@ mod tests {
                 .expect("the queued observation arrives");
             assert_eq!(value["kind"], json!("tool_call"));
         }
-        let mut value = observation_base("tool_call", None, None, Some(301));
+        let mut value = observation_base("tool_call", None, None, Some(301), None);
         collector.publish(&mut value, None);
         let gap = receiver
             .recv_timeout(Duration::from_secs(1))
