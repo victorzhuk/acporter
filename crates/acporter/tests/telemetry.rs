@@ -1055,7 +1055,9 @@ fn cold_readiness_partial_timing_and_split_frames() {
 #[test]
 fn snapshot_rows_and_observations_carry_the_agent() {
     require_prerequisites();
-    let ws_agent = private_dir();
+    let ws_role = private_dir();
+    let ws_approved = private_dir();
+    let ws_hidden = private_dir();
     let ws_raw = private_dir();
     let runtime = private_dir();
     let toml = "
@@ -1069,10 +1071,32 @@ source = \"peer\"
 [[agent.bind.set]]
 id = \"role\"
 name = \"plan\"
+
+[[agent]]
+name = \"z-model-approved\"
+description = \"Selects an approved display label.\"
+
+[[agent.bind]]
+source = \"peer\"
+set = [{ id = \"role\", name = \"plan\" }, { id = \"model\", value = \"flash\" }]
+
+[[agent]]
+name = \"z-model-hidden\"
+description = \"Selects an unapproved display label.\"
+
+[[agent.bind]]
+source = \"peer\"
+set = [{ id = \"role\", name = \"plan\" }, { id = \"model\", name = \"Hidden Path\" }]
 ";
     let mut daemon = Daemon::launch_with_config(
-        &["ACP_PEER_ROLES"],
-        &[("ACP_PEER_ROLES", "plan")],
+        &["ACP_PEER_ROLES", "ACP_PEER_MODELS"],
+        &[
+            ("ACP_PEER_ROLES", "plan"),
+            (
+                "ACP_PEER_MODELS",
+                "Gemini 3.8 Flash=flash,Hidden Path=/opt/models/x",
+            ),
+        ],
         &[],
         &[],
         Some(runtime.path()),
@@ -1082,15 +1106,39 @@ name = \"plan\"
     let mut client = daemon.client();
     let observations = observe_stream(&daemon, None, Duration::from_secs(40));
 
-    let spawned = ok_of(client.call(
-        spawn_agent(ws_agent.path(), "z-review-general", None, "notify"),
+    let role = ok_of(client.call(
+        spawn_agent(ws_role.path(), "z-review-general", None, "notify"),
         CALL,
     ));
-    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
-    let listed = snapshot_of(&mut client, Some(ws_agent.path()));
+    assert_eq!(role["stopReason"], "end_turn", "{role}");
+    let approved = ok_of(client.call(
+        spawn_agent(ws_approved.path(), "z-model-approved", None, "notify"),
+        CALL,
+    ));
+    assert_eq!(approved["stopReason"], "end_turn", "{approved}");
+    let hidden = ok_of(client.call(
+        spawn_agent(ws_hidden.path(), "z-model-hidden", None, "notify"),
+        CALL,
+    ));
+    assert_eq!(hidden["stopReason"], "end_turn", "{hidden}");
+
+    let listed = snapshot_of(&mut client, Some(ws_role.path()));
     let rows = listed["workers"].as_array().expect("the workers list");
     assert_eq!(rows.len(), 1, "{listed}");
     assert_eq!(rows[0]["agent"], json!("z-review-general"), "{listed}");
+    assert_eq!(rows[0]["model"], Value::Null, "{listed}");
+
+    let listed = snapshot_of(&mut client, Some(ws_approved.path()));
+    let rows = listed["workers"].as_array().expect("the workers list");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["agent"], json!("z-model-approved"), "{listed}");
+    assert_eq!(rows[0]["model"], json!("Gemini 3.8 Flash"), "{listed}");
+
+    let listed = snapshot_of(&mut client, Some(ws_hidden.path()));
+    let rows = listed["workers"].as_array().expect("the workers list");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert_eq!(rows[0]["agent"], json!("z-model-hidden"), "{listed}");
+    assert_eq!(rows[0]["model"], Value::Null, "{listed}");
 
     let raw = ok_of(client.call(spawn(ws_raw.path(), "peer", "notify"), CALL));
     assert_eq!(raw["stopReason"], "end_turn", "{raw}");
@@ -1098,10 +1146,15 @@ name = \"plan\"
     let rows = listed["workers"].as_array().expect("the workers list");
     assert_eq!(rows.len(), 1, "{listed}");
     assert_eq!(rows[0]["agent"], Value::Null, "{listed}");
+    assert_eq!(rows[0]["model"], Value::Null, "{listed}");
 
-    let agent_handle = spawned["handle"].as_str().expect("the handle").to_owned();
+    let role_handle = role["handle"].as_str().expect("the handle").to_owned();
+    let approved_handle = approved["handle"].as_str().expect("the handle").to_owned();
+    let hidden_handle = hidden["handle"].as_str().expect("the handle").to_owned();
     let raw_handle = raw["handle"].as_str().expect("the handle").to_owned();
-    ok_of(client.call(close(ws_agent.path(), &agent_handle), CALL));
+    ok_of(client.call(close(ws_role.path(), &role_handle), CALL));
+    ok_of(client.call(close(ws_approved.path(), &approved_handle), CALL));
+    ok_of(client.call(close(ws_hidden.path(), &hidden_handle), CALL));
     ok_of(client.call(close(ws_raw.path(), &raw_handle), CALL));
     let frames = observations.stop();
     let started: Vec<&Value> = frames
@@ -1113,6 +1166,18 @@ name = \"plan\"
             .iter()
             .any(|frame| frame["agent"] == json!("z-review-general")),
         "the agent start names the agent: {started:?}"
+    );
+    assert!(
+        started
+            .iter()
+            .any(|frame| frame["agent"] == json!("z-model-approved")),
+        "the approved start names the agent: {started:?}"
+    );
+    assert!(
+        started
+            .iter()
+            .any(|frame| frame["agent"] == json!("z-model-hidden")),
+        "the hidden start names the agent: {started:?}"
     );
     assert!(
         started.iter().any(|frame| frame["agent"].is_null()),

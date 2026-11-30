@@ -86,8 +86,10 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         _ => (None, None, None, args),
     };
     match (command, args, agent.is_some()) {
-        ("spawn", [_, _], false)
-        | ("spawn", [_], true)
+        // An empty source names no profile; the grammar refuses it
+        // offline like an empty option value.
+        ("spawn", [source, _], false) if !source.is_empty() => {}
+        ("spawn", [_], true)
         | ("send", [_, _], _)
         | ("close", [_], _)
         | ("status", [], _)

@@ -1082,3 +1082,32 @@ fn a_later_apply_invalidates_an_earlier_selection() {
         "an invalidated bundle prompts nothing"
     );
 }
+
+#[test]
+fn a_duplicated_final_control_refuses_the_bundle() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+        (
+            "ACP_PEER_ROTATED_CONTROLS",
+            r#"[{"id": "mode", "currentValue": "read-only"},
+                {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+                {"id": "reasoning_effort", "options": [{"name": "High", "value": "high"}]}]"#,
+        ),
+    ]);
+    let refused = open_bundle(&peer, &mode_and_effort_bundle());
+    match refused {
+        Err(AcpError::Protocol { reason }) => {
+            assert_eq!(reason, "requested selection was not confirmed");
+        }
+        other => panic!("expected an unconfirmed bundle, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "mode read-only\nreasoning_effort high\n",
+        "both selections applied before the confirmation refused"
+    );
+    assert!(
+        !peer.home().join("prompts.log").exists(),
+        "a duplicated final control prompts nothing"
+    );
+}

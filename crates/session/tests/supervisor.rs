@@ -1265,6 +1265,27 @@ set = [{ id = "mode", name = "Read-only" }]
     text
 }
 
+fn two_source_registry() -> String {
+    let mut text = source_table("first");
+    text.push_str(&source_table("second"));
+    text.push_str(
+        r#"
+[[agent]]
+name = "probe"
+description = "Picks the first of two runnable bindings"
+
+[[agent.bind]]
+source = "first"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent.bind]]
+source = "second"
+set = [{ id = "mode", name = "Read-only" }]
+"#,
+    );
+    text
+}
+
 fn spawn_agent<'a>(
     supervisor: &'a Supervisor,
     name: &str,
@@ -1293,6 +1314,26 @@ fn an_agent_starts_its_first_runnable_binding() {
     let status = bench.supervisor.status(ws.path(), None).unwrap();
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].source, "peer");
+    assert_eq!(status[0].agent.as_deref(), Some("probe"));
+    assert_eq!(status[0].model, None);
+    let handle = turn.handle.expect("handle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn the_first_binding_wins_when_both_sources_resolve() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &two_source_registry(),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_agent(&bench.supervisor, "probe", None, ws.path(), "notify")()
+        .expect("spawn over the first binding");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, "hello worldconfig:mode=read-only;");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].source, "first");
     assert_eq!(status[0].agent.as_deref(), Some("probe"));
     assert_eq!(status[0].model, None);
     let handle = turn.handle.expect("handle");
@@ -1586,7 +1627,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 20] = [
+    let scenarios: [(&str, fn()); 21] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -1657,6 +1698,10 @@ fn main() {
         (
             "the_bundle_shares_one_startup_deadline",
             the_bundle_shares_one_startup_deadline,
+        ),
+        (
+            "the_first_binding_wins_when_both_sources_resolve",
+            the_first_binding_wins_when_both_sources_resolve,
         ),
     ];
     if !ignored {

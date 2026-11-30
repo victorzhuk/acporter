@@ -1211,6 +1211,26 @@ fn cli_agents_on_a_legacy_daemon_exits_one() {
     server.join().expect("the legacy server stops");
 }
 
+/// No daemon answers in the isolated runtime directory: `agents` exits 1,
+/// prints nothing, and names the connect failure once.
+#[ignore]
+#[test]
+fn cli_agents_without_a_daemon_exits_one() {
+    require_prerequisites();
+    let runtime = private_dir();
+    let ws = private_dir();
+
+    let output = legacy_cli(runtime.path(), ws.path(), &["agents"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("acporter: cannot connect to the daemon: "),
+        "stderr: {stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
+}
+
 #[ignore]
 #[test]
 fn cli_agent_prompts_keep_flag_looking_data() {

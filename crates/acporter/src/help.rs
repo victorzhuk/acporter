@@ -151,7 +151,7 @@ Example:
   STATE         disabled is turned off in the registry,
                 unavailable has no qualified binding, read-only
                 runs on a qualified read-only mount, enabled is
-                ready.
+                eligible in the catalog.
   BINDINGS      The source names of the bindings, in priority
                 order.
   DESCRIPTION   The purpose recorded in the registry.

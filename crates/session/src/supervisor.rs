@@ -707,6 +707,27 @@ fn verify_read_only(proc: &Path, cgroup_dir: &Path, workspace: &Path) -> Result<
     Ok(())
 }
 
+/// A read-only workspace path travels into one systemd unit property and
+/// the mountinfo comparison, both text; a lossy conversion would mount a
+/// different path, so a path outside UTF-8 or carrying control characters
+/// is refused before any state or process exists.
+fn read_only_workspace_prerequisite(workspace: &Path) -> Option<String> {
+    let text = match workspace.to_str() {
+        Some(text) => text,
+        None => return Some("the read-only workspace path is not valid UTF-8".into()),
+    };
+    text.chars()
+        .any(char::is_control)
+        .then(|| "the read-only workspace path contains control characters".into())
+}
+
+/// Whether a failed unit reports the namespace setup exit: systemd ends a
+/// service whose namespace cannot be built with `ExecMainCode=exited` and
+/// exit status 226 (NAMESPACE).
+fn namespace_setup_failed(info: &UnitInfo) -> bool {
+    matches!(info.exec_main_code.trim(), "exited" | "1") && info.exec_main_status.trim() == "226"
+}
+
 /// Writes one mount point the way `/proc/<pid>/mountinfo` escapes spaces,
 /// tabs, newlines, and backslashes.
 fn mountinfo_path(path: &Path) -> String {
@@ -911,8 +932,10 @@ impl Supervisor {
 
     /// Spawns one worker for a raw source or a catalog agent and runs the
     /// first prompt; an unknown agent, an unavailable binding, or a refused
-    /// selection reclaims the worker. `controller` records the parent host
-    /// the spawning connection came from, for the board's grouping only.
+    /// selection reclaims the worker, and a read-only plan whose workspace
+    /// path cannot travel through the unit property is refused as
+    /// isolation. `controller` records the parent host the spawning
+    /// connection came from, for the board's grouping only.
     pub fn spawn(
         &self,
         sink: &mut dyn TurnSink,
@@ -940,6 +963,11 @@ impl Supervisor {
             return Err(Fault::Capacity);
         }
         let resolved = self.plan(spawn)?;
+        if resolved.read_only
+            && let Some(prerequisite) = read_only_workspace_prerequisite(&workspace)
+        {
+            return Err(Fault::Isolation { prerequisite });
+        }
         let exe = std::env::current_exe().map_err(|_| Fault::StartFailed {
             reason: "cannot locate the daemon executable".into(),
         })?;
@@ -1073,6 +1101,13 @@ impl Supervisor {
                         detail.push_str(&diagnostic);
                     }
                     (self.log)(&detail);
+                    if resolved.read_only && namespace_setup_failed(&info) {
+                        return Err(Fault::Isolation {
+                            prerequisite: "the worker unit could not set up its namespace \
+                                          (systemd exit status 226)"
+                                .into(),
+                        });
+                    }
                     return Err(Fault::StartFailed {
                         reason: format!("unit {}", info.result),
                     });
@@ -1937,6 +1972,38 @@ mod tests {
         assert_eq!(
             mountinfo_path(Path::new("/a b\tc\nd\\e")),
             "/a\\040b\\011c\\012d\\134e"
+        );
+    }
+
+    #[test]
+    fn namespace_setup_status_names_isolation() {
+        let failed = |code: &str, status: &str| UnitInfo {
+            load: "loaded".into(),
+            active: "failed".into(),
+            exec_main_code: code.into(),
+            exec_main_status: status.into(),
+            ..UnitInfo::default()
+        };
+        assert!(namespace_setup_failed(&failed("exited", "226")));
+        assert!(namespace_setup_failed(&failed("1", "226")));
+        assert!(!namespace_setup_failed(&failed("exited", "1")));
+        assert!(!namespace_setup_failed(&failed("killed", "226")));
+        assert!(!namespace_setup_failed(&failed("exited", "2267")));
+        assert!(!namespace_setup_failed(&UnitInfo::default()));
+    }
+
+    #[test]
+    fn a_read_only_workspace_path_outside_the_unit_syntax_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(read_only_workspace_prerequisite(Path::new("/tmp/ws")), None);
+        let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/w\xffs"));
+        assert_eq!(
+            read_only_workspace_prerequisite(non_utf8),
+            Some("the read-only workspace path is not valid UTF-8".into())
+        );
+        assert_eq!(
+            read_only_workspace_prerequisite(Path::new("/tmp/w\u{7}s")),
+            Some("the read-only workspace path contains control characters".into())
         );
     }
 

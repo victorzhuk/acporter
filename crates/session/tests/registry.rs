@@ -9,8 +9,8 @@ use std::{
 };
 
 use session::registry::{
-    Agent, Binding, Detector, Export, Invalid, Pick, Registry, RegistryError, Selection, Source,
-    Telemetry, Untrusted, qualified_read_only,
+    Agent, Binding, Detector, Export, Invalid, Pick, QUALIFIED_READ_ONLY, Registry, RegistryError,
+    Selection, Source, Telemetry, Untrusted, qualified_read_only,
 };
 use support::{owner_of, registry_path};
 
@@ -1039,6 +1039,15 @@ fn the_read_only_table_qualifies_only_its_rows() {
         ..writable
     };
     assert!(!disabled.eligible());
+}
+
+#[test]
+fn the_read_only_table_holds_the_proven_bundles() {
+    assert_eq!(
+        QUALIFIED_READ_ONLY,
+        &[],
+        "no read-only bundle is proven in this build"
+    );
 }
 
 #[test]

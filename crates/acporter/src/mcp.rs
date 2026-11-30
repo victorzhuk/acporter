@@ -156,9 +156,11 @@ fn tools_with_spawn(description: &str) -> Value {
 }
 
 /// The spawn description: one line per eligible agent in reply order,
-/// then the sources. Over the character budget, whole lines leave from
-/// the end and an omission line counts them. Without eligible agents
-/// the description keeps the sources only.
+/// then the sources. Over the character budget, whole agent lines leave
+/// from the end and an omission line counts them; a source list that
+/// still does not fit keeps the complete names that fit in reply order
+/// and counts the omitted ones. Without eligible agents the description
+/// keeps the sources only.
 fn spawn_description(catalog: Option<&Value>) -> String {
     let Some(catalog) = catalog else {
         return SPAWN_BASE.to_owned();
@@ -188,11 +190,12 @@ fn spawn_description(catalog: Option<&Value>) -> String {
     } else {
         format!("{SPAWN_BASE}\n\nAgents:\n")
     };
-    let footer = if lines.is_empty() {
-        format!("\n\nSources: {}", sources.join(", "))
+    let sources_prefix = if lines.is_empty() {
+        "\n\nSources: "
     } else {
-        format!("\nSources: {}", sources.join(", "))
+        "\nSources: "
     };
+    let joined = sources.join(", ");
     let mut omission = String::new();
     for kept in (0..=lines.len()).rev() {
         let dropped = lines.len() - kept;
@@ -206,14 +209,47 @@ fn spawn_description(catalog: Option<&Value>) -> String {
             body.push_str(line);
             body.push('\n');
         }
-        let text = format!("{header}{body}{omission}{footer}");
+        let text = format!("{header}{body}{omission}{sources_prefix}{joined}");
         if text.chars().count() <= DESCRIPTION_LIMIT {
             return text;
         }
     }
-    // Even zero lines leave the text over the budget, so the sources
-    // line goes and the base keeps the omission count.
+    // No candidate fits with the whole source list, so the complete
+    // names that fit stay, in reply order, and the suffix counts the
+    // rest.
+    let prefix = format!("{header}{omission}{sources_prefix}");
+    if let Some(text) = trimmed_sources(&prefix, &sources) {
+        return text;
+    }
+    // Even zero names with the suffix exceed the budget, so the sources
+    // segment goes entirely.
     format!("{header}{omission}")
+}
+
+/// The source footer with the complete names that fit, in reply order,
+/// and the exact count of the omitted ones. `None` when even zero names
+/// with the suffix exceed the budget.
+fn trimmed_sources(prefix: &str, sources: &[&str]) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    for &source in sources {
+        kept.push(source);
+        let omitted = sources.len() - kept.len();
+        if source_footer(prefix, &kept, omitted).chars().count() > DESCRIPTION_LIMIT {
+            kept.pop();
+        }
+    }
+    let omitted = sources.len() - kept.len();
+    let text = source_footer(prefix, &kept, omitted);
+    (text.chars().count() <= DESCRIPTION_LIMIT).then_some(text)
+}
+
+fn source_footer(prefix: &str, kept: &[&str], omitted: usize) -> String {
+    let names = kept.join(", ");
+    if omitted == 0 {
+        format!("{prefix}{names}")
+    } else {
+        format!("{prefix}{names} (+{omitted} sources omitted)")
+    }
 }
 
 fn tool_entry(tool: &Tool) -> Value {
@@ -2536,6 +2572,33 @@ mod tests {
             let (_, tail) = line.split_once(": ").expect("the separator");
             assert_eq!(tail.chars().count(), 1024, "complete lines only");
         }
+    }
+
+    #[test]
+    fn spawn_description_keeps_fitting_sources_after_an_oversized_one() {
+        let catalog = json!({
+            "agents": [catalog_agent("probe", "Probes bundles", true)],
+            "sources": ["x".repeat(6_500), "alpha", "beta"],
+        });
+        assert_eq!(
+            spawn_description(Some(&catalog)),
+            format!(
+                "{SPAWN_BASE}\n\nAgents:\n  (+1 agents omitted)\n\nSources: \
+                 alpha, beta (+1 sources omitted)"
+            )
+        );
+    }
+
+    #[test]
+    fn spawn_description_trims_sources_without_eligible_agents() {
+        let catalog = json!({
+            "agents": [catalog_agent("sleeper", "Disabled example.", false)],
+            "sources": ["y".repeat(6_500), "a"],
+        });
+        assert_eq!(
+            spawn_description(Some(&catalog)),
+            format!("{SPAWN_BASE}\n\nSources: a (+1 sources omitted)")
+        );
     }
 
     #[test]

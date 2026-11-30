@@ -161,6 +161,7 @@ fn command_grammar_errors_name_their_syntax() {
         ),
         (vec!["spawn", "--agent", "a"], SPAWN, "spawn"),
         (vec!["spawn", "--agent", "a", "p", "q"], SPAWN, "spawn"),
+        (vec!["spawn", "", "p"], SPAWN, "spawn"),
         (vec!["agents", "extra"], AGENTS, "agents"),
         (vec!["send"], SEND, "send"),
         (vec!["send", "handle"], SEND, "send"),

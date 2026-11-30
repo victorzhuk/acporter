@@ -449,7 +449,7 @@ pub fn repeated_key(text: &str) -> bool {
             A: serde::de::MapAccess<'de>,
         {
             let mut seen = BTreeSet::new();
-            while let Some(key) = access.next_key::<&str>()? {
+            while let Some(key) = access.next_key::<String>()? {
                 if !seen.insert(key) {
                     return Err(serde::de::Error::custom("a key repeats"));
                 }
@@ -1464,6 +1464,14 @@ mod tests {
         assert!(!repeated_key(r#"{"id":1,"list":[{"a":1},{"a":2}]}"#));
         assert!(repeated_key("{not json"));
         assert!(repeated_key(""));
+    }
+
+    #[test]
+    fn repeated_key_decodes_escaped_keys() {
+        assert!(!repeated_key(
+            r#"{"id":1,"op":"spawn","so\u0075rce":"peer","prompt":"p"}"#
+        ));
+        assert!(repeated_key(r#"{"op":"spawn","\u006fp":"agents"}"#));
     }
 
     #[test]

@@ -1103,11 +1103,23 @@ fn advertised_selection(state: &Value, selection: &Selection) -> Result<Matched,
     })
 }
 
-/// Every applied selection must still be current in the last reply.
+/// Every applied selection must stay current on exactly one control of
+/// the last reply: one control per selected id, and its current value
+/// equals the applied value. A duplicated control refuses even when one
+/// copy reports the applied value.
 fn bundle_confirmed(state: &Value, applied: &[(String, Value)]) -> bool {
-    applied
-        .iter()
-        .all(|(id, value)| role_confirmed(state, id, value))
+    let Some(controls) = state["configOptions"].as_array() else {
+        return false;
+    };
+    applied.iter().all(|(id, value)| {
+        let mut same_id = controls
+            .iter()
+            .filter(|control| control["id"].as_str() == Some(id.as_str()));
+        let Some(control) = same_id.next() else {
+            return false;
+        };
+        same_id.next().is_none() && control["currentValue"] == *value
+    })
 }
 
 /// The advertised selection for `role`: the exact value in the `role`
@@ -1357,5 +1369,32 @@ mod selection_tests {
         ];
         assert!(!bundle_confirmed(&state, &applied));
         assert!(bundle_confirmed(&state, &applied[..1]));
+    }
+
+    #[test]
+    fn a_duplicated_final_control_is_not_confirmed() {
+        let applied = [("mode".to_owned(), json!("read-only"))];
+        let one_matches = json!({"configOptions": [
+            {"id": "mode", "currentValue": "read-only"},
+            {"id": "mode", "currentValue": "full"}
+        ]});
+        assert!(!bundle_confirmed(&one_matches, &applied));
+        let both_match = json!({"configOptions": [
+            {"id": "mode", "currentValue": "read-only"},
+            {"id": "mode", "currentValue": "read-only"}
+        ]});
+        assert!(!bundle_confirmed(&both_match, &applied));
+        let single = json!({"configOptions": [{"id": "mode", "currentValue": "read-only"}]});
+        assert!(bundle_confirmed(&single, &applied));
+        let pair = [
+            ("mode".to_owned(), json!("read-only")),
+            ("reasoning_effort".to_owned(), json!("high")),
+        ];
+        let mixed = json!({"configOptions": [
+            {"id": "mode", "currentValue": "read-only"},
+            {"id": "reasoning_effort", "currentValue": "high"},
+            {"id": "reasoning_effort", "currentValue": "low"}
+        ]});
+        assert!(!bundle_confirmed(&mixed, &pair));
     }
 }
