@@ -22,7 +22,7 @@ use crate::observe::{
     self, DeadlinePhase, Direction, Exit, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId,
 };
 use crate::random_hex;
-use crate::registry::{Registry, RegistryError};
+use crate::registry::{Binding, Registry, RegistryError, Selection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -82,6 +82,7 @@ pub struct Status {
     pub source: String,
     pub state: &'static str,
     pub model: Option<String>,
+    pub agent: Option<String>,
     pub memory_bytes: Option<u64>,
     pub cpu_usec: Option<u64>,
 }
@@ -99,6 +100,31 @@ const APPROVED_MODELS: [&str; 1] = ["Gemini 3.8 Flash"];
 /// applies the same predicate at its serialization boundary.
 pub fn approved_model(model: Option<&str>) -> Option<&str> {
     model.filter(|name| APPROVED_MODELS.contains(name))
+}
+
+/// Which registration a spawn addresses: a raw source profile, or a named
+/// catalog agent with an optional binding pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spawn {
+    Source {
+        source: String,
+        role: Option<String>,
+    },
+    Agent {
+        name: String,
+        source: Option<String>,
+    },
+}
+
+impl Spawn {
+    /// The raw source of a `Source` spawn, or the binding pin of an `Agent`
+    /// spawn.
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Spawn::Source { source, .. } => Some(source),
+            Spawn::Agent { source, .. } => source.as_deref(),
+        }
+    }
 }
 
 /// `wait_active` is polled in slices of at most this long so spawn can react
@@ -161,6 +187,10 @@ pub enum Fault {
     UnknownHandle,
     #[error("no worker matches this id in the workspace")]
     UnknownWorker,
+    #[error("no enabled agent matches this name")]
+    UnknownAgent,
+    #[error("the agent has no runnable binding")]
+    AgentUnavailable,
     #[error("the user manager cannot enforce the session limit: {prerequisite}")]
     Isolation { prerequisite: String },
     #[error("the worker failed before it was ready: {reason}")]
@@ -182,8 +212,8 @@ pub enum Fault {
 }
 
 impl Fault {
-    /// `invalid_workspace`, `launch_failed`, `unknown_source`, `capacity`, `busy`, `unknown_handle`,
-    /// `unknown_worker`,
+    /// `invalid_workspace`, `launch_failed`, `unknown_source`, `unknown_agent`, `agent_unavailable`,
+    /// `capacity`, `busy`, `unknown_handle`, `unknown_worker`,
     /// `isolation_unavailable`, `start_failed`, `worker_failed`, `worker_error`, `worker_protocol`,
     /// `timeout`, `cancelled`, `output_limit`, `manager_unavailable`.
     pub fn code(&self) -> &'static str {
@@ -197,6 +227,8 @@ impl Fault {
             Fault::Busy => "busy",
             Fault::UnknownHandle => "unknown_handle",
             Fault::UnknownWorker => "unknown_worker",
+            Fault::UnknownAgent => "unknown_agent",
+            Fault::AgentUnavailable => "agent_unavailable",
             Fault::Isolation { .. } => "isolation_unavailable",
             Fault::StartFailed { .. } => "start_failed",
             Fault::WorkerFailed { .. } => "worker_failed",
@@ -238,6 +270,7 @@ struct Session {
     state_dir: PathBuf,
     cgroup: OnceLock<PathBuf>,
     model: OnceLock<String>,
+    agent: Option<String>,
     worker: WorkerId,
     phase: Mutex<Phase>,
     control: Mutex<Option<Arc<Control>>>,
@@ -250,6 +283,16 @@ impl Session {
     fn is_starting(&self) -> bool {
         matches!(&*lock(&self.phase), Phase::Starting)
     }
+}
+
+/// The resolved spawn: the binding that runs, its confirmed bundle, and the
+/// isolation the worker needs.
+struct Plan {
+    source: String,
+    role: Option<String>,
+    bundle: Vec<Selection>,
+    agent: Option<String>,
+    read_only: bool,
 }
 
 /// One tracked tool call of the current turn; `kind` is the first kind the
@@ -617,6 +660,69 @@ fn verify_limits(cgroup_dir: &Path, limits: &Limits) -> Result<(), String> {
     Ok(())
 }
 
+/// Every worker process must cover the workspace with an exact read-only
+/// mount in its own namespace, and no descendant of it may be writable;
+/// anything else means the read-only plan is not isolated.
+fn verify_read_only(proc: &Path, cgroup_dir: &Path, workspace: &Path) -> Result<(), String> {
+    let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs"))
+        .map_err(|_| "no worker process exposes its mount table".to_string())?;
+    let escaped = mountinfo_path(workspace);
+    let prefix = if escaped == "/" {
+        String::from("/")
+    } else {
+        format!("{escaped}/")
+    };
+    const NOT_READ_ONLY: &str = "the workspace mount is not read-only in the worker namespace";
+    let mut tables = 0usize;
+    for pid in procs.split_whitespace() {
+        let Ok(table) = fs::read_to_string(proc.join(pid).join("mountinfo")) else {
+            continue;
+        };
+        tables += 1;
+        let mut exact = false;
+        for line in table.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let Some(mount) = fields.get(4) else {
+                continue;
+            };
+            let covers = *mount == escaped || mount.starts_with(prefix.as_str());
+            if !covers {
+                continue;
+            }
+            let options = fields.get(5).copied().unwrap_or_default();
+            if !options.split(',').any(|flag| flag == "ro") {
+                return Err(NOT_READ_ONLY.into());
+            }
+            if *mount == escaped {
+                exact = true;
+            }
+        }
+        if !exact {
+            return Err(NOT_READ_ONLY.into());
+        }
+    }
+    if tables == 0 {
+        return Err("no worker process exposes its mount table".into());
+    }
+    Ok(())
+}
+
+/// Writes one mount point the way `/proc/<pid>/mountinfo` escapes spaces,
+/// tabs, newlines, and backslashes.
+fn mountinfo_path(path: &Path) -> String {
+    let mut out = String::new();
+    for character in path.to_string_lossy().chars() {
+        match character {
+            ' ' => out.push_str("\\040"),
+            '\t' => out.push_str("\\011"),
+            '\n' => out.push_str("\\012"),
+            '\\' => out.push_str("\\134"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
 impl Supervisor {
     pub fn start(manager: Manager, config: Config) -> Result<Supervisor, Fault> {
         let Config {
@@ -752,27 +858,66 @@ impl Supervisor {
         Ok((session.handle.clone(), session.workspace.clone()))
     }
 
+    /// Resolves one spawn to the binding that runs it. A pin must name one
+    /// of the agent's bindings; without a pin the first runnable binding
+    /// wins.
+    fn plan(&self, spawn: &Spawn) -> Result<Plan, Fault> {
+        match spawn {
+            Spawn::Source { source, role } => Ok(Plan {
+                source: source.clone(),
+                role: role.clone(),
+                bundle: Vec::new(),
+                agent: None,
+                read_only: false,
+            }),
+            Spawn::Agent { name, source } => {
+                let agent = self
+                    .registry
+                    .agent(name)
+                    .filter(|agent| !agent.disabled)
+                    .ok_or(Fault::UnknownAgent)?;
+                let candidates: &[Binding] = match source {
+                    Some(pin) => std::slice::from_ref(
+                        agent
+                            .binds
+                            .iter()
+                            .find(|binding| binding.source == *pin)
+                            .ok_or(Fault::AgentUnavailable)?,
+                    ),
+                    None => &agent.binds,
+                };
+                let binding = candidates
+                    .iter()
+                    .find(|binding| {
+                        agent.binding_is_qualified(binding)
+                            && launch::resolvable(
+                                &self.registry,
+                                &binding.source,
+                                &self.search_path,
+                            )
+                            .is_ok()
+                    })
+                    .ok_or(Fault::AgentUnavailable)?;
+                Ok(Plan {
+                    source: binding.source.clone(),
+                    role: None,
+                    bundle: binding.set.clone(),
+                    agent: Some(agent.name.clone()),
+                    read_only: agent.read_only,
+                })
+            }
+        }
+    }
+
+    /// Spawns one worker for a raw source or a catalog agent and runs the
+    /// first prompt; an unknown agent, an unavailable binding, or a refused
+    /// selection reclaims the worker. `controller` records the parent host
+    /// the spawning connection came from, for the board's grouping only.
     pub fn spawn(
         &self,
         sink: &mut dyn TurnSink,
-        source: &str,
+        spawn: &Spawn,
         workspace: &Path,
-        prompt: &str,
-        abort: &dyn Fn() -> bool,
-    ) -> Result<Turn, Fault> {
-        self.spawn_with_role(sink, source, workspace, None, prompt, abort, None)
-    }
-
-    /// Spawns one worker and, when `role` is set, selects and confirms it
-    /// before the first prompt; a refused selection reclaims the worker.
-    /// `controller` records the parent host the spawning connection came
-    /// from, for the board's grouping only.
-    pub fn spawn_with_role(
-        &self,
-        sink: &mut dyn TurnSink,
-        source: &str,
-        workspace: &Path,
-        role: Option<&str>,
         prompt: &str,
         abort: &dyn Fn() -> bool,
         controller: Option<&str>,
@@ -794,6 +939,7 @@ impl Supervisor {
             });
             return Err(Fault::Capacity);
         }
+        let resolved = self.plan(spawn)?;
         let exe = std::env::current_exe().map_err(|_| Fault::StartFailed {
             reason: "cannot locate the daemon executable".into(),
         })?;
@@ -817,7 +963,7 @@ impl Supervisor {
         })?;
         let command = match launch::command(
             &self.registry,
-            source,
+            &resolved.source,
             &self.search_path,
             &state_dir,
             |name| (self.inherited)(name),
@@ -846,16 +992,18 @@ impl Supervisor {
             stop_timeout: self.limits.stop_timeout,
             bind_to: self.manager.daemon_unit().map(str::to_string),
             workspace: workspace.clone(),
+            read_only: resolved.read_only.then(|| workspace.clone()),
         };
         let worker = self.next_worker.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
             handle: handle.clone(),
             unit: unit.clone(),
-            source: source.to_string(),
+            source: resolved.source.clone(),
             workspace: workspace.clone(),
             state_dir: state_dir.clone(),
             cgroup: OnceLock::new(),
             model: OnceLock::new(),
+            agent: resolved.agent.clone(),
             worker,
             phase: Mutex::new(Phase::Starting),
             control: Mutex::new(None),
@@ -885,9 +1033,10 @@ impl Supervisor {
         let launched = Instant::now();
         self.observer.fact(Fact::Starting {
             worker,
-            source: source.to_string(),
+            source: resolved.source.clone(),
             workspace: workspace.clone(),
             controller: controller.map(str::to_owned),
+            agent: resolved.agent.clone(),
         });
         let mut child = match self.manager.start(&unit, &gate_argv, &env, &plan) {
             Ok(child) => child,
@@ -955,6 +1104,13 @@ impl Supervisor {
                 prerequisite: reason,
             });
         }
+        if resolved.read_only
+            && let Err(prerequisite) = verify_read_only(Path::new("/proc"), &cgroup_dir, &workspace)
+        {
+            self.release(&session, false);
+            reap_child(&mut child);
+            return Err(Fault::Isolation { prerequisite });
+        }
         let _ = session.cgroup.set(cgroup_dir);
         if abort() {
             reap_child(&mut child);
@@ -1018,10 +1174,19 @@ impl Supervisor {
             self.release(&session, false);
             return Err(start_fault(error));
         }
-        match control
-            .agent
-            .new_session_with_role(&workspace, role, remaining(), &abort)
-        {
+        let opened = if resolved.agent.is_some() {
+            control
+                .agent
+                .new_session_with_bundle(&workspace, &resolved.bundle, remaining(), &abort)
+        } else {
+            control.agent.new_session_with_role(
+                &workspace,
+                resolved.role.as_deref(),
+                remaining(),
+                &abort,
+            )
+        };
+        match opened {
             Ok((session_id, model)) => {
                 *lock(&control.acp_session) = Some(session_id);
                 let model = model.filter(|name| approved_model(Some(name.as_str())).is_some());
@@ -1043,12 +1208,17 @@ impl Supervisor {
                     self.startup_deadline(worker, launched);
                 }
                 self.release(&session, false);
-                return Err(start_fault(error));
+                return Err(match error {
+                    AcpError::Protocol { reason } if resolved.agent.is_some() => {
+                        Fault::Protocol { reason }
+                    }
+                    error => start_fault(error),
+                });
             }
         }
         (self.log)(&format!(
             "worker {unit} started as {}",
-            sanitize_diagnostic(source)
+            sanitize_diagnostic(&resolved.source)
         ));
         {
             let mut phase = lock(&session.phase);
@@ -1316,6 +1486,7 @@ impl Supervisor {
                     session.source.clone(),
                     state,
                     session.model.get().cloned(),
+                    session.agent.clone(),
                     session.cgroup.get().cloned(),
                 ));
             }
@@ -1325,7 +1496,7 @@ impl Supervisor {
         }
         Ok(rows
             .into_iter()
-            .map(|(source, state, model, cgroup)| {
+            .map(|(source, state, model, agent, cgroup)| {
                 let (memory_bytes, cpu_usec) = match cgroup {
                     Some(dir) => (read_u64(&dir.join("memory.current")), cpu_usage(&dir)),
                     None => (None, None),
@@ -1334,6 +1505,7 @@ impl Supervisor {
                     source,
                     state,
                     model,
+                    agent,
                     memory_bytes,
                     cpu_usec,
                 }
@@ -1660,6 +1832,115 @@ mod tests {
     }
 
     #[test]
+    fn verify_read_only_accepts_a_read_only_workspace() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = format!(
+            "36 35 0:43 / {} ro,nosuid nodev shared:1 master:1 - tmpfs tmpfs rw\n",
+            mountinfo_path(workspace.path())
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_refuses_a_writable_mount() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = format!(
+            "36 35 0:43 / {} rw,nosuid nodev shared:1 - tmpfs tmpfs ro\n",
+            mountinfo_path(workspace.path())
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("the workspace mount is not read-only in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_refuses_a_writable_descendant_mount() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let escaped = mountinfo_path(workspace.path());
+        let table = format!(
+            "36 35 0:43 / {escaped} ro nodev - tmpfs tmpfs rw\n36 35 0:43 /sub {escaped}/sub rw nodev - tmpfs tmpfs rw\n",
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("the workspace mount is not read-only in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_refuses_a_descendant_without_the_workspace_mount() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let escaped = mountinfo_path(workspace.path());
+        let table = format!("36 35 0:43 /sub {escaped}/sub ro nodev - tmpfs tmpfs rw\n");
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("the workspace mount is not read-only in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_refuses_a_writable_descendant_of_the_root_workspace() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = "36 35 0:43 / / ro nodev - tmpfs tmpfs rw\n36 35 0:43 / /tmp rw nodev - tmpfs tmpfs rw\n";
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), Path::new("/")),
+            Err("the workspace mount is not read-only in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_refuses_a_missing_table() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4712\n");
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("no worker process exposes its mount table".into())
+        );
+        write(cgroup.path(), "cgroup.procs", "");
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("no worker process exposes its mount table".into())
+        );
+    }
+
+    #[test]
+    fn mountinfo_path_escapes_the_four_characters() {
+        assert_eq!(
+            mountinfo_path(Path::new("/a b\tc\nd\\e")),
+            "/a\\040b\\011c\\012d\\134e"
+        );
+    }
+
+    #[test]
     fn fault_codes_follow_the_wire_names() {
         let unknown = Fault::Launch(LaunchError::Registry(RegistryError::UnknownSource(
             "peer".into(),
@@ -1669,6 +1950,8 @@ mod tests {
             command: "peer".into(),
         });
         assert_eq!(missing.code(), "launch_failed");
+        assert_eq!(Fault::UnknownAgent.code(), "unknown_agent");
+        assert_eq!(Fault::AgentUnavailable.code(), "agent_unavailable");
     }
 
     #[test]

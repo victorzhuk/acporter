@@ -59,6 +59,15 @@ pub fn command(
     Ok(command)
 }
 
+/// Resolves the executable of source `name` without building a command.
+pub(crate) fn resolvable(
+    registry: &Registry,
+    name: &str,
+    search_path: &OsStr,
+) -> Result<(), LaunchError> {
+    resolve(&registry.source(name)?.command, search_path).map(|_| ())
+}
+
 fn inherited_value(
     name: &str,
     search_path: &OsStr,
@@ -105,4 +114,46 @@ fn resolve(command: &str, search_path: &OsStr) -> Result<PathBuf, LaunchError> {
 fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        path::Path,
+    };
+
+    use super::{LaunchError, Registry, resolvable};
+
+    fn registry(dir: &Path, command: &str) -> Registry {
+        let path = dir.join("config.toml");
+        fs::write(&path, format!("[sources.x]\ncommand = {command:?}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        Registry::load(&path, fs::metadata(dir).unwrap().uid()).unwrap()
+    }
+
+    #[test]
+    fn resolvable_rejects_a_non_executable_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("acp-fixture");
+        fs::write(&candidate, "x").unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
+        let registry = registry(dir.path(), "acp-fixture");
+        let failed = resolvable(&registry, "x", dir.path().as_os_str());
+        assert!(
+            matches!(failed, Err(LaunchError::ExecutableNotFound { .. })),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn resolvable_accepts_the_launch_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("acp-fixture");
+        fs::write(&candidate, "x").unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        let registry = registry(dir.path(), "acp-fixture");
+        resolvable(&registry, "x", dir.path().as_os_str()).unwrap();
+    }
 }

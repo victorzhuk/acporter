@@ -124,6 +124,7 @@ pub enum Fact {
         source: String,
         workspace: PathBuf,
         controller: Option<String>,
+        agent: Option<String>,
     },
     Ready {
         worker: WorkerId,

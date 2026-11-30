@@ -19,3 +19,7 @@ tempfile = "3"
 [[test]]
 name = "supervisor"
 harness = false
+
+[[test]]
+name = "read_only"
+harness = false

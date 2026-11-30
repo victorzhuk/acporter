@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::observe::{Direction, Transfer, TransferSink};
+use crate::registry::{Pick, Selection};
 
 pub(crate) const MAX_LINE: usize = 1 << 20;
 const QUEUE: usize = 16;
@@ -311,6 +312,59 @@ impl Agent {
                 reason: "session id",
             }),
         }
+    }
+
+    /// Opens the session and applies `bundle` to the advertised controls in
+    /// order, then confirms every applied selection before returning. All
+    /// selections share one startup deadline.
+    pub fn new_session_with_bundle(
+        &self,
+        cwd: &Path,
+        bundle: &[Selection],
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(String, Option<String>), AcpError> {
+        let deadline = Instant::now() + timeout;
+        let params = json!({
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": [],
+        });
+        let result = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
+        let Some(id) = result["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Err(AcpError::Protocol {
+                reason: "session id",
+            });
+        };
+        let id = id.to_owned();
+        let mut state = result;
+        let mut model = None;
+        let mut applied: Vec<(String, Value)> = Vec::with_capacity(bundle.len());
+        for selection in bundle {
+            let matched = advertised_selection(&state, selection)?;
+            let value = Value::String(matched.value);
+            let params = json!({
+                "sessionId": &id,
+                "configId": selection.id,
+                "value": value.clone(),
+            });
+            state = self.exchange(
+                "session/set_config_option",
+                params,
+                &mut PassSink,
+                deadline.saturating_duration_since(Instant::now()),
+                cancelled,
+            )?;
+            if selection.id == "model" {
+                model = matched.name;
+            }
+            applied.push((selection.id.clone(), value));
+        }
+        if !bundle_confirmed(&state, &applied) {
+            return Err(AcpError::Protocol {
+                reason: "requested selection was not confirmed",
+            });
+        }
+        Ok((id, model))
     }
 
     pub fn prompt(
@@ -994,6 +1048,68 @@ fn role_confirmed(response: &Value, config: &str, value: &Value) -> bool {
     })
 }
 
+/// The advertised option a selection resolved to.
+#[derive(Debug, PartialEq, Eq)]
+struct Matched {
+    value: String,
+    name: Option<String>,
+}
+
+/// Resolves `selection` against the controls of `state`: exactly one control
+/// with that id, exactly one option matching the pick, and a non-empty value.
+fn advertised_selection(state: &Value, selection: &Selection) -> Result<Matched, AcpError> {
+    let unavailable = || AcpError::Protocol {
+        reason: "requested selection is unavailable",
+    };
+    let Some(controls) = state["configOptions"].as_array() else {
+        return Err(unavailable());
+    };
+    let mut same_id = controls
+        .iter()
+        .filter(|control| control["id"].as_str() == Some(selection.id.as_str()));
+    let Some(control) = same_id.next() else {
+        return Err(unavailable());
+    };
+    if same_id.next().is_some() {
+        return Err(AcpError::Protocol {
+            reason: "the control is advertised more than once",
+        });
+    }
+    let mut matching = control["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|option| {
+            std::iter::once(option).chain(option["options"].as_array().into_iter().flatten())
+        })
+        .filter(|option| match &selection.pick {
+            Pick::Name(name) => option["name"].as_str() == Some(name.as_str()),
+            Pick::Value(value) => option["value"].as_str() == Some(value.as_str()),
+        });
+    let Some(option) = matching.next() else {
+        return Err(unavailable());
+    };
+    if matching.next().is_some() {
+        return Err(AcpError::Protocol {
+            reason: "the selection is ambiguous",
+        });
+    }
+    let Some(value) = option["value"].as_str().filter(|value| !value.is_empty()) else {
+        return Err(unavailable());
+    };
+    Ok(Matched {
+        value: value.to_owned(),
+        name: option["name"].as_str().map(str::to_owned),
+    })
+}
+
+/// Every applied selection must still be current in the last reply.
+fn bundle_confirmed(state: &Value, applied: &[(String, Value)]) -> bool {
+    applied
+        .iter()
+        .all(|(id, value)| role_confirmed(state, id, value))
+}
+
 /// The advertised selection for `role`: the exact value in the `role`
 /// config options first, then the requested name among the `model`
 /// config options - the `@meta` group first, then exact flat model
@@ -1089,5 +1205,157 @@ mod role_tests {
             {"id":"mode","currentValue":"agent-full-access"}
         ]});
         assert_eq!(advertised_role(&modes, "agent-full-access"), None);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn named(id: &str, name: &str) -> Selection {
+        Selection {
+            id: id.to_owned(),
+            pick: Pick::Name(name.to_owned()),
+        }
+    }
+
+    fn valued(id: &str, value: &str) -> Selection {
+        Selection {
+            id: id.to_owned(),
+            pick: Pick::Value(value.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_name_matches_only_names_and_a_value_only_values() {
+        let state = json!({"configOptions": [{"id": "mode", "options": [
+            {"name": "Read-only", "value": "read-only"},
+            {"name": "Full", "value": "full"}
+        ]}]});
+        assert_eq!(
+            advertised_selection(&state, &named("mode", "Read-only")).unwrap(),
+            Matched {
+                value: "read-only".to_owned(),
+                name: Some("Read-only".to_owned()),
+            }
+        );
+        assert_eq!(
+            advertised_selection(&state, &valued("mode", "read-only"))
+                .unwrap()
+                .value,
+            "read-only"
+        );
+        for pick in [named("mode", "read-only"), valued("mode", "Read-only")] {
+            assert!(matches!(
+                advertised_selection(&state, &pick),
+                Err(AcpError::Protocol {
+                    reason: "requested selection is unavailable"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn grouped_and_flat_options_are_searched() {
+        let state = json!({"configOptions": [{"id": "mode", "options": [
+            {"group": "@meta", "options": [{"name": "Grouped", "value": "g"}]},
+            {"name": "Flat", "value": "f"}
+        ]}]});
+        assert_eq!(
+            advertised_selection(&state, &named("mode", "Grouped"))
+                .unwrap()
+                .value,
+            "g"
+        );
+        assert_eq!(
+            advertised_selection(&state, &named("mode", "Flat"))
+                .unwrap()
+                .value,
+            "f"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_control_is_refused() {
+        let state = json!({"configOptions": [
+            {"id": "mode", "options": [{"name": "A", "value": "a"}]},
+            {"id": "mode", "options": [{"name": "B", "value": "b"}]}
+        ]});
+        assert!(matches!(
+            advertised_selection(&state, &named("mode", "A")),
+            Err(AcpError::Protocol {
+                reason: "the control is advertised more than once"
+            })
+        ));
+    }
+
+    #[test]
+    fn an_ambiguous_match_is_refused() {
+        let state = json!({"configOptions": [{"id": "mode", "options": [
+            {"name": "Same", "value": "one"},
+            {"name": "Same", "value": "two"}
+        ]}]});
+        assert!(matches!(
+            advertised_selection(&state, &named("mode", "Same")),
+            Err(AcpError::Protocol {
+                reason: "the selection is ambiguous"
+            })
+        ));
+    }
+
+    #[test]
+    fn two_matches_are_ambiguous_even_when_one_value_is_empty() {
+        let state = json!({"configOptions": [{"id": "mode", "options": [
+            {"name": "Same", "value": "one"},
+            {"name": "Same", "value": ""}
+        ]}]});
+        assert!(matches!(
+            advertised_selection(&state, &named("mode", "Same")),
+            Err(AcpError::Protocol {
+                reason: "the selection is ambiguous"
+            })
+        ));
+    }
+
+    #[test]
+    fn an_empty_value_or_a_missing_control_is_unavailable() {
+        let empty = json!({"configOptions": [{"id": "mode", "options": [
+            {"name": "Empty", "value": ""}
+        ]}]});
+        assert!(matches!(
+            advertised_selection(&empty, &named("mode", "Empty")),
+            Err(AcpError::Protocol {
+                reason: "requested selection is unavailable"
+            })
+        ));
+        let missing = json!({"configOptions": [{"id": "model", "options": [
+            {"name": "Other", "value": "other"}
+        ]}]});
+        assert!(matches!(
+            advertised_selection(&missing, &named("mode", "Other")),
+            Err(AcpError::Protocol {
+                reason: "requested selection is unavailable"
+            })
+        ));
+        assert!(matches!(
+            advertised_selection(&json!({}), &named("mode", "Other")),
+            Err(AcpError::Protocol {
+                reason: "requested selection is unavailable"
+            })
+        ));
+    }
+
+    #[test]
+    fn the_complete_bundle_must_stay_confirmed() {
+        let state = json!({"configOptions": [
+            {"id": "mode", "currentValue": "read-only"},
+            {"id": "reasoning_effort", "currentValue": "low"}
+        ]});
+        let applied = [
+            ("mode".to_owned(), json!("read-only")),
+            ("reasoning_effort".to_owned(), json!("high")),
+        ];
+        assert!(!bundle_confirmed(&state, &applied));
+        assert!(bundle_confirmed(&state, &applied[..1]));
     }
 }

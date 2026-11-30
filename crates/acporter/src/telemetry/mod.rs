@@ -1775,6 +1775,7 @@ impl Observer for Collector {
                     source,
                     workspace,
                     controller,
+                    agent: _,
                 } => {
                     let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
                     let key = attribute(&mut state, Some(workspace_key(&canonical)));
@@ -2250,6 +2251,7 @@ mod tests {
             source: "peer".into(),
             workspace: canonical.clone(),
             controller: None,
+            agent: None,
         });
         collector.fact(Fact::Ready {
             worker: 1,
@@ -2346,6 +2348,7 @@ mod tests {
             source: "peer".into(),
             workspace: canonical,
             controller: None,
+            agent: None,
         });
         let observation = receiver
             .recv_timeout(Duration::from_secs(1))
@@ -2494,6 +2497,7 @@ mod tests {
             source: "peer".into(),
             workspace: canonical.clone(),
             controller: None,
+            agent: None,
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
@@ -2685,6 +2689,7 @@ mod tests {
             source: "peer".into(),
             workspace: canonical.clone(),
             controller: None,
+            agent: None,
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
@@ -2731,6 +2736,7 @@ mod tests {
             source: "peer".into(),
             workspace: canonical,
             controller: None,
+            agent: None,
         });
         collector.fact(Fact::Closed {
             worker: 2,

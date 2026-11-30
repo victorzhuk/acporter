@@ -20,7 +20,7 @@ use session::acp::{Decision, Permission, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
 use session::registry::Registry;
-use session::supervisor::{Config, Fault, Limits, Status, Supervisor, TurnToken};
+use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, TurnToken};
 
 use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc::{self, FrameReader, Input, Request};
@@ -405,8 +405,7 @@ struct Op {
 
 enum Kind {
     Spawn {
-        source: String,
-        role: Option<String>,
+        spawn: Spawn,
         prompt: String,
         controller: Option<String>,
     },
@@ -1009,11 +1008,11 @@ impl Connection {
                 prompt,
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
-                let known = self.known_source(&source);
+                let spawn = Spawn::Source { source, role };
+                let known = spawn.source().and_then(|source| self.known_source(source));
                 (
                     Kind::Spawn {
-                        source,
-                        role,
+                        spawn,
                         prompt,
                         controller: self.controller.clone(),
                     },
@@ -1212,17 +1211,15 @@ impl Connection {
         } else {
             match &op.kind {
                 Kind::Spawn {
-                    source,
-                    role,
+                    spawn,
                     prompt,
                     controller,
                 } => {
                     let abort = || op.abort.load(Ordering::Acquire);
-                    match self.shared.supervisor.spawn_with_role(
+                    match self.shared.supervisor.spawn(
                         &mut sink,
-                        source,
+                        spawn,
                         &op.workspace,
-                        role.as_deref(),
                         prompt,
                         &abort,
                         controller.as_deref(),

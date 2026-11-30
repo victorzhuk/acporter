@@ -23,7 +23,7 @@ use session::acp::{Decision, Permission, TurnSink};
 use session::manager::Manager;
 use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, ToolKind, ToolStatus};
 use session::registry::Registry;
-use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Supervisor, TurnToken};
+use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, TurnToken};
 use tempfile::TempDir;
 
 struct Quiet;
@@ -160,7 +160,17 @@ fn idle_session_closes_after_its_ttl() {
     let ws = tempfile::tempdir().unwrap();
     let turn = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     assert_eq!(turn.stop_reason, "end_turn");
     assert!(turn.handle.is_some());
@@ -193,11 +203,13 @@ fn a_confirmed_but_unapproved_model_stays_unpublished() {
     let ws = tempfile::tempdir().unwrap();
     let spawned = bench
         .supervisor
-        .spawn_with_role(
+        .spawn(
             &mut Quiet,
-            "peer",
+            &Spawn::Source {
+                source: "peer".into(),
+                role: Some("fast".into()),
+            },
             ws.path(),
-            Some("fast"),
             "notify",
             &|| false,
             None,
@@ -225,11 +237,13 @@ fn the_approved_multiword_model_publishes() {
     let ws = tempfile::tempdir().unwrap();
     let spawned = bench
         .supervisor
-        .spawn_with_role(
+        .spawn(
             &mut Quiet,
-            "peer",
+            &Spawn::Source {
+                source: "peer".into(),
+                role: Some("Gemini 3.8 Flash".into()),
+            },
             ws.path(),
-            Some("Gemini 3.8 Flash"),
             "notify",
             &|| false,
             None,
@@ -260,7 +274,17 @@ fn start_deadline_fails_and_reclaims() {
     let began = Instant::now();
     let error = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .unwrap_err();
     assert!(
         began.elapsed() < Duration::from_secs(5),
@@ -300,7 +324,17 @@ fn busy_and_capacity_with_small_limits() {
     let ws = tempfile::tempdir().unwrap();
     let first = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     let handle = first.handle.expect("handle");
     let worker = {
@@ -330,9 +364,17 @@ fn busy_and_capacity_with_small_limits() {
     );
     assert!(
         matches!(
-            bench
-                .supervisor
-                .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false),
+            bench.supervisor.spawn(
+                &mut Quiet,
+                &Spawn::Source {
+                    source: "peer".into(),
+                    role: None
+                },
+                ws.path(),
+                "echo",
+                &|| false,
+                None
+            ),
             Err(Fault::Capacity)
         ),
         "expected Capacity"
@@ -376,7 +418,17 @@ fn cancel_races_and_reclaims() {
     let ws = tempfile::tempdir().unwrap();
     let spawned = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     let handle = spawned.handle.expect("handle");
 
@@ -442,7 +494,17 @@ fn cancel_races_and_reclaims() {
     // A cancel the worker acknowledges leaves the session idle.
     let spawned = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("respawn");
     let handle = spawned.handle.expect("handle");
     let await_turn = {
@@ -500,7 +562,17 @@ fn cancel_binds_to_the_admitted_token() {
     let ws = tempfile::tempdir().unwrap();
     let spawned = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     let handle = spawned.handle.expect("handle");
     let state_dir = only_state_dir(&bench);
@@ -580,7 +652,17 @@ fn answer_budget_terminates_the_turn() {
     let ws = tempfile::tempdir().unwrap();
     let at_limit = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "answer 131072", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "answer 131072",
+            &|| false,
+            None,
+        )
         .expect("spawn at the budget");
     assert_eq!(at_limit.stop_reason, "end_turn");
     assert_eq!(at_limit.answer.len(), MAX_ANSWER);
@@ -591,7 +673,17 @@ fn answer_budget_terminates_the_turn() {
 
     let error = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "answer 1048576", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "answer 1048576",
+            &|| false,
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(error, Fault::OutputLimit),
@@ -648,7 +740,17 @@ fn facts_follow_one_turn() {
     let canonical = ws.path().canonicalize().unwrap();
     let spawned = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "notify", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     let handle = spawned.handle.expect("handle");
     let cold = lifecycle(&facts, 0);
@@ -816,7 +918,17 @@ fn deadlines_report_their_phase() {
     let ws = tempfile::tempdir().unwrap();
     let error = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "notify", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(error, Fault::Timeout),
@@ -858,7 +970,17 @@ fn deadlines_report_their_phase() {
     let ws = tempfile::tempdir().unwrap();
     let spawned = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     let handle = spawned.handle.expect("handle");
     let mark = facts.lock().unwrap().len();
@@ -919,7 +1041,17 @@ fn deadlines_report_their_phase() {
     let ws = tempfile::tempdir().unwrap();
     let spawned = bench
         .supervisor
-        .spawn(&mut Quiet, "peer", ws.path(), "echo", &|| false)
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
         .expect("spawn");
     let handle = spawned.handle.expect("handle");
     let mark = facts.lock().unwrap().len();

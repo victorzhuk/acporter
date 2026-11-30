@@ -9,7 +9,8 @@ use std::{
 };
 
 use session::registry::{
-    Detector, Export, Invalid, Registry, RegistryError, Source, Telemetry, Untrusted,
+    Agent, Binding, Detector, Export, Invalid, Pick, Registry, RegistryError, Selection, Source,
+    Telemetry, Untrusted, qualified_read_only,
 };
 use support::{owner_of, registry_path};
 
@@ -575,4 +576,467 @@ fn telemetry_rejects_bad_shapes() {
             ..
         }) if subject == "`telemetry`" && expected == "a table"
     ));
+}
+
+const AGENT_LIST_SHAPE: &str = "an array of at most 64 tables";
+const AGENT_NAME_SHAPE: &str = "1 to 64 characters of lowercase letters, digits or `-` that starts with a letter, unused by an earlier agent";
+const AGENT_DESCRIPTION_SHAPE: &str = "1 to 1024 characters without control characters";
+const AGENT_BIND_SHAPE: &str = "an array of 1 to 8 tables";
+const BINDING_SOURCE_SHAPE: &str = "non-empty and free of control characters";
+const BINDING_SOURCES_SHAPE: &str = "bindings with distinct sources";
+const SELECTION_SET_SHAPE: &str = "an array of 1 to 8 tables";
+const SELECTION_ID_SHAPE: &str = "1 to 64 characters of letters, digits, `_` or `-` that starts with a letter, unused by an earlier selection of the binding";
+const SELECTION_ENTRY_SHAPE: &str =
+    "exactly one of `name` or `value`, 1 to 256 characters without control characters";
+
+fn invalid(text: &str) -> Invalid {
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path(), text);
+    match load(&path, owner_of(dir.path())) {
+        Err(RegistryError::Invalid { reason, .. }) => reason,
+        other => panic!("{text:?}: {other:?}"),
+    }
+}
+
+fn shape_of(reason: &Invalid) -> (&str, &'static str) {
+    match reason {
+        Invalid::Shape { subject, expected } => (subject.as_str(), expected),
+        other => panic!("expected a shape error, got {other}"),
+    }
+}
+
+fn bound(body: &str) -> String {
+    format!("[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\n{body}\n")
+}
+
+#[test]
+fn agents_parse_in_name_order() {
+    let (_, registry) = user(
+        "[[agent]]\nname = \"zulu\"\ndescription = \"last\"\nread_only = true\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", name = \"Architect\" }]\n\n[[agent]]\nname = \"alpha\"\ndescription = \"first\"\ndisabled = true\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"standard\" }]\n",
+    );
+    let names: Vec<&str> = registry.agents().map(|agent| agent.name.as_str()).collect();
+    assert_eq!(names, ["alpha", "zulu"]);
+    let zulu = registry.agent("zulu").unwrap();
+    assert_eq!(zulu.description, "last");
+    assert!(zulu.read_only);
+    assert!(!zulu.disabled);
+    assert_eq!(
+        zulu.binds,
+        vec![Binding {
+            source: "dsh".to_owned(),
+            set: vec![Selection {
+                id: "role".to_owned(),
+                pick: Pick::Name("Architect".to_owned()),
+            }],
+        }]
+    );
+    let alpha = registry.agent("alpha").unwrap();
+    assert!(alpha.disabled);
+    assert_eq!(
+        alpha.binds[0].set[0].pick,
+        Pick::Value("standard".to_owned())
+    );
+    assert!(registry.agent("missing").is_none());
+    assert!(packaged().agents().next().is_none());
+}
+
+#[test]
+fn agents_bind_packaged_and_user_sources_without_a_sources_table() {
+    let (_, registry) = user(
+        "[[agent]]\nname = \"reviewer\"\ndescription = \"Reviews changes.\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"z-review-general\" }]\n",
+    );
+    assert!(registry.agent("reviewer").is_some());
+    registry.source("dsh").unwrap();
+
+    let (_, registry) = user(
+        "[[agent]]\nname = \"reviewer\"\ndescription = \"Reviews changes.\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"role\", value = \"z-review-general\" }]\n\n[sources.peer]\ncommand = \"peer\"\n",
+    );
+    assert_eq!(registry.source("peer").unwrap().command, "peer");
+}
+
+#[test]
+fn duplicate_agent_names_rejected() {
+    let text = "[[agent]]\nname = \"same\"\ndescription = \"one\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n\n[[agent]]\nname = \"same\"\ndescription = \"two\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n";
+    let reason = invalid(text);
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `#2`: `name`");
+    assert_eq!(expected, AGENT_NAME_SHAPE);
+}
+
+#[test]
+fn agent_bounds_rejected() {
+    let many: String = (0..65)
+        .map(|index| {
+            format!(
+                "[[agent]]\nname = \"a{index}\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{{ id = \"role\", value = \"x\" }}]\n\n"
+            )
+        })
+        .collect();
+    let reason = invalid(&many);
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "`agent`");
+    assert_eq!(expected, AGENT_LIST_SHAPE);
+
+    let binds: String = (0..9)
+        .map(|index| {
+            format!(
+                "[[agent.bind]]\nsource = \"s{index}\"\nset = [{{ id = \"role\", value = \"x\" }}]\n"
+            )
+        })
+        .collect();
+    let reason = invalid(&format!(
+        "[[agent]]\nname = \"a\"\ndescription = \"d\"\n{binds}"
+    ));
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `a`: `bind`");
+    assert_eq!(expected, AGENT_BIND_SHAPE);
+
+    let entries: Vec<String> = (0..9)
+        .map(|index| format!("{{ id = \"s{index}\", value = \"x\" }}"))
+        .collect();
+    let reason = invalid(&format!(
+        "[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{}]\n",
+        entries.join(", ")
+    ));
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `a`: bind `dsh`: `set`");
+    assert_eq!(expected, SELECTION_SET_SHAPE);
+}
+
+#[test]
+fn invalid_agent_shapes_rejected() {
+    let long_description = format!("SECRETDESC{}", "d".repeat(1024));
+    let long_entry = format!("SECRETNAME{}", "n".repeat(256));
+    let cases: Vec<(String, &'static str, &'static str, Option<&'static str>)> = vec![
+        (
+            "agent = \"x\"\n".to_owned(),
+            "`agent`",
+            AGENT_LIST_SHAPE,
+            None,
+        ),
+        (
+            "[[agent]]\ndescription = \"SECRETDESC\"\n".to_owned(),
+            "agent `#1`: `name`",
+            AGENT_NAME_SHAPE,
+            Some("SECRETDESC"),
+        ),
+        (
+            "[[agent]]\nname = \"Bad\"\ndescription = \"SECRETDESC\"\n".to_owned(),
+            "agent `#1`: `name`",
+            AGENT_NAME_SHAPE,
+            Some("SECRETDESC"),
+        ),
+        (
+            "[[agent]]\nname = \"a\"\n".to_owned(),
+            "agent `a`: `description`",
+            AGENT_DESCRIPTION_SHAPE,
+            None,
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"\"\n".to_owned(),
+            "agent `a`: `description`",
+            AGENT_DESCRIPTION_SHAPE,
+            None,
+        ),
+        (
+            format!("[[agent]]\nname = \"a\"\ndescription = \"{long_description}\"\n"),
+            "agent `a`: `description`",
+            AGENT_DESCRIPTION_SHAPE,
+            Some("SECRETDESC"),
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"SECRETDESC\\t\"\n".to_owned(),
+            "agent `a`: `description`",
+            AGENT_DESCRIPTION_SHAPE,
+            Some("SECRETDESC"),
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\ndisabled = \"yes\"\n".to_owned(),
+            "agent `a`: `disabled`",
+            "a boolean",
+            None,
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\nread_only = 1\n".to_owned(),
+            "agent `a`: `read_only`",
+            "a boolean",
+            None,
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\n".to_owned(),
+            "agent `a`: `bind`",
+            AGENT_BIND_SHAPE,
+            None,
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\nbind = \"x\"\n".to_owned(),
+            "agent `a`: `bind`",
+            AGENT_BIND_SHAPE,
+            None,
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\nbind = []\n".to_owned(),
+            "agent `a`: `bind`",
+            AGENT_BIND_SHAPE,
+            None,
+        ),
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\nbind = [1]\n".to_owned(),
+            "agent `a`: `bind`",
+            AGENT_BIND_SHAPE,
+            None,
+        ),
+        (
+            bound("set = [{ id = \"role\", value = \"x\" }]"),
+            "agent `a`: bind `1`: `source`",
+            BINDING_SOURCE_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"\"\nset = [{ id = \"role\", value = \"x\" }]"),
+            "agent `a`: bind `1`: `source`",
+            BINDING_SOURCE_SHAPE,
+            None,
+        ),
+        (
+            bound("source = 1\nset = [{ id = \"role\", value = \"x\" }]"),
+            "agent `a`: bind `1`: `source`",
+            BINDING_SOURCE_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"SECRET\\t\"\nset = [{ id = \"role\", value = \"x\" }]"),
+            "agent `a`: bind `1`: `source`",
+            BINDING_SOURCE_SHAPE,
+            Some("SECRET"),
+        ),
+        (
+            bound(
+                "source = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"y\" }]",
+            ),
+            "agent `a`: `bind`",
+            BINDING_SOURCES_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"dsh\""),
+            "agent `a`: bind `dsh`: `set`",
+            SELECTION_SET_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"dsh\"\nset = []"),
+            "agent `a`: bind `dsh`: `set`",
+            SELECTION_SET_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"dsh\"\nset = \"x\""),
+            "agent `a`: bind `dsh`: `set`",
+            SELECTION_SET_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"dsh\"\nset = [{ name = \"SECRETNAME\" }]"),
+            "agent `a`: bind `dsh`: `set` id",
+            SELECTION_ID_SHAPE,
+            Some("SECRETNAME"),
+        ),
+        (
+            bound("source = \"dsh\"\nset = [{ id = \"1bad\", value = \"x\" }]"),
+            "agent `a`: bind `dsh`: `set` id",
+            SELECTION_ID_SHAPE,
+            None,
+        ),
+        (
+            bound(
+                "source = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }, { id = \"role\", value = \"y\" }]",
+            ),
+            "agent `a`: bind `dsh`: `set` id",
+            SELECTION_ID_SHAPE,
+            None,
+        ),
+        (
+            bound(
+                "source = \"dsh\"\nset = [{ id = \"role\", name = \"SECRETNAME\", value = \"SECRETVALUE\" }]",
+            ),
+            "agent `a`: bind `dsh`: `set` entry `1`",
+            SELECTION_ENTRY_SHAPE,
+            Some("SECRET"),
+        ),
+        (
+            bound("source = \"dsh\"\nset = [{ id = \"role\" }]"),
+            "agent `a`: bind `dsh`: `set` entry `1`",
+            SELECTION_ENTRY_SHAPE,
+            None,
+        ),
+        (
+            bound("source = \"dsh\"\nset = [{ id = \"role\", name = \"\" }]"),
+            "agent `a`: bind `dsh`: `set` entry `1`",
+            SELECTION_ENTRY_SHAPE,
+            None,
+        ),
+        (
+            bound(&format!(
+                "source = \"dsh\"\nset = [{{ id = \"role\", name = \"{long_entry}\" }}]"
+            )),
+            "agent `a`: bind `dsh`: `set` entry `1`",
+            SELECTION_ENTRY_SHAPE,
+            Some("SECRETNAME"),
+        ),
+        (
+            bound("source = \"dsh\"\nset = [{ id = \"role\", value = \"SECRET\\t\" }]"),
+            "agent `a`: bind `dsh`: `set` entry `1`",
+            SELECTION_ENTRY_SHAPE,
+            Some("SECRET"),
+        ),
+    ];
+    for (text, subject, expected, marker) in cases {
+        let reason = invalid(&text);
+        let (found_subject, found_expected) = shape_of(&reason);
+        assert_eq!(found_subject, subject, "{text:?}");
+        assert_eq!(found_expected, expected, "{text:?}");
+        if let Some(marker) = marker {
+            assert!(!reason.to_string().contains(marker), "{text:?}: {reason}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_names_precede_description_validation() {
+    let text = "[[agent]]\nname = \"same\"\ndescription = \"one\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n\n[[agent]]\nname = \"same\"\ndescription = \"\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n";
+    let reason = invalid(text);
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `#2`: `name`");
+    assert_eq!(expected, AGENT_NAME_SHAPE);
+}
+
+#[test]
+fn duplicate_sources_precede_set_validation() {
+    let text = bound(
+        "source = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n\n[[agent.bind]]\nsource = \"dsh\"",
+    );
+    let reason = invalid(&text);
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `a`: `bind`");
+    assert_eq!(expected, BINDING_SOURCES_SHAPE);
+}
+
+#[test]
+fn duplicate_selection_ids_precede_entry_validation() {
+    let text = bound(
+        "source = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }, { id = \"role\", name = \"\", value = \"y\" }]",
+    );
+    let reason = invalid(&text);
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `a`: bind `dsh`: `set` id");
+    assert_eq!(expected, SELECTION_ID_SHAPE);
+}
+
+#[test]
+fn unknown_agent_keys_are_named_without_values() {
+    let cases = [
+        (
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\nbogus = \"SECRETVALUE\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n".to_owned(),
+            "agent.bogus",
+        ),
+        (
+            bound("source = \"dsh\"\nbogus = 1\nset = [{ id = \"role\", value = \"x\" }]"),
+            "agent.bind.bogus",
+        ),
+        (
+            bound("source = \"dsh\"\nset = [{ id = \"role\", value = \"x\", bogus = 1 }]"),
+            "agent.bind.set.bogus",
+        ),
+        ("fleets = \"SECRETVALUE\"\n".to_owned(), "fleets"),
+    ];
+    for (text, key) in cases {
+        let reason = invalid(&text);
+        assert!(
+            matches!(&reason, Invalid::Setting { key: found } if found.as_str() == key),
+            "{text:?}: {reason}"
+        );
+        assert!(!reason.to_string().contains("SECRETVALUE"), "{reason}");
+    }
+}
+
+#[test]
+fn source_names_with_control_characters_rejected() {
+    for text in [
+        "[sources.\"\"]\ncommand = \"x\"\n",
+        "[sources.\"a\\tb\"]\ncommand = \"x\"\n",
+    ] {
+        let reason = invalid(text);
+        let (subject, expected) = shape_of(&reason);
+        assert_eq!(subject, "`sources` keys", "{text:?}");
+        assert_eq!(
+            expected, "non-empty and free of control characters",
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_binding_source_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[[agent]]\nname = \"reviewer\"\ndescription = \"Reviews.\"\n\n[[agent.bind]]\nsource = \"ghost\"\nset = [{ id = \"role\", value = \"x\" }]\n";
+    let path = registry_path(dir.path(), text);
+    let error = load(&path, owner_of(dir.path())).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RegistryError::Invalid { path: found, reason: Invalid::Bind { agent, source } }
+                if found == &path && agent == "reviewer" && source == "ghost"
+        ),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("agent `reviewer` binds source `ghost` that no profile defines"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_read_only_table_qualifies_only_its_rows() {
+    let mode = Selection {
+        id: "mode".to_owned(),
+        pick: Pick::Name("Read-only".to_owned()),
+    };
+    assert!(!qualified_read_only("codex", std::slice::from_ref(&mode)));
+    let role = Selection {
+        id: "role".to_owned(),
+        pick: Pick::Name("Architect".to_owned()),
+    };
+    assert!(!qualified_read_only("codex", std::slice::from_ref(&role)));
+    assert!(!qualified_read_only("peer", std::slice::from_ref(&mode)));
+    assert!(!qualified_read_only("peer", &[]));
+
+    let binding = Binding {
+        source: "peer".to_owned(),
+        set: vec![mode],
+    };
+    let read_only = Agent {
+        name: "reviewer".to_owned(),
+        description: "Reviews changes.".to_owned(),
+        disabled: false,
+        read_only: true,
+        binds: vec![binding.clone()],
+    };
+    assert!(!read_only.binding_is_qualified(&binding));
+    assert!(!read_only.eligible());
+
+    let writable = Agent {
+        read_only: false,
+        ..read_only.clone()
+    };
+    assert!(writable.binding_is_qualified(&binding));
+    assert!(writable.eligible());
+
+    let disabled = Agent {
+        disabled: true,
+        ..writable
+    };
+    assert!(!disabled.eligible());
 }

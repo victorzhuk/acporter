@@ -78,6 +78,7 @@ pub struct UnitPlan {
     pub stop_timeout: Duration,
     pub bind_to: Option<String>,
     pub workspace: PathBuf,
+    pub read_only: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -320,6 +321,10 @@ impl Manager {
             args.push(format!("BindsTo={bind_to}").into());
             args.push("-p".into());
             args.push(format!("After={bind_to}").into());
+        }
+        if let Some(read_only) = &plan.read_only {
+            args.push("-p".into());
+            args.push(format!("ReadOnlyPaths={}", read_only_paths_value(read_only)).into());
         }
         for (name, _) in env {
             args.push("-E".into());
@@ -590,9 +595,34 @@ impl Manager {
     }
 }
 
+/// Encodes one `ReadOnlyPaths` value in systemd's unit syntax: one double
+/// quoted literal path with backslashes and double quotes escaped, so a
+/// path with spaces stays one literal value.
+fn read_only_paths_value(path: &Path) -> String {
+    let mut value = String::from("\"");
+    for character in path.to_string_lossy().chars() {
+        match character {
+            '\\' => value.push_str("\\\\"),
+            '"' => value.push_str("\\\""),
+            _ => value.push(character),
+        }
+    }
+    value.push('"');
+    value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_paths_value_quotes_and_escapes() {
+        assert_eq!(read_only_paths_value(Path::new("/tmp/a b")), "\"/tmp/a b\"");
+        assert_eq!(
+            read_only_paths_value(Path::new("/tmp/a\"b\\c")),
+            "\"/tmp/a\\\"b\\\\c\""
+        );
+    }
 
     #[test]
     fn tool_environment_is_closed() {
