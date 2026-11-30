@@ -41,3 +41,5 @@ The disposable matrix and installed registration both reported `registered` with
 Droid 1.23.0 passed both ACP initialization calls. Both `session/new` calls returned `-32000 Authentication required` and returned no configuration IDs. The operator spawn returned the same error before giving a handle. No droid process remained. Task 5.3 remains open. The packaged profile does not forward Factory credentials.
 
 Tasks 5.4 and 5.5 remain open. In an interactive droid session, call `acp_spawn`, `acp_status`, `acp_send`, and `acp_close`. Approve each with the persistent choice. Record each tool's result and elapsed time, then run `droid mcp permissions list` and verify all four permissions.
+
+The operator approved archiving with tasks 5.3–5.5 incomplete. This exception closes the change, not the live acceptance checks.
