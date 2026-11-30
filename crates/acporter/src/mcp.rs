@@ -935,7 +935,8 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
                     .get("role")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                source: arguments["source"].as_str().expect("validated").to_owned(),
+                source: Some(arguments["source"].as_str().expect("validated").to_owned()),
+                agent: None,
                 prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
             },
         ),

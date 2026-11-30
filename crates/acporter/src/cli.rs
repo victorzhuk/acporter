@@ -71,8 +71,9 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             &client,
             Request::Spawn {
                 cwd: workspace.clone(),
-                source: source.to_string(),
+                source: Some(source.to_string()),
                 role,
+                agent: None,
                 prompt: prompt.to_string(),
             },
             true,

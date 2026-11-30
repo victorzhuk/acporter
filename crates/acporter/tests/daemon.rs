@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, cancel_op, cgroup_dir, claim, close,
-    decision, hello, interrupt, kill, message, parked_bare_unit, parked_worker_unit, private_dir,
-    send, session_bus, spawn, status, status_of, stop_unit, unit, unit_name, wait_until,
+    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, agents, cancel_op, cgroup_dir, claim,
+    close, decision, hello, interrupt, kill, message, parked_bare_unit, parked_worker_unit,
+    private_dir, send, session_bus, spawn, spawn_agent, status, status_of, stop_unit, unit,
+    unit_name, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -536,7 +537,17 @@ fn status_omits_handles_and_prompts() {
             let entry = entry.as_object().expect("a session entry");
             let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["cpuUsec", "memoryBytes", "model", "source", "state"]);
+            assert_eq!(
+                keys,
+                [
+                    "agent",
+                    "cpuUsec",
+                    "memoryBytes",
+                    "model",
+                    "source",
+                    "state"
+                ]
+            );
             assert!(
                 entry["memoryBytes"].is_i64() || entry["memoryBytes"].is_u64(),
                 "memoryBytes is not an integer: {entry:?}"
@@ -1184,6 +1195,292 @@ fn oversize_and_malformed_frames_are_refused_with_a_frame() {
         survivor.call(status(Path::new("/tmp")), CALL),
         Reply::Ok(_)
     ));
+}
+
+/// One enabled agent bound to the peer fixture's role control.
+const AGENT_TOML: &str = "
+[[agent]]
+name = \"probe\"
+description = \"Probes bundles\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+
+#[ignore]
+#[test]
+fn agents_reply_lists_the_catalog_in_order() {
+    let dir = private_dir();
+    let toml = "
+[[agent]]
+name = \"alpha\"
+description = \"First\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent]]
+name = \"zeta\"
+description = \"Second\"
+disabled = true
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        toml,
+    );
+    daemon.await_ready();
+
+    let mut probe = Client::raw(&daemon.socket).expect("the socket accepts a probe");
+    probe.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = probe
+        .read_line(Duration::from_secs(5))
+        .expect("the hello reply arrives");
+    assert!(
+        reply.contains("\"spawnAgent\":true"),
+        "the hello advertises spawnAgent: {reply}"
+    );
+
+    let mut client = daemon.client();
+    let catalog = ok_of(client.call(agents(), CALL));
+    let rows = catalog["agents"].as_array().expect("agent rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["name"].as_str().expect("the name"))
+            .collect::<Vec<_>>(),
+        ["alpha", "zeta"]
+    );
+    let keys: Vec<&str> = rows[0]
+        .as_object()
+        .expect("the agent row")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "name",
+            "description",
+            "disabled",
+            "readOnly",
+            "eligible",
+            "binds"
+        ]
+    );
+    assert_eq!(rows[0]["description"], "First");
+    assert_eq!(rows[0]["disabled"], json!(false));
+    assert_eq!(rows[0]["readOnly"], json!(false));
+    assert_eq!(rows[0]["eligible"], json!(true));
+    assert_eq!(
+        rows[0]["binds"],
+        json!([{"source": "peer", "set": [{"id": "role", "name": "plan"}]}])
+    );
+    assert_eq!(rows[1]["disabled"], json!(true));
+    assert_eq!(rows[1]["eligible"], json!(false));
+    assert_eq!(
+        catalog["sources"],
+        json!(["agy", "droid", "dsh", "omp", "peer"])
+    );
+}
+
+#[ignore]
+#[test]
+fn agent_spawns_carry_identity_into_status() {
+    let ws_agent = private_dir();
+    let ws_raw = private_dir();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        AGENT_TOML,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let spawned = ok_of(client.call(spawn_agent(ws_agent.path(), "probe", None, "notify"), CALL));
+    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
+    let listed = ok_of(client.call(status(ws_agent.path()), CALL));
+    let sessions = listed["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["agent"], "probe");
+    assert_eq!(sessions[0]["source"], "peer");
+
+    let raw = ok_of(client.call(spawn(ws_raw.path(), "peer", "notify"), CALL));
+    assert_eq!(raw["stopReason"], "end_turn", "{raw}");
+    let listed = ok_of(client.call(status(ws_raw.path()), CALL));
+    let sessions = listed["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["agent"], Value::Null);
+
+    ok_of(client.call(close(ws_agent.path(), &handle_of(spawned)), CALL));
+}
+
+#[ignore]
+#[test]
+fn invalid_agent_spawn_frames_are_refused() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let cwd = ws.path().to_string_lossy().into_owned();
+    let repeated = format!(
+        "{{\"id\":1,\"op\":\"spawn\",\"cwd\":\"{cwd}\",\"agent\":\"probe\",\"agent\":\"peer\",\"prompt\":\"p\"}}"
+    );
+    let cases = [
+        (
+            json!({"id":1,"op":"spawn","cwd":cwd,"prompt":"p"}).to_string(),
+            "source is required unless agent is set",
+        ),
+        (
+            json!({"id":1,"op":"spawn","cwd":cwd,"agent":"probe","role":"r","prompt":"p"})
+                .to_string(),
+            "role and agent exclude each other",
+        ),
+        (
+            json!({"id":1,"op":"spawn","cwd":cwd,"agent":"","prompt":"p"}).to_string(),
+            "agent must be a non-empty string",
+        ),
+        (repeated, "a spawn field repeats"),
+    ];
+    for (frame, message) in cases {
+        let mut client = Client::raw(&daemon.socket).expect("the socket accepts a probe");
+        client.send_raw(format!("{}\n", hello()).as_bytes());
+        let reply = client
+            .read_line(Duration::from_secs(5))
+            .expect("the hello reply arrives");
+        assert!(reply.contains("\"ok\""), "the hello failed: {reply}");
+        client.send_raw(format!("{frame}\n").as_bytes());
+        let reply = client
+            .read_line(Duration::from_secs(5))
+            .expect("the refusal arrives");
+        let refusal: Value = serde_json::from_str(reply.trim()).expect("the refusal is JSON");
+        assert_eq!(refusal["error"]["code"], "invalid_request", "{refusal}");
+        assert_eq!(refusal["error"]["message"], message, "{refusal}");
+        assert_connection_closed(&mut client, &frame);
+    }
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
+#[ignore]
+#[test]
+fn unknown_disabled_and_unavailable_agents_start_no_worker() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let toml = "
+[[agent]]
+name = \"gone\"
+description = \"Disabled\"
+disabled = true
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent]]
+name = \"sealed\"
+description = \"Unqualified read-only\"
+read_only = true
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), toml);
+    daemon.await_ready();
+    let mut client = daemon.client();
+    for (name, want_code, want_message) in [
+        (
+            "ghost",
+            "unknown_agent",
+            "no enabled agent matches this name",
+        ),
+        (
+            "gone",
+            "unknown_agent",
+            "no enabled agent matches this name",
+        ),
+        (
+            "sealed",
+            "agent_unavailable",
+            "the agent has no runnable binding",
+        ),
+    ] {
+        let request = spawn_agent(ws.path(), name, None, "p");
+        let (got_code, got_message) = err_of(client.call(request, CALL));
+        assert_eq!(got_code, want_code, "{name}");
+        assert_eq!(got_message, want_message, "{name}");
+    }
+    let (got_code, got_message) =
+        err_of(client.call(spawn_agent(ws.path(), "sealed", Some("peer"), "p"), CALL));
+    assert_eq!(got_code, "agent_unavailable");
+    assert_eq!(got_message, "the agent has no runnable binding");
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
+#[ignore]
+#[test]
+fn a_catalog_above_the_frame_budget_refuses_startup() {
+    let runtime = private_dir();
+    let mut extra = String::new();
+    for bind in 1..8 {
+        extra.push_str(&format!("[sources.pad-{bind}]\ncommand = \"true\"\n\n"));
+    }
+    let value = "\"".repeat(256);
+    for agent in 0..64 {
+        extra.push_str(&format!(
+            "[[agent]]\nname = \"agent-{agent:02}\"\ndescription = \"Fills the frame\"\n"
+        ));
+        for bind in 0..8 {
+            let source = if bind == 0 {
+                "peer".to_owned()
+            } else {
+                format!("pad-{bind}")
+            };
+            let set: Vec<String> = (0..8)
+                .map(|s| format!("{{ id = \"sel-{s}\", value = '{value}' }}"))
+                .collect();
+            extra.push_str(&format!(
+                "[[agent.bind]]\nsource = \"{source}\"\nset = [{}]\n\n",
+                set.join(", ")
+            ));
+        }
+    }
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &extra);
+    let exit = daemon
+        .wait_exit(Duration::from_secs(60))
+        .expect("the daemon exits");
+    assert!(!exit.success());
+    let log = daemon.log();
+    assert!(log.contains("the agent catalog reply is "), "log: {log}");
+    assert!(
+        log.contains("above the 1048576-byte IPC frame"),
+        "log: {log}"
+    );
 }
 
 #[ignore]

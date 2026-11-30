@@ -1,6 +1,8 @@
 //! Newline-delimited JSON frames of the private socket.
 
 use std::{
+    collections::BTreeSet,
+    fmt,
     io::{self, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
@@ -17,7 +19,7 @@ pub const REVISION: u64 = 1;
 /// The daemon build identity reported in the hello reply.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, observe, interrupt, kill, message";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, observe, interrupt, kill, message, agents";
 const WORKER_MESSAGE: &str = "worker must be a positive integer";
 const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
 const UPDATE_TEXT_CUT: usize = 256;
@@ -50,11 +52,13 @@ pub enum Request {
         handle: Option<String>,
     },
     Spawn {
-        role: Option<String>,
         cwd: String,
-        source: String,
+        source: Option<String>,
+        role: Option<String>,
+        agent: Option<String>,
         prompt: String,
     },
+    Agents,
     Send {
         cwd: String,
         handle: String,
@@ -106,6 +110,7 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             let id = id_of(object)?;
             Ok(Input::Request(id, request_of(op, object)?))
         }
+        "agents" => Ok(Input::Request(id_of(object)?, Request::Agents)),
         "snapshot" | "observe" => {
             let id = id_of(object)?;
             let cwd = optional_cwd(object)?;
@@ -186,12 +191,32 @@ fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             handle: optional_handle(object)?,
         }),
-        "spawn" => Ok(Request::Spawn {
-            role: optional_string(object, "role", "role must be a non-empty string")?,
-            cwd: string_of(object, "cwd", "cwd must be a string")?,
-            source: string_of(object, "source", "source must be a string")?,
-            prompt: string_of(object, "prompt", "prompt must be a string")?,
-        }),
+        "spawn" => {
+            let role = optional_string(object, "role", "role must be a non-empty string")?;
+            let agent = optional_string(object, "agent", "agent must be a non-empty string")?;
+            let source = match object.get("source") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_str() {
+                    Some(source) if !source.is_empty() => Some(source.to_owned()),
+                    _ => {
+                        return Err("source must be a non-empty string unless agent is set");
+                    }
+                },
+            };
+            if agent.is_none() && source.is_none() {
+                return Err("source is required unless agent is set");
+            }
+            if agent.is_some() && role.is_some() {
+                return Err("role and agent exclude each other");
+            }
+            Ok(Request::Spawn {
+                cwd: string_of(object, "cwd", "cwd must be a string")?,
+                source,
+                role,
+                agent,
+                prompt: string_of(object, "prompt", "prompt must be a string")?,
+            })
+        }
         "send" => Ok(Request::Send {
             cwd: string_of(object, "cwd", "cwd must be a string")?,
             handle: string_of(object, "handle", "handle must be a string")?,
@@ -316,11 +341,17 @@ pub fn hello(versions: &[u64]) -> String {
     line(&json!({ "op": "hello", "versions": versions }))
 }
 
-/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…}}` for a
-/// shared IPC revision; `spawnRole` is present only when the daemon selects
-/// roles, and `workerControl` only when the daemon resolves worker-addressed
-/// control operations.
-pub fn hello_reply(revision: u64, spawn_role: bool, worker_control: bool) -> String {
+/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…,"spawnAgent":…}}`
+/// for a shared IPC revision; `spawnRole` is present only when the daemon
+/// selects roles, `workerControl` only when the daemon resolves
+/// worker-addressed control operations, and `spawnAgent` only when the
+/// daemon serves the agent catalog and agent spawns.
+pub fn hello_reply(
+    revision: u64,
+    spawn_role: bool,
+    worker_control: bool,
+    spawn_agent: bool,
+) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
         ok["spawnRole"] = json!(true);
@@ -328,7 +359,116 @@ pub fn hello_reply(revision: u64, spawn_role: bool, worker_control: bool) -> Str
     if worker_control {
         ok["workerControl"] = json!(true);
     }
+    if spawn_agent {
+        ok["spawnAgent"] = json!(true);
+    }
     line(&json!({ "ok": ok }))
+}
+
+/// Whether any object in `text` repeats a key. Malformed text counts as
+/// repeated too, so callers run it only after the text parsed as a
+/// `Value`.
+pub fn repeated_key(text: &str) -> bool {
+    struct Unique;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for Unique {
+        type Value = ();
+        fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+        where
+            D: serde::de::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(Unique)
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("JSON without repeated object keys")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_i128<E>(self, _: i128) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_u128<E>(self, _: u128) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<(), E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(())
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<(), A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut seen = BTreeSet::new();
+            while let Some(key) = access.next_key::<&str>()? {
+                if !seen.insert(key) {
+                    return Err(serde::de::Error::custom("a key repeats"));
+                }
+                access.next_value_seed(Unique)?;
+            }
+            Ok(())
+        }
+
+        fn visit_seq<A>(self, mut access: A) -> Result<(), A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while access.next_element_seed(Unique)?.is_some() {}
+            Ok(())
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    serde::de::DeserializeSeed::deserialize(Unique, &mut deserializer).is_err()
 }
 
 impl Request {
@@ -343,17 +483,25 @@ impl Request {
                 line(&frame)
             }
             Request::Spawn {
-                role,
                 cwd,
                 source,
+                role,
+                agent,
                 prompt,
             } => {
-                let mut frame = json!({ "id": id, "op": "spawn", "cwd": cwd, "source": source, "prompt": prompt });
+                let mut frame = json!({ "id": id, "op": "spawn", "cwd": cwd, "prompt": prompt });
+                if let Some(source) = source {
+                    frame["source"] = json!(source);
+                }
                 if let Some(role) = role {
                     frame["role"] = json!(role);
                 }
+                if let Some(agent) = agent {
+                    frame["agent"] = json!(agent);
+                }
                 line(&frame)
             }
+            Request::Agents => line(&json!({ "id": id, "op": "agents" })),
             Request::Send {
                 cwd,
                 handle,
@@ -1050,9 +1198,10 @@ mod tests {
             Ok(Input::Request(
                 4,
                 Request::Spawn {
-                    role: None,
                     cwd: "/ws".into(),
-                    source: "peer".into(),
+                    source: Some("peer".into()),
+                    role: None,
+                    agent: None,
                     prompt: "echo".into(),
                 }
             ))
@@ -1147,7 +1296,7 @@ mod tests {
         );
         assert_eq!(
             parse(&json!({"id":1,"op":"spawn","cwd":"/ws","prompt":"echo"})),
-            Err("source must be a string")
+            Err("source is required unless agent is set")
         );
         assert_eq!(
             parse(&json!({"id":1,"op":"status","cwd":"/ws","handle":7})),
@@ -1192,13 +1341,129 @@ mod tests {
         assert_eq!(parsed(&hello(&[1])), json!({"op":"hello","versions":[1]}));
         assert!(hello(&[1]).ends_with('\n'));
         assert_eq!(
-            parsed(&hello_reply(REVISION, true, true)),
-            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true}})
+            parsed(&hello_reply(REVISION, true, true, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true,"spawnAgent":true}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, false, false)),
+            parsed(&hello_reply(REVISION, false, false, false)),
             json!({"ok":{"revision":1,"build":BUILD}})
         );
+        assert_eq!(
+            parsed(&hello_reply(REVISION, true, true, false)),
+            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true}})
+        );
+    }
+
+    #[test]
+    fn agent_requests_round_trip_the_wire() {
+        assert_eq!(
+            parse(&json!({"id":7,"op":"agents"})),
+            Ok(Input::Request(7, Request::Agents))
+        );
+        assert_eq!(
+            parsed(&Request::Agents.frame(7)),
+            json!({"id":7,"op":"agents"})
+        );
+        assert_eq!(
+            parse(&json!({"id":8,"op":"spawn","cwd":"/ws","agent":"probe","prompt":"echo"})),
+            Ok(Input::Request(
+                8,
+                Request::Spawn {
+                    cwd: "/ws".into(),
+                    source: None,
+                    role: None,
+                    agent: Some("probe".into()),
+                    prompt: "echo".into(),
+                }
+            ))
+        );
+        assert_eq!(
+            parse(
+                &json!({"id":8,"op":"spawn","cwd":"/ws","source":"peer","agent":"probe","prompt":"echo"})
+            ),
+            Ok(Input::Request(
+                8,
+                Request::Spawn {
+                    cwd: "/ws".into(),
+                    source: Some("peer".into()),
+                    role: None,
+                    agent: Some("probe".into()),
+                    prompt: "echo".into(),
+                }
+            ))
+        );
+        let agent = Request::Spawn {
+            cwd: "/ws".into(),
+            source: None,
+            role: None,
+            agent: Some("probe".into()),
+            prompt: "echo".into(),
+        };
+        assert_eq!(
+            parsed(&agent.frame(8)),
+            json!({"id":8,"op":"spawn","cwd":"/ws","agent":"probe","prompt":"echo"})
+        );
+        let pinned = Request::Spawn {
+            cwd: "/ws".into(),
+            source: Some("peer".into()),
+            role: None,
+            agent: Some("probe".into()),
+            prompt: "echo".into(),
+        };
+        assert_eq!(
+            parsed(&pinned.frame(8)),
+            json!({"id":8,"op":"spawn","cwd":"/ws","source":"peer","agent":"probe","prompt":"echo"})
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_agent_fields() {
+        let cases = [
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","prompt":"echo"}),
+                "source is required unless agent is set",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":null,"prompt":"echo"}),
+                "source is required unless agent is set",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":"","prompt":"echo"}),
+                "source must be a non-empty string unless agent is set",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":7,"prompt":"echo"}),
+                "source must be a non-empty string unless agent is set",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","agent":"","prompt":"echo"}),
+                "agent must be a non-empty string",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","agent":7,"prompt":"echo"}),
+                "agent must be a non-empty string",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","agent":"probe","role":"z-architect","prompt":"echo"}),
+                "role and agent exclude each other",
+            ),
+        ];
+        for (frame, message) in cases {
+            assert_eq!(parse(&frame), Err(message), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn repeated_key_reports_repeated_or_malformed_text() {
+        assert!(repeated_key(
+            r#"{"id":1,"op":"spawn","agent":"a","agent":"b"}"#
+        ));
+        assert!(repeated_key(r#"{"op":"spawn","cwd":{"a":1,"a":2}}"#));
+        assert!(repeated_key(r#"{"op":"spawn","list":[{},{"a":1,"a":2}]}"#));
+        assert!(!repeated_key(r#"{"id":1,"op":"spawn","agent":"a"}"#));
+        assert!(!repeated_key(r#"{"id":1,"list":[{"a":1},{"a":2}]}"#));
+        assert!(repeated_key("{not json"));
+        assert!(repeated_key(""));
     }
 
     #[test]
@@ -1318,9 +1583,10 @@ mod tests {
             json!({"id":1,"op":"status","cwd":"/ws","handle":"ab"})
         );
         let spawn = Request::Spawn {
-            role: None,
             cwd: "/ws".into(),
-            source: "peer".into(),
+            source: Some("peer".into()),
+            role: None,
+            agent: None,
             prompt: "echo".into(),
         };
         assert_eq!(
@@ -1328,9 +1594,10 @@ mod tests {
             json!({"id":4,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo"})
         );
         let role = Request::Spawn {
-            role: Some("z-architect".into()),
             cwd: "/ws".into(),
-            source: "peer".into(),
+            source: Some("peer".into()),
+            role: Some("z-architect".into()),
+            agent: None,
             prompt: "echo".into(),
         };
         assert_eq!(

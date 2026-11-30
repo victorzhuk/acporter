@@ -550,6 +550,26 @@ pub fn spawn(cwd: &Path, source: &str, prompt: &str) -> Value {
     json!({"id": 0, "op": "spawn", "cwd": cwd.to_string_lossy(), "source": source, "prompt": prompt})
 }
 
+/// An agent spawn naming one catalog agent, with an optional source pin.
+pub fn spawn_agent(cwd: &Path, agent: &str, source: Option<&str>, prompt: &str) -> Value {
+    let mut frame = json!({
+        "id": 0,
+        "op": "spawn",
+        "cwd": cwd.to_string_lossy(),
+        "agent": agent,
+        "prompt": prompt,
+    });
+    if let Some(source) = source {
+        frame["source"] = json!(source);
+    }
+    frame
+}
+
+/// The catalog listing request.
+pub fn agents() -> Value {
+    json!({"id": 0, "op": "agents"})
+}
+
 pub fn send(cwd: &Path, handle: &str, prompt: &str) -> Value {
     json!({"id": 0, "op": "send", "cwd": cwd.to_string_lossy(), "handle": handle, "prompt": prompt})
 }

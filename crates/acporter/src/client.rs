@@ -207,6 +207,8 @@ pub struct Client {
     spawn_role: bool,
     // True only when the daemon's hello announced `workerControl: true`.
     worker_control: bool,
+    // True only when the daemon's hello announced `spawnAgent: true`.
+    spawn_agent: bool,
 }
 
 /// The parsed hello reply.
@@ -214,6 +216,20 @@ struct Hello {
     build: String,
     spawn_role: bool,
     worker_control: bool,
+    spawn_agent: bool,
+}
+
+/// The refusal text for an agent spawn or catalog listing against a daemon
+/// that announced no `spawnAgent` capability.
+const AGENT_CATALOG_UNSUPPORTED: &str =
+    "the connected daemon does not support the agent catalog; upgrade the daemon to use agents";
+
+/// The shared refusal every agent operation returns on such a daemon.
+fn unsupported_catalog() -> Failure {
+    Failure::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        AGENT_CATALOG_UNSUPPORTED,
+    ))
 }
 
 impl Client {
@@ -316,11 +332,14 @@ impl Client {
         let spawn_role = ok.get("spawnRole") == Some(&Value::Bool(true));
         // Worker-addressed control follows the same capability pattern.
         let worker_control = ok.get("workerControl") == Some(&Value::Bool(true));
+        // The agent catalog follows the same capability pattern.
+        let spawn_agent = ok.get("spawnAgent") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
             Some(build) if !build.is_empty() => Ok(Hello {
                 build: build.to_owned(),
                 spawn_role,
                 worker_control,
+                spawn_agent,
             }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -352,6 +371,7 @@ impl Client {
             build: hello.build,
             spawn_role: hello.spawn_role,
             worker_control: hello.worker_control,
+            spawn_agent: hello.spawn_agent,
         })
     }
 
@@ -373,7 +393,8 @@ impl Client {
 
     /// Registers a new operation and writes its request frame. A
     /// role-bearing spawn is refused here, before any frame is written,
-    /// when the daemon's hello did not announce role support.
+    /// when the daemon's hello did not announce role support, and an
+    /// agent-bearing spawn when it announced no catalog support.
     pub fn request(&self, request: Request) -> Result<Op, Failure> {
         if let Request::Spawn { role: Some(_), .. } = &request
             && !self.spawn_role
@@ -383,11 +404,21 @@ impl Client {
                 "the connected daemon does not support role selection; upgrade the daemon to spawn with a role",
             )));
         }
+        if let Request::Spawn { agent: Some(_), .. } = &request
+            && !self.spawn_agent
+        {
+            return Err(unsupported_catalog());
+        }
         self.submit(|id| request.frame(id))
     }
 
-    /// One `status` or `close` round trip.
+    /// One `status` or `close` round trip. The catalog listing shares the
+    /// bounded path, so its write and wait spend one deadline.
     pub fn call(&self, request: Request, timeout: Duration) -> Result<Value, CallError> {
+        if let Request::Agents = request {
+            let deadline = Instant::now() + timeout;
+            return self.call_bounded(request, deadline);
+        }
         self.roundtrip(|id| request.frame(id), timeout)
     }
 
@@ -465,12 +496,19 @@ impl Client {
 
     /// One `status` round trip bounded by an absolute cutoff: the request
     /// write and the reply wait share `deadline`, and the write recomputes
-    /// the stream timeout from the remaining time on every syscall.
+    /// the stream timeout from the remaining time on every syscall. A
+    /// catalog listing on a daemon without the capability is refused
+    /// before any write.
     pub(crate) fn call_bounded(
         &self,
         request: Request,
         deadline: Instant,
     ) -> Result<Value, CallError> {
+        if let Request::Agents = request
+            && !self.spawn_agent
+        {
+            return Err(unsupported_catalog().into());
+        }
         let op = self
             .submit_bounded(|id| request.frame(id), deadline)
             .map_err(CallError::from)?;
@@ -878,11 +916,167 @@ mod tests {
 
     fn role_spawn() -> Request {
         Request::Spawn {
-            role: Some("z-architect".to_owned()),
             cwd: "/ws".to_owned(),
-            source: "peer".to_owned(),
+            source: Some("peer".to_owned()),
+            role: Some("z-architect".to_owned()),
+            agent: None,
             prompt: "echo".to_owned(),
         }
+    }
+
+    #[test]
+    fn spawn_agent_support_only_a_true_boolean() {
+        for (hello, expected) in [
+            (
+                format!(
+                    "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true}}}}\n",
+                    ipc::REVISION
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":\"true\"}}}}\n",
+                    ipc::REVISION
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":1}}}}\n",
+                    ipc::REVISION
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+                    ipc::REVISION
+                ),
+                false,
+            ),
+        ] {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let handle = peer_hello(theirs, hello, |_| {});
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            assert_eq!(client.spawn_agent, expected);
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_agent_spawn_on_an_unsupporting_daemon_writes_no_frame() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer(theirs, |reader| {
+            let request = next_request(reader);
+            assert_eq!(request["op"], "spawn");
+            assert!(
+                request.get("agent").is_none(),
+                "a refused frame reached the daemon: {request}"
+            );
+            let id = request["id"].as_u64().expect("the request id");
+            reader
+                .get_mut()
+                .write_all(format!("{{\"id\":{id},\"ok\":{{}}}}\n").as_bytes())
+                .unwrap();
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let refusal = match client.request(Request::Spawn {
+            cwd: "/ws".to_owned(),
+            source: None,
+            role: None,
+            agent: Some("z-review-general".to_owned()),
+            prompt: "echo".to_owned(),
+        }) {
+            Ok(_) => panic!("the agent spawn is refused"),
+            Err(error) => error,
+        };
+        assert!(
+            refusal
+                .to_string()
+                .contains("does not support the agent catalog"),
+            "{refusal}"
+        );
+        let refusal = client
+            .call(Request::Agents, TIMEOUT)
+            .expect_err("the catalog listing is refused");
+        assert!(
+            refusal
+                .to_string()
+                .contains("does not support the agent catalog"),
+            "{refusal}"
+        );
+        let ordinary = client
+            .request(Request::Spawn {
+                cwd: "/ws".to_owned(),
+                source: Some("peer".to_owned()),
+                role: None,
+                agent: None,
+                prompt: "echo".to_owned(),
+            })
+            .expect("an ordinary request still goes through");
+        match ordinary.next(TIMEOUT).expect("the reply arrives") {
+            Some(frame) => assert!(matches!(frame, crate::client::Frame::Ok(_))),
+            other => panic!("expected the ok reply, got {other:?}"),
+        }
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_catalog_listing_on_an_unsupporting_daemon_writes_no_frame() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer(theirs, |reader| {
+            let mut rest = String::new();
+            reader
+                .read_to_string(&mut rest)
+                .expect("the socket ends when the client drops");
+            assert!(
+                rest.is_empty(),
+                "a refused frame reached the daemon: {rest}"
+            );
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let refusal = client
+            .call_bounded(Request::Agents, Instant::now() + TIMEOUT)
+            .expect_err("the bounded catalog listing is refused");
+        assert!(
+            refusal
+                .to_string()
+                .contains("does not support the agent catalog"),
+            "{refusal}"
+        );
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_catalog_listing_on_a_supporting_daemon_round_trips_bounded() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(
+            theirs,
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true}}}}\n",
+                ipc::REVISION
+            ),
+            |reader| {
+                let request = next_request(reader);
+                assert_eq!(request["op"], "agents", "{request}");
+                let id = request["id"].as_u64().expect("the request id");
+                reader
+                    .get_mut()
+                    .write_all(format!("{{\"id\":{id},\"ok\":{{\"agents\":[]}}}}\n").as_bytes())
+                    .unwrap();
+            },
+        );
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let reply = client
+            .call(Request::Agents, TIMEOUT)
+            .expect("the reply arrives");
+        assert_eq!(reply, serde_json::json!({ "agents": [] }));
+        drop(client);
+        handle.join().unwrap();
     }
 
     #[test]
@@ -946,7 +1140,8 @@ mod tests {
             .request(Request::Spawn {
                 role: None,
                 cwd: "/ws".to_owned(),
-                source: "peer".to_owned(),
+                source: Some("peer".to_owned()),
+                agent: None,
                 prompt: "echo".to_owned(),
             })
             .expect("an ordinary request still goes through");

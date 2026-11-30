@@ -1414,7 +1414,14 @@ fn acp_status_keeps_newer_and_legacy_shapes() {
     let session = &status["result"]["structuredContent"]["sessions"][0];
     assert_eq!(
         session_keys(session),
-        ["cpuUsec", "memoryBytes", "model", "source", "state"],
+        [
+            "agent",
+            "cpuUsec",
+            "memoryBytes",
+            "model",
+            "source",
+            "state"
+        ],
         "the newer entry carries the additive model field: {status}"
     );
     assert_eq!(session["model"], Value::Null);

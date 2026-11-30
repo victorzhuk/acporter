@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use session::acp::{Decision, Permission, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
-use session::registry::Registry;
+use session::registry::{Pick, Registry};
 use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, TurnToken};
 
 use crate::endpoint::{Endpoint, current_uid};
@@ -39,6 +39,10 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         current_uid().map_err(|error| (1, format!("cannot read the user identity: {error}")))?;
     let registry = Registry::load_user(|name| std::env::var_os(name), uid)
         .map_err(|error| (1, error.to_string()))?;
+    let catalog = catalog(&registry);
+    if let Some(message) = catalog_overflow(&catalog) {
+        return Err((1, message));
+    }
     let telemetry_settings = registry.telemetry().clone();
     let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
     let history_dir = std::env::var_os("XDG_STATE_HOME")
@@ -85,6 +89,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let shared = Arc::new(Shared {
         supervisor,
         limits,
+        catalog,
         collector,
         known_sources,
         unclaimed: Mutex::new(Unclaimed {
@@ -208,6 +213,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Shared {
     supervisor: Arc<Supervisor>,
     limits: Limits,
+    /// The trusted registry's agent catalog, computed once at startup; the
+    /// `agents` reply serves it verbatim.
+    catalog: Value,
     collector: Arc<Collector>,
     known_sources: BTreeSet<String>,
     /// Spawn results written but not claimed yet, keyed by handle. The
@@ -519,7 +527,7 @@ impl Connection {
                 Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
                     if self
                         .write(
-                            &ipc::hello_reply(ipc::REVISION, true, true),
+                            &ipc::hello_reply(ipc::REVISION, true, true, true),
                             Class::Handshake,
                         )
                         .is_err()
@@ -665,7 +673,10 @@ impl Connection {
     /// Inbound lengths of one request; the read operations count nothing.
     fn count_request(&self, request: &Request, bytes: u64) {
         match request {
-            Request::Snapshot { .. } | Request::History { .. } | Request::Observe { .. } => {}
+            Request::Snapshot { .. }
+            | Request::History { .. }
+            | Request::Observe { .. }
+            | Request::Agents => {}
             Request::Status { cwd, .. } => {
                 let class = Class::Workload {
                     op: Operation::Status,
@@ -678,7 +689,9 @@ impl Connection {
                 let class = Class::Workload {
                     op: Operation::Spawn,
                     key: self.workspace_key_of(Some(cwd)),
-                    source: self.known_source(source),
+                    source: source
+                        .as_deref()
+                        .and_then(|source| self.known_source(source)),
                 };
                 self.count_class(&class, bytes);
             }
@@ -764,7 +777,8 @@ impl Connection {
             | Request::Close { .. }
             | Request::Snapshot { .. }
             | Request::History { .. }
-            | Request::Observe { .. } => None,
+            | Request::Observe { .. }
+            | Request::Agents => None,
         }
     }
 
@@ -774,6 +788,13 @@ impl Connection {
             return;
         }
         let (kind, workspace, handle, key, source) = match request {
+            Request::Agents => {
+                let _ = self.write(
+                    &ipc::ok(id, self.shared.catalog.clone()),
+                    Class::Observation,
+                );
+                return;
+            }
             Request::Snapshot { cwd } => {
                 let scope = match self.shared.collector.scope(cwd.as_deref()) {
                     Ok(scope) => scope,
@@ -1005,10 +1026,17 @@ impl Connection {
                 cwd,
                 source,
                 role,
+                agent,
                 prompt,
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
-                let spawn = Spawn::Source { source, role };
+                let spawn = match agent {
+                    Some(name) => Spawn::Agent { name, source },
+                    None => Spawn::Source {
+                        source: source.expect("the frame parse requires a source without an agent"),
+                        role,
+                    },
+                };
                 let known = spawn.source().and_then(|source| self.known_source(source));
                 (
                     Kind::Spawn {
@@ -1342,6 +1370,9 @@ impl Connection {
 
 fn parse_line(line: &str) -> Result<Input, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "request must be a JSON object")?;
+    if value["op"] == "spawn" && ipc::repeated_key(line) {
+        return Err("a spawn field repeats");
+    }
     ipc::parse(&value)
 }
 
@@ -1444,11 +1475,62 @@ fn fault_frame(id: u64, fault: &Fault) -> String {
     ipc::error(Some(id), fault.code(), &fault.to_string())
 }
 
+/// The trusted registry's agent catalog with its source names, all in name
+/// order. `eligible` repeats the supervisor's own runnable rule so the MCP
+/// bridge never repeats the qualification logic.
+fn catalog(registry: &Registry) -> Value {
+    let agents = registry
+        .agents()
+        .map(|agent| {
+            let binds = agent
+                .binds
+                .iter()
+                .map(|binding| {
+                    let set = binding
+                        .set
+                        .iter()
+                        .map(|selection| match &selection.pick {
+                            Pick::Name(name) => json!({ "id": selection.id, "name": name }),
+                            Pick::Value(value) => json!({ "id": selection.id, "value": value }),
+                        })
+                        .collect::<Vec<_>>();
+                    json!({ "source": binding.source, "set": set })
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "name": agent.name,
+                "description": agent.description,
+                "disabled": agent.disabled,
+                "readOnly": agent.read_only,
+                "eligible": !agent.disabled && agent.eligible(),
+                "binds": binds,
+            })
+        })
+        .collect::<Vec<_>>();
+    let sources = registry.names().collect::<Vec<_>>();
+    json!({ "agents": agents, "sources": sources })
+}
+
+/// The startup frame-budget guard: the whole catalog reply must fit the
+/// largest IPC frame, because the daemon writes it as one frame. The
+/// measurement takes the largest possible reply id and drops the framing
+/// newline, the way `read_frame` counts a line.
+fn catalog_overflow(catalog: &Value) -> Option<String> {
+    let bytes = ipc::ok(u64::MAX, catalog.clone()).len() - 1;
+    (bytes > ipc::MAX_FRAME).then(|| {
+        format!(
+            "the agent catalog reply is {bytes} bytes, above the {}-byte IPC frame",
+            ipc::MAX_FRAME
+        )
+    })
+}
+
 fn entry_frame(entry: Status) -> Value {
     json!({
         "source": entry.source,
         "state": entry.state,
         "model": entry.model,
+        "agent": entry.agent,
         "memoryBytes": entry.memory_bytes,
         "cpuUsec": entry.cpu_usec,
     })
@@ -1718,9 +1800,10 @@ mod tests {
     #[test]
     fn nested_spawn_keeps_its_denial_code() {
         let request = Request::Spawn {
-            role: None,
             cwd: ".".into(),
-            source: "codex".into(),
+            source: Some("codex".into()),
+            role: None,
+            agent: None,
             prompt: "reply ok".into(),
         };
         assert_eq!(
@@ -1765,11 +1848,13 @@ mod tests {
     fn parent_connections_allow_every_operation() {
         let requests = [
             Request::Spawn {
-                role: None,
                 cwd: ".".into(),
-                source: "codex".into(),
+                source: Some("codex".into()),
+                role: None,
+                agent: None,
                 prompt: "reply ok".into(),
             },
+            Request::Agents,
             Request::Interrupt {
                 cwd: None,
                 worker: 3,
@@ -1809,6 +1894,7 @@ mod tests {
                 cwd: ".".into(),
                 handle: None,
             },
+            Request::Agents,
             Request::Send {
                 cwd: ".".into(),
                 handle: "h".into(),
@@ -1822,5 +1908,142 @@ mod tests {
         for request in &requests {
             assert_eq!(Connection::nested_denial(true, request), None);
         }
+    }
+
+    /// Loads a registry from `text` in a private directory.
+    fn registry_from(text: &str) -> Registry {
+        let dir = tempfile::TempDir::new().expect("the temp directory is created");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).expect("the registry is written");
+        Registry::load(&path, current_uid().expect("the user identity is known"))
+            .expect("the registry loads")
+    }
+
+    #[test]
+    fn catalog_lists_agents_and_sources_in_name_order() {
+        let registry = registry_from(
+            "[sources.peer]\ncommand = \"peer\"\n\
+             [sources.zed]\ncommand = \"zed\"\n\
+             [[agent]]\nname = \"aaa\"\ndescription = \"First\"\n\
+             [[agent.bind]]\nsource = \"peer\"\n\
+             [[agent.bind.set]]\nid = \"role\"\nname = \"Plan\"\n\
+             [[agent]]\nname = \"mmm\"\ndescription = \"Off\"\ndisabled = true\n\
+             [[agent.bind]]\nsource = \"zed\"\n\
+             [[agent.bind.set]]\nid = \"mode\"\nvalue = \"read-only\"\n\
+             [[agent]]\nname = \"zzz\"\ndescription = \"Sealed\"\nread_only = true\n\
+             [[agent.bind]]\nsource = \"zed\"\n\
+             [[agent.bind.set]]\nid = \"mode\"\nvalue = \"read-only\"\n",
+        );
+        let catalog = catalog(&registry);
+        let agents = catalog["agents"].as_array().expect("agent rows");
+        assert_eq!(
+            agents
+                .iter()
+                .map(|agent| agent["name"].as_str().expect("the name"))
+                .collect::<Vec<_>>(),
+            ["aaa", "mmm", "zzz"]
+        );
+        assert_eq!(
+            catalog["sources"],
+            json!(["agy", "droid", "dsh", "omp", "peer", "zed"])
+        );
+        let keys: Vec<&str> = agents[0]
+            .as_object()
+            .expect("the agent row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "name",
+                "description",
+                "disabled",
+                "readOnly",
+                "eligible",
+                "binds"
+            ]
+        );
+        assert_eq!(agents[0]["readOnly"], json!(false));
+        assert_eq!(agents[0]["eligible"], json!(true));
+        assert_eq!(agents[0]["binds"][0]["source"], json!("peer"));
+        let set_keys: Vec<&str> = agents[0]["binds"][0]["set"][0]
+            .as_object()
+            .expect("the selection row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(set_keys, ["id", "name"]);
+        assert_eq!(
+            agents[0]["binds"][0]["set"][0],
+            json!({"id": "role", "name": "Plan"})
+        );
+        assert_eq!(agents[1]["disabled"], json!(true));
+        assert_eq!(agents[1]["eligible"], json!(false));
+        assert_eq!(agents[2]["disabled"], json!(false));
+        assert_eq!(
+            agents[2]["eligible"],
+            json!(false),
+            "a read-only binding without a qualified table row is not eligible"
+        );
+        let set_keys: Vec<&str> = agents[2]["binds"][0]["set"][0]
+            .as_object()
+            .expect("the selection row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(set_keys, ["id", "value"]);
+    }
+
+    /// The reply payload in the units of the guard and of `read_frame`:
+    /// the largest possible reply id, without the framing newline.
+    fn measured_of(catalog: &Value) -> usize {
+        ipc::ok(u64::MAX, catalog.clone()).len() - 1
+    }
+
+    #[test]
+    fn catalog_overflow_names_the_frame_budget() {
+        let slack = ipc::MAX_FRAME - measured_of(&json!({ "agents": [], "sources": [""] }));
+        let exact = json!({ "agents": [], "sources": ["a".repeat(slack)] });
+        assert_eq!(measured_of(&exact), ipc::MAX_FRAME);
+        assert_eq!(catalog_overflow(&exact), None);
+        let mut over = exact.clone();
+        over["sources"][0] = json!("a".repeat(slack + 1));
+        assert_eq!(measured_of(&over), ipc::MAX_FRAME + 1);
+        let message = catalog_overflow(&over).expect("the catalog is over the frame");
+        assert!(message.contains("the agent catalog reply is "), "{message}");
+        assert!(
+            message.contains("above the 1048576-byte IPC frame"),
+            "{message}"
+        );
+        assert!(message.contains("is 1048577 bytes"), "{message}");
+    }
+
+    #[test]
+    fn catalog_overflow_counts_escaped_bytes() {
+        let slack = ipc::MAX_FRAME - measured_of(&json!({ "agents": [], "sources": [""] }));
+        // Every backslash serializes as two payload bytes, so the padding
+        // that stays inside the budget as `a` crosses it once it needs
+        // escaping.
+        let pad = slack / 2 + 1;
+        let plain = json!({ "agents": [], "sources": ["a".repeat(pad)] });
+        assert!(measured_of(&plain) <= ipc::MAX_FRAME);
+        assert_eq!(catalog_overflow(&plain), None);
+        let escaped = json!({ "agents": [], "sources": ["\\".repeat(pad)] });
+        assert!(measured_of(&escaped) > ipc::MAX_FRAME);
+        assert!(catalog_overflow(&escaped).is_some());
+    }
+
+    #[test]
+    fn catalog_overflow_counts_multibyte_characters_as_bytes() {
+        let slack = ipc::MAX_FRAME - measured_of(&json!({ "agents": [], "sources": [""] }));
+        // One `é` occupies two UTF-8 bytes, so a source whose character
+        // count stays under the budget exceeds it in bytes.
+        let pad = slack / 2 + 1;
+        let multibyte = json!({ "agents": [], "sources": ["é".repeat(pad)] });
+        let source = multibyte["sources"][0].as_str().expect("the source");
+        assert!(source.chars().count() < slack);
+        assert!(measured_of(&multibyte) > ipc::MAX_FRAME);
+        assert!(catalog_overflow(&multibyte).is_some());
     }
 }
