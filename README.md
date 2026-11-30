@@ -51,6 +51,13 @@ To select a role or model for a new session, pass the advertised role value or t
 acporter spawn --role z-architect dsh "review the design"
 ```
 
+A catalog agent selects a role across sources:
+
+```sh
+acporter agents
+acporter spawn --agent z-review-general "review this change"
+```
+
 For scripts, force JSON and capture the handle separately:
 
 ```sh
@@ -89,4 +96,4 @@ Use the swarm ID printed by setup. The anchor selects the local daemon. Do not c
 
 ## More
 
-[Live board](docs/live-board.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)
+[Agent catalog](docs/agents.md) · [Live board](docs/live-board.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)

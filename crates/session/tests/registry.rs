@@ -1040,3 +1040,42 @@ fn the_read_only_table_qualifies_only_its_rows() {
     };
     assert!(!disabled.eligible());
 }
+
+#[test]
+fn documented_examples_parse() {
+    let (_, registry) = user(
+        r#"[[agent]]
+name = "z-architect"
+description = "Plans a change before anyone edits code."
+
+[[agent.bind]]
+source = "dsh"
+set = [{ id = "role", value = "z-architect" }]
+"#,
+    );
+    let agent = registry.agent("z-architect").unwrap();
+    assert_eq!(agent.binds[0].source, "dsh");
+    assert_eq!(
+        agent.binds[0].set[0].pick,
+        Pick::Value("z-architect".into())
+    );
+
+    let (_, registry) = user(
+        r#"[[agent]]
+name = "reviewer"
+description = "Reviews a change without editing it."
+read_only = true
+
+[[agent.bind]]
+source = "droid"
+set = [{ id = "autonomy_level", value = "auto-medium" }]
+"#,
+    );
+    let agent = registry.agent("reviewer").unwrap();
+    assert!(agent.read_only);
+    assert_eq!(agent.binds[0].source, "droid");
+    assert_eq!(
+        agent.binds[0].set[0].pick,
+        Pick::Value("auto-medium".into())
+    );
+}
