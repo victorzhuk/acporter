@@ -120,7 +120,7 @@ fn worker_control_addresses_snapshot_ids() {
     let controller = snap["workers"][0]["controller"].clone();
     match controller.as_str() {
         Some(name) => assert!(
-            ["codex", "agy", "omp", "dsh", "pi", "gemini"].contains(&name),
+            ["codex", "agy", "omp", "dsh", "pi", "gemini", "droid"].contains(&name),
             "the controller carries a known host name only: {controller}"
         ),
         None => assert!(

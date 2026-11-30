@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, StdinLock, StdoutLock, Write},
+    os::unix::net::UnixStream,
     path::Path,
     process::{self, Command, Stdio},
     sync::mpsc,
@@ -246,6 +247,21 @@ fn prompt_turn(
     }
     if text == "bridge" {
         let answer = bridge_call();
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}},
+                },
+            }),
+        )?;
+        return Ok(Some("end_turn"));
+    }
+    if text == "controls" {
+        let answer = controls_call();
         emit(
             out,
             &json!({
@@ -707,6 +723,124 @@ fn await_bridge_reply(replies: &mpsc::Receiver<String>, id: u64) -> Option<Value
         if value.get("id").and_then(Value::as_u64) == Some(id) {
             return value.get("result").cloned();
         }
+    }
+}
+
+/// Serves the `controls` prompt: the worker speaks the daemon socket
+/// protocol itself, so the nested-control refusals are observable next to
+/// the nested-spawn refusal of its bridge child. The answer is
+/// `controls:{spawn}|{worker}|{interrupt}|{kill}|{message}`.
+fn controls_call() -> String {
+    let spawn = bridge_call();
+    let dead = |reason: &str| format!("controls:{spawn}|{reason}|{reason}|{reason}|{reason}");
+    let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") else {
+        return dead("no-runtime");
+    };
+    let Ok(mut stream) = UnixStream::connect(Path::new(&runtime).join("acporter.sock")) else {
+        return dead("no-socket");
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let Ok(dup) = stream.try_clone() else {
+        return dead("no-socket");
+    };
+    let mut reader = BufReader::new(dup);
+    let mut send = |frame: &Value| -> bool {
+        writeln!(&stream, "{frame}")
+            .and_then(|()| stream.flush())
+            .is_ok()
+    };
+    if !send(&json!({"op": "hello", "versions": [1]})) {
+        return dead("no-socket");
+    }
+    let hello = controls_frame(&mut reader, None, Instant::now() + Duration::from_secs(20));
+    if hello.is_none_or(|frame| frame.get("ok").is_none()) {
+        return dead("no-socket");
+    }
+    let Ok(cwd) = env::current_dir() else {
+        return dead("no-worker");
+    };
+    let cwd = cwd.to_string_lossy().into_owned();
+    if !send(&json!({"id": 1, "op": "snapshot", "cwd": cwd})) {
+        return dead("no-socket");
+    }
+    let worker = controls_frame(
+        &mut reader,
+        Some(1),
+        Instant::now() + Duration::from_secs(20),
+    )
+    .and_then(|frame| frame["ok"]["workers"][0]["id"].as_u64());
+    let Some(worker) = worker else {
+        return dead("no-worker");
+    };
+    let mut ask = |frame: Value| -> String {
+        let Some(id) = frame["id"].as_u64() else {
+            return "no-reply".into();
+        };
+        if !send(&frame) {
+            return "no-reply".into();
+        }
+        controls_outcome(controls_frame(
+            &mut reader,
+            Some(id),
+            Instant::now() + Duration::from_secs(20),
+        ))
+    };
+    let interrupt = ask(json!({"id": 2, "op": "interrupt", "cwd": cwd, "worker": worker}));
+    let kill = ask(json!({"id": 3, "op": "kill", "cwd": cwd, "worker": worker}));
+    let message = ask(json!({
+        "id": 4,
+        "op": "message",
+        "cwd": cwd,
+        "worker": worker,
+        "prompt": "reply nested",
+    }));
+    format!("controls:{spawn}|{worker}|{interrupt}|{kill}|{message}")
+}
+
+/// The next daemon frame for `id`, skipping other frames and idle timeouts;
+/// `None` at the deadline or on a closed socket.
+fn controls_frame(
+    reader: &mut BufReader<UnixStream>,
+    id: Option<u64>,
+    end: Instant,
+) -> Option<Value> {
+    let mut line = String::new();
+    loop {
+        let now = Instant::now();
+        if now >= end {
+            return None;
+        }
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+        let frame = serde_json::from_str::<Value>(line.trim()).ok();
+        line.clear();
+        if let Some(frame) = frame
+            && frame.get("id").and_then(Value::as_u64) == id
+        {
+            return Some(frame);
+        }
+    }
+}
+
+/// The observable outcome of one control request: the refusal code, `ok`,
+/// or `no-reply` when the daemon never answered.
+fn controls_outcome(frame: Option<Value>) -> String {
+    match frame {
+        Some(frame) if frame.get("error").is_some() => frame["error"]["code"]
+            .as_str()
+            .unwrap_or("no-reply")
+            .to_owned(),
+        Some(frame) if frame.get("ok").is_some() => "ok".into(),
+        _ => "no-reply".into(),
     }
 }
 
