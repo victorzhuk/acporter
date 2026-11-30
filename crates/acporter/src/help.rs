@@ -13,6 +13,7 @@ Usage: acporter [--json] COMMAND [ARGS]
 
 Sessions:
   spawn   Start a session in this directory and run its first prompt.
+  agents  List the agent catalog and its bindings.
   send    Send a follow-up prompt to a session of this directory.
   status  List the sessions of this directory, or show one.
   close   Close a session.
@@ -32,7 +33,7 @@ Integration:
 Options:
   -h, --help  Show this page; 'acporter help COMMAND' shows one command.
   --version   Print the version and exit.
-  --json      Force machine output for spawn, send, status, close.
+  --json      Force machine output for spawn, send, status, close, agents.
 
 Next steps:
   acporter setup codex
@@ -48,7 +49,7 @@ pub(crate) const MISSING: &str = "missing command. Run 'acporter --help'.";
 /// `acporter:` body when the global machine-output prefix aims at a
 /// command without machine output, or at nothing.
 pub(crate) const JSON_SCOPE: &str =
-    "--json applies only to spawn, send, status, close. Run 'acporter --help'.";
+    "--json applies only to spawn, send, status, close, agents. Run 'acporter --help'.";
 
 /// `acporter:` body for a repeated global machine-output prefix.
 pub(crate) const JSON_REPEATED: &str = "--json given more than once. Run 'acporter --help'.";
@@ -59,7 +60,7 @@ struct Command {
     body: &'static str,
 }
 
-const COMMANDS: [Command; 12] = [
+const COMMANDS: [Command; 13] = [
     Command {
         name: "daemon",
         synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
@@ -79,27 +80,38 @@ Example:
     },
     Command {
         name: "spawn",
-        synopsis: "acporter spawn [--role ROLE] <SOURCE> <PROMPT>",
+        synopsis: "acporter spawn [--role ROLE] <SOURCE> <PROMPT> | acporter spawn --agent <NAME> [--source <SOURCE>] <PROMPT>",
         body: "Start a session in this directory and run PROMPT as its
 first turn.
 
-SOURCE names a packaged profile ('omp', 'dsh', 'agy', 'droid') or
-a source from '[sources.<name>]' in the registry configuration;
+AGENT names an agent from the '[agent]' catalog of the registry
+configuration; 'acporter agents' lists them. Its bindings name
+sources in priority order: the first runnable binding starts,
+and '--source' pins one binding so the spawn never falls
+through to the others. A read-only agent starts only on a
+qualified binding, and its worker then sees the workspace
+through a verified read-only mount. Without AGENT, SOURCE names
+a packaged profile ('omp', 'dsh', 'agy', 'droid') or a source
+from '[sources.<name>]' in the registry configuration;
 registered parent hosts are not sources themselves. The session
 belongs to the directory of this call: run 'send', 'status' and
 'close' from the same directory and copy the full handle from the
 result.
 
-ROLE selects a role the source advertises, by value in its 'role'
-options or by the exact name of a model option. The daemon and
-the source must support selection; a refused role fails the
-spawn before the first prompt.
+Without AGENT, ROLE selects a role the source advertises, by
+value in its 'role' options or by the exact name of a model
+option. The daemon and the source must support selection; a
+refused role fails the spawn before the first prompt. ROLE and
+AGENT exclude each other.
 
-  SOURCE         Source name to start.
+  AGENT          Catalog agent to start; see 'acporter agents'.
+  --source       With AGENT: pin the binding of this source.
+  SOURCE         Without AGENT: source name to start.
   PROMPT         First prompt, one argument.
 
 Example:
-  acporter spawn omp \"describe this crate\"",
+  acporter spawn omp \"describe this crate\"
+  acporter spawn --agent z-review-general \"review this change\"",
     },
     Command {
         name: "send",
@@ -129,6 +141,25 @@ with HANDLE only that session is shown.
 
 Example:
   acporter status",
+    },
+    Command {
+        name: "agents",
+        synopsis: "acporter agents",
+        body: "List the agent catalog and its bindings.
+
+  AGENT         The name for 'acporter spawn --agent'.
+  STATE         disabled is turned off in the registry,
+                unavailable has no qualified binding, read-only
+                runs on a qualified read-only mount, enabled is
+                ready.
+  BINDINGS      The source names of the bindings, in priority
+                order.
+  DESCRIPTION   The purpose recorded in the registry.
+
+The last line lists the configured sources.
+
+Example:
+  acporter agents",
     },
     Command {
         name: "board",

@@ -1,7 +1,7 @@
 //! One-shot CLI commands over the shared client: spawn, send, close,
-//! status. Errors come back bare; `main` renders the `acporter:` line.
-//! On a terminal the results are human text; everywhere else, and with
-//! the global `--json` prefix, they stay one compact JSON line.
+//! status, agents. Errors come back bare; `main` renders the `acporter:`
+//! line. On a terminal the results are human text; everywhere else, and
+//! with the global `--json` prefix, they stay one compact JSON line.
 
 use std::collections::VecDeque;
 use std::env;
@@ -33,26 +33,66 @@ enum Output {
     Json,
 }
 
-const COLUMNS: [&str; 5] = ["SOURCE", "STATE", "MODEL", "MEMORY (B)", "CPU (us)"];
+const COLUMNS: [&str; 6] = [
+    "SOURCE",
+    "STATE",
+    "AGENT",
+    "MODEL",
+    "MEMORY (B)",
+    "CPU (us)",
+];
 
 pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)> {
-    // Only the exact leading `--role NAME` pair of `spawn` is a role
-    // selection; a flag-looking word in the prompt position stays data.
-    let (role, args) = match (command, args) {
-        ("spawn", ["--role", name, rest @ ..]) => {
-            if name.is_empty() {
+    // Only the exact leading `--role`, `--agent` and `--source` pairs
+    // of `spawn` are selections; a flag-looking word in the prompt
+    // position stays data.
+    let (role, agent, pin, args) = match command {
+        "spawn" => {
+            let mut role = None;
+            let mut agent = None;
+            let mut pin = None;
+            let mut rest = args;
+            loop {
+                match rest {
+                    ["--role", value, tail @ ..] => {
+                        if role.is_some() || value.is_empty() {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        role = Some((*value).to_owned());
+                        rest = tail;
+                    }
+                    ["--agent", value, tail @ ..] => {
+                        if agent.is_some() || value.is_empty() {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        agent = Some((*value).to_owned());
+                        rest = tail;
+                    }
+                    ["--source", value, tail @ ..] => {
+                        if pin.is_some() || agent.is_none() || value.is_empty() {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        pin = Some((*value).to_owned());
+                        rest = tail;
+                    }
+                    _ => break,
+                }
+            }
+            if agent.is_some() && role.is_some() {
                 return Err((2, help::usage_error(command)));
             }
-            (Some((*name).to_owned()), rest)
+            (role, agent, pin, rest)
         }
-        _ => (None, args),
+        _ => (None, None, None, args),
     };
-    match (command, args) {
-        ("spawn", [_, _])
-        | ("send", [_, _])
-        | ("close", [_])
-        | ("status", [])
-        | ("status", [_]) => {}
+    match (command, args, agent.is_some()) {
+        ("spawn", [_, _], false)
+        | ("spawn", [_], true)
+        | ("send", [_, _], _)
+        | ("close", [_], _)
+        | ("status", [], _)
+        | ("status", [_], _)
+        | ("agents", [], _) => {}
         _ => return Err((2, help::usage_error(command))),
     }
     let cwd = env::current_dir()
@@ -67,7 +107,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         Output::Human
     };
     match (command, args) {
-        ("spawn", [source, prompt]) => turn(
+        ("spawn", [source, prompt]) if agent.is_none() => turn(
             &client,
             Request::Spawn {
                 cwd: workspace.clone(),
@@ -80,6 +120,20 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             &workspace,
             output,
         ),
+        ("spawn", [prompt]) => turn(
+            &client,
+            Request::Spawn {
+                cwd: workspace.clone(),
+                source: pin,
+                role: None,
+                agent,
+                prompt: prompt.to_string(),
+            },
+            true,
+            &workspace,
+            output,
+        ),
+        ("agents", []) => simple(&client, Request::Agents, agents_table, output),
         ("send", [handle, prompt]) => turn(
             &client,
             Request::Send {
@@ -269,10 +323,11 @@ fn answer_text(answer: &str) -> String {
 
 /// One session table row as rendered cells; missing and null readings
 /// print as `-` while zero stays visible.
-fn row(session: &Value) -> [String; 5] {
+fn row(session: &Value) -> [String; 6] {
     [
         cell(session, "source"),
         cell(session, "state"),
+        cell(session, "agent"),
         cell(session, "model"),
         number(session, "memoryBytes"),
         number(session, "cpuUsec"),
@@ -302,8 +357,8 @@ fn status_table(value: &Value) -> String {
     if sessions.is_empty() {
         return "No sessions in this workspace.".to_owned();
     }
-    let rows: Vec<[String; 5]> = sessions.iter().map(row).collect();
-    let mut widths = [0usize; 5];
+    let rows: Vec<[String; 6]> = sessions.iter().map(row).collect();
+    let mut widths = [0usize; 6];
     for (column, heading) in COLUMNS.iter().enumerate() {
         widths[column] = heading.chars().count();
     }
@@ -319,7 +374,7 @@ fn status_table(value: &Value) -> String {
                 table.push_str("  ");
             }
             table.push_str(cell);
-            if column < 4 {
+            if column < 5 {
                 for _ in cell.chars().count()..widths[column] {
                     table.push(' ');
                 }
@@ -329,6 +384,90 @@ fn status_table(value: &Value) -> String {
     }
     table.pop();
     table
+}
+
+const AGENT_COLUMNS: [&str; 4] = ["AGENT", "STATE", "BINDINGS", "DESCRIPTION"];
+
+/// The agent catalog as a compact table with the sources line; any
+/// other shape keeps its JSON so nothing is invented.
+fn agents_table(value: &Value) -> String {
+    let Some(agents) = value.get("agents").and_then(Value::as_array) else {
+        return json_line(value);
+    };
+    let Some(sources) = value.get("sources").and_then(Value::as_array) else {
+        return json_line(value);
+    };
+    let mut table = if agents.is_empty() {
+        "No agents are defined.".to_owned()
+    } else {
+        let rows: Vec<[String; 4]> = agents.iter().map(agent_row).collect();
+        let mut widths = [0usize; 4];
+        for (column, heading) in AGENT_COLUMNS.iter().enumerate() {
+            widths[column] = heading.chars().count();
+        }
+        for cells in &rows {
+            for (column, cell) in cells.iter().enumerate() {
+                widths[column] = widths[column].max(cell.chars().count());
+            }
+        }
+        let mut table = String::new();
+        for cells in std::iter::once(AGENT_COLUMNS.map(str::to_owned)).chain(rows) {
+            for (column, cell) in cells.iter().enumerate() {
+                if column > 0 {
+                    table.push_str("  ");
+                }
+                table.push_str(cell);
+                if column < 3 {
+                    for _ in cell.chars().count()..widths[column] {
+                        table.push(' ');
+                    }
+                }
+            }
+            table.push('\n');
+        }
+        table.pop();
+        table
+    };
+    table.push_str("\nSources: ");
+    let sources = sources
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<&str>>()
+        .join(", ");
+    table.push_str(&sources);
+    table
+}
+
+/// One agent catalog row; `STATE` ranks disabled over unavailable over
+/// read-only over enabled.
+fn agent_row(agent: &Value) -> [String; 4] {
+    let state = if agent.get("disabled") == Some(&Value::Bool(true)) {
+        "disabled"
+    } else if agent.get("eligible") == Some(&Value::Bool(false)) {
+        "unavailable"
+    } else if agent.get("readOnly") == Some(&Value::Bool(true)) {
+        "read-only"
+    } else {
+        "enabled"
+    };
+    let bindings = agent
+        .get("binds")
+        .and_then(Value::as_array)
+        .map(|bindings| {
+            bindings
+                .iter()
+                .filter_map(|binding| binding.get("source").and_then(Value::as_str))
+                .collect::<Vec<&str>>()
+                .join(", ")
+        })
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| "-".to_owned());
+    [
+        cell(agent, "name"),
+        state.to_owned(),
+        bindings,
+        cell(agent, "description"),
+    ]
 }
 
 /// `Session closed.` for the broker's empty reply; any other shape
@@ -595,10 +734,11 @@ mod tests {
     #[test]
     fn the_status_table_aligns_and_marks_missing_readings() {
         let value = json!({"sessions": [
-            {"source": "peer", "state": "idle", "model": null, "memoryBytes": 0, "cpuUsec": null},
+            {"source": "peer", "state": "idle", "agent": null, "model": null, "memoryBytes": 0, "cpuUsec": null},
             {
                 "source": "a-very-long-source-name",
                 "state": "busy",
+                "agent": "probe",
                 "model": "flash-x",
                 "memoryBytes": 1048576,
                 "cpuUsec": 42
@@ -609,19 +749,19 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(
             lines[0],
-            "SOURCE                   STATE  MODEL    MEMORY (B)  CPU (us)"
+            "SOURCE                   STATE  AGENT  MODEL    MEMORY (B)  CPU (us)"
         );
         assert_eq!(
             lines[1],
-            "peer                     idle   -        0           -"
+            "peer                     idle   -      -        0           -"
         );
         assert_eq!(
             lines[2],
-            "a-very-long-source-name  busy   flash-x  1048576     42"
+            "a-very-long-source-name  busy   probe  flash-x  1048576     42"
         );
         assert_eq!(
             lines[3],
-            "omp                      idle   -        -           -"
+            "omp                      idle   -      -        -           -"
         );
     }
 
@@ -637,6 +777,47 @@ mod tests {
     fn the_status_table_keeps_json_for_unexpected_shapes() {
         assert_eq!(
             status_table(&json!({"unexpected": true})),
+            "{\"unexpected\":true}"
+        );
+    }
+
+    #[test]
+    fn the_agents_table_ranks_the_state_column() {
+        fn cells(row: &str) -> Vec<&str> {
+            row.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        }
+        let value = json!({
+            "agents": [
+                {"name": "off", "description": "D", "disabled": true, "eligible": true,
+                 "binds": [{"source": "peer", "set": []}]},
+                {"name": "stuck", "description": "D", "eligible": false,
+                 "binds": [{"source": "peer", "set": []}]},
+                {"name": "frozen", "description": "D", "readOnly": true, "eligible": true,
+                 "binds": [{"source": "peer", "set": []}]},
+                {"name": "ready", "description": "D",
+                 "binds": [{"source": "omp", "set": []}, {"source": "peer", "set": []}]}
+            ],
+            "sources": ["omp", "peer"]
+        });
+        let table = agents_table(&value);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.last(), Some(&"Sources: omp, peer"), "{table}");
+        let states: Vec<&str> = lines[1..5].iter().map(|row| cells(row)[1]).collect();
+        assert_eq!(states, ["disabled", "unavailable", "read-only", "enabled"]);
+        assert_eq!(
+            cells(lines[4]),
+            ["ready", "enabled", "omp, peer", "D"],
+            "{table}"
+        );
+        assert_eq!(
+            agents_table(&json!({"agents": [], "sources": ["omp"]})),
+            "No agents are defined.\nSources: omp"
+        );
+        assert_eq!(
+            agents_table(&json!({"unexpected": true})),
             "{\"unexpected\":true}"
         );
     }

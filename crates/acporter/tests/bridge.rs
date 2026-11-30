@@ -412,7 +412,7 @@ fn legacy_role_spawn_delivers_the_role_and_refuses_an_empty_one() {
     );
     assert_eq!(spawn["result"]["isError"], false);
     let spawned = &spawn["result"]["structuredContent"];
-    assert_eq!(spawned["answer"], "hello world");
+    assert_eq!(spawned["answer"], "hello worldconfig:role=z-architect;");
     assert_eq!(spawned["stopReason"], "end_turn");
     assert!(is_handle(&spawned["handle"]), "{spawned}");
 
@@ -1370,6 +1370,34 @@ fn legacy_runtime(entry: Value) -> (tempfile::TempDir, Arc<AtomicBool>, thread::
     (dir, stop, server)
 }
 
+/// A private runtime directory whose socket accepts connections and
+/// never answers, so a discovery attempt holds the connection until its
+/// budget ends. Accepted streams stay open inside the accept thread.
+/// The caller stops the loop before the directory drops.
+fn silent_runtime() -> (tempfile::TempDir, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let dir = private_dir();
+    let listener =
+        UnixListener::bind(dir.path().join("acporter.sock")).expect("the silent socket binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the socket turns nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        let mut held: Vec<UnixStream> = Vec::new();
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (dir, stop, server)
+}
+
 /// The sorted key set of one session entry.
 fn session_keys(session: &Value) -> Vec<&str> {
     let mut keys: Vec<&str> = session
@@ -1609,4 +1637,400 @@ fn acp_status_publishes_approved_and_hides_unapproved_models() {
         !text.contains("secret/model"),
         "the unapproved name is disclosed: {status}"
     );
+}
+
+/// The packaged sources plus the fixture source, in name order.
+const SOURCES_LINE: &str = "Sources: agy, droid, dsh, omp, peer";
+
+/// The exact static spawn description when no catalog is reachable.
+const SPAWN_BASE: &str = "Start a session in the current workspace and run the first prompt. Pass agent (a catalog role; source is then optional and picks one of its bindings) or source (a raw ACP source profile, optionally with role). Keep the returned {handle, stopReason, answer} for acp_send and acp_close. role selects one source-advertised role or model by exact name and never an approval or sandbox mode. Sessions close after 15 idle minutes.";
+
+/// A registry appendix with one eligible agent, one disabled agent and
+/// one read-only agent without a qualified bundle.
+fn agent_catalog_extra() -> &'static str {
+    concat!(
+        "\n[[agent]]\n",
+        "name = \"probe\"\n",
+        "description = \"Probes bundles\"\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-probe\" }]\n",
+        "\n[[agent]]\n",
+        "name = \"sleeper\"\n",
+        "description = \"Disabled example.\"\n",
+        "disabled = true\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-sleep\" }]\n",
+        "\n[[agent]]\n",
+        "name = \"sealed\"\n",
+        "description = \"Sealed without a bundle.\"\n",
+        "read_only = true\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"mode\", name = \"Read-only\" }]\n",
+    )
+}
+
+/// The `acp_spawn` description of one `tools/list` reply.
+fn spawn_description(listed: &Value) -> &str {
+    listed["result"]["tools"]
+        .as_array()
+        .expect("the tools array")
+        .iter()
+        .find(|tool| tool["name"] == "acp_spawn")
+        .expect("the spawn tool")["description"]
+        .as_str()
+        .expect("the description")
+}
+
+/// The spawn argument rules fire in the bridge, before any daemon
+/// connection: the runtime has no socket, so a late validation would
+/// answer `daemon_unavailable` instead.
+#[ignore]
+#[test]
+fn acp_spawn_agent_arguments_fail_before_the_daemon() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let runtime = private_dir();
+    let bridge = Bridge::start_on(&daemon, runtime.path(), ws.path());
+
+    let refused = bridge.request(
+        "r1",
+        "tools/call",
+        call("acp_spawn", json!({"prompt": "p"}), modern_meta(false)),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(
+        refused["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(
+        refused["result"]["structuredContent"]["message"],
+        "acp_spawn: `source` or `agent` is required"
+    );
+
+    let refused = bridge.request(
+        "r2",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"agent": "review", "role": "z", "prompt": "p"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(
+        refused["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(
+        refused["result"]["structuredContent"]["message"],
+        "acp_spawn: `role` and `agent` exclude each other"
+    );
+
+    bridge.send_raw(
+        r#"{"jsonrpc":"2.0","id":"r3","method":"tools/call","params":{"name":"acp_spawn","arguments":{"agent":"a","agent":"b","prompt":"p"}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}"#,
+    );
+    let repeated = bridge.wait_response("r3", AWAIT);
+    assert_eq!(repeated["result"]["isError"], true, "{repeated}");
+    assert_eq!(
+        repeated["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(
+        repeated["result"]["structuredContent"]["message"],
+        "acp_spawn: an argument repeats"
+    );
+}
+
+/// The listing names only the eligible agent and never carries a
+/// selection value, a path, a `readOnly` flag or a disabled agent.
+#[ignore]
+#[test]
+fn tools_list_advertises_eligible_agents_and_safe_sources() {
+    require_prerequisites();
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(runtime.path()),
+        agent_catalog_extra(),
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(listed["result"]["resultType"], "complete");
+    assert_eq!(listed["result"]["cacheScope"], "private");
+    assert_eq!(listed["result"]["ttlMs"], 3_600_000i64);
+    let description = spawn_description(&listed);
+    assert!(
+        description.contains("Agents:\n  probe: Probes bundles\n"),
+        "{description}"
+    );
+    assert!(description.ends_with(SOURCES_LINE), "{description}");
+    assert!(!description.contains("sleeper"), "{description}");
+    assert!(!description.contains("sealed"), "{description}");
+    assert!(
+        !description.contains("z-probe"),
+        "a selection value leaked: {description}"
+    );
+    assert!(
+        !description.contains("Read-only"),
+        "a selection name leaked: {description}"
+    );
+    assert!(
+        !description.contains("readOnly"),
+        "the readOnly flag leaked: {description}"
+    );
+    assert!(
+        !description.contains("disabled"),
+        "the disabled flag leaked: {description}"
+    );
+    assert!(
+        !description.contains(ws.path().to_str().expect("the workspace path")),
+        "a path leaked: {description}"
+    );
+}
+
+/// Without eligible agents the description stays at the base and keeps
+/// the sources line; no agent line or omission line appears.
+#[ignore]
+#[test]
+fn tools_list_without_eligible_agents_still_lists_sources() {
+    require_prerequisites();
+    let extra = concat!(
+        "\n[[agent]]\n",
+        "name = \"sleeper\"\n",
+        "description = \"Disabled example.\"\n",
+        "disabled = true\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-sleep\" }]\n",
+    );
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), extra);
+    daemon.await_ready();
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(listed["result"]["cacheScope"], "private");
+    let description = spawn_description(&listed);
+    assert!(
+        description
+            .starts_with("Start a session in the current workspace and run the first prompt."),
+        "{description}"
+    );
+    assert!(!description.contains("Agents:"), "{description}");
+    assert!(!description.contains("sleeper"), "{description}");
+    assert!(description.ends_with(SOURCES_LINE), "{description}");
+}
+
+/// An unreachable daemon gives the fallback listing on the modern
+/// transport and, after the handshake, on the legacy transport too.
+#[ignore]
+#[test]
+fn tools_list_falls_back_when_the_daemon_is_unreachable() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let runtime = private_dir();
+    let bridge = Bridge::start_on(&daemon, runtime.path(), ws.path());
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(listed["result"]["resultType"], "complete");
+    assert_eq!(listed["result"]["cacheScope"], "private");
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+
+    bridge.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let listed = bridge.request("l2", "tools/list", json!({}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+}
+
+/// The listing follows the live daemon: base while the socket is gone,
+/// the fresh catalog once the daemon runs, base again after it stops.
+#[ignore]
+#[test]
+fn discovery_recovery_serves_fresh_entries() {
+    require_prerequisites();
+    let seed = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let runtime = private_dir();
+    let bridge = Bridge::start_on(&seed, runtime.path(), ws.path());
+
+    let listed = bridge.request("d1", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(runtime.path()),
+        agent_catalog_extra(),
+    );
+    daemon.await_ready();
+    let listed = bridge.request("d2", "tools/list", json!({"_meta": modern_meta(false)}));
+    let description = spawn_description(&listed);
+    assert!(
+        description.contains("Agents:\n  probe: Probes bundles\n"),
+        "{description}"
+    );
+    assert!(description.ends_with(SOURCES_LINE), "{description}");
+
+    daemon.stop();
+    let listed = bridge.request("d3", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+}
+
+/// A socket that accepts and never answers: `ping` answers within 1 s
+/// while the discovery waits out its budget, and `tools/list` answers
+/// the fallback within 5 s.
+#[ignore]
+#[test]
+fn discovery_deadline_does_not_block_other_requests() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let (runtime, stop, server) = silent_runtime();
+    let bridge = Bridge::start_on(&daemon, runtime.path(), ws.path());
+
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "l", "method": "tools/list",
+        "params": {"_meta": modern_meta(false)},
+    }));
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "p", "method": "ping",
+        "params": {"_meta": modern_meta(false)},
+    }));
+    let pong = bridge.wait_response("p", Duration::from_secs(1));
+    assert_eq!(pong["result"]["resultType"], "complete");
+    let listed = bridge.wait_response("l", Duration::from_secs(5));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the silent accept loop stops");
+}
+
+/// An `agent` argument spawns the first runnable binding, an explicit
+/// `source` pin selects that binding, and a pin the agent does not bind
+/// reports `agent_unavailable`.
+#[ignore]
+#[test]
+fn acp_spawn_with_agent_selects_a_binding() {
+    require_prerequisites();
+    let extra = concat!(
+        "\n[[agent]]\n",
+        "name = \"probe\"\n",
+        "description = \"Probes bundles\"\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", name = \"z-architect\" }]\n",
+    );
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "z-architect,standard")],
+        &[],
+        &[],
+        Some(runtime.path()),
+        extra,
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let spawned = bridge.request(
+        "p1",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"agent": "probe", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(spawned["result"]["isError"], false, "{spawned}");
+    let first = &spawned["result"]["structuredContent"];
+    assert_eq!(first["answer"], "hello worldconfig:role=z-architect;");
+    assert_eq!(first["stopReason"], "end_turn");
+    assert!(is_handle(&first["handle"]), "{first}");
+    let first_handle = first["handle"].as_str().expect("the handle").to_owned();
+
+    let status = bridge.request(
+        "s1",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    let session = &status["result"]["structuredContent"]["sessions"][0];
+    assert_eq!(session["agent"], json!("probe"), "{status}");
+    assert_eq!(session["source"], json!("peer"), "{status}");
+
+    let pinned = bridge.request(
+        "p2",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"agent": "probe", "source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(pinned["result"]["isError"], false, "{pinned}");
+    let second = &pinned["result"]["structuredContent"];
+    assert_eq!(second["answer"], "hello worldconfig:role=z-architect;");
+    assert_eq!(second["stopReason"], "end_turn");
+    let second_handle = second["handle"].as_str().expect("the handle").to_owned();
+
+    let wrong_pin = bridge.request(
+        "p3",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"agent": "probe", "source": "dsh", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(wrong_pin["result"]["isError"], true, "{wrong_pin}");
+    assert_eq!(
+        wrong_pin["result"]["structuredContent"]["code"], "agent_unavailable",
+        "{wrong_pin}"
+    );
+
+    let closed = bridge.request(
+        "c1",
+        "tools/call",
+        call(
+            "acp_close",
+            json!({"handle": first_handle}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(closed["result"]["isError"], false, "{closed}");
+    let closed = bridge.request(
+        "c2",
+        "tools/call",
+        call(
+            "acp_close",
+            json!({"handle": second_handle}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(closed["result"]["isError"], false, "{closed}");
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
 }

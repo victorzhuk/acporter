@@ -51,7 +51,7 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         "install" => install::run(rest),
         "stdio-bridge" => mcp::run(rest),
         "setup" => setup::run(rest),
-        "spawn" | "send" | "close" | "status" | "board" => {
+        "spawn" | "send" | "close" | "status" | "board" | "agents" => {
             let Some(rest) = rest
                 .iter()
                 .map(|arg| arg.to_str())
@@ -70,7 +70,7 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     }
 }
 
-/// Reserves the global `--json` prefix for the four one-shot session
+/// Reserves the global `--json` prefix for the five one-shot session
 /// commands: repeat it, aim it at another command, or give it nothing
 /// to aim at, and the command never runs.
 fn global_json<'a>(
@@ -90,7 +90,7 @@ fn global_json<'a>(
         Some(command) => command,
         None => return Err((2, help::unknown(None))),
     };
-    if !matches!(command, "spawn" | "send" | "status" | "close") {
+    if !matches!(command, "spawn" | "send" | "status" | "close" | "agents") {
         return Err((2, help::JSON_SCOPE.to_owned()));
     }
     Ok((command, tail, true))

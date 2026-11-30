@@ -6,7 +6,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Command, Output};
 
 const DAEMON: &str = "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]";
-const SPAWN: &str = "acporter spawn [--role ROLE] <SOURCE> <PROMPT>";
+const SPAWN: &str = "acporter spawn [--role ROLE] <SOURCE> <PROMPT> | acporter spawn --agent <NAME> [--source <SOURCE>] <PROMPT>";
+const AGENTS: &str = "acporter agents";
 const SEND: &str = "acporter send <HANDLE> <PROMPT>";
 const CLOSE: &str = "acporter close <HANDLE>";
 const STATUS: &str = "acporter status [HANDLE]";
@@ -136,6 +137,31 @@ fn command_grammar_errors_name_their_syntax() {
         (vec!["spawn", "peer"], SPAWN, "spawn"),
         (vec!["spawn", "peer", "hi", "extra"], SPAWN, "spawn"),
         (vec!["spawn", "--role"], SPAWN, "spawn"),
+        (
+            vec!["spawn", "--agent", "a", "--agent", "b", "p"],
+            SPAWN,
+            "spawn",
+        ),
+        (
+            vec!["spawn", "--agent", "a", "--role", "r", "p"],
+            SPAWN,
+            "spawn",
+        ),
+        (vec!["spawn", "--source", "s", "p"], SPAWN, "spawn"),
+        (vec!["spawn", "--agent", "", "p"], SPAWN, "spawn"),
+        (
+            vec!["spawn", "--source", "", "--agent", "a", "p"],
+            SPAWN,
+            "spawn",
+        ),
+        (
+            vec!["spawn", "--role", "", "--agent", "a", "p"],
+            SPAWN,
+            "spawn",
+        ),
+        (vec!["spawn", "--agent", "a"], SPAWN, "spawn"),
+        (vec!["spawn", "--agent", "a", "p", "q"], SPAWN, "spawn"),
+        (vec!["agents", "extra"], AGENTS, "agents"),
         (vec!["send"], SEND, "send"),
         (vec!["send", "handle"], SEND, "send"),
         (vec!["send", "handle", "hi", "extra"], SEND, "send"),
@@ -291,6 +317,7 @@ fn every_command_has_a_help_page() {
         ("send", SEND, "<HANDLE>"),
         ("close", CLOSE, "<HANDLE>"),
         ("status", STATUS, "[HANDLE]"),
+        ("agents", AGENTS, "STATE"),
         ("board", BOARD, "--all"),
         ("swarm", SWARM, "--roster-only"),
         ("swarm-setup", SWARM_SETUP, "--conversation <ID>"),
@@ -356,6 +383,8 @@ fn help_flags_in_data_positions_stay_data() {
         vec!["spawn", "--help", "peer"],
         vec!["send", "--help", "extra"],
         vec!["--json", "spawn", "peer", "--help"],
+        vec!["spawn", "--agent", "x", "--help"],
+        vec!["--json", "spawn", "--agent", "x", "--help"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
             .args(&args)
@@ -391,20 +420,21 @@ fn role_flag_stays_a_prefix_and_empty_roles_fail_before_contact() {
 
 #[test]
 fn the_global_json_prefix_dispatches_the_session_command() {
-    let output = run(&["--json", "status"]);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stdout.is_empty());
+    for args in [vec!["--json", "status"], vec!["--json", "agents"]] {
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty(), "args {args:?}");
+    }
 }
 
 #[test]
 fn the_global_json_prefix_stays_scoped() {
-    let scope =
-        "acporter: --json applies only to spawn, send, status, close. Run 'acporter --help'.\n";
+    let scope = "acporter: --json applies only to spawn, send, status, close, agents. Run 'acporter --help'.\n";
     for args in [
         vec!["--json"],
         vec!["--json", "help"],
@@ -417,10 +447,15 @@ fn the_global_json_prefix_stays_scoped() {
     ] {
         assert_usage(&args, scope);
     }
-    assert_usage(
-        &["--json", "--json", "status"],
-        "acporter: --json given more than once. Run 'acporter --help'.\n",
-    );
+    for args in [
+        vec!["--json", "--json", "status"],
+        vec!["--json", "--json", "agents"],
+    ] {
+        assert_usage(
+            &args,
+            "acporter: --json given more than once. Run 'acporter --help'.\n",
+        );
+    }
 }
 
 #[test]

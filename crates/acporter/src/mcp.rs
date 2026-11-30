@@ -29,7 +29,7 @@ use session::{
 use crate::{
     client::{self, CallError, Client, Failure, Frame, Op},
     endpoint, help,
-    ipc::Request,
+    ipc::{self, Request},
 };
 
 /// One inbound JSON-RPC line; longer lines are refused without parsing.
@@ -38,6 +38,18 @@ const MAX_LINE: usize = 1 << 20;
 /// Bound of concurrent tool calls; past this the call is refused with
 /// code 100 instead of queueing without end.
 const MAX_INFLIGHT: usize = 64;
+
+/// Budget of the catalog round trip that fills the spawn description.
+/// One absolute cutoff covers the connection, the request write and the
+/// reply wait.
+const DISCOVERY: Duration = Duration::from_secs(2);
+
+/// Character budget of the spawn tool description.
+const DESCRIPTION_LIMIT: usize = 6_000;
+
+/// The spawn description before the catalog fills it; also the fallback
+/// when the daemon is unreachable.
+pub(crate) const SPAWN_BASE: &str = "Start a session in the current workspace and run the first prompt. Pass agent (a catalog role; source is then optional and picks one of its bindings) or source (a raw ACP source profile, optionally with role). Keep the returned {handle, stopReason, answer} for acp_send and acp_close. role selects one source-advertised role or model by exact name and never an approval or sandbox mode. Sessions close after 15 idle minutes.";
 
 /// Bound of suspended permission continuations; past this a fresh
 /// permission is declined instead of deferred, so nothing is granted
@@ -90,9 +102,9 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "acp_spawn",
         title: "Spawn ACP session",
-        description: "Start a session from an ACP source profile in the current workspace and run the first prompt. Keep the returned {handle, stopReason, answer} for acp_send and acp_close. Optional role selects one source-advertised role or one model option by its exact name. It does not select an approval or sandbox mode. Sessions close after 15 idle minutes.",
-        fields: &["source", "prompt", "role"],
-        required: &["source", "prompt"],
+        description: SPAWN_BASE,
+        fields: &["source", "prompt", "role", "agent"],
+        required: &["prompt"],
         read_only: false,
     },
     Tool {
@@ -127,6 +139,81 @@ fn find_tool(name: &str) -> Option<&'static Tool> {
 
 fn tools_value() -> Value {
     Value::Array(TOOLS.iter().map(tool_entry).collect())
+}
+
+/// The static tool list with the spawn description substituted.
+fn tools_with_spawn(description: &str) -> Value {
+    let mut tools = tools_value();
+    let entry = tools
+        .as_array_mut()
+        .expect("the tool list is an array")
+        .iter_mut()
+        .find(|entry| entry["name"] == "acp_spawn");
+    if let Some(entry) = entry {
+        entry["description"] = Value::String(description.to_owned());
+    }
+    tools
+}
+
+/// The spawn description: one line per eligible agent in reply order,
+/// then the sources. Over the character budget, whole lines leave from
+/// the end and an omission line counts them. Without eligible agents
+/// the description keeps the sources only.
+fn spawn_description(catalog: Option<&Value>) -> String {
+    let Some(catalog) = catalog else {
+        return SPAWN_BASE.to_owned();
+    };
+    let lines: Vec<String> = catalog
+        .get("agents")
+        .and_then(Value::as_array)
+        .map(|agents| {
+            agents
+                .iter()
+                .filter(|agent| agent.get("eligible").and_then(Value::as_bool) == Some(true))
+                .filter_map(|agent| {
+                    let name = agent.get("name").and_then(Value::as_str)?;
+                    let description = agent.get("description").and_then(Value::as_str)?;
+                    Some(format!("  {name}: {description}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sources: Vec<&str> = catalog
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(|sources| sources.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let header = if lines.is_empty() {
+        SPAWN_BASE.to_owned()
+    } else {
+        format!("{SPAWN_BASE}\n\nAgents:\n")
+    };
+    let footer = if lines.is_empty() {
+        format!("\n\nSources: {}", sources.join(", "))
+    } else {
+        format!("\nSources: {}", sources.join(", "))
+    };
+    let mut omission = String::new();
+    for kept in (0..=lines.len()).rev() {
+        let dropped = lines.len() - kept;
+        omission = if dropped > 0 {
+            format!("  (+{dropped} agents omitted)\n")
+        } else {
+            String::new()
+        };
+        let mut body = String::new();
+        for line in &lines[..kept] {
+            body.push_str(line);
+            body.push('\n');
+        }
+        let text = format!("{header}{body}{omission}{footer}");
+        if text.chars().count() <= DESCRIPTION_LIMIT {
+            return text;
+        }
+    }
+    // Even zero lines leave the text over the budget, so the sources
+    // line goes and the base keeps the omission count.
+    format!("{header}{omission}")
 }
 
 fn tool_entry(tool: &Tool) -> Value {
@@ -663,6 +750,18 @@ fn handle_text(server: &Arc<Server>, text: &str) {
         reply(server, &error.reply(&Value::Null));
         return;
     };
+    if spawn_arguments_repeat(&message, text) {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        tool_failure(
+            server,
+            &id,
+            is_modern(&params),
+            "invalid_arguments",
+            "acp_spawn: an argument repeats",
+        );
+        return;
+    }
     match classify(&message) {
         Parsed::Invalid { id } => {
             let error = McpError {
@@ -678,6 +777,19 @@ fn handle_text(server: &Arc<Server>, text: &str) {
     }
 }
 
+/// Whether a `tools/call` for `acp_spawn` repeats a key in its raw
+/// text. The check runs before the request routes: the daemon closes a
+/// connection on such a frame, so the caller needs the refusal here.
+fn spawn_arguments_repeat(message: &Value, text: &str) -> bool {
+    message.get("method").and_then(Value::as_str) == Some("tools/call")
+        && message
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            == Some("acp_spawn")
+        && ipc::repeated_key(text)
+}
+
 /// One JSON-RPC result or error, or a reply the tool-call thread owns.
 enum Outcome {
     Result(Value),
@@ -685,11 +797,16 @@ enum Outcome {
     Deferred,
 }
 
-fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value) {
-    let modern = params
+/// Whether the request params carry the modern protocol marker.
+fn is_modern(params: &Value) -> bool {
+    params
         .get("_meta")
         .and_then(Value::as_object)
-        .is_some_and(|meta| meta.contains_key(MODERN_META));
+        .is_some_and(|meta| meta.contains_key(MODERN_META))
+}
+
+fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value) {
+    let modern = is_modern(params);
     let outcome = if modern {
         modern_request(server, &id, method, params)
     } else {
@@ -728,12 +845,7 @@ fn modern_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
             if params.get("cursor").is_some() {
                 return Outcome::Error(McpError::invalid_params("cursor is not supported"));
             }
-            Outcome::Result(json!({
-                "resultType": "complete",
-                "tools": tools_value(),
-                "ttlMs": 3_600_000i64,
-                "cacheScope": "public",
-            }))
+            start_discovery(server, id.clone(), true)
         }
         "tools/call" => start_tool_call(server, id.clone(), params.clone()),
         other => Outcome::Error(McpError::method_not_found(format!(
@@ -756,7 +868,7 @@ fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
             if !ready(server) {
                 return Outcome::Error(not_initialized());
             }
-            Outcome::Result(json!({"tools": tools_value()}))
+            start_discovery(server, id.clone(), false)
         }
         "tools/call" => {
             if !ready(server) {
@@ -846,11 +958,60 @@ fn start_tool_call(server: &Arc<Server>, id: Value, params: Value) -> Outcome {
     Outcome::Deferred
 }
 
+/// Runs `tools/list` on its own thread under the same inflight bound as
+/// the tool calls; the thread owns the JSON-RPC reply.
+fn start_discovery(server: &Arc<Server>, id: Value, modern: bool) -> Outcome {
+    if server.inflight.load(Ordering::Acquire) >= MAX_INFLIGHT {
+        return Outcome::Error(McpError {
+            code: 100,
+            message: "too many in-flight requests".to_owned(),
+            data: None,
+        });
+    }
+    server.inflight.fetch_add(1, Ordering::AcqRel);
+    let server = Arc::clone(server);
+    thread::spawn(move || {
+        let result = tools_list_result(modern, &discovered_tools(&server));
+        reply(
+            &server,
+            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        );
+        server.inflight.fetch_sub(1, Ordering::AcqRel);
+    });
+    Outcome::Deferred
+}
+
+/// The `tools/list` envelope. The listing follows the agent catalog, so
+/// the modern shape caches privately; the static `server/discover`
+/// result keeps its public scope.
+fn tools_list_result(modern: bool, tools: &Value) -> Value {
+    if modern {
+        json!({
+            "resultType": "complete",
+            "tools": tools,
+            "ttlMs": 3_600_000i64,
+            "cacheScope": "private",
+        })
+    } else {
+        json!({"tools": tools})
+    }
+}
+
+/// One bounded catalog round trip for the spawn description. The
+/// connection gets the discovery budget; the request write and the
+/// reply share one absolute cutoff, so the whole attempt ends there.
+/// Any error, including a daemon without catalog support, keeps the
+/// static description.
+fn discovered_tools(server: &Arc<Server>) -> Value {
+    let deadline = Instant::now() + DISCOVERY;
+    let catalog = connected_within(server, DISCOVERY)
+        .ok()
+        .and_then(|client| client.call_bounded(Request::Agents, deadline).ok());
+    tools_with_spawn(&spawn_description(catalog.as_ref()))
+}
+
 fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
-    let modern = params
-        .get("_meta")
-        .and_then(Value::as_object)
-        .is_some_and(|meta| meta.contains_key(MODERN_META));
+    let modern = is_modern(params);
     let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
         return tool_error(server, id, &McpError::invalid_params("name is required"));
     };
@@ -931,12 +1092,18 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             &site,
             Request::Spawn {
                 cwd: site.text.clone(),
+                source: arguments
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 role: arguments
                     .get("role")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                source: Some(arguments["source"].as_str().expect("validated").to_owned()),
-                agent: None,
+                agent: arguments
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
             },
         ),
@@ -1001,6 +1168,15 @@ fn validate_arguments(tool: &Tool, arguments: &Map<String, Value>) -> Result<(),
     for key in arguments.keys() {
         if !tool.fields.contains(&key.as_str()) {
             return Err(format!("{}: unknown argument `{key}`", tool.name));
+        }
+    }
+    if tool.name == "acp_spawn" {
+        let agent = arguments.contains_key("agent");
+        if !arguments.contains_key("source") && !agent {
+            return Err("acp_spawn: `source` or `agent` is required".to_owned());
+        }
+        if agent && arguments.contains_key("role") {
+            return Err("acp_spawn: `role` and `agent` exclude each other".to_owned());
         }
     }
     Ok(())
@@ -2026,20 +2202,16 @@ mod tests {
         );
         assert_eq!(discover["instructions"], INSTRUCTIONS);
 
-        let Outcome::Result(listed) = modern_request(&server, &json!("l"), "tools/list", &meta)
-        else {
-            panic!("tools/list answers");
-        };
-        assert_eq!(listed["resultType"], "complete");
-        assert_eq!(listed["ttlMs"], 3_600_000i64);
-        assert_eq!(listed["cacheScope"], "public");
-        let tools = listed["tools"].as_array().expect("the tools array");
-        let names: Vec<&str> = tools
+        let tools = tools_list_result(true, &discovered_tools(&server));
+        assert_eq!(tools["resultType"], "complete");
+        assert_eq!(tools["ttlMs"], 3_600_000i64);
+        let entries = tools["tools"].as_array().expect("the tools array");
+        let names: Vec<&str> = entries
             .iter()
             .map(|tool| tool["name"].as_str().expect("the name"))
             .collect();
         assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
-        for tool in tools {
+        for tool in entries {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
@@ -2153,11 +2325,7 @@ mod tests {
         assert_eq!(error.code, -32000);
 
         handle_notification(&server, "notifications/initialized", &json!({}));
-        let Outcome::Result(listed) =
-            legacy_request(&server, &json!("l"), "tools/list", &json!({}))
-        else {
-            panic!("tools/list answers after the handshake");
-        };
+        let listed = tools_list_result(false, &discovered_tools(&server));
         assert_eq!(
             listed["tools"].as_array().expect("tools").len(),
             TOOLS.len()
@@ -2174,8 +2342,8 @@ mod tests {
     #[test]
     fn tool_arguments_are_validated() {
         let spawn = spawn_tool();
-        let error = validate_arguments(spawn, &Map::new()).expect_err("source is required");
-        assert_eq!(error, "acp_spawn: `source` is required");
+        let error = validate_arguments(spawn, &Map::new()).expect_err("prompt is required");
+        assert_eq!(error, "acp_spawn: `prompt` is required");
 
         let error = validate_arguments(
             spawn,
@@ -2229,6 +2397,157 @@ mod tests {
         )
         .expect_err("empty optional handle");
         assert_eq!(error, "acp_status: `handle` must be a non-empty string");
+    }
+
+    #[test]
+    fn acp_spawn_requires_source_or_agent_and_refuses_role_with_agent() {
+        let spawn = spawn_tool();
+        let arguments = |value: Value| value.as_object().expect("object").clone();
+
+        let error = validate_arguments(spawn, &arguments(json!({"prompt": "x"})))
+            .expect_err("source or agent is required");
+        assert_eq!(error, "acp_spawn: `source` or `agent` is required");
+
+        validate_arguments(spawn, &arguments(json!({"source": "peer", "prompt": "x"})))
+            .expect("a source spawn validates");
+        validate_arguments(spawn, &arguments(json!({"agent": "review", "prompt": "x"})))
+            .expect("an agent spawn validates");
+        validate_arguments(
+            spawn,
+            &arguments(json!({"agent": "review", "source": "peer", "prompt": "x"})),
+        )
+        .expect("a pinned agent spawn validates");
+
+        let error = validate_arguments(
+            spawn,
+            &arguments(json!({"agent": "review", "role": "r", "prompt": "x"})),
+        )
+        .expect_err("role and agent exclude each other");
+        assert_eq!(error, "acp_spawn: `role` and `agent` exclude each other");
+    }
+
+    /// One catalog agent row with the keys the daemon writes.
+    fn catalog_agent(name: &str, description: &str, eligible: bool) -> Value {
+        json!({
+            "name": name,
+            "description": description,
+            "disabled": false,
+            "readOnly": false,
+            "eligible": eligible,
+            "binds": [{"source": "peer", "set": [{"id": "role", "value": "z-x"}]}],
+        })
+    }
+
+    #[test]
+    fn spawn_description_lists_eligible_agents_and_sources() {
+        let catalog = json!({
+            "agents": [
+                catalog_agent("probe", "Probes bundles", true),
+                catalog_agent("sleeper", "Disabled example.", false),
+                catalog_agent("review", "Reviews a change.", true),
+            ],
+            "sources": ["agy", "peer"],
+        });
+        assert_eq!(
+            spawn_description(Some(&catalog)),
+            format!(
+                "{SPAWN_BASE}\n\nAgents:\n  probe: Probes bundles\n  \
+                 review: Reviews a change.\n\nSources: agy, peer"
+            )
+        );
+    }
+
+    #[test]
+    fn spawn_description_without_eligible_agents_keeps_sources() {
+        let catalog = json!({
+            "agents": [catalog_agent("sleeper", "Disabled example.", false)],
+            "sources": ["peer"],
+        });
+        assert_eq!(
+            spawn_description(Some(&catalog)),
+            format!("{SPAWN_BASE}\n\nSources: peer")
+        );
+    }
+
+    #[test]
+    fn spawn_description_falls_back_to_the_base() {
+        assert_eq!(spawn_description(None), SPAWN_BASE);
+    }
+
+    #[test]
+    fn spawn_description_keeps_complete_lines_and_counts_the_rest() {
+        let lines: Vec<String> = (0..7)
+            .map(|index| format!("  agent-{index}: {}", "é".repeat(1024)))
+            .collect();
+        let agents: Vec<Value> = (0..7)
+            .map(|index| catalog_agent(&format!("agent-{index}"), &"é".repeat(1024), true))
+            .collect();
+        let catalog = json!({"agents": agents, "sources": ["peer"]});
+        let description = spawn_description(Some(&catalog));
+
+        // The kept count recomputed from the limit, the way the function
+        // drops whole lines from the end.
+        let footer = "\nSources: peer";
+        let kept = (0..=lines.len())
+            .rev()
+            .find(|kept| {
+                let omission = if *kept == lines.len() {
+                    String::new()
+                } else {
+                    format!("  (+{} agents omitted)\n", lines.len() - kept)
+                };
+                let mut body = String::new();
+                for line in &lines[..*kept] {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                format!("{SPAWN_BASE}\n\nAgents:\n{body}{omission}{footer}")
+                    .chars()
+                    .count()
+                    <= DESCRIPTION_LIMIT
+            })
+            .expect("the smallest candidate still fits the limit");
+        let dropped = lines.len() - kept;
+
+        assert!(
+            description.contains(&format!("  (+{dropped} agents omitted)\n")),
+            "the exact omission line: {description}"
+        );
+        assert_eq!(
+            description.matches(" agents omitted)").count(),
+            1,
+            "one omission line: {description}"
+        );
+        assert!(
+            description.chars().count() <= DESCRIPTION_LIMIT,
+            "{} characters",
+            description.chars().count()
+        );
+        let listed = description
+            .lines()
+            .filter(|line| line.starts_with("  agent-"))
+            .count();
+        assert_eq!(listed, kept, "whole lines only: {description}");
+        assert_eq!(kept + dropped, 7, "every agent is listed or counted");
+        for line in description
+            .lines()
+            .filter(|line| line.starts_with("  agent-"))
+        {
+            let (_, tail) = line.split_once(": ").expect("the separator");
+            assert_eq!(tail.chars().count(), 1024, "complete lines only");
+        }
+    }
+
+    #[test]
+    fn tools_list_is_never_publicly_cacheable() {
+        let server = test_server();
+        let tools = discovered_tools(&server);
+        let modern = tools_list_result(true, &tools);
+        assert_eq!(modern["resultType"], "complete");
+        assert_eq!(modern["cacheScope"], "private");
+        assert_eq!(modern["ttlMs"], 3_600_000i64);
+        assert_eq!(modern["tools"], tools);
+        assert_eq!(tools_list_result(false, &tools), json!({"tools": tools}));
     }
 
     #[test]

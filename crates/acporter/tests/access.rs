@@ -538,7 +538,7 @@ fn cli_terminal_results_are_human() {
     assert!(
         pty_out
             .lines()
-            .any(|line| line == "SOURCE  STATE  MODEL  MEMORY (B)  CPU (us)"),
+            .any(|line| line == "SOURCE  STATE  AGENT  MODEL  MEMORY (B)  CPU (us)"),
         "{pty_out}"
     );
     let session_row = pty_out
@@ -548,9 +548,10 @@ fn cli_terminal_results_are_human() {
     let cells: Vec<&str> = session_row.split_whitespace().collect();
     assert_eq!(cells[0], "peer");
     assert_eq!(cells[1], "idle");
-    assert_eq!(cells[2], "-", "the model cell");
-    let memory_cell = cells[3];
-    let cpu_cell = cells[4];
+    assert_eq!(cells[2], "-", "the agent cell");
+    assert_eq!(cells[3], "-", "the model cell");
+    let memory_cell = cells[4];
+    let cpu_cell = cells[5];
     assert!(
         memory_cell.parse::<u64>().is_ok() || memory_cell == "-",
         "memory cell {memory_cell:?}"
@@ -564,7 +565,7 @@ fn cli_terminal_results_are_human() {
     assert!(
         pty_out
             .lines()
-            .any(|line| line == "SOURCE  STATE  MODEL  MEMORY (B)  CPU (us)"),
+            .any(|line| line == "SOURCE  STATE  AGENT  MODEL  MEMORY (B)  CPU (us)"),
         "{pty_out}"
     );
     let row = pty_out
@@ -621,7 +622,7 @@ fn cli_role_selection_reaches_the_worker_before_prompting() {
     let spawned = result(&output);
     assert_eq!(
         spawned,
-        json!({"answer": "hello world", "handle": spawned["handle"], "stopReason": "end_turn"}),
+        json!({"answer": "hello worldconfig:role=z-architect;", "handle": spawned["handle"], "stopReason": "end_turn"}),
     );
     let prompts = fs::read_to_string(state_dir(&daemon).join("prompts.log"))
         .expect("the confirmed selection prompts");
@@ -682,8 +683,8 @@ fn cli_an_unconfirmed_role_is_refused_and_reclaims_the_worker() {
     assert!(prompts.ends_with(" 1\n"), "prompts: {prompts}");
 }
 
-/// A daemon built before the additive `model` status field omits it:
-/// the terminal renders a `-` model cell, redirected stdout and the
+/// A daemon built before the additive `model` and `agent` status fields
+/// omits both: the terminal renders `-` cells, redirected stdout and the
 /// explicit JSON prefix pass the legacy shape through untouched, and no
 /// handle field appears anywhere.
 #[ignore]
@@ -707,7 +708,7 @@ fn cli_status_keeps_legacy_shapes_without_model() {
     assert!(
         pty_out
             .lines()
-            .any(|line| line == "SOURCE  STATE  MODEL  MEMORY (B)  CPU (us)"),
+            .any(|line| line == "SOURCE  STATE  AGENT  MODEL  MEMORY (B)  CPU (us)"),
         "{pty_out}"
     );
     let session_row = pty_out
@@ -716,8 +717,8 @@ fn cli_status_keeps_legacy_shapes_without_model() {
         .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
     assert_eq!(
         table_cells(session_row),
-        ["peer", "idle", "-", "4096", "1500"],
-        "the legacy session renders the missing model as -: {session_row}"
+        ["peer", "idle", "-", "-", "4096", "1500"],
+        "the legacy session renders the missing agent and model as -: {session_row}"
     );
 
     let output = legacy_cli(runtime.path(), ws.path(), &["status"]);
@@ -786,7 +787,7 @@ fn cli_status_publishes_approved_and_hides_unapproved_models() {
     let spawned = result(&output);
     assert_eq!(
         spawned,
-        json!({"answer": "hello world", "handle": spawned["handle"], "stopReason": "end_turn"}),
+        json!({"answer": "hello worldconfig:model=gemini-3-8-flash;", "handle": spawned["handle"], "stopReason": "end_turn"}),
     );
     let handle = spawned["handle"].as_str().expect("the handle").to_owned();
 
@@ -818,9 +819,9 @@ fn cli_status_publishes_approved_and_hides_unapproved_models() {
         .find(|line| line.starts_with("peer "))
         .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
     let cells = table_cells(session_row);
-    assert_eq!(cells.len(), 5, "the row keeps its columns: {session_row}");
+    assert_eq!(cells.len(), 6, "the row keeps its columns: {session_row}");
     assert_eq!(
-        cells[2], "Gemini 3.8 Flash",
+        cells[3], "Gemini 3.8 Flash",
         "the model cell: {session_row}"
     );
 
@@ -896,8 +897,8 @@ fn cli_status_publishes_approved_and_hides_unapproved_models() {
         .find(|line| line.starts_with("peer "))
         .unwrap_or_else(|| panic!("the pty output carries the session row: {pty_out}"));
     let cells = table_cells(session_row);
-    assert_eq!(cells.len(), 5, "the row keeps its columns: {session_row}");
-    assert_eq!(cells[2], "-", "the unapproved model cell: {session_row}");
+    assert_eq!(cells.len(), 6, "the row keeps its columns: {session_row}");
+    assert_eq!(cells[3], "-", "the unapproved model cell: {session_row}");
     assert!(
         !pty_out.contains("secret/model"),
         "the terminal discloses the unapproved name: {pty_out}"
@@ -911,4 +912,328 @@ fn cli_status_publishes_approved_and_hides_unapproved_models() {
         !stdout.contains("secret/model"),
         "the explicit JSON discloses the unapproved name: {stdout}"
     );
+}
+
+/// One enabled agent bound to the peer fixture's role control, and one
+/// read-only agent whose binding cannot qualify while the proven
+/// read-only table stays empty.
+const AGENT_TOML: &str = "
+[[agent]]
+name = \"probe\"
+description = \"Probes bundles\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent]]
+name = \"frozen\"
+description = \"Frozen probe\"
+read_only = true
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+
+#[ignore]
+#[test]
+fn cli_agent_spawn_selects_a_binding_and_reports_identity() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        AGENT_TOML,
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+
+    let output = cli(&daemon, ws.path(), &["spawn", "--agent", "probe", "notify"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spawned = result(&output);
+    assert!(is_handle(&spawned["handle"]), "stdout: {spawned}");
+    assert_eq!(
+        spawned,
+        json!({"answer": "hello worldconfig:role=plan;", "handle": spawned["handle"], "stopReason": "end_turn"}),
+    );
+    let handle = spawned["handle"].as_str().expect("the handle").to_owned();
+
+    let output = cli(&daemon, ws.path(), &["status"]);
+    let listed = result(&output);
+    let sessions = listed["sessions"].as_array().expect("the sessions array");
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["agent"], "probe", "{listed}");
+    assert_eq!(sessions[0]["source"], "peer", "{listed}");
+
+    let prompts = fs::read_to_string(state_dir(&daemon).join("prompts.log"))
+        .expect("the confirmed bundle prompts");
+    assert!(prompts.ends_with(" 1\n"), "prompts: {prompts}");
+
+    let output = cli(
+        &daemon,
+        ws.path(),
+        &["spawn", "--agent", "probe", "--source", "peer", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result(&output)["stopReason"], "end_turn");
+
+    let output = cli(&daemon, ws.path(), &["status"]);
+    let listed = result(&output);
+    let sessions = listed["sessions"].as_array().expect("the sessions array");
+    assert_eq!(sessions.len(), 2, "{listed}");
+    assert!(
+        sessions
+            .iter()
+            .all(|session| session["agent"] == "probe" && session["source"] == "peer"),
+        "{listed}"
+    );
+
+    let output = cli(&daemon, ws.path(), &["close", &handle]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result(&output), json!({}));
+}
+
+#[ignore]
+#[test]
+fn cli_agent_pins_unknown_and_unavailable_results() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        AGENT_TOML,
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+
+    let output = cli(
+        &daemon,
+        ws.path(),
+        &["spawn", "--agent", "probe", "--source", "peer", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spawned = result(&output);
+    let handle = spawned["handle"].as_str().expect("the handle").to_owned();
+    let output = cli(&daemon, ws.path(), &["close", &handle]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for (args, message) in [
+        (
+            vec!["spawn", "--agent", "probe", "--source", "dsh", "notify"],
+            "the agent has no runnable binding",
+        ),
+        (
+            vec!["spawn", "--agent", "ghost", "notify"],
+            "no enabled agent matches this name",
+        ),
+        (
+            vec!["spawn", "--agent", "frozen", "notify"],
+            "the agent has no runnable binding",
+        ),
+        (
+            vec!["spawn", "--agent", "frozen", "--source", "peer", "notify"],
+            "the agent has no runnable binding",
+        ),
+    ] {
+        let output = cli(&daemon, ws.path(), &args);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("acporter: {message}\n"),
+            "args {args:?}"
+        );
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(5), || daemon.state_dirs().is_empty()),
+        "the refused spawns reclaimed their workers: {:?}",
+        daemon.state_dirs()
+    );
+}
+
+#[ignore]
+#[test]
+fn cli_agents_prints_the_table_on_a_terminal() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), AGENT_TOML);
+    daemon.await_ready();
+    let ws = private_dir();
+
+    let pty_out = pty(&daemon, ws.path(), &["agents"]);
+    let lines: Vec<&str> = pty_out.lines().collect();
+    assert_eq!(
+        table_cells(lines[0]),
+        ["AGENT", "STATE", "BINDINGS", "DESCRIPTION"],
+        "{pty_out}"
+    );
+    let frozen = lines
+        .iter()
+        .copied()
+        .find(|line| line.starts_with("frozen "))
+        .unwrap_or_else(|| panic!("the table shows the frozen row: {pty_out}"));
+    assert_eq!(
+        frozen, "frozen  unavailable  peer      Frozen probe",
+        "{pty_out}"
+    );
+    let probe = lines
+        .iter()
+        .copied()
+        .find(|line| line.starts_with("probe "))
+        .unwrap_or_else(|| panic!("the table shows the probe row: {pty_out}"));
+    assert_eq!(
+        probe, "probe   enabled      peer      Probes bundles",
+        "{pty_out}"
+    );
+    assert!(
+        pty_out
+            .lines()
+            .any(|line| line == "Sources: agy, droid, dsh, omp, peer"),
+        "{pty_out}"
+    );
+}
+
+#[ignore]
+#[test]
+fn cli_agents_prints_json_when_redirected_or_with_the_prefix() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), AGENT_TOML);
+    daemon.await_ready();
+    let ws = private_dir();
+
+    let expected = json!({
+        "agents": [
+            {
+                "name": "frozen",
+                "description": "Frozen probe",
+                "disabled": false,
+                "readOnly": true,
+                "eligible": false,
+                "binds": [{"source": "peer", "set": [{"id": "role", "name": "plan"}]}],
+            },
+            {
+                "name": "probe",
+                "description": "Probes bundles",
+                "disabled": false,
+                "readOnly": false,
+                "eligible": true,
+                "binds": [{"source": "peer", "set": [{"id": "role", "name": "plan"}]}],
+            },
+        ],
+        "sources": ["agy", "droid", "dsh", "omp", "peer"],
+    });
+
+    let output = cli(&daemon, ws.path(), &["agents"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        result(&output),
+        expected,
+        "redirected stdout is one JSON line"
+    );
+
+    let pty_out = pty(&daemon, ws.path(), &["--json", "agents"]);
+    assert_eq!(
+        json_result(&pty_out),
+        expected,
+        "the prefix forces machine output on a terminal: {pty_out}"
+    );
+}
+
+#[ignore]
+#[test]
+fn cli_agents_on_a_legacy_daemon_exits_one() {
+    require_prerequisites();
+    let legacy = json!({
+        "source": "peer",
+        "state": "idle",
+        "memoryBytes": 4096,
+        "cpuUsec": 1500,
+    });
+    let (runtime, stop, server) = legacy_runtime(legacy);
+    let ws = private_dir();
+
+    let output = legacy_cli(runtime.path(), ws.path(), &["agents"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does not support the agent catalog"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the legacy server stops");
+}
+
+#[ignore]
+#[test]
+fn cli_agent_prompts_keep_flag_looking_data() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), AGENT_TOML);
+    daemon.await_ready();
+    let ws = private_dir();
+
+    for args in [
+        vec!["spawn", "--agent", "x", "--help"],
+        vec!["--json", "spawn", "--agent", "x", "--help"],
+    ] {
+        let output = cli(&daemon, ws.path(), &args);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "args {args:?} printed the help page"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no enabled agent matches this name"),
+            "args {args:?}: stderr: {stderr}"
+        );
+    }
 }
