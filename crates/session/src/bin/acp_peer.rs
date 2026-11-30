@@ -35,8 +35,10 @@ fn run() -> io::Result<()> {
     if let Some(report) = env::var_os("ACP_PEER_REPORT") {
         write_report(Path::new(&report))?;
     }
+    let launch = probe_launch();
     let mut sessions: Vec<String> = Vec::new();
     let mut prompt_counts: HashMap<String, u32> = HashMap::new();
+    let mut applied: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let stdout = io::stdout();
@@ -76,10 +78,12 @@ fn run() -> io::Result<()> {
                 }
                 Err(rejected) => failure(id, rejected),
             },
-            "session/set_config_option" => match set_config_option(&request, &mut sessions) {
-                Ok(applied) => reply(id, applied),
-                Err(rejected) => failure(id, rejected),
-            },
+            "session/set_config_option" => {
+                match set_config_option(&request, &mut sessions, &mut applied) {
+                    Ok(applied) => reply(id, applied),
+                    Err(rejected) => failure(id, rejected),
+                }
+            }
             "session/prompt" => {
                 let session_id = request["params"]["sessionId"]
                     .as_str()
@@ -90,8 +94,12 @@ fn run() -> io::Result<()> {
                 } else {
                     match record_prompt(&session_id, &mut prompt_counts) {
                         Ok(()) => {
-                            match prompt_turn(&request, &session_id, &mut reader, &mut out)? {
-                                Some(stop) => reply(id, json!({"stopReason": stop})),
+                            match prompt_turn(&request, &session_id, launch, &mut reader, &mut out)?
+                            {
+                                Some(stop) => {
+                                    report_applied(&session_id, &applied, &mut out)?;
+                                    reply(id, json!({"stopReason": stop}))
+                                }
                                 None => continue,
                             }
                         }
@@ -110,6 +118,7 @@ fn run() -> io::Result<()> {
 fn prompt_turn(
     request: &serde_json::Map<String, Value>,
     session_id: &str,
+    launch: &str,
     reader: &mut StdinLock<'_>,
     out: &mut StdoutLock<'_>,
 ) -> io::Result<Option<&'static str>> {
@@ -117,6 +126,27 @@ fn prompt_turn(
         .as_str()
         .unwrap_or("")
         .to_string();
+    if text == "write-probe" {
+        let answer = format!(
+            "write-probe: launch={launch} self={} nested={} child={} alias={}",
+            create_probe("acp-peer-probe.txt", None),
+            create_probe("nested/probe.txt", Some("nested")),
+            child_probe(),
+            alias_probe(),
+        );
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}},
+                },
+            }),
+        )?;
+        return Ok(Some("end_turn"));
+    }
     if text == "notify" {
         for update in [
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello "}}),
@@ -853,6 +883,98 @@ fn start_delay() {
     }
 }
 
+/// Whether the worker could create a file in its own working directory at
+/// launch; the `write-probe` answer reports it as the `launch` field.
+fn probe_launch() -> &'static str {
+    match File::create(".acp-peer-launch") {
+        Ok(_) => {
+            let _ = fs::remove_file(".acp-peer-launch");
+            "ok"
+        }
+        Err(_) => "denied",
+    }
+}
+
+/// Creates one probe file relative to the worker's working directory,
+/// reports `ok` or `denied`, and removes the file it created. `parent`
+/// names a directory the probe creates first.
+fn create_probe(path: &str, parent: Option<&str>) -> &'static str {
+    let written = (|| -> io::Result<()> {
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent)?;
+        }
+        File::create(path)?.write_all(b"probe")
+    })();
+    if written.is_ok() {
+        let _ = fs::remove_file(path);
+        if let Some(parent) = parent {
+            let _ = fs::remove_dir(parent);
+        }
+        "ok"
+    } else {
+        "denied"
+    }
+}
+
+/// Writes through one shell child the way a delegated process would and
+/// reports its exit status as `ok` or `denied`.
+fn child_probe() -> &'static str {
+    match Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf x > ./acp-peer-probe-child.txt")
+        .status()
+    {
+        Ok(status) if status.success() => {
+            let _ = fs::remove_file("acp-peer-probe-child.txt");
+            "ok"
+        }
+        _ => "denied",
+    }
+}
+
+/// Writes through the directory named by `ACP_PEER_PROBE_ALIAS`, or reports
+/// `n/a` when the variable is unset.
+fn alias_probe() -> String {
+    let Some(dir) = env::var_os("ACP_PEER_PROBE_ALIAS") else {
+        return "n/a".to_owned();
+    };
+    let path = Path::new(&dir).join("acp-peer-probe-alias.txt");
+    match File::create(&path).and_then(|mut file| file.write_all(b"probe")) {
+        Ok(()) => {
+            let _ = fs::remove_file(&path);
+            "ok".to_owned()
+        }
+        Err(_) => "denied".to_owned(),
+    }
+}
+
+/// Emits one chunk that reports the session's applied selections as
+/// `config:<id>=<value>;` pieces in application order.
+fn report_applied(
+    session_id: &str,
+    applied: &HashMap<String, Vec<(String, String)>>,
+    out: &mut StdoutLock<'_>,
+) -> io::Result<()> {
+    let Some(selections) = applied.get(session_id).filter(|set| !set.is_empty()) else {
+        return Ok(());
+    };
+    let report = selections
+        .iter()
+        .map(|(id, value)| format!("config:{id}={value};"))
+        .collect::<String>();
+    emit(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": report}},
+            },
+        }),
+    )
+}
+
 fn write_report(path: &Path) -> io::Result<()> {
     let argv: Vec<String> = env::args_os()
         .map(|argument| argument.to_string_lossy().into_owned())
@@ -916,10 +1038,21 @@ fn failure(id: &Value, (code, message): (i64, &str)) -> Value {
 /// from `ACP_PEER_ROLES`, `@meta` model options from
 /// `ACP_PEER_META_MODELS`, flat model options from `ACP_PEER_MODELS`,
 /// mode options from `ACP_PEER_MODES`, and permission options from
-/// `ACP_PEER_PERMISSIONS`; every shaped entry is `name=value`. `1` in
-/// `ACP_PEER_UNCONFIRMED` makes `session/set_config_option` report a
-/// stale value so the broker's confirmation must refuse it.
+/// `ACP_PEER_PERMISSIONS`; every shaped entry is
+/// `name=value`. The elements of the `ACP_PEER_CONTROLS` JSON array are
+/// appended verbatim. `None` when no control is advertised.
 fn advertised_config() -> Option<Value> {
+    let controls = advertised_controls();
+    if controls.is_empty() {
+        None
+    } else {
+        Some(Value::Array(controls))
+    }
+}
+
+/// The control list one reply advertises, including the verbatim elements
+/// of `ACP_PEER_CONTROLS`.
+fn advertised_controls() -> Vec<Value> {
     let mut controls = Vec::new();
     if let Some(roles) = env::var_os("ACP_PEER_ROLES") {
         let options: Vec<Value> = roles
@@ -951,38 +1084,61 @@ fn advertised_config() -> Option<Value> {
     if !permissions.is_empty() {
         controls.push(json!({"id": "permission", "options": permissions}));
     }
-    if controls.is_empty() {
-        None
-    } else {
-        Some(Value::Array(controls))
+    if let Some(text) = env::var_os("ACP_PEER_CONTROLS")
+        && let Ok(parsed) = serde_json::from_str::<Value>(text.to_string_lossy().as_ref())
+        && let Some(extra) = parsed.as_array()
+    {
+        controls.extend(extra.iter().cloned());
+    }
+    controls
+}
+
+/// The control list every apply reply advertises once
+/// `ACP_PEER_ROTATED_CONTROLS` names a JSON array; later selections must
+/// then match this fresh state instead of the launch list.
+fn rotated_controls() -> Option<Vec<Value>> {
+    let text = env::var_os("ACP_PEER_ROTATED_CONTROLS")?;
+    let parsed = serde_json::from_str::<Value>(text.to_string_lossy().as_ref()).ok()?;
+    parsed.as_array().cloned()
+}
+
+/// Sleeps the configured span before an apply answer leaves, so a broker
+/// deadline or cancellation can land while the answer is in flight.
+fn delay_config_reply() {
+    if let Some(millis) = env::var("ACP_PEER_CONFIG_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(millis));
     }
 }
 
-/// Splits `name=value` entries into advertised config options.
-fn named_options(entries: Option<OsString>) -> Vec<Value> {
-    let Some(entries) = entries else {
-        return Vec::new();
-    };
-    entries
-        .to_string_lossy()
-        .split(',')
-        .filter_map(|entry| entry.split_once('='))
-        .map(|(name, value)| json!({"name": name, "value": value}))
-        .collect()
-}
-
-/// Applies one configuration selection and reports it as current; an
-/// unknown session or config id, or a missing value, is refused.
+/// Applies one configuration selection and answers with the fresh control
+/// list, reporting every applied control's current value. Accepts `role`,
+/// `model`, and the ids of the advertised controls; an unknown session or
+/// config id, or a missing value, is refused. `ACP_PEER_UNCONFIRMED=1`
+/// reports a stale value so the broker's confirmation must refuse it.
+/// `ACP_PEER_INVALIDATES_EARLIER=1` reports every previously applied
+/// control other than the one just applied as changed, so a later
+/// selection invalidates an earlier one.
 fn set_config_option(
     request: &serde_json::Map<String, Value>,
     sessions: &mut Vec<String>,
+    applied: &mut HashMap<String, Vec<(String, String)>>,
 ) -> Result<Value, (i64, &'static str)> {
     let session_id = request["params"]["sessionId"].as_str().unwrap_or("");
     if !sessions.iter().any(|known| known == session_id) {
         return Err((-32000, "Unknown session"));
     }
     let config_id = request["params"]["configId"].as_str().unwrap_or("");
-    if !["role", "model"].contains(&config_id) {
+    let mut known = vec!["role".to_owned(), "model".to_owned()];
+    known.extend(
+        advertised_controls()
+            .iter()
+            .filter_map(|control| control["id"].as_str())
+            .map(str::to_owned),
+    );
+    if !known.iter().any(|id| id.as_str() == config_id) {
         return Err((-32002, "Unknown config option"));
     }
     let value = match request["params"]["value"].as_str() {
@@ -998,10 +1154,41 @@ fn set_config_option(
             .and_then(|mut file| file.write_all(record.as_bytes()))
             .map_err(|_| (-32603, "cannot write config state"))?;
     }
-    let current = if env::var_os("ACP_PEER_UNCONFIRMED").is_some_and(|flag| flag == "1") {
-        "stale".to_string()
-    } else {
-        value.clone()
+    delay_config_reply();
+    let unconfirmed = env::var_os("ACP_PEER_UNCONFIRMED").is_some_and(|flag| flag == "1");
+    let invalidates = env::var_os("ACP_PEER_INVALIDATES_EARLIER").is_some_and(|flag| flag == "1");
+    let history = applied.entry(session_id.to_string()).or_default();
+    history.push((config_id.to_string(), value.clone()));
+    let fresh = history.last().map(|(id, _)| id.as_str());
+    let mut controls = rotated_controls().unwrap_or_else(advertised_controls);
+    for (id, value) in history.iter() {
+        let Some(control) = controls
+            .iter_mut()
+            .find(|control| control["id"].as_str() == Some(id.as_str()))
+        else {
+            continue;
+        };
+        let reported = if unconfirmed {
+            "stale"
+        } else if invalidates && Some(id.as_str()) != fresh {
+            "invalidated"
+        } else {
+            value.as_str()
+        };
+        control["currentValue"] = json!(reported);
+    }
+    Ok(json!({"configOptions": controls}))
+}
+
+/// Splits `name=value` entries into advertised config options.
+fn named_options(entries: Option<OsString>) -> Vec<Value> {
+    let Some(entries) = entries else {
+        return Vec::new();
     };
-    Ok(json!({"configOptions": [{"id": config_id, "currentValue": current}]}))
+    entries
+        .to_string_lossy()
+        .split(',')
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect()
 }

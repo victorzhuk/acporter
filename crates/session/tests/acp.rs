@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use session::acp::{AcpError, Agent, Decision, PermissionOption, TurnSink, Update};
+use session::registry::{Pick, Selection};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -958,5 +959,126 @@ fn plain_sessions_still_open_without_a_role() {
     assert_eq!(
         fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
         format!("{session} 1\n")
+    );
+}
+
+const MODE_AND_EFFORT_CONTROLS: &str = r#"[
+    {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+    {"id": "reasoning_effort", "options": [{"name": "High", "value": "high"}]}
+]"#;
+
+fn mode_and_effort_bundle() -> Vec<Selection> {
+    vec![
+        Selection {
+            id: "mode".to_owned(),
+            pick: Pick::Name("Read-only".to_owned()),
+        },
+        Selection {
+            id: "reasoning_effort".to_owned(),
+            pick: Pick::Name("High".to_owned()),
+        },
+    ]
+}
+
+fn open_bundle(peer: &Peer, bundle: &[Selection]) -> Result<(String, Option<String>), AcpError> {
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    peer.agent
+        .new_session_with_bundle(peer.home(), bundle, LIMIT, &|| false)
+}
+
+#[test]
+fn a_bundle_applies_in_order_and_each_answer_reports_it() {
+    let peer = start_with_pairs(&[("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS)]);
+    let (session, model) =
+        open_bundle(&peer, &mode_and_effort_bundle()).expect("the advertised bundle is applied");
+    assert_eq!(model, None, "a mode bundle publishes no model");
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "mode read-only\nreasoning_effort high\n",
+        "the bundle applies in the configured order"
+    );
+    let mut sink = Record::default();
+    let stop = prompt(&peer.agent, &session, "notify", &mut sink).expect("notify turn");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(
+        sink.updates,
+        vec![
+            Update::Message {
+                text: "hello ".to_string()
+            },
+            Update::Message {
+                text: "world".to_string()
+            },
+            Update::Thought {
+                text: "thinking".to_string()
+            },
+            Update::ToolCall {
+                id: "call_1".to_string(),
+                title: Some("List files".to_string()),
+                kind: Some("execute".to_string()),
+                status: Some("pending".to_string()),
+            },
+            Update::ToolCall {
+                id: "call_1".to_string(),
+                title: None,
+                kind: None,
+                status: Some("completed".to_string()),
+            },
+            Update::Other {
+                kind: "future_kind".to_string()
+            },
+            Update::Message {
+                text: "config:mode=read-only;config:reasoning_effort=high;".to_string()
+            },
+        ],
+        "the answer reports the applied selections in order before the reply"
+    );
+}
+
+#[test]
+fn a_later_selection_matches_the_fresh_control_state() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+        (
+            "ACP_PEER_ROTATED_CONTROLS",
+            r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+                {"id": "reasoning_effort", "options": [{"name": "High", "value": "high-rotated"}]}]"#,
+        ),
+    ]);
+    let (session, _) = open_bundle(&peer, &mode_and_effort_bundle())
+        .expect("the rotated state confirms the bundle");
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "mode read-only\nreasoning_effort high-rotated\n",
+        "the second selection matches the first apply reply, not the launch list"
+    );
+    assert!(
+        !peer.home().join("prompts.log").exists(),
+        "opening a bundle sends no prompt"
+    );
+    let _ = session;
+}
+
+#[test]
+fn a_later_apply_invalidates_an_earlier_selection() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+        ("ACP_PEER_INVALIDATES_EARLIER", "1"),
+    ]);
+    let refused = open_bundle(&peer, &mode_and_effort_bundle());
+    match refused {
+        Err(AcpError::Protocol { reason }) => {
+            assert_eq!(reason, "requested selection was not confirmed");
+        }
+        other => panic!("expected an unconfirmed bundle, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "mode read-only\nreasoning_effort high\n",
+        "both selections applied before the confirmation refused"
+    );
+    assert!(
+        !peer.home().join("prompts.log").exists(),
+        "an invalidated bundle prompts nothing"
     );
 }

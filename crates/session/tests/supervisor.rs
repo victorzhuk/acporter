@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use session::acp::{Decision, Permission, TurnSink};
 use session::manager::Manager;
 use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, ToolKind, ToolStatus};
 use session::registry::Registry;
-use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, TurnToken};
+use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, Turn, TurnToken};
 use tempfile::TempDir;
 
 struct Quiet;
@@ -41,17 +42,27 @@ struct Bench {
     manager: Manager,
 }
 
-fn write_registry(path: &Path) {
+fn source_table(name: &str) -> String {
     let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
-    let text = format!(
-        "[sources.peer]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\"]\n",
+    format!(
+        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\"]\n",
         peer.display(),
-    );
+    )
+}
+
+fn write_registry(path: &Path, extra: &str) {
+    let mut text = source_table("peer");
+    text.push_str(extra);
     fs::write(path, text).unwrap();
 }
 
 fn setup(limits: Limits, vars: &[(&str, &str)]) -> Bench {
-    setup_with(limits, vars, observe::discard())
+    setup_with(limits, vars, observe::discard(), "")
+}
+
+/// `setup` with an extra registry body, typically `[[agent]]` tables.
+fn setup_agent(limits: Limits, vars: &[(&str, &str)], extra: &str) -> Bench {
+    setup_with(limits, vars, observe::discard(), extra)
 }
 
 struct Recorder {
@@ -69,20 +80,22 @@ fn setup_observed(limits: Limits, vars: &[(&str, &str)]) -> (Bench, Arc<Mutex<Ve
     let observer = Arc::new(Recorder {
         facts: Arc::clone(&facts),
     });
-    (setup_with(limits, vars, observer), facts)
+    let bench = setup_with(limits, vars, observer, "");
+    (bench, facts)
 }
 
 fn setup_with(
     limits: Limits,
     vars: &[(&str, &str)],
     observer: Arc<dyn observe::Observer>,
+    extra: &str,
 ) -> Bench {
     let connect =
         || Manager::connect(|name| std::env::var_os(name)).expect("reachable user manager");
     let control = connect();
     let registry_home = tempfile::tempdir().unwrap();
     let registry_file = registry_home.path().join("sources.toml");
-    write_registry(&registry_file);
+    write_registry(&registry_file, extra);
     let registry = Registry::load(&registry_file, control.uid()).expect("registry");
     let state = tempfile::tempdir().unwrap();
     fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -1147,6 +1160,408 @@ fn deadlines_report_their_phase() {
     );
 }
 
+const MODE_CONTROL: &str =
+    r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}]"#;
+const MODE_AND_EFFORT_CONTROLS: &str = r#"[
+    {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+    {"id": "reasoning_effort", "options": [{"name": "High", "value": "high"}]}
+]"#;
+const MODEL_CONTROLS: &str = r#"[
+    {"id": "model", "options": [
+        {"name": "Gemini 3.8 Flash", "value": "opaque"},
+        {"name": "Hidden Path", "value": "/opt/models/x"}
+    ]}
+]"#;
+
+const PROBE_WITH_GHOST: &str = r#"
+[sources.ghost]
+command = "acporter-no-such-binary-7f3a"
+args = []
+
+[[agent]]
+name = "probe"
+description = "Probes bundles"
+
+[[agent.bind]]
+source = "ghost"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+"#;
+
+const PROBE_WITH_EFFORT: &str = r#"
+[[agent]]
+name = "probe"
+description = "Probes bundles"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }, { id = "reasoning_effort", name = "High" }]
+"#;
+
+const PROBE_AND_DISABLED: &str = r#"
+[[agent]]
+name = "probe"
+description = "Probes bundles"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent]]
+name = "off"
+description = "Switched off"
+disabled = true
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+"#;
+
+const MODEL_AGENTS: &str = r#"
+[[agent]]
+name = "named"
+description = "Selects the approved display name"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", value = "opaque" }]
+
+[[agent]]
+name = "hidden"
+description = "Selects an unapproved path"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", name = "Hidden Path" }]
+"#;
+
+const REVIEWER_AGENT: &str = r#"
+[[agent]]
+name = "reviewer"
+description = "Reviews without editing"
+read_only = true
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+"#;
+
+fn writer_with_codex_registry() -> String {
+    let mut text = source_table("codex");
+    text.push_str(
+        r#"
+[[agent]]
+name = "writer"
+description = "Writes the workspace"
+
+[[agent.bind]]
+source = "codex"
+set = [{ id = "mode", name = "Read-only" }]
+"#,
+    );
+    text
+}
+
+fn spawn_agent<'a>(
+    supervisor: &'a Supervisor,
+    name: &str,
+    source: Option<&str>,
+    workspace: &'a Path,
+    prompt: &'a str,
+) -> impl Fn() -> Result<Turn, Fault> + 'a {
+    let spawn = Spawn::Agent {
+        name: name.to_string(),
+        source: source.map(str::to_string),
+    };
+    move || supervisor.spawn(&mut Quiet, &spawn, workspace, prompt, &|| false, None)
+}
+
+fn an_agent_starts_its_first_runnable_binding() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        PROBE_WITH_GHOST,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_agent(&bench.supervisor, "probe", None, ws.path(), "notify")()
+        .expect("spawn over the first runnable binding");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, "hello worldconfig:mode=read-only;");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].source, "peer");
+    assert_eq!(status[0].agent.as_deref(), Some("probe"));
+    assert_eq!(status[0].model, None);
+    let handle = turn.handle.expect("handle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn a_pinned_binding_never_falls_through() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        PROBE_WITH_GHOST,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent(
+        &bench.supervisor,
+        "probe",
+        Some("ghost"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::AgentUnavailable),
+        "expected AgentUnavailable, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn an_unknown_or_disabled_agent_starts_no_worker() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        PROBE_AND_DISABLED,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    for name in ["missing", "off"] {
+        let error = spawn_agent(&bench.supervisor, name, None, ws.path(), "notify")().unwrap_err();
+        assert!(
+            matches!(error, Fault::UnknownAgent),
+            "expected UnknownAgent for {name}, got {error}"
+        );
+    }
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_bundle_is_applied_in_order_before_the_prompt() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS)],
+        PROBE_WITH_EFFORT,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_agent(&bench.supervisor, "probe", None, ws.path(), "notify")()
+        .expect("spawn with the bundle");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(
+        turn.answer,
+        "hello worldconfig:mode=read-only;config:reasoning_effort=high;"
+    );
+    let state_dir = only_state_dir(&bench);
+    assert_eq!(
+        fs::read_to_string(state_dir.join("config.log")).unwrap(),
+        "mode read-only\nreasoning_effort high\n"
+    );
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status[0].source, "peer");
+    assert_eq!(status[0].agent.as_deref(), Some("probe"));
+    let handle = turn.handle.expect("handle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn an_unconfirmed_bundle_reclaims_the_worker_without_a_prompt() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+            ("ACP_PEER_UNCONFIRMED", "1"),
+        ],
+        PROBE_WITH_EFFORT,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent(&bench.supervisor, "probe", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::Protocol { reason } if *reason == "requested selection was not confirmed"
+        ),
+        "expected the unconfirmed refusal, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+/// Watches the worker state root while the spawn is in flight and records
+/// the largest config line count the fixture ever persisted.
+fn watch_config_lines(
+    bench: &Bench,
+    stop: Arc<AtomicBool>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<usize>>) {
+    let observed = Arc::new(Mutex::new(0usize));
+    let state_root = bench.state.path().to_path_buf();
+    let seen = Arc::clone(&observed);
+    let watcher = thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            if let Ok(entries) = fs::read_dir(&state_root)
+                && let Some(Ok(entry)) = entries.into_iter().next()
+                && let Ok(text) = fs::read_to_string(entry.path().join("config.log"))
+            {
+                let lines = text.lines().count();
+                let mut guard = seen.lock().unwrap();
+                if lines > *guard {
+                    *guard = lines;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    (watcher, observed)
+}
+
+fn a_cancelled_partial_bundle_reclaims_the_worker_without_a_prompt() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+            ("ACP_PEER_CONFIG_DELAY_MS", "900"),
+        ],
+        PROBE_WITH_EFFORT,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    let (watcher, observed) = watch_config_lines(&bench, Arc::clone(&watcher_stop));
+    let cancelled = {
+        let stop = Arc::clone(&stop);
+        move || stop.load(Ordering::Acquire)
+    };
+    let stopper = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Release);
+        })
+    };
+    let spawn = Spawn::Agent {
+        name: "probe".to_string(),
+        source: None,
+    };
+    let error = bench
+        .supervisor
+        .spawn(&mut Quiet, &spawn, ws.path(), "notify", &cancelled, None)
+        .unwrap_err();
+    stopper.join().unwrap();
+    watcher_stop.store(true, Ordering::Release);
+    watcher.join().unwrap();
+    assert!(
+        matches!(error, Fault::Cancelled),
+        "expected Cancelled, got {error}"
+    );
+    assert!(
+        *observed.lock().unwrap() <= 1,
+        "a partial bundle recorded more than one selection"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn the_bundle_shares_one_startup_deadline() {
+    let bench = setup_agent(
+        Limits {
+            start_timeout: Duration::from_millis(1500),
+            ..Limits::default()
+        },
+        &[
+            ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+            ("ACP_PEER_CONFIG_DELAY_MS", "900"),
+        ],
+        PROBE_WITH_EFFORT,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent(&bench.supervisor, "probe", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(error, Fault::Timeout),
+        "expected the shared startup deadline, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_catalog_model_selection_publishes_only_an_approved_display_name() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODEL_CONTROLS)],
+        MODEL_AGENTS,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let approved = spawn_agent(&bench.supervisor, "named", None, ws.path(), "notify")()
+        .expect("spawn with the approved display name");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status[0].agent.as_deref(), Some("named"));
+    assert_eq!(status[0].model.as_deref(), Some("Gemini 3.8 Flash"));
+    bench
+        .supervisor
+        .close(&approved.handle.expect("handle"), ws.path())
+        .expect("close");
+
+    let ws2 = tempfile::tempdir().unwrap();
+    spawn_agent(&bench.supervisor, "hidden", None, ws2.path(), "notify")()
+        .expect("spawn with the unapproved path");
+    let status = bench.supervisor.status(ws2.path(), None).unwrap();
+    assert_eq!(status[0].agent.as_deref(), Some("hidden"));
+    assert_eq!(status[0].model, None);
+}
+
+fn an_unqualified_read_only_binding_is_unavailable() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        REVIEWER_AGENT,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    for pin in [None, Some("peer")] {
+        let error =
+            spawn_agent(&bench.supervisor, "reviewer", pin, ws.path(), "review")().unwrap_err();
+        assert!(
+            matches!(error, Fault::AgentUnavailable),
+            "expected AgentUnavailable for pin {pin:?}, got {error}"
+        );
+    }
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_writable_agent_writes_the_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    let alias = tempfile::tempdir().unwrap();
+    let alias_link = alias.path().join("link");
+    symlink(ws.path(), &alias_link).expect("workspace alias symlink");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            (
+                "ACP_PEER_PROBE_ALIAS",
+                alias_link.to_str().expect("unicode alias path"),
+            ),
+        ],
+        &writer_with_codex_registry(),
+    );
+    let turn = spawn_agent(&bench.supervisor, "writer", None, ws.path(), "write-probe")()
+        .expect("spawn the writable agent");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let report = "write-probe: launch=ok self=ok nested=ok child=ok alias=ok";
+    assert_eq!(
+        turn.answer,
+        format!("{report}config:mode=read-only;"),
+        "the probe reports every write and the applied selection"
+    );
+    let handle = turn.handle.expect("handle");
+    let again = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "write-probe", &|| false)
+        .expect("second probe turn");
+    assert_eq!(again.answer, format!("{report}config:mode=read-only;"));
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -1171,10 +1586,46 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 10] = [
+    let scenarios: [(&str, fn()); 20] = [
+        (
+            "a_bundle_is_applied_in_order_before_the_prompt",
+            a_bundle_is_applied_in_order_before_the_prompt,
+        ),
+        (
+            "a_cancelled_partial_bundle_reclaims_the_worker_without_a_prompt",
+            a_cancelled_partial_bundle_reclaims_the_worker_without_a_prompt,
+        ),
+        (
+            "a_catalog_model_selection_publishes_only_an_approved_display_name",
+            a_catalog_model_selection_publishes_only_an_approved_display_name,
+        ),
         (
             "a_confirmed_but_unapproved_model_stays_unpublished",
             a_confirmed_but_unapproved_model_stays_unpublished,
+        ),
+        (
+            "a_pinned_binding_never_falls_through",
+            a_pinned_binding_never_falls_through,
+        ),
+        (
+            "a_writable_agent_writes_the_workspace",
+            a_writable_agent_writes_the_workspace,
+        ),
+        (
+            "an_agent_starts_its_first_runnable_binding",
+            an_agent_starts_its_first_runnable_binding,
+        ),
+        (
+            "an_unconfirmed_bundle_reclaims_the_worker_without_a_prompt",
+            an_unconfirmed_bundle_reclaims_the_worker_without_a_prompt,
+        ),
+        (
+            "an_unknown_or_disabled_agent_starts_no_worker",
+            an_unknown_or_disabled_agent_starts_no_worker,
+        ),
+        (
+            "an_unqualified_read_only_binding_is_unavailable",
+            an_unqualified_read_only_binding_is_unavailable,
         ),
         (
             "answer_budget_terminates_the_turn",
@@ -1189,6 +1640,7 @@ fn main() {
             cancel_binds_to_the_admitted_token,
         ),
         ("cancel_races_and_reclaims", cancel_races_and_reclaims),
+        ("deadlines_report_their_phase", deadlines_report_their_phase),
         ("facts_follow_one_turn", facts_follow_one_turn),
         (
             "idle_session_closes_after_its_ttl",
@@ -1202,7 +1654,10 @@ fn main() {
             "the_approved_multiword_model_publishes",
             the_approved_multiword_model_publishes,
         ),
-        ("deadlines_report_their_phase", deadlines_report_their_phase),
+        (
+            "the_bundle_shares_one_startup_deadline",
+            the_bundle_shares_one_startup_deadline,
+        ),
     ];
     if !ignored {
         println!("running 0 tests");
