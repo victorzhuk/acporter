@@ -8,10 +8,11 @@ use std::{
 
 use crate::launch::BASE_ENV;
 
-const PACKAGED: [(&str, &str); 3] = [
+const PACKAGED: [(&str, &str); 4] = [
     ("agy", include_str!("../profiles/agy.toml")),
     ("dsh", include_str!("../profiles/dsh.toml")),
     ("omp", include_str!("../profiles/omp.toml")),
+    ("droid", include_str!("../profiles/droid.toml")),
 ];
 
 const COMMAND_SHAPE: &str =
@@ -583,11 +584,19 @@ fn trust(path: &Path, owner: u32) -> Result<Option<PathBuf>, RegistryError> {
 
 #[cfg(test)]
 mod tests {
-    use super::line_column;
+    use super::{line_column, packaged};
 
     #[test]
     fn line_column_is_one_based() {
         assert_eq!(line_column("a\nbc", 3), (2, 2));
         assert_eq!(line_column("ab", 0), (1, 1));
+    }
+
+    #[test]
+    fn packaged_names_are_the_shipped_profiles() {
+        assert_eq!(
+            packaged().unwrap().into_keys().collect::<Vec<_>>(),
+            ["agy", "droid", "dsh", "omp"],
+        );
     }
 }

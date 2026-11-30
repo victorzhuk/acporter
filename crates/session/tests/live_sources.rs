@@ -79,18 +79,9 @@ fn start(
     Worker::spawn(&mut command).unwrap()
 }
 
-fn probe(name: &str) {
-    let scratch = tempfile::tempdir().unwrap();
-    let registry = Registry::load(
-        &scratch.path().join("absent.toml"),
-        owner_of(scratch.path()),
-    )
-    .unwrap();
-    let source = registry.source(name).unwrap().clone();
-    let search_path = std::env::var_os("PATH").unwrap();
-
+fn version(registry: &Registry, name: &str, search_path: &OsStr) -> String {
     let mut version = std::process::Command::new(
-        match launch::command(&registry, name, &search_path, Path::new("/"), |_| None) {
+        match launch::command(registry, name, search_path, Path::new("/"), |_| None) {
             Ok(command) => command.get_program().to_owned(),
             Err(LaunchError::ExecutableNotFound { command }) => {
                 panic!("executable missing: {command}")
@@ -102,14 +93,27 @@ fn probe(name: &str) {
     .output()
     .unwrap();
     version.stderr.clear();
-    let version = String::from_utf8_lossy(&version.stdout)
+    String::from_utf8_lossy(&version.stdout)
         .lines()
         .next()
         .unwrap_or_default()
         .trim()
         .chars()
         .take(60)
-        .collect::<String>();
+        .collect::<String>()
+}
+
+fn probe(name: &str) {
+    let scratch = tempfile::tempdir().unwrap();
+    let registry = Registry::load(
+        &scratch.path().join("absent.toml"),
+        owner_of(scratch.path()),
+    )
+    .unwrap();
+    let source = registry.source(name).unwrap().clone();
+    let search_path = std::env::var_os("PATH").unwrap();
+
+    let version = version(&registry, name, &search_path);
 
     let dir = |prefix: &str| tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
     let (home_a, home_b, home_c) = (dir("acp-home-a-"), dir("acp-home-b-"), dir("acp-home-c-"));
@@ -265,4 +269,76 @@ fn live_omp() {
 #[ignore]
 fn live_dsh() {
     probe("dsh");
+}
+
+#[test]
+#[ignore]
+fn live_droid() {
+    let scratch = tempfile::tempdir().unwrap();
+    let registry = Registry::load(
+        &scratch.path().join("absent.toml"),
+        owner_of(scratch.path()),
+    )
+    .unwrap();
+    let search_path = std::env::var_os("PATH").unwrap();
+    let droid_version = version(&registry, "droid", &search_path);
+
+    let dir = |prefix: &str| tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+    let (home_a, home_b) = (dir("acp-home-a-"), dir("acp-home-b-"));
+    let (work_a, work_b) = (dir("acp-work-a-"), dir("acp-work-b-"));
+    let mut worker_a = start(&registry, "droid", &search_path, home_a.path(), &[]);
+    let mut worker_b = start(&registry, "droid", &search_path, home_b.path(), &[]);
+
+    let (method, params) = initialize();
+    let (init_a, passed_a) = value(&worker_a.call(1, method, params.clone(), INIT));
+    let (init_b, passed_b) = value(&worker_b.call(1, method, params, INIT));
+
+    let (method, params) = session_new(work_a.path());
+    let reply_a = worker_a.call(2, method, params, SESSION);
+    let (method, params) = session_new(work_b.path());
+    let reply_b = worker_b.call(2, method, params, SESSION);
+    worker_a.finish();
+    worker_b.finish();
+
+    let config_ids = |reply: &Reply| match reply {
+        Reply::Result(result) => result["configOptions"]
+            .as_array()
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|option| option["id"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    println!(
+        "DROID_CONFIG_IDS | a:{} | b:{}",
+        config_ids(&reply_a),
+        config_ids(&reply_b),
+    );
+
+    let (session_a, session_passed_a) = value(&reply_a);
+    let (session_b, session_passed_b) = value(&reply_b);
+    let a = Steps {
+        values: [init_a, session_a, "not-run".to_owned()],
+        passed: [passed_a, session_passed_a, false],
+    };
+    let b = Steps {
+        values: [init_b, session_b, "not-run".to_owned()],
+        passed: [passed_b, session_passed_b, false],
+    };
+    println!(
+        "LIVE_RECORD | droid | {droid_version} | none | {} | {} | not-exercised | not-checked | not-exercised | none",
+        a.pair(&b, 0),
+        a.pair(&b, 1),
+    );
+
+    assert!(
+        a.passed[0] && b.passed[0],
+        "droid: initialize failed: {}/{}",
+        a.values[0],
+        b.values[0],
+    );
 }

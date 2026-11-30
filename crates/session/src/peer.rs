@@ -61,7 +61,9 @@ pub(crate) fn parse_control_group(text: &str) -> Option<&str> {
 
 /// The parent hosts the controller attribution knows. `tern` is the shell
 /// the omp host runs under, so it maps to its host.
-const KNOWN_HOSTS: [&str; 7] = ["codex", "agy", "omp", "dsh", "pi", "gemini", "tern"];
+const KNOWN_HOSTS: [&str; 8] = [
+    "codex", "agy", "omp", "dsh", "pi", "gemini", "tern", "droid",
+];
 
 /// How many ancestry hops `/proc/<pid>` walk may take before giving up.
 const ANCESTRY_HOPS: usize = 16;
@@ -161,6 +163,8 @@ mod tests {
         assert_eq!(host_name("agy"), Some("agy".to_owned()));
         assert_eq!(host_name("tern"), Some("omp".to_owned()));
         assert_eq!(host_name(" GEMINI "), Some("gemini".to_owned()));
+        assert_eq!(host_name("droid"), Some("droid".to_owned()));
+        assert_eq!(host_name(" DROID "), Some("droid".to_owned()));
         assert_eq!(host_name("zsh"), None);
         assert_eq!(host_name("acporter"), None);
     }

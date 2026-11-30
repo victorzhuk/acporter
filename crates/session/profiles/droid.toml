@@ -1,0 +1,3 @@
+[sources.droid]
+command = "droid"
+args = ["exec", "--output-format", "acp"]

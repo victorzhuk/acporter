@@ -47,7 +47,7 @@ fn packaged_profiles_match_profile_files() {
                 .into_owned()
         })
         .collect();
-    let names: BTreeSet<String> = ["agy", "dsh", "omp"]
+    let names: BTreeSet<String> = ["agy", "dsh", "droid", "omp"]
         .into_iter()
         .map(String::from)
         .collect();
@@ -60,7 +60,7 @@ fn packaged_profiles_match_profile_files() {
 #[test]
 fn missing_user_registry_loads_packaged_profiles() {
     let registry = packaged();
-    for name in ["agy", "dsh", "omp"] {
+    for name in ["agy", "dsh", "droid", "omp"] {
         registry.source(name).unwrap();
     }
 }
