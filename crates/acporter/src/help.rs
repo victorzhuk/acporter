@@ -83,11 +83,12 @@ Example:
         body: "Start a session in this directory and run PROMPT as its
 first turn.
 
-SOURCE names a packaged profile ('omp', 'dsh', 'agy') or a source
-from '[sources.<name>]' in the registry configuration; registered
-parent hosts are not sources themselves. The session belongs to
-the directory of this call: run 'send', 'status' and 'close' from
-the same directory and copy the full handle from the result.
+SOURCE names a packaged profile ('omp', 'dsh', 'agy', 'droid') or
+a source from '[sources.<name>]' in the registry configuration;
+registered parent hosts are not sources themselves. The session
+belongs to the directory of this call: run 'send', 'status' and
+'close' from the same directory and copy the full handle from the
+result.
 
 ROLE selects a role the source advertises, by value in its 'role'
 options or by the exact name of a model option. The daemon and
@@ -218,11 +219,12 @@ Example:
         body: "Print how to register a parent host, or verify an applied
 one.
 
-HOST is one of agy, codex, dsh, omp, pi. codex and omp accept a
-profile with '--profile <NAME>'; dsh requires an existing profile;
-pi and agy take none. Without '--verify' the registration steps
-are printed for you to apply; with '--verify' an applied
-registration is checked and one JSON line reports the result.
+HOST is one of agy, codex, droid, dsh, omp, pi. codex and omp
+accept a profile with '--profile <NAME>'; dsh requires an existing
+profile; pi, agy, and droid take none. Without '--verify' the
+registration steps are printed for you to apply; with '--verify' an
+applied registration is checked and one JSON line reports the
+result.
 
   HOST              Host to register or verify.
   --profile <NAME>  Existing profile of the host to register.

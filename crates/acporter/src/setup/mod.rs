@@ -4,6 +4,7 @@
 
 mod agy;
 mod codex;
+mod droid;
 mod dsh;
 mod omp;
 mod pi;
@@ -286,7 +287,13 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 format!("agy does not accept --profile. {}", help::usage("setup")),
             ));
         }
-        "pi" | "codex" | "omp" | "dsh" | "agy" => {}
+        "droid" if profile.is_some() => {
+            return Err((
+                2,
+                format!("droid does not accept --profile. {}", help::usage("setup")),
+            ));
+        }
+        "pi" | "codex" | "omp" | "dsh" | "agy" | "droid" => {}
         _ => {
             return Err((
                 2,
@@ -308,6 +315,18 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             Box::new(omp::host(profile.as_deref(), get).map_err(|error| fail(host_name, error))?)
         }
         "agy" => Box::new(agy::host(get).map_err(|error| fail(host_name, error))?),
+        "droid" => {
+            let cwd = env::current_dir().map_err(|error| {
+                fail(
+                    host_name,
+                    SetupError::Unrecognized {
+                        source: PathBuf::from("the working directory"),
+                        reason: format!("cannot be located ({error})"),
+                    },
+                )
+            })?;
+            Box::new(droid::host(&cwd, get).map_err(|error| fail(host_name, error))?)
+        }
         _ => Box::new(
             dsh::host(profile.as_deref().expect("dsh requires a profile"), get)
                 .map_err(|error| fail(host_name, error))?,

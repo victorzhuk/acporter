@@ -87,7 +87,10 @@ fn is_omp_profile(name: &str) -> bool {
     name.len() <= 64 && chars.all(|rest| matches!(rest, 'a'..='z' | '0'..='9' | '.' | '_' | '-'))
 }
 
-fn json_entry(root: &Map<String, Value>, source: &Path) -> Result<Option<Value>, SetupError> {
+pub(super) fn json_entry(
+    root: &Map<String, Value>,
+    source: &Path,
+) -> Result<Option<Value>, SetupError> {
     match root.get("mcpServers") {
         Some(Value::Object(servers)) => Ok(servers.get("acporter").cloned()),
         Some(_) => Err(SetupError::Unrecognized {

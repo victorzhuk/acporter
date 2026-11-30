@@ -223,9 +223,26 @@ fn setup_mistakes_get_specific_reasons() {
             "agy does not accept --profile",
         ),
         (vec!["setup", "dsh"], "dsh requires --profile <NAME>"),
+        (
+            vec!["setup", "droid", "--profile", "x"],
+            "droid does not accept --profile",
+        ),
     ] {
         assert_usage(&args, &format!("acporter: {reason}. {suffix}"));
     }
+}
+
+#[test]
+fn setup_help_names_droid() {
+    let output = run(&["help", "setup"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("droid"), "{stdout}");
 }
 
 #[test]

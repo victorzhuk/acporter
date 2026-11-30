@@ -1,16 +1,18 @@
 //! `acporter setup` acceptance over a disposable home: the printed
-//! registration, the verify verdicts and the five-host matrix. The default
-//! tier runs headless. The `#[ignore]d` host tier applies the printed
-//! registration with `pi`, `codex`, `omp`, `dsh` and `agy` and asserts its
-//! prerequisites instead of skipping.
+//! registration, the verify verdicts and the six-host matrix. The default
+//! tier runs headless. The `#[ignore]`d host tier applies the printed
+//! registration with `pi`, `codex`, `omp`, `dsh`, `agy` and `droid` and
+//! asserts its prerequisites instead of skipping.
 
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
-    time::SystemTime,
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::{Value, json};
@@ -64,6 +66,17 @@ fn base_env(command: &mut Command, home: &Path) {
 fn run(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(EXE);
     command.args(args);
+    base_env(&mut command, home);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().expect("acporter runs")
+}
+
+/// One `acporter setup` child over the base environment, started in `cwd`.
+fn run_from(cwd: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(EXE);
+    command.args(args).current_dir(cwd);
     base_env(&mut command, home);
     for (name, value) in env {
         command.env(name, value);
@@ -162,13 +175,13 @@ fn write_codex_fixture(home: &Path, text: &str) -> PathBuf {
     destination
 }
 
-/// Writes an executable fake `codex` under `<home>/bin` that prints `body`
-/// for any invocation, and returns its directory for `PATH`.
-fn write_codex_fake(home: &Path, body: &str) -> PathBuf {
+/// Writes an executable fake `program` under `<home>/bin` that prints
+/// `body` for any invocation, and returns its directory for `PATH`.
+fn write_fake(home: &Path, program: &str, body: &str) -> PathBuf {
     let bin = home.join("bin");
     fs::create_dir_all(&bin).expect("fake bin directory");
-    let fake = bin.join("codex");
-    fs::write(&fake, body).expect("fake codex written");
+    let fake = bin.join(program);
+    fs::write(&fake, body).expect("fake written");
     set_mode(&fake, 0o755);
     bin
 }
@@ -194,6 +207,51 @@ fn path_with(dir: &Path) -> String {
         "{}:{}",
         dir.display(),
         std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// Writes the droid fixture `.factory/mcp.json` under the sandbox home.
+fn write_droid_fixture(home: &Path, text: &str) -> PathBuf {
+    write_droid_file(&home.join(".factory/mcp.json"), text)
+}
+
+/// Writes a droid fixture at an explicit path; a project layer or an
+/// override destination does not sit under the home.
+fn write_droid_file(path: &Path, text: &str) -> PathBuf {
+    fs::create_dir_all(path.parent().expect("fixture parent")).expect("factory directory");
+    fs::write(path, text).expect("fixture written");
+    path.to_path_buf()
+}
+
+/// One stored acporter entry as droid writes it, with `extra` overlaid.
+fn droid_registration(extra: &[(&str, Value)]) -> String {
+    let mut entry = json!({
+        "type": "stdio",
+        "command": EXE,
+        "args": ["stdio-bridge"],
+        "disabled": false,
+    });
+    for (name, value) in extra {
+        entry[name] = value.clone();
+    }
+    json!({"mcpServers": {"acporter": entry}}).to_string()
+}
+
+/// The connected row `droid mcp list` prints for the registered launch.
+const DROID_CONNECTED_ROW: &str = "acporter  connected  user    stdio          4  2025-11-25";
+
+/// One `droid mcp list` body: the status header plus `rows`, and when
+/// `record_env` is set the child logs `cwd=<dir>`, its
+/// `FACTORY_HOME_OVERRIDE`, and its locale and arguments to the file named
+/// by `ACP_FAKE_LOG`.
+fn droid_list_body(rows: &str, record_env: bool) -> String {
+    let record = if record_env {
+        "if [ -n \"$ACP_FAKE_LOG\" ]; then\n  printf 'cwd=%s\\n' \"$(pwd)\" >> \"$ACP_FAKE_LOG\"\n  printf 'override=%s\\n' \"${FACTORY_HOME_OVERRIDE-}\" >> \"$ACP_FAKE_LOG\"\n  printf '%s|%s|%s\\n' \"$LC_ALL\" \"$LANG\" \"$*\" >> \"$ACP_FAKE_LOG\"\nfi\n"
+    } else {
+        ""
+    };
+    format!(
+        "#!/bin/sh\n{record}cat <<'EOF'\nConnecting to configured MCP servers to check status...\nSERVER    STATUS     SOURCE  TRANSPORT  TOOLS  PROTOCOL\n{rows}\nEOF\n"
     )
 }
 
@@ -248,7 +306,7 @@ fn omp_registration() -> String {
 
 #[test]
 fn instructions_name_the_registration_and_write_nothing() {
-    for host in ["agy", "codex", "pi", "omp", "dsh"] {
+    for host in ["agy", "codex", "pi", "omp", "dsh", "droid"] {
         let home = tempfile::tempdir().expect("temporary home");
         let mut args: Vec<&str> = vec!["setup", host];
         let flag = if host == "dsh" {
@@ -354,6 +412,19 @@ fn instructions_name_the_registration_and_write_nothing() {
                 );
                 assert_trimmed_line(&output, &format!("command: '{EXE}'"));
                 assert_trimmed_line(&output, "- stdio-bridge");
+            }
+            "droid" => {
+                assert_line(
+                    &output,
+                    &format!("droid mcp add acporter {EXE} stdio-bridge"),
+                );
+                assert_line(
+                    &output,
+                    &format!(
+                        "This writes {}.",
+                        home.path().join(".factory/mcp.json").display()
+                    ),
+                );
             }
             _ => unreachable!(),
         }
@@ -754,6 +825,516 @@ fn verify_refuses_each_bad_state_without_writing() {
 }
 
 #[test]
+fn droid_verify_reports_the_registration_without_writing() {
+    fn expect_refusal(
+        name: &str,
+        cwd: &Path,
+        home: &Path,
+        env: &[(&str, &str)],
+        named: Option<&Path>,
+        fragments: &[&str],
+        before: &Tree,
+    ) {
+        let output = run_from(cwd, home, &["setup", "droid", "--verify"], env);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{name} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(
+            text.starts_with("acporter: setup droid: "),
+            "{name}: {text}"
+        );
+        for fragment in fragments {
+            assert!(text.contains(fragment), "{name}: {text}");
+        }
+        if let Some(named) = named {
+            assert!(
+                text.contains(named.to_str().expect("utf-8 path")),
+                "{name}: {text}"
+            );
+        }
+        assert_eq!(&tree(home), before, "{name} verify wrote");
+    }
+
+    let absent_home = tempfile::tempdir().expect("temporary home");
+    let destination = absent_home.path().join(".factory/mcp.json");
+    let before = tree(absent_home.path());
+    expect_refusal(
+        "absent",
+        absent_home.path(),
+        absent_home.path(),
+        &[],
+        Some(&destination),
+        &["does not register acporter"],
+        &before,
+    );
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_droid_fixture(home.path(), &droid_registration(&[]));
+    let bin = write_fake(
+        home.path(),
+        "droid",
+        &droid_list_body(DROID_CONNECTED_ROW, true),
+    );
+    let path = path_with(&bin);
+    let log = home.path().join("fake-droid.log");
+    let before_stat = stat(&destination);
+    let env = [
+        ("PATH", path.as_str()),
+        ("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")),
+    ];
+    let output = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &env,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "droid",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "droid mcp list, bridge tools/list",
+        })
+    );
+    assert_eq!(stat(&destination), before_stat, "verify wrote the file");
+    let recorded = fs::read_to_string(&log).expect("the fake recorded its run");
+    assert!(
+        recorded.lines().any(|line| line == "cwd=/"),
+        "the readback left the safe directory: {recorded}"
+    );
+    let repeat = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &env,
+    );
+    assert_eq!(repeat.status.code(), Some(0), "{}", stderr_of(&repeat));
+    assert_eq!(repeat.stdout, output.stdout, "the second verify differs");
+
+    for (name, fixture, fake, fragments, named_under_cwd) in [
+        (
+            "mismatch",
+            droid_registration(&[("command", json!("/bin/other"))]),
+            droid_list_body(DROID_CONNECTED_ROW, true),
+            vec!["already registers acporter with a different command"],
+            false,
+        ),
+        (
+            "disabled",
+            droid_registration(&[("disabled", json!(true))]),
+            String::new(),
+            vec!["disables acporter"],
+            false,
+        ),
+        (
+            "invalid json",
+            "{ this is not json".to_owned(),
+            String::new(),
+            vec!["not a JSON object"],
+            false,
+        ),
+        (
+            "missing row",
+            droid_registration(&[]),
+            droid_list_body(
+                "other      failed    project  stdio          \u{2014}  \u{2014}",
+                false,
+            ),
+            vec![
+                "did not report a working acporter registration",
+                "(the effective acporter registration comes from droid mcp list)",
+            ],
+            false,
+        ),
+        (
+            "nonzero exit",
+            droid_registration(&[]),
+            "#!/bin/sh\nexit 3\n".to_owned(),
+            vec!["(exit 3)"],
+            false,
+        ),
+        (
+            "wrong state",
+            droid_registration(&[]),
+            droid_list_body(
+                "acporter  failed  user    stdio          \u{2014}  \u{2014}",
+                false,
+            ),
+            vec!["(the acporter row is not connected)"],
+            false,
+        ),
+        (
+            "state prefix",
+            droid_registration(&[]),
+            droid_list_body(
+                "acporter  connected-x  user    stdio          \u{2014}  \u{2014}",
+                false,
+            ),
+            vec!["(the acporter row is not connected)"],
+            false,
+        ),
+        (
+            "unexpected source",
+            droid_registration(&[]),
+            droid_list_body(
+                "acporter  connected  project  stdio          4  2025-11-25",
+                false,
+            ),
+            vec!["(the effective acporter registration comes from droid mcp list)"],
+            false,
+        ),
+        (
+            "host missing",
+            droid_registration(&[]),
+            String::new(),
+            vec!["droid is not on PATH"],
+            false,
+        ),
+        (
+            "project shadow",
+            droid_registration(&[]),
+            droid_list_body(DROID_CONNECTED_ROW, true),
+            vec!["already registers acporter with a different command"],
+            true,
+        ),
+        (
+            "project match",
+            droid_registration(&[]),
+            droid_list_body(DROID_CONNECTED_ROW, true),
+            vec!["the effective acporter registration comes from"],
+            true,
+        ),
+        (
+            "project invalid",
+            droid_registration(&[]),
+            droid_list_body(DROID_CONNECTED_ROW, true),
+            vec!["not a JSON object"],
+            true,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let project_dir = named_under_cwd.then(|| tempfile::tempdir().expect("temporary cwd"));
+        let cwd: &Path = project_dir
+            .as_ref()
+            .map(|dir| dir.path())
+            .unwrap_or(home.path());
+        let named = project_dir.as_ref().map(|dir| match name {
+            "project shadow" => write_droid_file(
+                &dir.path().join(".factory/mcp.json"),
+                &droid_registration(&[("command", json!("/bin/other"))]),
+            ),
+            "project match" => write_droid_file(
+                &dir.path().join(".factory/mcp.json"),
+                &droid_registration(&[]),
+            ),
+            _ => write_droid_file(&dir.path().join(".factory/mcp.json"), "{oops"),
+        });
+        write_droid_fixture(home.path(), &fixture);
+        let bin = (!fake.is_empty()).then(|| write_fake(home.path(), "droid", &fake));
+        let path = bin.as_ref().map(|bin| path_with(bin));
+        let log = home.path().join("fake-droid.log");
+        let mut env: Vec<(&str, &str)> = Vec::new();
+        if let Some(path) = path.as_deref() {
+            env.push(("PATH", path));
+            env.push(("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")));
+        } else if name == "host missing" {
+            env.push(("PATH", "/nonexistent"));
+        }
+        let before = tree(home.path());
+        expect_refusal(
+            name,
+            cwd,
+            home.path(),
+            &env,
+            named.as_deref(),
+            &fragments,
+            &before,
+        );
+        if name == "mismatch" || name.starts_with("project") {
+            assert!(!log.exists(), "{name}: the readback ran before the refusal");
+        }
+    }
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let cwd = tempfile::tempdir().expect("temporary cwd");
+    let destination = write_droid_fixture(home.path(), &droid_registration(&[]));
+    write_droid_file(
+        &cwd.path().join(".factory/mcp.json"),
+        r#"{"mcpServers": {"other": {"command": "/bin/other", "args": ["stdio-bridge"]}}}"#,
+    );
+    let bin = write_fake(
+        home.path(),
+        "droid",
+        &droid_list_body(DROID_CONNECTED_ROW, true),
+    );
+    let path = path_with(&bin);
+    let log = home.path().join("fake-droid.log");
+    let output = run_from(
+        cwd.path(),
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &[
+            ("PATH", path.as_str()),
+            ("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output)["destination"],
+        json!(destination.to_string_lossy().into_owned()),
+        "an unrelated project server moved the registration"
+    );
+    let recorded = fs::read_to_string(&log).expect("the fake recorded its run");
+    assert!(
+        recorded.lines().any(|line| line == "cwd=/"),
+        "a project layer could run: {recorded}"
+    );
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let base = tempfile::tempdir().expect("temporary base");
+    let destination = write_droid_fixture(home.path(), &droid_registration(&[]));
+    write_droid_file(
+        &base.path().join("proj/.factory/mcp.json"),
+        &droid_registration(&[("command", json!("/bin/other"))]),
+    );
+    let cwd = base.path().join("proj/sub");
+    fs::create_dir_all(&cwd).expect("working directory");
+    let bin = write_fake(
+        home.path(),
+        "droid",
+        &droid_list_body(DROID_CONNECTED_ROW, true),
+    );
+    let path = path_with(&bin);
+    let log = home.path().join("fake-droid.log");
+    let output = run_from(
+        &cwd,
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &[
+            ("PATH", path.as_str()),
+            ("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output)["destination"],
+        json!(destination.to_string_lossy().into_owned()),
+        "an ancestor applied without a Git root"
+    );
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let cwd = tempfile::tempdir().expect("temporary cwd");
+    let destination = write_droid_file(
+        &cwd.path().join("rel/x/.factory/mcp.json"),
+        &droid_registration(&[]),
+    );
+    let bin = write_fake(
+        home.path(),
+        "droid",
+        &droid_list_body(DROID_CONNECTED_ROW, true),
+    );
+    let path = path_with(&bin);
+    let log = home.path().join("fake-droid.log");
+    let output = run_from(
+        cwd.path(),
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &[
+            ("FACTORY_HOME_OVERRIDE", "rel/x"),
+            ("PATH", path.as_str()),
+            ("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output)["destination"],
+        json!(destination.to_string_lossy().into_owned()),
+        "the relative override resolved elsewhere"
+    );
+    let recorded = fs::read_to_string(&log).expect("the fake recorded its run");
+    assert!(
+        recorded.lines().any(|line| line == "cwd=/"),
+        "the readback kept the caller directory: {recorded}"
+    );
+    let absolute = cwd.path().join("rel/x");
+    assert!(
+        recorded
+            .lines()
+            .any(|line| line == format!("override={}", absolute.display())),
+        "the readback did not carry the resolved override: {recorded}"
+    );
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_droid_file(
+        &home.path().join("alt-factory/.factory/mcp.json"),
+        &droid_registration(&[]),
+    );
+    let bin = write_fake(
+        home.path(),
+        "droid",
+        &droid_list_body(DROID_CONNECTED_ROW, true),
+    );
+    let path = path_with(&bin);
+    let output = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &[
+            (
+                "FACTORY_HOME_OVERRIDE",
+                home.path()
+                    .join("alt-factory")
+                    .to_str()
+                    .expect("utf-8 home"),
+            ),
+            ("PATH", path.as_str()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "droid",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "droid mcp list, bridge tools/list",
+        })
+    );
+}
+
+#[test]
+fn droid_readback_alone_runs_in_the_c_locale() {
+    let logs = tempfile::tempdir().expect("temporary logs");
+
+    let home = tempfile::tempdir().expect("temporary home");
+    write_droid_fixture(home.path(), &droid_registration(&[]));
+    let bin = write_fake(
+        home.path(),
+        "droid",
+        &droid_list_body(DROID_CONNECTED_ROW, true),
+    );
+    let path = path_with(&bin);
+    let log = logs.path().join("droid.log");
+    let output = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--verify"],
+        &[
+            ("PATH", path.as_str()),
+            ("LC_ALL", "xx_XX.UTF-8"),
+            ("LANG", "yy_YY.UTF-8"),
+            ("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let recorded = fs::read_to_string(&log).expect("the fake recorded its run");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert!(
+        lines.contains(&"C|C|mcp list"),
+        "the readback kept the caller locale: {recorded}"
+    );
+    assert!(
+        lines.contains(&"cwd=/"),
+        "the readback kept the caller directory: {recorded}"
+    );
+    assert!(
+        lines.contains(&"override="),
+        "the readback invented a FACTORY_HOME_OVERRIDE: {recorded}"
+    );
+
+    let home = tempfile::tempdir().expect("temporary home");
+    write_codex_fixture(
+        home.path(),
+        &format!(
+            "[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\"]\ntool_timeout_sec = 1865\n"
+        ),
+    );
+    let codex_body = format!(
+        "#!/bin/sh\nif [ -n \"$ACP_FAKE_LOG\" ]; then printf '%s|%s|%s\\n' \"$LC_ALL\" \"$LANG\" \"$*\" >> \"$ACP_FAKE_LOG\"; fi\n{}",
+        codex_get_body(Some("1865"), None).trim_start_matches("#!/bin/sh\n")
+    );
+    let bin = write_fake(home.path(), "codex", &codex_body);
+    let path = path_with(&bin);
+    let log = logs.path().join("codex.log");
+    let output = run(
+        home.path(),
+        &["setup", "codex", "--verify"],
+        &[
+            ("PATH", path.as_str()),
+            ("LC_ALL", "xx_XX.UTF-8"),
+            ("LANG", "yy_YY.UTF-8"),
+            ("ACP_FAKE_LOG", log.to_str().expect("utf-8 log")),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let recorded = fs::read_to_string(&log).expect("the fake recorded its run");
+    assert!(
+        recorded
+            .lines()
+            .any(|line| line == "xx_XX.UTF-8|yy_YY.UTF-8|mcp get acporter --json"),
+        "codex lost the caller locale: {recorded}"
+    );
+}
+
+#[test]
+#[ignore]
+fn droid_readback_is_bounded_by_its_deadline() {
+    let home = tempfile::tempdir().expect("temporary home");
+    write_droid_fixture(home.path(), &droid_registration(&[]));
+    let bin = write_fake(home.path(), "droid", "#!/bin/sh\nsleep 300\n");
+    let runtime = home.path().join("run");
+    fs::create_dir_all(&runtime).expect("runtime directory");
+    let mut child = Command::new(EXE)
+        .args(["setup", "droid", "--verify"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", path_with(&bin))
+        .env("LANG", "C")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .current_dir(home.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("acporter runs");
+    let started = Instant::now();
+    let mut code = None;
+    while started.elapsed() < Duration::from_secs(150) {
+        match child.try_wait().expect("the child waits") {
+            Some(status) => {
+                code = status.code();
+                break;
+            }
+            None => thread::sleep(Duration::from_secs(1)),
+        }
+    }
+    let Some(code) = code else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the verify did not fail within 150 seconds");
+    };
+    let elapsed = started.elapsed();
+    assert_eq!(code, 1, "the verify passed its 120 second readback");
+    assert!(
+        elapsed >= Duration::from_secs(120),
+        "the readback ended early after {elapsed:?}"
+    );
+    let mut stderr = String::new();
+    let mut pipe = child.stderr.take().expect("stderr is piped");
+    pipe.read_to_string(&mut stderr).expect("stderr reads");
+    drop(pipe);
+    let _ = child.wait();
+    assert!(stderr.contains("(timeout)"), "stderr: {stderr}");
+}
+
+#[test]
 fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
     let refusal = "set tool_timeout_sec to at least 1865 in the effective acporter entry";
     let enabled_config =
@@ -765,7 +1346,7 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
     ] {
         let home = tempfile::tempdir().expect("temporary home");
         write_codex_fixture(home.path(), &enabled_config);
-        let bin = write_codex_fake(home.path(), &codex_get_body(timeout, Some("null")));
+        let bin = write_fake(home.path(), "codex", &codex_get_body(timeout, Some("null")));
         let path = path_with(&bin);
         let before = tree(home.path());
         let output = run(
@@ -796,7 +1377,7 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
     ] {
         let home = tempfile::tempdir().expect("temporary home");
         let destination = write_codex_fixture(home.path(), &sufficient_config);
-        let bin = write_codex_fake(home.path(), &body);
+        let bin = write_fake(home.path(), "codex", &body);
         let path = path_with(&bin);
         let before = tree(home.path());
         let output = run(
@@ -824,8 +1405,9 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
 
     let home = tempfile::tempdir().expect("temporary home");
     write_codex_fixture(home.path(), &sufficient_config);
-    let bin = write_codex_fake(
+    let bin = write_fake(
         home.path(),
+        "codex",
         &codex_get_body(Some("1865"), Some("\"awaiting approval\"")),
     );
     let path = path_with(&bin);
@@ -856,7 +1438,11 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
         "[mcp_servers.acporter]\ntool_timeout_sec = 1865\n",
     )
     .expect("profile written");
-    let bin = write_codex_fake(home.path(), &codex_get_body(Some("1865"), Some("null")));
+    let bin = write_fake(
+        home.path(),
+        "codex",
+        &codex_get_body(Some("1865"), Some("null")),
+    );
     let path = path_with(&bin);
     let before = tree(home.path());
     let output = run(
@@ -884,7 +1470,7 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
 #[test]
 #[ignore]
 fn host_acceptance_matrix() {
-    for host in ["pi", "codex", "omp", "dsh", "agy"] {
+    for host in ["pi", "codex", "omp", "dsh", "agy", "droid"] {
         let version = require(host);
         let home = tempfile::tempdir().expect("temporary home");
         let profile: &[&str] = if host == "dsh" {
@@ -923,7 +1509,7 @@ fn host_acceptance_matrix() {
         );
         let stdout = String::from_utf8_lossy(&instruction.stdout).into_owned();
         let destination = match host {
-            "agy" | "codex" | "pi" => {
+            "agy" | "codex" | "pi" | "droid" => {
                 let line = block(&stdout, "sh");
                 let mut parts = line.split_whitespace();
                 let program = parts.next().expect("the register program");
@@ -940,6 +1526,7 @@ fn host_acceptance_matrix() {
                 match host {
                     "agy" => home.path().join(".gemini/config/mcp_config.json"),
                     "codex" => home.path().join(".codex/config.toml"),
+                    "droid" => home.path().join(".factory/mcp.json"),
                     _ => home.path().join(".pi/agent/mcp.json"),
                 }
             }
@@ -1006,6 +1593,7 @@ fn host_acceptance_matrix() {
                 "omp" => "config readback, bridge tools/list",
                 "dsh" => "dsh --dump-config, bridge tools/list",
                 "agy" => "agy mcp list, bridge tools/list",
+                "droid" => "droid mcp list, bridge tools/list",
                 _ => unreachable!(),
             },
             "{host}"

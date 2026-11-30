@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, sync_channel},
     thread,
@@ -34,41 +34,86 @@ const QUEUE_CAP: usize = 64;
 
 const POLL: Duration = Duration::from_millis(20);
 
-/// Resolves `program` on `PATH` and runs it through `run_program`.
+/// Resolves `program` on `PATH`.
+fn resolve(program: &str) -> Result<PathBuf, SetupError> {
+    super::on_path(program, &|name: &str| env::var_os(name)).ok_or_else(|| {
+        SetupError::HostUnavailable {
+            program: program.to_owned(),
+        }
+    })
+}
+
+/// Resolves `program` on `PATH` and runs it with `args`.
 pub(crate) fn run_host(
     program: &str,
     args: &[&str],
     deadline: Duration,
 ) -> Result<HostOutput, SetupError> {
-    let resolved = super::on_path(program, &|name: &str| env::var_os(name)).ok_or_else(|| {
-        SetupError::HostUnavailable {
-            program: program.to_owned(),
-        }
-    })?;
-    run_program(&resolved, args, deadline)
+    let resolved = resolve(program)?;
+    run_with(&resolved, deadline, |command| {
+        command.args(args);
+    })
 }
 
-/// Runs `program` with `args` until exit or `deadline`, killing the child
-/// at the deadline and discarding stdout beyond 4 MiB. A timeout is a
-/// `Reader` error; the exit status is returned for the caller to judge.
+/// The droid readback command: the host runs in the `C` locale from `/`,
+/// so the calling directory cannot add a project registration. A resolved
+/// override travels as its absolute path; `None` keeps the variable unset.
+pub(crate) fn run_host_c_locale(
+    program: &str,
+    args: &[&str],
+    factory_home: Option<&Path>,
+    deadline: Duration,
+) -> Result<HostOutput, SetupError> {
+    let resolved = resolve(program)?;
+    run_with(&resolved, deadline, |command| {
+        command
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .current_dir("/");
+        match factory_home {
+            Some(home) => {
+                command.env("FACTORY_HOME_OVERRIDE", home);
+            }
+            None => {
+                command.env_remove("FACTORY_HOME_OVERRIDE");
+            }
+        }
+    })
+}
+
+/// Runs `program` with `args`.
 pub(crate) fn run_program(
     program: &Path,
     args: &[&str],
     deadline: Duration,
 ) -> Result<HostOutput, SetupError> {
+    run_with(program, deadline, |command| {
+        command.args(args);
+    })
+}
+
+/// Runs one prepared command until exit or `deadline`, killing the child
+/// at the deadline and discarding stdout beyond 4 MiB. A timeout is a
+/// `Reader` error; the exit status is returned for the caller to judge.
+fn run_with(
+    program: &Path,
+    deadline: Duration,
+    configure: impl FnOnce(&mut Command),
+) -> Result<HostOutput, SetupError> {
     let started = Instant::now();
-    let mut child = Command::new(program)
-        .args(args)
+    let mut command = Command::new(program);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            reader(
-                &program.to_string_lossy(),
-                format!("cannot be started ({error})"),
-            )
-        })?;
+        .stderr(Stdio::null());
+    configure(&mut command);
+    let mut child = command.spawn().map_err(|error| {
+        reader(
+            &program.to_string_lossy(),
+            format!("cannot be started ({error})"),
+        )
+    })?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let (sender, receiver) = sync_channel(QUEUE_CAP);
     thread::spawn(move || {
