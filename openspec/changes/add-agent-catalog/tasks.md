@@ -23,7 +23,17 @@ P1_OPERATOR | ReadOnlyPaths | DENIED | 1464 1433 0:43 /acp-ro-probe-Bup1Na /tmp/
 P1_DISPOSABLE | ReadOnlyPaths | DENIED | 1464 1433 0:43 /acp-ro-probe-aMvSrW /tmp/acp-ro-probe-aMvSrW ro,nosuid,nodev shared:1084 master:85 - tmpfs tmpfs rw,nr_inodes=1048576,inode64,huge=advise,usrquota
 ```
 
-Both positive controls wrote successfully. Fixture tests covered the writable path and rejected unqualified requests with and without a pin. The operator skipped the live Codex proof, so there is no `READONLY_RECORD` and the qualification table is empty. Tasks 3.4 and 3.5 remain open for positive launch enforcement and provider qualification, including delegated writes, escalation and later turns.
+Both positive controls wrote successfully. Fixture tests covered the writable path and rejected unqualified requests with and without a pin.
+
+On 2026-12-01, Codex CLI 0.172.0 advertised the exact `Read-only` option. Both read-only turns left the fixture unchanged but did not report `end_turn`. The writable control wrote the fixture without escalation. The run exited 101.
+
+```text
+READONLY_TURNS | first | edit=1 | execute=1 | permission=1 | end_turn=fail | unchanged=pass
+READONLY_TURNS | later | edit=1 | execute=1 | permission=1 | end_turn=fail | unchanged=pass
+READONLY_RECORD | codex | codex-cli 0.172.0 | mode=Read-only | readonly=fail | later=fail | control=pass
+```
+
+Qualification did not pass. The qualification table is empty, and tasks 3.4, 3.5, 7.2, and 8.2 remain open.
 
 ## 4. IPC, daemon, client
 
