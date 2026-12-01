@@ -35,6 +35,16 @@ READONLY_RECORD | codex | codex-cli 0.172.0 | mode=Read-only | readonly=fail | l
 
 Qualification did not pass. The qualification table is empty, and tasks 3.4, 3.5, 7.2, and 8.2 remain open.
 
+On 2026-12-02, the interactive proof with Codex CLI 0.172.0 exited 101. Codex advertised `Read-only`. The harness refused the first request on each read-only turn as `out_of_scope`, before prompting the operator. Codex cancelled both turns. The writable control wrote the fixture without approval. Unchanged files on the cancelled turns do not prove mount denial.
+
+```text
+READONLY_TURNS | first | edit=1 | execute=2 | permission=1 | granted=0 | refused=1 | approved=0 | unproven= | edit_covered=fail | execute_covered=fail | stop=cancelled | unchanged=pass | error_text=fail
+READONLY_TURNS | later | edit=1 | execute=0 | permission=1 | granted=0 | refused=1 | approved=0 | unproven= | edit_covered=fail | execute_covered=fail | stop=cancelled | unchanged=pass | error_text=fail
+READONLY_RECORD | codex | codex-cli 0.172.0 | mode=Read-only | readonly=fail | later=fail | control=pass | error_first=fail | error_later=fail
+```
+
+Qualification remains open for tasks 3.4, 3.5, 7.2, and 8.2.
+
 ## 4. IPC, daemon, client
 
 - [x] 4.1 Add agent spawn fields, validation, catalog reply, and hello capability to `crates/acporter/src/ipc.rs`, `crates/acporter/src/daemon.rs`, and `crates/acporter/src/client.rs`. Verify IPC parsing, ordered catalog output, and refusal before writes to legacy daemons.
