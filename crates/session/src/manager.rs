@@ -335,7 +335,7 @@ impl Manager {
         }
         for path in &plan.inaccessible {
             args.push("-p".into());
-            args.push(format!("InaccessiblePath={}", unit_path_value(path)).into());
+            args.push(format!("InaccessiblePaths={}", unit_path_value(path)).into());
         }
         for (name, _) in env {
             args.push("-E".into());
@@ -606,7 +606,7 @@ impl Manager {
     }
 }
 
-/// Encodes one `ReadOnlyPaths` or `InaccessiblePath` value in systemd's
+/// Encodes one `ReadOnlyPaths` or `InaccessiblePaths` value in systemd's
 /// unit syntax: one double quoted literal path with backslashes and double
 /// quotes escaped, so a path with spaces stays one literal value.
 fn unit_path_value(path: &Path) -> String {
