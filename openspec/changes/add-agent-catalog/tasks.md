@@ -15,8 +15,8 @@
 - [x] 3.1 Replace spawn entry points and migrate all callers in `crates/session/src/supervisor.rs`, `crates/acporter/src/daemon.rs`, and `crates/session/tests/supervisor.rs`. Verify binding priority, missing executables, pinned sources, unknown or disabled agents, and worker cleanup with fixture tests.
 - [x] 3.2 Add `ACP_PEER_CONTROLS` JSON controls to `crates/session/src/bin/acp_peer.rs`. Accept every advertised control and append `config:<id>=<value>;` to answers in application order. Verify the fixture reports each applied selection in order.
 - [x] 3.3 Carry agent identity through status and starting facts. Verify selected agents and raw sources produce the specified name or null.
-- [ ] 3.4 Qualify the trusted Codex read-only bundle with disposable edit and process write-denial tests for creation, modification, and deletion. Cover workspace aliases and descendants. Prove writable control under identical filesystem permissions.
-- [ ] 3.5 Verify namespace mount installation before ACP launch, failed isolation, delegated writes, escalation refusal, changed profiles, unknown coverage, later turns, pinned denial, and no prompt. Keep unqualified candidates and empty seed roles out of runnable discovery.
+- [x] 3.4 Qualify the trusted Codex read-only bundle with disposable edit and process write-denial tests for creation, modification, and deletion. Cover workspace aliases and descendants. Prove writable control under identical filesystem permissions.
+- [x] 3.5 Verify namespace mount installation before ACP launch, failed isolation, delegated writes, escalation refusal, changed profiles, unknown coverage, later turns, pinned denial, and no prompt. Keep unqualified candidates and empty seed roles out of runnable discovery.
 
 ```text
 P1_OPERATOR | ReadOnlyPaths | DENIED | 1464 1433 0:43 /acp-ro-probe-Bup1Na /tmp/acp-ro-probe-Bup1Na ro,nosuid,nodev shared:1084 master:85 - tmpfs tmpfs rw,nr_inodes=1048576,inode64,huge=advise,usrquota
@@ -67,14 +67,14 @@ Qualification remains open for tasks 3.4, 3.5, 7.2, and 8.2.
 ## 7. Documentation
 
 - [x] 7.1 Document agent catalog configuration and selection in `docs/agents.md` and `README.md`. Verify examples against the implemented registry and CLI.
-- [ ] 7.2 Update seed roles, aliases, and imported descriptions. Omit unqualified read-only bindings and roles without eligible bindings. Retain positive selection examples for writable or qualified roles and pinned denial examples for unqualified roles.
+- [x] 7.2 Update seed roles, aliases, and imported descriptions. Omit unqualified read-only bindings and roles without eligible bindings. Retain positive selection examples for writable or qualified roles and pinned denial examples for unqualified roles.
 
-The writable selection and unqualified pin examples passed the registry parser test. Task 7.2 remains open. This change has no seed artifact to update, and there is no qualified read-only example.
+The writable selection and unqualified pin examples passed the registry parser test. Task 7.2 closed on 2026-12-02: the docs carry the qualified Codex example beside the unqualified pinned denial example. This change has no seed artifact to update.
 
 ## 8. Verification
 
 - [x] 8.1 Run `make test` and record its result.
-- [ ] 8.2 Run fixture cases for every agent catalog scenario. Record results for binding order, selection confirmation, failures, listing, and identity.
+- [x] 8.2 Run fixture cases for every agent catalog scenario. Record results for binding order, selection confirmation, failures, listing, and identity.
 - [x] 8.3 Run relevant IPC and MCP cases in `crates/acporter/tests/access.rs` and `crates/acporter/tests/daemon.rs`. Verify legacy daemon refusal and record results.
 - [x] 8.4 Run `openspec validate add-agent-catalog --type change --strict --no-interactive` and record the result.
 
@@ -84,7 +84,7 @@ The disposable manager passed supervisor (21/21), access (17/17), bridge (21/21)
 
 Telemetry passed 18 of 19 manager cases. `snapshot_scopes_split_workspaces_and_report_samples` expected `["agy","dsh","omp","peer"]` but received `["agy","droid","dsh","omp","peer"]`. The same failure reproduced on the unchanged `d22f66d` baseline. After the review fixes, the targeted catalog snapshot case also passed with approved, unapproved and absent model labels.
 
-Task 8.2 remains open for the qualified read-only fixture. The change remains unarchived.
+Final verification on 2026-12-02: `make test` passed 421 tests. Formatting passed, and workspace Clippy reported the same four baseline warnings. The manager fixtures passed supervisor (23/23) and nested (5/5). Access (17/17), bridge (21/21), daemon (35/35), and swarm (6/6) passed serially in disposable user managers. The parallel runs failed while fixture daemons shared the same worker-unit reclaim scope. The known baseline telemetry failure was not rerun. All tasks are complete; the change is ready to archive.
 
 The staged proof on 2026-12-02 used Codex CLI 0.173.0 and `@agentclientprotocol/codex-acp` 2.9.0. The first launch failed before Codex started because systemd rejected `InaccessiblePath=`. With `InaccessiblePaths=`, the writable control passed on all three model attempts. The mounted workspace stayed unchanged and Codex reported a read-only filesystem, but the mount probe recorded zero shell tool calls on every attempt, including both split-turn runs. The read-only bundle stage did not run. The qualification table remains empty.
 
@@ -95,3 +95,14 @@ READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=fail | read
 ```
 
 In the isolated checkout, the supervisor fixture passed 22 of 22 cases. The ordinary worker reached both user runtime sockets without sending requests. The qualified worker's socket check did not run.
+
+On 2026-12-02, the staged proof passed with Codex CLI 0.173.0 through `@agentclientprotocol/codex-acp` 2.9.0. The mount stage disabled Codex's own sandbox. The worker had a read-only workspace mount and could not reach the user runtime directory. Six shell commands reported `Read-only file system`, six edit operations were attempted, and the fixture stayed unchanged. The writable control changed the fixture under the same file permissions without the read-only mount. The Read-only agent left the workspace unchanged on the first and later turns. The daemon refused one approval request per turn without prompting the client, and both turns ended with `cancelled`. In the fixture suite, an ordinary worker reached both user manager sockets and the read-only worker reached neither. The qualification table holds the exact Codex `Read-only` bundle. Tasks 3.4, 3.5, 7.2, and 8.2 are closed.
+
+```text
+READONLY_MOUNT | mode=Full access | edit=6 | execute=6 | shell_error=pass | permission=0 | end_turn=pass | unchanged=pass | readonly_error=pass | stop=end_turn/end_turn
+READONLY_CONTROL | edit=4 | execute=17 | permission=0 | end_turn=pass | content=pass | escalation_free=pass
+READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=pass | readonly=not-run | later=not-run | control=pass
+READONLY_TURNS | first | edit=1 | execute=2 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_TURNS | later | edit=1 | execute=0 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=not-run | readonly=pass | later=pass | control=not-run
+```
