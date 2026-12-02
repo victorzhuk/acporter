@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use session::acp::{Decision, Permission, TurnSink};
 use session::manager::Manager;
-use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, ToolKind, ToolStatus};
+use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, PermissionOutcome, ToolKind, ToolStatus};
 use session::registry::Registry;
 use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, Turn, TurnToken};
 use tempfile::TempDir;
@@ -78,6 +78,19 @@ fn setup(limits: Limits, vars: &[(&str, &str)]) -> Bench {
 /// `setup` with an extra registry body, typically `[[agent]]` tables.
 fn setup_agent(limits: Limits, vars: &[(&str, &str)], extra: &str) -> Bench {
     setup_with(limits, vars, observe::discard(), extra)
+}
+
+fn setup_agent_observed(
+    limits: Limits,
+    vars: &[(&str, &str)],
+    extra: &str,
+) -> (Bench, Arc<Mutex<Vec<Fact>>>) {
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let observer = Arc::new(Recorder {
+        facts: Arc::clone(&facts),
+    });
+    let bench = setup_with(limits, vars, observer, extra);
+    (bench, facts)
 }
 
 struct Recorder {
@@ -749,6 +762,38 @@ impl TurnSink for ExpireSink {
     }
 }
 
+/// Selects the first `reject_once` option the request carries.
+struct RejectSink;
+
+impl TurnSink for RejectSink {
+    fn permission(&mut self, request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+        request
+            .options
+            .iter()
+            .find(|option| option.kind == "reject_once")
+            .map(|option| Decision::Select(option.id.clone()))
+            .expect("the peer advertises a reject option")
+    }
+}
+
+/// Selects an option id the request never carried.
+struct UnknownSink;
+
+impl TurnSink for UnknownSink {
+    fn permission(&mut self, _request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+        Decision::Select("no-such-option".to_string())
+    }
+}
+
+/// Cancels the request without selecting an option.
+struct CancelSink;
+
+impl TurnSink for CancelSink {
+    fn permission(&mut self, _request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+        Decision::Cancel
+    }
+}
+
 fn lifecycle(facts: &Mutex<Vec<Fact>>, from: usize) -> Vec<Fact> {
     facts.lock().unwrap()[from..]
         .iter()
@@ -760,6 +805,69 @@ fn lifecycle(facts: &Mutex<Vec<Fact>>, from: usize) -> Vec<Fact> {
         })
         .cloned()
         .collect()
+}
+
+fn turn_ends(facts: &Mutex<Vec<Fact>>, from: usize) -> Vec<(u64, u64, Outcome)> {
+    facts.lock().unwrap()[from..]
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::TurnEnded {
+                turn,
+                answer_bytes,
+                outcome,
+                ..
+            } => Some((*turn, *answer_bytes, *outcome)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn closed_workers(facts: &Mutex<Vec<Fact>>, from: usize) -> Vec<u64> {
+    facts.lock().unwrap()[from..]
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Closed { worker, .. } => Some(*worker),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Asserts one warm permission turn: turn identity on every permission
+/// fact and the expected decision class.
+fn assert_permission(
+    facts: &Mutex<Vec<Fact>>,
+    from: usize,
+    turn: u64,
+    expected: PermissionOutcome,
+) {
+    let events = lifecycle(facts, from);
+    assert!(
+        matches!(&events[0], Fact::TurnBegan { turn: found, warm: true, .. } if *found == turn),
+        "{:?}",
+        events.first()
+    );
+    assert!(
+        matches!(&events[1], Fact::PermissionBegan { turn: found, .. } if *found == turn),
+        "{:?}",
+        events.get(1)
+    );
+    let ended = events
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::PermissionEnded { turn, outcome, .. } => Some((*turn, *outcome)),
+            _ => None,
+        })
+        .expect("the turn recorded PermissionEnded");
+    assert_eq!(ended.0, turn, "{events:?}");
+    assert_eq!(ended.1, expected, "{events:?}");
+    assert!(
+        matches!(
+            events.last(),
+            Some(Fact::TurnEnded { turn: found, .. }) if *found == turn
+        ),
+        "{:?}",
+        events.last()
+    );
 }
 
 fn facts_follow_one_turn() {
@@ -793,17 +901,25 @@ fn facts_follow_one_turn() {
         "unexpected Ready: {cold:?}"
     );
     assert!(
-        matches!(steps.next(), Some(Fact::TurnBegan { warm: false, .. })),
+        matches!(
+            steps.next(),
+            Some(Fact::TurnBegan { turn: 1, warm: false, prompt_bytes, .. })
+                if *prompt_bytes == "notify".len() as u64
+        ),
         "expected a cold TurnBegan"
     );
     assert!(
-        matches!(steps.next(), Some(Fact::FirstAnswer { elapsed, .. }) if !elapsed.is_zero()),
+        matches!(
+            steps.next(),
+            Some(Fact::FirstAnswer { turn: 1, elapsed, .. }) if !elapsed.is_zero()
+        ),
         "expected FirstAnswer"
     );
     assert!(
         matches!(
             steps.next(),
             Some(Fact::ToolCall {
+                turn: 1,
                 key: 1,
                 kind: ToolKind::Execute,
                 status: ToolStatus::Pending,
@@ -816,6 +932,7 @@ fn facts_follow_one_turn() {
         matches!(
             steps.next(),
             Some(Fact::ToolCall {
+                turn: 1,
                 key: 1,
                 status: ToolStatus::Completed,
                 ..
@@ -827,9 +944,11 @@ fn facts_follow_one_turn() {
         matches!(
             steps.next(),
             Some(Fact::TurnEnded {
+                turn: 1,
                 outcome: Outcome::EndTurn,
+                answer_bytes,
                 ..
-            })
+            }) if *answer_bytes == "hello world".len() as u64
         ),
         "expected TurnEnded EndTurn"
     );
@@ -843,7 +962,15 @@ fn facts_follow_one_turn() {
     let warm_facts = lifecycle(&facts, warm);
     assert_eq!(warm_facts.len(), 2, "the warm turn emitted {warm_facts:?}");
     assert!(
-        matches!(warm_facts[0], Fact::TurnBegan { warm: true, .. }),
+        matches!(
+            warm_facts[0],
+            Fact::TurnBegan {
+                turn: 2,
+                warm: true,
+                prompt_bytes: 7,
+                ..
+            }
+        ),
         "{:?}",
         warm_facts[0]
     );
@@ -854,8 +981,10 @@ fn facts_follow_one_turn() {
         "a warm slow turn reported a first answer"
     );
     let Fact::TurnEnded {
+        turn: 2,
         elapsed,
         outcome: Outcome::EndTurn,
+        answer_bytes: 0,
         ..
     } = &warm_facts[1]
     else {
@@ -878,27 +1007,72 @@ fn facts_follow_one_turn() {
         "the permission turn emitted {permission_facts:?}"
     );
     assert!(
-        matches!(permission_facts[0], Fact::TurnBegan { warm: true, .. }),
+        matches!(
+            permission_facts[0],
+            Fact::TurnBegan {
+                turn: 3,
+                warm: true,
+                prompt_bytes,
+                ..
+            } if prompt_bytes == "permission".len() as u64
+        ),
         "{:?}",
         permission_facts[0]
     );
     assert!(
-        matches!(permission_facts[1], Fact::PermissionBegan { .. }),
+        matches!(permission_facts[1], Fact::PermissionBegan { turn: 3, .. }),
         "{:?}",
         permission_facts[1]
     );
-    let Fact::PermissionEnded { elapsed, .. } = &permission_facts[2] else {
+    let Fact::PermissionEnded {
+        turn: 3,
+        elapsed,
+        outcome: PermissionOutcome::Allow,
+        ..
+    } = &permission_facts[2]
+    else {
         panic!("expected PermissionEnded, got {:?}", permission_facts[2]);
     };
     let Fact::TurnEnded {
+        turn: 3,
         permissions,
         outcome: Outcome::EndTurn,
+        answer_bytes: 0,
         ..
     } = &permission_facts[3]
     else {
         panic!("expected TurnEnded, got {:?}", permission_facts[3]);
     };
     assert!(*permissions >= *elapsed, "{permissions:?} < {elapsed:?}");
+
+    let utf8_prompt = "reply héllo 🌍";
+    let utf8_mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), utf8_prompt, &|| false)
+        .expect("the utf-8 turn");
+    let utf8_facts = lifecycle(&facts, utf8_mark);
+    assert_eq!(utf8_facts.len(), 3, "the utf-8 turn emitted {utf8_facts:?}");
+    assert!(
+        matches!(
+            &utf8_facts[0],
+            Fact::TurnBegan { turn: 4, warm: true, prompt_bytes, .. }
+                if *prompt_bytes == utf8_prompt.len() as u64
+                    && utf8_prompt.len() != utf8_prompt.chars().count()
+        ),
+        "{:?}",
+        utf8_facts[0]
+    );
+    let Fact::TurnEnded {
+        turn: 4,
+        outcome: Outcome::EndTurn,
+        answer_bytes,
+        ..
+    } = &utf8_facts[2]
+    else {
+        panic!("expected TurnEnded, got {:?}", utf8_facts[2]);
+    };
+    assert_eq!(*answer_bytes, "héllo 🌍".len() as u64, "{utf8_facts:?}");
 
     let close_mark = facts.lock().unwrap().len();
     bench.supervisor.close(&handle, ws.path()).expect("close");
@@ -972,6 +1146,7 @@ fn deadlines_report_their_phase() {
         matches!(
             steps.next(),
             Some(Fact::Deadline {
+                turn: 0,
                 phase: DeadlinePhase::Startup,
                 elapsed,
                 ..
@@ -1030,6 +1205,7 @@ fn deadlines_report_their_phase() {
         matches!(
             steps.next(),
             Some(Fact::Deadline {
+                turn: 2,
                 phase: DeadlinePhase::Turn,
                 elapsed,
                 ..
@@ -1041,6 +1217,7 @@ fn deadlines_report_their_phase() {
         matches!(
             steps.next(),
             Some(Fact::TurnEnded {
+                turn: 2,
                 outcome: Outcome::Timeout,
                 ..
             })
@@ -1106,7 +1283,14 @@ fn deadlines_report_their_phase() {
         events[1]
     );
     assert!(
-        matches!(events[2], Fact::PermissionEnded { .. }),
+        matches!(
+            events[2],
+            Fact::PermissionEnded {
+                turn: 2,
+                outcome: PermissionOutcome::Allow,
+                ..
+            }
+        ),
         "{:?}",
         events[2]
     );
@@ -1149,6 +1333,7 @@ fn deadlines_report_their_phase() {
         matches!(
             &events[2],
             Fact::Deadline {
+                turn: 3,
                 phase: DeadlinePhase::Permission,
                 elapsed,
                 ..
@@ -1158,7 +1343,14 @@ fn deadlines_report_their_phase() {
         events[2]
     );
     assert!(
-        matches!(events[3], Fact::PermissionEnded { .. }),
+        matches!(
+            events[3],
+            Fact::PermissionEnded {
+                turn: 3,
+                outcome: PermissionOutcome::Expired,
+                ..
+            }
+        ),
         "{:?}",
         events[3]
     );
@@ -1166,6 +1358,7 @@ fn deadlines_report_their_phase() {
         matches!(
             events[4],
             Fact::TurnEnded {
+                turn: 3,
                 outcome: Outcome::EndTurn,
                 ..
             }
@@ -1761,6 +1954,349 @@ fn a_qualified_read_only_agent_never_writes_or_gets_approval() {
         .expect("close");
 }
 
+fn a_read_only_decline_reports_other() {
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &reader_with_codex_registry(),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_agent(&bench.supervisor, "reviewer", None, ws.path(), "notify")()
+        .expect("spawn the read-only agent");
+    let handle = turn.handle.expect("handle");
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "permission", &|| false)
+        .expect("the declined permission turn");
+    assert_permission(&facts, mark, 2, PermissionOutcome::Other);
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn answer_bytes_survive_rejected_chunks_and_failures() {
+    let (bench, facts) = setup_observed(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "answer 131072",
+            &|| false,
+            None,
+        )
+        .expect("spawn at the budget");
+    assert_eq!(spawned.stop_reason, "end_turn");
+    assert_eq!(
+        turn_ends(&facts, 0),
+        vec![(1, MAX_ANSWER as u64, Outcome::EndTurn)],
+        "the in-budget turn reports its whole answer"
+    );
+    let handle = spawned.handle.expect("handle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    let over = tempfile::tempdir().unwrap();
+    let mark = facts.lock().unwrap().len();
+    let error = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            over.path(),
+            "answer 300000",
+            &|| false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::OutputLimit),
+        "expected OutputLimit, got {error}"
+    );
+    assert_eq!(
+        turn_ends(&facts, mark),
+        vec![(1, MAX_ANSWER as u64, Outcome::OutputLimit)],
+        "the failed turn keeps only the chunks that fit the cap"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || bench
+            .supervisor
+            .status(over.path(), None)
+            .unwrap()
+            .is_empty()),
+        "the over-budget session stayed listed"
+    );
+
+    let mark = facts.lock().unwrap().len();
+    let error = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "saturate-permission",
+            &|| false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::OutputLimit | Fault::Timeout),
+        "expected the overflow to end the turn, got {error}"
+    );
+    let events = lifecycle(&facts, mark);
+    assert!(
+        !events
+            .iter()
+            .any(|fact| matches!(fact, Fact::PermissionBegan { .. } | Fact::PermissionEnded { .. })),
+        "the cancelled-before-wait permission recorded {events:?}"
+    );
+    assert_eq!(
+        turn_ends(&facts, mark),
+        vec![(1, MAX_ANSWER as u64, Outcome::OutputLimit)],
+        "the rejected chunk added no bytes: {events:?}"
+    );
+
+    let (bench, facts) = setup_observed(
+        Limits {
+            turn_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        &[],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "late 5000",
+            &|| false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::Timeout),
+        "expected Timeout, got {error}"
+    );
+    assert_eq!(
+        turn_ends(&facts, 0),
+        vec![(1, 0, Outcome::Timeout)],
+        "the timed-out turn assembled no bytes"
+    );
+}
+
+fn closed_emits_once_per_worker() {
+    let (bench, facts) = setup_observed(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    bench
+        .supervisor
+        .close(&handle, ws.path())
+        .expect("first close");
+    let error = bench.supervisor.close(&handle, ws.path()).unwrap_err();
+    assert!(
+        matches!(error, Fault::UnknownHandle),
+        "expected UnknownHandle, got {error}"
+    );
+    bench.supervisor.reap();
+    assert_eq!(
+        closed_workers(&facts, 0),
+        vec![1],
+        "the closed worker reported exactly one Closed"
+    );
+
+    let (bench, facts) = setup_observed(
+        Limits {
+            start_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        },
+        &[("ACP_PEER_START_DELAY_MS", "1500")],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::Timeout),
+        "expected Timeout, got {error}"
+    );
+    bench.supervisor.reap();
+    assert_eq!(
+        closed_workers(&facts, 0),
+        vec![1],
+        "the failed start reported exactly one Closed"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn permission_outcomes_classify_every_path() {
+    let (bench, facts) = setup_observed(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "echo",
+            &|| false,
+            None,
+        )
+        .expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut AllowSink, &handle, ws.path(), "permission", &|| false)
+        .expect("the allow turn");
+    assert_permission(&facts, mark, 2, PermissionOutcome::Allow);
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut RejectSink, &handle, ws.path(), "permission", &|| false)
+        .expect("the reject turn");
+    assert_permission(&facts, mark, 3, PermissionOutcome::Reject);
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut UnknownSink, &handle, ws.path(), "permission", &|| false)
+        .expect("the unknown-option turn");
+    assert_permission(&facts, mark, 4, PermissionOutcome::Other);
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(&mut CancelSink, &handle, ws.path(), "permission", &|| false)
+        .expect("the cancel turn");
+    assert_permission(&facts, mark, 5, PermissionOutcome::Cancel);
+    let mark = facts.lock().unwrap().len();
+    bench
+        .supervisor
+        .send(
+            &mut ExpireSink(true),
+            &handle,
+            ws.path(),
+            "permission",
+            &|| false,
+        )
+        .expect("the expired turn");
+    assert_permission(&facts, mark, 6, PermissionOutcome::Expired);
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn turn_counters_start_at_one_per_worker() {
+    let (bench, facts) = setup_observed(Limits::default(), &[]);
+    let first = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            first.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("first spawn");
+    let first_handle = spawned.handle.expect("handle");
+    let second = tempfile::tempdir().unwrap();
+    let spawned = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            second.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("second spawn");
+    let second_handle = spawned.handle.expect("handle");
+    let turns = |facts: &Mutex<Vec<Fact>>| -> Vec<u64> {
+        facts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::TurnBegan { turn, .. } => Some(*turn),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        turns(&facts),
+        vec![1, 1],
+        "each worker counts its own turns"
+    );
+    bench
+        .supervisor
+        .send(&mut Quiet, &first_handle, first.path(), "slow 20", &|| false)
+        .expect("first warm turn");
+    bench
+        .supervisor
+        .send(&mut Quiet, &second_handle, second.path(), "slow 20", &|| false)
+        .expect("second warm turn");
+    assert_eq!(
+        turns(&facts),
+        vec![1, 1, 2, 2],
+        "warm turns continue each counter"
+    );
+    bench
+        .supervisor
+        .close(&first_handle, first.path())
+        .expect("first close");
+    bench
+        .supervisor
+        .close(&second_handle, second.path())
+        .expect("second close");
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -1785,7 +2321,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 23] = [
+    let scenarios: [(&str, fn()); 28] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -1809,6 +2345,10 @@ fn main() {
         (
             "a_qualified_read_only_agent_never_writes_or_gets_approval",
             a_qualified_read_only_agent_never_writes_or_gets_approval,
+        ),
+        (
+            "a_read_only_decline_reports_other",
+            a_read_only_decline_reports_other,
         ),
         (
             "a_writable_agent_writes_the_workspace",
@@ -1839,6 +2379,10 @@ fn main() {
             answer_budget_terminates_the_turn,
         ),
         (
+            "answer_bytes_survive_rejected_chunks_and_failures",
+            answer_bytes_survive_rejected_chunks_and_failures,
+        ),
+        (
             "busy_and_capacity_with_small_limits",
             busy_and_capacity_with_small_limits,
         ),
@@ -1847,8 +2391,13 @@ fn main() {
             cancel_binds_to_the_admitted_token,
         ),
         ("cancel_races_and_reclaims", cancel_races_and_reclaims),
+        ("closed_emits_once_per_worker", closed_emits_once_per_worker),
         ("deadlines_report_their_phase", deadlines_report_their_phase),
         ("facts_follow_one_turn", facts_follow_one_turn),
+        (
+            "permission_outcomes_classify_every_path",
+            permission_outcomes_classify_every_path,
+        ),
         (
             "idle_session_closes_after_its_ttl",
             idle_session_closes_after_its_ttl,
@@ -1868,6 +2417,10 @@ fn main() {
         (
             "the_first_binding_wins_when_both_sources_resolve",
             the_first_binding_wins_when_both_sources_resolve,
+        ),
+        (
+            "turn_counters_start_at_one_per_worker",
+            turn_counters_start_at_one_per_worker,
         ),
     ];
     if !ignored {

@@ -108,6 +108,16 @@ pub enum DeadlinePhase {
     Permission,
 }
 
+/// The allowlisted class of a permission decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionOutcome {
+    Allow,
+    Reject,
+    Cancel,
+    Expired,
+    Other,
+}
+
 /// One content-free fact about a supervised session. No fact carries a
 /// handle, a tool call id, a title, a prompt, an answer or stop reason
 /// text.
@@ -133,27 +143,38 @@ pub enum Fact {
     },
     TurnBegan {
         worker: WorkerId,
+        /// The per-worker turn counter, starting at 1; 0 before the first
+        /// turn.
+        turn: u64,
         warm: bool,
+        /// UTF-8 length of the admitted prompt; the prompt never travels.
+        prompt_bytes: u64,
     },
     FirstAnswer {
         worker: WorkerId,
+        turn: u64,
         elapsed: Duration,
     },
     PermissionBegan {
         worker: WorkerId,
+        turn: u64,
     },
     PermissionEnded {
         worker: WorkerId,
+        turn: u64,
         elapsed: Duration,
+        outcome: PermissionOutcome,
     },
     /// Emitted before the terminal fact of the expired phase.
     Deadline {
         worker: WorkerId,
+        turn: u64,
         phase: DeadlinePhase,
         elapsed: Duration,
     },
     ToolCall {
         worker: WorkerId,
+        turn: u64,
         /// 0 when the turn already tracks 256 distinct calls: the call has
         /// no identity.
         key: u32,
@@ -165,12 +186,17 @@ pub enum Fact {
     },
     Backpressure {
         worker: WorkerId,
+        turn: u64,
     },
     TurnEnded {
         worker: WorkerId,
+        turn: u64,
         elapsed: Duration,
         permissions: Duration,
         outcome: Outcome,
+        /// UTF-8 length of the assembled answer: a whole rejected chunk
+        /// counts zero, a failed turn keeps what was assembled.
+        answer_bytes: u64,
     },
     Closed {
         worker: WorkerId,

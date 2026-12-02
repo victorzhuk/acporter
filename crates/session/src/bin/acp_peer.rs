@@ -444,6 +444,45 @@ fn prompt_turn(
         }
         return Ok(None);
     }
+    if text == "saturate-permission" {
+        // The answer crosses the budget, so the broker cancels the turn
+        // before the permission request can reach its sink.
+        let chunk = "a".repeat(64 * 1024);
+        for _ in 0..3 {
+            emit(
+                out,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}},
+                    },
+                }),
+            )?;
+        }
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "perm-spill",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"toolCallId": "call_4", "title": "Hold", "kind": "execute", "status": "pending"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            }),
+        )?;
+        if let Some((_, answer)) = await_reply(reader, "perm-spill")? {
+            let chosen = answer["result"]["outcome"]["outcome"].as_str().unwrap_or("");
+            return Ok(Some(if chosen == "cancelled" { "cancelled" } else { "end_turn" }));
+        }
+        return Ok(None);
+    }
     if text == "unsupported" {
         emit(
             out,

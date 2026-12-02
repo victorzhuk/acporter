@@ -19,7 +19,8 @@ use crate::manager::{
     read_limit_value, unit_exit, unit_outcome,
 };
 use crate::observe::{
-    self, DeadlinePhase, Direction, Exit, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId,
+    self, DeadlinePhase, Direction, Exit, Fact, Observer, Outcome, PermissionOutcome, ToolKind,
+    ToolStatus, WorkerId,
 };
 use crate::random_hex;
 use crate::registry::{Binding, Registry, RegistryError, Selection};
@@ -330,6 +331,8 @@ struct Control {
     /// Whether the worker runs the read-only mount. Its permission requests are refused.
     read_only: bool,
     began: Mutex<Option<Instant>>,
+    /// Per-worker turn counter; `begin_turn` advances it from zero.
+    turn: Arc<AtomicU64>,
     first_answer: AtomicBool,
     permission_total: Mutex<Duration>,
     tool_keys: Mutex<HashMap<String, Tool>>,
@@ -342,6 +345,12 @@ impl Control {
 
     fn cancel_deadline_passed(&self) -> bool {
         lock(&self.cancel).is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// The counter of the current turn: 1-based per worker, 0 before the
+    /// first turn.
+    fn turn(&self) -> u64 {
+        self.turn.load(Ordering::Acquire)
     }
 
     /// Sets the cancel deadline and returns the ACP session id for the
@@ -370,6 +379,7 @@ impl Control {
     /// phase admits cancels, so no deadline from the previous turn leaks
     /// into this one and no new cancel is erased.
     fn begin_turn(&self) {
+        self.turn.fetch_add(1, Ordering::AcqRel);
         *lock(&self.cancel) = None;
         self.overflow.store(false, Ordering::Release);
         *lock(&self.began) = Some(Instant::now());
@@ -400,6 +410,7 @@ impl TurnSink for Assembler<'_> {
                 let elapsed = turn_elapsed(self.control);
                 self.observer.fact(Fact::FirstAnswer {
                     worker: self.worker,
+                    turn: self.control.turn(),
                     elapsed,
                 });
             }
@@ -437,6 +448,7 @@ impl TurnSink for Assembler<'_> {
             };
             self.observer.fact(Fact::ToolCall {
                 worker: self.worker,
+                turn: self.control.turn(),
                 key,
                 kind: remembered.unwrap_or(ToolKind::Unknown),
                 status: ToolStatus::of(status.as_deref()),
@@ -449,11 +461,20 @@ impl TurnSink for Assembler<'_> {
         if self.control.overflow.load(Ordering::Acquire) || self.control.cancel_requested() {
             return Decision::Cancel;
         }
+        // Capture the option classes before the request moves into the
+        // client; the decision maps back through them after the call.
+        let classes: HashMap<String, PermissionOutcome> = request
+            .options
+            .iter()
+            .map(|option| (option.id.clone(), permission_outcome(Some(&option.kind))))
+            .collect();
         self.observer.fact(Fact::PermissionBegan {
             worker: self.worker,
+            turn: self.control.turn(),
         });
         let began = Instant::now();
         let control = self.control;
+        let mut outcome = PermissionOutcome::Other;
         let decision = if control.read_only {
             // An approved call would run outside the source's own sandbox.
             request.decline()
@@ -462,11 +483,22 @@ impl TurnSink for Assembler<'_> {
                 .inner
                 .permission(request, &|| cancelled() || control.cancel_requested());
             if self.inner.permission_expired() {
+                // Expiry outranks whatever decision raced with it.
+                outcome = PermissionOutcome::Expired;
                 self.observer.fact(Fact::Deadline {
                     worker: self.worker,
+                    turn: control.turn(),
                     phase: DeadlinePhase::Permission,
                     elapsed: began.elapsed(),
                 });
+            } else {
+                outcome = match &decision {
+                    Decision::Cancel => PermissionOutcome::Cancel,
+                    Decision::Select(id) => classes
+                        .get(id.as_str())
+                        .copied()
+                        .unwrap_or(PermissionOutcome::Other),
+                };
             }
             decision
         };
@@ -474,7 +506,9 @@ impl TurnSink for Assembler<'_> {
         *lock(&control.permission_total) += elapsed;
         self.observer.fact(Fact::PermissionEnded {
             worker: self.worker,
+            turn: control.turn(),
             elapsed,
+            outcome,
         });
         decision
     }
@@ -595,6 +629,16 @@ fn start_fault(error: AcpError) -> Fault {
         error => Fault::StartFailed {
             reason: error.to_string(),
         },
+    }
+}
+
+/// Maps a permission option kind to its allowlisted outcome class; other
+/// kinds stay unclassified.
+fn permission_outcome(kind: Option<&str>) -> PermissionOutcome {
+    match kind {
+        Some("allow_once" | "allow_always") => PermissionOutcome::Allow,
+        Some("reject_once" | "reject_always") => PermissionOutcome::Reject,
+        _ => PermissionOutcome::Other,
     }
 }
 
@@ -1160,7 +1204,7 @@ impl Supervisor {
                         return Err(Fault::Cancelled);
                     }
                     if Instant::now() >= start_deadline {
-                        self.startup_deadline(worker, launched);
+                        self.startup_deadline(worker, 0, launched);
                         reap_child(&mut child);
                         let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
                         self.release(&session, false);
@@ -1211,11 +1255,16 @@ impl Supervisor {
                 reason: "cannot release the worker gate".into(),
             });
         }
+        let turn = Arc::new(AtomicU64::new(0));
         let transfers: observe::TransferSink = {
             let observer = Arc::clone(&self.observer);
+            let turn = Arc::clone(&turn);
             Arc::new(move |transfer: observe::Transfer| {
                 if transfer.direction == Direction::Out && transfer.retries > 0 {
-                    observer.fact(Fact::Backpressure { worker });
+                    observer.fact(Fact::Backpressure {
+                        worker,
+                        turn: turn.load(Ordering::Acquire),
+                    });
                 }
                 observer.fact(Fact::Transfer {
                     worker,
@@ -1243,6 +1292,7 @@ impl Supervisor {
             cancel: Mutex::new(None),
             overflow: AtomicBool::new(false),
             worker,
+            turn,
             read_only: resolved.read_only,
             began: Mutex::new(None),
             first_answer: AtomicBool::new(false),
@@ -1257,7 +1307,7 @@ impl Supervisor {
                 return Err(Fault::Cancelled);
             }
             if matches!(error, AcpError::Timeout) {
-                self.startup_deadline(worker, launched);
+                self.startup_deadline(control.worker, control.turn(), launched);
             }
             self.release(&session, false);
             return Err(start_fault(error));
@@ -1293,7 +1343,7 @@ impl Supervisor {
                     return Err(Fault::Cancelled);
                 }
                 if matches!(error, AcpError::Timeout) {
-                    self.startup_deadline(worker, launched);
+                    self.startup_deadline(control.worker, control.turn(), launched);
                 }
                 self.release(&session, false);
                 return Err(match error {
@@ -1320,7 +1370,9 @@ impl Supervisor {
         }
         self.observer.fact(Fact::TurnBegan {
             worker,
+            turn: control.turn(),
             warm: false,
+            prompt_bytes: prompt.len() as u64,
         });
         match self.run_turn(&control, prompt, sink, &abort) {
             Ok(done) => {
@@ -1424,7 +1476,9 @@ impl Supervisor {
         }
         self.observer.fact(Fact::TurnBegan {
             worker: control.worker,
+            turn: control.turn(),
             warm: true,
+            prompt_bytes: prompt.len() as u64,
         });
         match self.run_turn(&control, prompt, sink, &abort) {
             Ok(done) => {
@@ -1677,15 +1731,18 @@ impl Supervisor {
         if matches!(&result, Err(AcpError::Timeout)) {
             self.observer.fact(Fact::Deadline {
                 worker: control.worker,
+                turn: control.turn(),
                 phase: DeadlinePhase::Turn,
                 elapsed: turn_elapsed(control),
             });
         }
         self.observer.fact(Fact::TurnEnded {
             worker: control.worker,
+            turn: control.turn(),
             elapsed: turn_elapsed(control),
             permissions: *lock(&control.permission_total),
             outcome,
+            answer_bytes: answer.len() as u64,
         });
         match result {
             Ok(stop_reason) => {
@@ -1773,9 +1830,10 @@ impl Supervisor {
     }
 
     /// Reports one expired startup deadline.
-    fn startup_deadline(&self, worker: WorkerId, launched: Instant) {
+    fn startup_deadline(&self, worker: WorkerId, turn: u64, launched: Instant) {
         self.observer.fact(Fact::Deadline {
             worker,
+            turn,
             phase: DeadlinePhase::Startup,
             elapsed: launched.elapsed(),
         });

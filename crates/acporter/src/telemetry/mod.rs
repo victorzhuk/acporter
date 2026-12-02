@@ -1853,7 +1853,7 @@ impl Observer for Collector {
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
                 }
-                Fact::TurnBegan { worker, warm } => {
+                Fact::TurnBegan { worker, warm, .. } => {
                     let context = worker_context(&state, worker);
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Busy;
@@ -1877,7 +1877,7 @@ impl Observer for Collector {
                     value["measure"] = json!({ "warm": warm });
                     observation = Some((value, key));
                 }
-                Fact::FirstAnswer { worker, elapsed } => {
+                Fact::FirstAnswer { worker, elapsed, .. } => {
                     let warm = state
                         .workers
                         .get(&worker)
@@ -1901,7 +1901,7 @@ impl Observer for Collector {
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
                 }
-                Fact::PermissionBegan { worker } => {
+                Fact::PermissionBegan { worker, .. } => {
                     let context = worker_context(&state, worker);
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.permission_since = Some(Instant::now());
@@ -1918,7 +1918,7 @@ impl Observer for Collector {
                         key,
                     ));
                 }
-                Fact::PermissionEnded { worker, elapsed } => {
+                Fact::PermissionEnded { worker, elapsed, .. } => {
                     let context = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
                     if let Some((key, source, _)) = &context {
@@ -1945,6 +1945,7 @@ impl Observer for Collector {
                     key,
                     kind,
                     status,
+                    ..
                 } => {
                     let (workspace, source, agent) =
                         worker_context(&state, worker).unwrap_or((None, None, None));
@@ -1974,7 +1975,7 @@ impl Observer for Collector {
                         entry.last_activity = Some(Instant::now());
                     }
                 }
-                Fact::Backpressure { worker } => {
+                Fact::Backpressure { worker, .. } => {
                     let context = worker_context(&state, worker);
                     if let Some((key, source, _)) = &context {
                         group_update(&mut state, key, source, |group| {
@@ -1998,6 +1999,7 @@ impl Observer for Collector {
                     elapsed,
                     permissions,
                     outcome,
+                    ..
                 } => {
                     state.loops.turn_ended(worker);
                     let context = worker_context(&state, worker);
@@ -2063,6 +2065,7 @@ impl Observer for Collector {
                     worker,
                     phase,
                     elapsed,
+                    ..
                 } => {
                     let context = worker_context(&state, worker);
                     let (key, source, agent) = context.unwrap_or((None, None, None));
@@ -2285,23 +2288,29 @@ mod tests {
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
+            turn: 1,
             warm: false,
+            prompt_bytes: 0,
         });
         collector.fact(Fact::FirstAnswer {
             worker: 1,
+            turn: 1,
             elapsed: Duration::from_millis(200),
         });
         collector.fact(Fact::ToolCall {
             worker: 1,
+            turn: 1,
             key: 1,
             kind: ToolKind::Execute,
             status: ToolStatus::Pending,
         });
         collector.fact(Fact::TurnEnded {
             worker: 1,
+            turn: 1,
             elapsed: Duration::from_millis(1500),
             permissions: Duration::from_millis(100),
             outcome: Outcome::EndTurn,
+            answer_bytes: 0,
         });
         let snapshot = collector.snapshot(&scope);
         assert_eq!(snapshot["scope"]["workspace"], json!(key));
@@ -2558,13 +2567,17 @@ mod tests {
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
+            turn: 1,
             warm: false,
+            prompt_bytes: 0,
         });
         collector.fact(Fact::TurnEnded {
             worker: 1,
+            turn: 1,
             elapsed: Duration::from_millis(10),
             permissions: Duration::ZERO,
             outcome: Outcome::EndTurn,
+            answer_bytes: 0,
         });
         collector.fact(Fact::Closed {
             worker: 1,
@@ -2750,18 +2763,23 @@ mod tests {
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
+            turn: 1,
             warm: false,
+            prompt_bytes: 0,
         });
         collector.fact(Fact::Deadline {
             worker: 1,
+            turn: 1,
             phase: session::observe::DeadlinePhase::Turn,
             elapsed: Duration::from_secs(5),
         });
         collector.fact(Fact::TurnEnded {
             worker: 1,
+            turn: 1,
             elapsed: Duration::from_secs(5),
             permissions: Duration::ZERO,
             outcome: Outcome::Timeout,
+            answer_bytes: 0,
         });
         collector.fact(Fact::Closed {
             worker: 1,
@@ -2812,6 +2830,7 @@ mod tests {
         let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
         collector.fact(Fact::Deadline {
             worker: 3,
+            turn: 0,
             phase: session::observe::DeadlinePhase::Permission,
             elapsed: Duration::from_millis(3210),
         });
