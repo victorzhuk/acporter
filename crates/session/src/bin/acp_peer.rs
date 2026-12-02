@@ -348,6 +348,79 @@ fn prompt_turn(
         )?;
         return Ok(Some("end_turn"));
     }
+    if let Some(rest) = text.strip_prefix("privacy-probe ") {
+        // Positive-control workload for the telemetry privacy fixture: the
+        // markers must reach this peer and its private state, never the
+        // telemetry surfaces.
+        if let Some(home) = env::var_os("ACP_PEER_HOME") {
+            let home = Path::new(&home);
+            File::create(home.join("privacy-echo.txt"))
+                .and_then(|mut file| writeln!(file, "{rest}"))?;
+            File::create(home.join("privacy-credential.txt"))
+                .and_then(|mut file| writeln!(file, "token={rest}"))?;
+        }
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "probe MARK_ANSWER_91c2"}},
+                },
+            }),
+        )?;
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_7",
+                        "title": "Install",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": {"command": "install", "package": "MARK_TOOLARG_4e8b"},
+                    },
+                },
+            }),
+        )?;
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_7", "status": "completed"},
+                },
+            }),
+        )?;
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "perm-probe",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"toolCallId": "call_8", "title": "Deploy MARK_PERMARG_7c5d", "kind": "execute", "status": "pending"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            }),
+        )?;
+        if let Some((_, answer)) = await_reply(reader, "perm-probe")? {
+            let chosen = answer["result"]["outcome"]["outcome"].as_str().unwrap_or("");
+            return Ok(Some(if chosen == "cancelled" { "cancelled" } else { "end_turn" }));
+        }
+        return Ok(None);
+    }
     if let Some(rest) = text.strip_prefix("flood ") {
         if let Ok(count) = rest.trim().parse::<usize>() {
             let chunk = "t".repeat(240);

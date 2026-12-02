@@ -636,6 +636,126 @@ fn has_hex64(text: &str) -> bool {
     false
 }
 
+/// The identity attribute keys an OTLP body must never carry. Protobuf
+/// encodes every attribute key as one length-delimited string field, so a
+/// key appears as `0x0a <len> <bytes>`; matching that exact shape keeps
+/// legitimate values such as the `worker_error` outcome out of the check.
+fn otlp_identity_attribute_hits(body: &[u8]) -> Vec<&'static str> {
+    let forbidden: [(&[u8], &str); 4] = [
+        (b"agent", "agent"),
+        (b"controller", "controller"),
+        (b"worker", "worker"),
+        (b"workspace", "workspace"),
+    ];
+    let mut hits = Vec::new();
+    for (key, name) in forbidden {
+        let mut pattern = Vec::with_capacity(key.len() + 2);
+        pattern.push(0x0a);
+        pattern.push(key.len() as u8);
+        pattern.extend_from_slice(key);
+        if body.windows(pattern.len()).any(|window| window == pattern) {
+            hits.push(name);
+        }
+    }
+    hits
+}
+
+/// The native workspace label members of one operator reply: the only
+/// positions the wire format allows to carry the filesystem-derived
+/// bounded label.
+fn native_workspace_labels(value: &Value) -> Vec<&Value> {
+    let mut entries: Vec<Option<&Value>> = vec![value.get("scope"), value.get("workspace")];
+    for worker in value.get("workers").and_then(Value::as_array).into_iter().flatten() {
+        entries.push(Some(worker));
+    }
+    for workspace in value.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
+        entries.push(Some(workspace));
+    }
+    for finding in value.get("findings").and_then(Value::as_array).into_iter().flatten() {
+        entries.push(Some(finding));
+    }
+    entries
+        .into_iter()
+        .filter_map(|entry| entry.and_then(|object| object.get("label")))
+        .collect()
+}
+
+/// Direct suffix scan of one operator reply: every suffix occurrence in
+/// the raw bytes must sit inside a native workspace label member that
+/// carries exactly the bounded projection, and no other label may carry
+/// the suffix at all.
+fn suffix_outside_native_labels(
+    what: &str,
+    text: &str,
+    value: &Value,
+    bounded_label: &str,
+    suffix_needles: &[String],
+    offenders: &mut Vec<String>,
+) {
+    for needle in suffix_needles {
+        let raw = text.matches(needle.as_str()).count();
+        let mut allowed = 0usize;
+        for label in native_workspace_labels(value) {
+            let Some(label) = label.as_str() else {
+                continue;
+            };
+            if !label.contains(needle.as_str()) {
+                continue;
+            }
+            if label == bounded_label {
+                allowed += label.matches(needle.as_str()).count();
+            } else {
+                offenders.push(format!(
+                    "{what}: a native workspace label is not the bounded projection: {label}"
+                ));
+            }
+        }
+        if raw > allowed {
+            offenders.push(format!(
+                "{what}: {raw} raw suffix hits beyond {allowed} bounded-label hits"
+            ));
+        }
+    }
+}
+
+/// Analyst label opacity: every native label position of an analyst
+/// projection holds only the opaque `ws-` stand-in, the `*` sentinel or
+/// null, never filesystem-derived text.
+fn analyst_label_offenders(value: &Value) -> Vec<String> {
+    let opaque = |label: &Value| match label.as_str() {
+        Some(label) => {
+            let stand_in = label.starts_with("ws-")
+                && label.len() <= 19
+                && label[3..]
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit());
+            !(label == "*" || stand_in)
+        }
+        None => !label.is_null(),
+    };
+    let mut offenders = Vec::new();
+    let mut entries: Vec<(&str, Option<&Value>)> =
+        vec![("scope", value.get("scope")), ("workspace", value.get("workspace"))];
+    for worker in value.get("workers").and_then(Value::as_array).into_iter().flatten() {
+        entries.push(("workers", Some(worker)));
+    }
+    for workspace in value.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
+        entries.push(("workspaces", Some(workspace)));
+    }
+    for finding in value.get("findings").and_then(Value::as_array).into_iter().flatten() {
+        entries.push(("findings", Some(finding)));
+    }
+    for (what, entry) in entries {
+        let Some(label) = entry.and_then(|object| object.get("label")) else {
+            continue;
+        };
+        if opaque(label) {
+            offenders.push(format!("{what}: an analyst label is not opaque: {label}"));
+        }
+    }
+    offenders
+}
+
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -2790,22 +2910,43 @@ fn export_reports_health_against_a_fake_collector() {
 fn payload_markers_never_reach_telemetry() {
     require_prerequisites();
     let ws = private_dir();
+    let marked = ws.path().join("ws-MARK_WS_6d1c");
+    fs::create_dir_all(&marked).expect("the marked workspace directory is created");
     let markers = [
         "MARK_PROMPT_7f3a",
         "MARK_ANSWER_91c2",
         "MARK_PATH_5be0",
         "MARK_STDERR_d41f",
+        "MARK_TOOLARG_4e8b",
+        "MARK_PERMARG_7c5d",
+        "MARK_CRED_8a3f",
+        "MARK_CFG_2b9e",
+        "MARK_ERR_5f7a",
     ];
+    // The workspace suffix marker is scanned directly in every surface's
+    // bytes: only the native operator workspace label members may carry
+    // it, and only as the bounded two-component projection. Analyst
+    // projections mask labels to opaque stand-ins, so their bytes never
+    // carry it at all.
+    let suffix_needles: Vec<String> = vec!["MARK_WS_6d1c".to_owned()];
     let collector = fake_collector(&[200]);
+    let detect_dir = private_dir();
+    let detector_toml = format!(
+        "[[telemetry.detector]]\nname = \"watch\"\nargv = [{:?}, \"scripted\", {:?}]\n",
+        env!("CARGO_BIN_EXE_engine_peer"),
+        detect_dir.path()
+    );
     let toml = format!(
-        "[telemetry]\nexport = \"otlp\"\nendpoint = \"http://127.0.0.1:{}/v1/metrics\"\ninterval_secs = 1\n",
-        collector.port
+        "[telemetry]\nexport = \"otlp\"\nendpoint = \"http://127.0.0.1:{}/v1/metrics-MARK_CFG_2b9e\"\ninterval_secs = 1\n{}",
+        collector.port, detector_toml
     );
     let runtime = private_dir();
     let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &toml);
     daemon.await_ready();
     let workload_minute = now_minute();
-    let observer = observe_stream(&daemon, Some(ws.path()), Duration::from_secs(150));
+    let events_from = now_millis() - 60_000;
+    let marked_str = marked.to_str().expect("the marked workspace path is utf-8");
+    let observer = observe_stream(&daemon, Some(&marked), Duration::from_secs(150));
 
     // One CLI spawn carrying prompt and answer markers.
     let mut command = daemon.command(&[
@@ -2818,7 +2959,30 @@ fn payload_markers_never_reach_telemetry() {
     let output = command.output().expect("the acporter command runs");
     assert!(output.status.success(), "the CLI spawn failed");
 
-    // One bridge acp_spawn whose workload writes the stderr marker.
+    // One scripted turn carrying the tool argument, permission argument
+    // and credential markers, with its permission allowed on the raw wire.
+    let probe_prompt =
+        "privacy-probe probe-payload MARK_TOOLARG_4e8b MARK_PERMARG_7c5d MARK_CRED_8a3f";
+    let mut raw = raw_client(&daemon);
+    raw_spawn(&mut raw, &marked, probe_prompt, 3);
+    let permission = permission_of(&mut raw, 3);
+    let action = permission["action"]
+        .as_str()
+        .expect("the action")
+        .to_owned();
+    raw.send_raw(format!("{}\n", decision(3, &action, Some("allow"))).as_bytes());
+    let probe_terminal = terminal_of(&mut raw, 3, Duration::from_secs(15));
+    assert_eq!(probe_terminal["ok"]["stopReason"], "end_turn");
+
+    // One failed turn: the peer exits nonzero, so an error outcome is
+    // recorded while its diagnostics stay out of telemetry.
+    let mut client = daemon.client();
+    match client.call(spawn(ws.path(), "peer", "exit 7"), Duration::from_secs(30)) {
+        Reply::Ok(_) | Reply::Err { .. } => {}
+        other => panic!("the failed turn never terminated: {other:?}"),
+    }
+
+    // One bridge acp_spawn whose workload writes the stderr markers.
     let mut bridge = BridgeProc::start(&daemon, ws.path());
     bridge.call(
         1,
@@ -2829,11 +2993,15 @@ fn payload_markers_never_reach_telemetry() {
     let spawn_result = bridge.call(
         3,
         "tools/call",
-        json!({"name": "acp_spawn", "arguments": {"source": "peer", "prompt": "echo-stderr MARK_STDERR_d41f"}}),
+        json!({"name": "acp_spawn", "arguments": {"source": "peer", "prompt": "echo-stderr MARK_STDERR_d41f MARK_ERR_5f7a"}}),
     );
     let bridge_handle = spawn_result["structuredContent"]["handle"]
         .as_str()
         .map(str::to_owned);
+    assert!(
+        bridge_handle.is_some(),
+        "the bridge spawn returned no handle for the handle marker"
+    );
     if let Some(handle) = &bridge_handle {
         bridge.call(
             4,
@@ -2844,16 +3012,49 @@ fn payload_markers_never_reach_telemetry() {
     drop(bridge);
 
     // One raw permission decided with cancel.
-    let mut raw = raw_client(&daemon);
-    raw_spawn(&mut raw, ws.path(), "permission", 1);
-    let permission = permission_of(&mut raw, 1);
+    let mut raw_cancel = raw_client(&daemon);
+    raw_spawn(&mut raw_cancel, ws.path(), "permission", 1);
+    let permission = permission_of(&mut raw_cancel, 1);
     let action = permission["action"]
         .as_str()
         .expect("the action")
         .to_owned();
-    raw.send_raw(format!("{}\n", decision(1, &action, None)).as_bytes());
-    let terminal = terminal_of(&mut raw, 1, Duration::from_secs(15));
+    raw_cancel.send_raw(format!("{}\n", decision(1, &action, None)).as_bytes());
+    let terminal = terminal_of(&mut raw_cancel, 1, Duration::from_secs(15));
     assert_eq!(terminal["ok"]["stopReason"], "cancelled");
+
+    // Positive controls: the markers reached the peer and its private
+    // state, so every later absence check has something real to miss.
+    let mut runtime_files = Vec::new();
+    walk_files(runtime.path(), &mut runtime_files);
+    let echo_path = runtime_files
+        .iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "privacy-echo.txt"));
+    assert!(
+        echo_path.is_some(),
+        "the peer echo control file never appeared under the runtime"
+    );
+    let echo_text = fs::read_to_string(echo_path.expect("the echo control path"))
+        .expect("the echo control file reads");
+    for marker in ["MARK_TOOLARG_4e8b", "MARK_PERMARG_7c5d", "MARK_CRED_8a3f"] {
+        assert!(
+            echo_text.contains(marker),
+            "the positive control lost {marker}: {echo_text}"
+        );
+    }
+    let credential_path = runtime_files
+        .iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "privacy-credential.txt"));
+    assert!(
+        credential_path.is_some(),
+        "the peer credential control file never appeared under the runtime"
+    );
+    let credential_text = fs::read_to_string(credential_path.expect("the credential control path"))
+        .expect("the credential control file reads");
+    assert!(
+        credential_text.contains("MARK_CRED_8a3f"),
+        "the credential control lost its marker: {credential_text}"
+    );
 
     let root = daemon.telemetry_dir();
     let partition = partition_dir_name(Some(&expected_key(ws.path())));
@@ -2861,18 +3062,34 @@ fn payload_markers_never_reach_telemetry() {
         wait_minute_record(&root, &partition, workload_minute, Duration::from_secs(90)).is_some(),
         "no workspace minute record appeared"
     );
+    let marked_partition = partition_dir_name(Some(&expected_key(&marked)));
+    assert!(
+        wait_minute_record(&root, &marked_partition, workload_minute, Duration::from_secs(90))
+            .is_some(),
+        "no marked workspace minute record appeared"
+    );
     let observations = observer.stop();
 
     let mut needles: Vec<String> = markers.iter().map(|marker| (*marker).to_owned()).collect();
     let canonical = fs::canonicalize(ws.path()).expect("the workspace canonicalizes");
     needles.push(canonical.to_string_lossy().into_owned());
+    let canonical_marked = fs::canonicalize(&marked).expect("the marked workspace canonicalizes");
+    needles.push(canonical_marked.to_string_lossy().into_owned());
     needles.push("call_1".to_owned());
     needles.push("call_2".to_owned());
+    needles.push("call_7".to_owned());
+    needles.push("call_8".to_owned());
     needles.push("Run tests".to_owned());
+    if let Some(handle) = &bridge_handle
+        && handle.len() >= 6
+    {
+        needles.push(handle.clone());
+    }
 
-    let mut reader = daemon.client();
     let mut offenders = Vec::new();
-    let snapshot_ws = snapshot_of(&mut reader, Some(ws.path()));
+    let mut reader = daemon.client();
+    let snapshot_ws = snapshot_of(&mut reader, Some(&marked));
+    let snapshot_root = snapshot_of(&mut reader, Some(ws.path()));
     let snapshot_all = snapshot_of(&mut reader, None);
     let history_page = history_of(
         &mut reader,
@@ -2886,10 +3103,40 @@ fn payload_markers_never_reach_telemetry() {
         ),
     )
     .expect("the history page answers");
+    let marked_history = history_of(
+        &mut reader,
+        history(
+            Some(&marked),
+            None,
+            Some(workload_minute - 5),
+            None,
+            None,
+            Some(60),
+        ),
+    )
+    .expect("the marked history page answers");
+    let events_page = events_of(
+        &mut reader,
+        keyed_events(
+            Some(marked_str),
+            None,
+            Some(events_from),
+            None,
+            None,
+            None,
+            None,
+            Some(500),
+            None,
+        ),
+    )
+    .expect("the events page answers");
     for (what, value) in [
-        ("workspace snapshot", &snapshot_ws),
+        ("marked snapshot", &snapshot_ws),
+        ("workspace snapshot", &snapshot_root),
         ("daemon snapshot", &snapshot_all),
         ("history page", &history_page),
+        ("marked history page", &marked_history),
+        ("events page", &events_page),
     ] {
         let text = serde_json::to_string(value).expect("the reply serializes");
         for needle in needle_hits(&text, &needles) {
@@ -2899,6 +3146,530 @@ fn payload_markers_never_reach_telemetry() {
             offenders.push(format!("{what}: a 64-character hex run"));
         }
     }
+
+    // The sanctioned label channel is exactly the two-component
+    // projection; anything beyond it would be a path leak.
+    let expected_label = format!(
+        "{}/{}",
+        canonical_marked
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or(""),
+        canonical_marked
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+    );
+    assert_eq!(
+        snapshot_ws["scope"]["label"],
+        json!(expected_label),
+        "the workspace label is not the bounded projection: {}",
+        snapshot_ws["scope"]
+    );
+    assert_eq!(
+        marked_history["workspace"]["label"],
+        json!(expected_label),
+        "the history label is not the bounded projection: {}",
+        marked_history["workspace"]
+    );
+
+    // Direct suffix scan of the labeled operator replies: every suffix
+    // occurrence in the raw bytes must sit inside a native workspace
+    // label member that carries exactly the bounded projection.
+    for (what, value) in [
+        ("marked snapshot", &snapshot_ws),
+        ("workspace snapshot", &snapshot_root),
+        ("daemon snapshot", &snapshot_all),
+        ("history page", &history_page),
+        ("marked history page", &marked_history),
+    ] {
+        let text = serde_json::to_string(value).expect("the reply serializes");
+        suffix_outside_native_labels(
+            what,
+            &text,
+            value,
+            &expected_label,
+            &suffix_needles,
+            &mut offenders,
+        );
+    }
+
+    // The events reply is an analyst projection: labels are opaque
+    // stand-ins, so its raw bytes never carry the suffix.
+    let events_text = serde_json::to_string(&events_page).expect("the events page serializes");
+    for needle in needle_hits(&events_text, &suffix_needles) {
+        offenders.push(format!("events page path-free: {needle}"));
+    }
+    for offender in analyst_label_offenders(&events_page) {
+        offenders.push(format!("events page {offender}"));
+    }
+
+    // The marked minute body proves every content-free channel actually
+    // carried the workload: turns, prompt and answer bytes, tool calls,
+    // and the allowed permission decision.
+    let marked_rows = marked_history["rows"].as_array().expect("history rows");
+    let data_rows = marked_rows
+        .iter()
+        .filter(|row| row["state"] == json!("data"))
+        .collect::<Vec<_>>();
+    let sum_of = |rows: &[&Value], key: &str| -> u64 {
+        rows.iter()
+            .map(|row| row[key].as_u64().unwrap_or(0))
+            .sum()
+    };
+    let tool_total: u64 = data_rows
+        .iter()
+        .map(|row| {
+            row["tools"]
+                .as_object()
+                .map(|tools| tools.values().filter_map(|value| value.as_u64()).sum())
+                .unwrap_or(0)
+        })
+        .sum();
+    assert!(
+        sum_of(&data_rows, "turns") >= 1,
+        "the marked minute history lost the probe turn: {marked_history}"
+    );
+    assert!(
+        sum_of(&data_rows, "promptBytes") > 0,
+        "the marked minute history never counted the probe prompt"
+    );
+    assert!(
+        sum_of(&data_rows, "answerBytes") > 0,
+        "the marked minute history never counted the probe answer"
+    );
+    assert!(
+        tool_total >= 1,
+        "the marked minute history never counted the probe tool call"
+    );
+    assert!(
+        data_rows
+            .iter()
+            .map(|row| row["decisions"]["allow"].as_u64().unwrap_or(0))
+            .sum::<u64>()
+            >= 1,
+        "the marked minute history never counted the allowed permission"
+    );
+    assert!(
+        data_rows
+            .iter()
+            .map(|row| row["outcomes"]["end_turn"].as_u64().unwrap_or(0))
+            .sum::<u64>()
+            >= 1,
+        "the marked minute history lost the end_turn outcome"
+    );
+
+    // The root minute body proves the failed turn reached the outcome
+    // counters under a content-free name.
+    let root_rows = history_page["rows"].as_array().expect("history rows");
+    let root_outcomes: Vec<&str> = root_rows
+        .iter()
+        .filter(|row| row["state"] == json!("data"))
+        .filter_map(|row| row["outcomes"].as_object())
+        .flat_map(|outcomes| outcomes.keys())
+        .map(|key| key.as_str())
+        .collect();
+    assert!(
+        root_outcomes
+            .iter()
+            .any(|name| *name != "end_turn" && *name != "cancelled"),
+        "the failed turn never reached the root outcome counters: {root_outcomes:?}"
+    );
+
+    // The events page proves the journal actually recorded the probe.
+    let event_kinds: Vec<&str> = event_rows(&events_page)
+        .iter()
+        .filter_map(|row| row["kind"].as_str())
+        .collect();
+    for kind in ["turn_started", "turn_ended", "tool_call"] {
+        assert!(
+            event_kinds.contains(&kind),
+            "the journal never recorded a {kind} for the probe: {event_kinds:?}"
+        );
+    }
+
+    // The journal health is green and holds real bytes.
+    let journal_health = &snapshot_all["history"]["journal"];
+    assert_eq!(
+        journal_health["state"],
+        json!("ok"),
+        "the journal is not healthy: {journal_health}"
+    );
+    assert!(
+        journal_health["retainedBytes"].as_u64().unwrap_or(0) > 0,
+        "the journal retained no bytes: {journal_health}"
+    );
+    assert_eq!(
+        journal_health["dropped"], json!(0),
+        "the journal dropped lines: {journal_health}"
+    );
+    let mut journal_files = Vec::new();
+    walk_files(&root.join("journal"), &mut journal_files);
+    assert!(
+        !journal_files.is_empty(),
+        "the journal never wrote a segment"
+    );
+    let mut journal_text = String::new();
+    for path in &journal_files {
+        journal_text.push_str(&fs::read_to_string(path).expect("the journal segment reads"));
+    }
+    for kind in ["\"kind\":\"turn_started\"", "\"kind\":\"turn_ended\""] {
+        assert!(
+            journal_text.contains(kind),
+            "the journal segments lack {kind}"
+        );
+    }
+    for needle in needle_hits(&journal_text, &suffix_needles) {
+        offenders.push(format!("journal path-free: {needle}"));
+    }
+
+    // The detector protocol carried the observations: the scripted peer's
+    // frames log holds the probe turn without any marker.
+    let frames_path = detect_dir.path().join("frames.log");
+    assert!(
+        wait_until(Duration::from_secs(20), || fs::read_to_string(&frames_path)
+            .map(|text| text.contains("turn_started"))
+            .unwrap_or(false)),
+        "the detector protocol never carried a probe observation"
+    );
+    let frames_text = fs::read_to_string(&frames_path).expect("the frames log reads");
+    for needle in needle_hits(&frames_text, &needles) {
+        offenders.push(format!("detector frames.log: {needle}"));
+    }
+    for needle in needle_hits(&frames_text, &suffix_needles) {
+        offenders.push(format!("detector frames.log path-free: {needle}"));
+    }
+
+    // The analyst CLI: text and JSON of all three reads, scanned and
+    // checked for workload evidence.
+    let minute_arg = (workload_minute - 5).to_string();
+    let events_arg = events_from.to_string();
+    let mut cli_outputs: Vec<(String, std::process::Output)> = Vec::new();
+    for (what, args) in [
+        (
+            "json telemetry",
+            vec!["--json", "telemetry", "--workspace", marked_str],
+        ),
+        (
+            "json history",
+            vec![
+                "--json",
+                "history",
+                "--workspace",
+                marked_str,
+                "--from",
+                minute_arg.as_str(),
+                "--limit",
+                "60",
+            ],
+        ),
+        (
+            "json events",
+            vec![
+                "--json",
+                "events",
+                "--workspace",
+                marked_str,
+                "--from",
+                events_arg.as_str(),
+                "--limit",
+                "500",
+            ],
+        ),
+        (
+            "text telemetry",
+            vec!["telemetry", "--workspace", marked_str],
+        ),
+        (
+            "text history",
+            vec![
+                "history",
+                "--workspace",
+                marked_str,
+                "--from",
+                minute_arg.as_str(),
+                "--limit",
+                "60",
+            ],
+        ),
+        (
+            "text events",
+            vec![
+                "events",
+                "--workspace",
+                marked_str,
+                "--from",
+                events_arg.as_str(),
+                "--limit",
+                "500",
+            ],
+        ),
+    ] {
+        let mut command = daemon.command(&args);
+        let output = command.output().expect("the acporter command runs");
+        assert!(
+            output.status.success(),
+            "the analyst run {what} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        cli_outputs.push((what.to_owned(), output));
+    }
+    for (what, output) in &cli_outputs {
+        for stream in [
+            ("stdout", String::from_utf8_lossy(&output.stdout).into_owned()),
+            ("stderr", String::from_utf8_lossy(&output.stderr).into_owned()),
+        ] {
+            for needle in needle_hits(&stream.1, &needles) {
+                offenders.push(format!("cli {what} {}: {needle}", stream.0));
+            }
+            for needle in needle_hits(&stream.1, &suffix_needles) {
+                offenders.push(format!("cli {what} {}: {needle}", stream.0));
+            }
+            if has_hex64(&stream.1) {
+                offenders.push(format!("cli {what} {}: a 64-character hex run", stream.0));
+            }
+        }
+    }
+    let cli_value = |what: &str| -> Value {
+        let (_, output) = cli_outputs
+            .iter()
+            .find(|(name, _)| name == what)
+            .expect("the analyst run ran");
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .unwrap_or_else(|error| panic!("the {what} output is not one JSON line: {error}"))
+    };
+    let cli_json_telemetry = cli_value("json telemetry");
+    assert!(
+        cli_json_telemetry.get("slots").is_some(),
+        "the json telemetry output lacks its scope members: {cli_json_telemetry}"
+    );
+    let cli_json_history = cli_value("json history");
+    let cli_history_rows = cli_json_history["rows"].as_array().expect("cli history rows");
+    assert!(
+        cli_history_rows
+            .iter()
+            .filter(|row| row["state"] == json!("data"))
+            .map(|row| row["turns"].as_u64().unwrap_or(0))
+            .sum::<u64>()
+            >= 1,
+        "the cli history lost the probe turn: {cli_json_history}"
+    );
+    let cli_json_events = cli_value("json events");
+    let cli_event_rows = cli_json_events["events"].as_array().expect("cli event rows");
+    assert!(
+        cli_event_rows
+            .iter()
+            .any(|row| row["kind"] == json!("turn_started")),
+        "the cli events lost the probe turn: {cli_json_events}"
+    );
+    for (what, fragment) in [
+        ("text telemetry", "Turns:"),
+        ("text history", "turns="),
+        ("text events", "turn_started"),
+    ] {
+        let (_, output) = cli_outputs
+            .iter()
+            .find(|(name, _)| name == what)
+            .expect("the analyst run ran");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(fragment),
+            "the {what} output lacks workload evidence ({fragment}): {text}"
+        );
+    }
+
+    // Analyst JSON replies are opaque: their native label positions hold
+    // only masked stand-ins.
+    for offender in analyst_label_offenders(&cli_json_telemetry) {
+        offenders.push(format!("cli json telemetry {offender}"));
+    }
+    for offender in analyst_label_offenders(&cli_json_history) {
+        offenders.push(format!("cli json history {offender}"));
+    }
+    for offender in analyst_label_offenders(&cli_json_events) {
+        offenders.push(format!("cli json events {offender}"));
+    }
+
+    // Deterministic CLI error replies for a marked failed scope: the
+    // daemon refuses it with the static public code, the exit code is
+    // fixed, and the marked scope never echoes into either stream.
+    let missing_scope = format!("{marked_str}/missing-MARK_WS_6d1c");
+    for (command, args) in [
+        (
+            "telemetry",
+            vec!["telemetry", "--workspace", missing_scope.as_str()],
+        ),
+        (
+            "history",
+            vec![
+                "history",
+                "--workspace",
+                missing_scope.as_str(),
+                "--from",
+                minute_arg.as_str(),
+            ],
+        ),
+        (
+            "events",
+            vec![
+                "events",
+                "--workspace",
+                missing_scope.as_str(),
+                "--from",
+                events_arg.as_str(),
+            ],
+        ),
+    ] {
+        let mut failing = daemon.command(&args);
+        let output = failing.output().expect("the analyst error run runs");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the {command} error exit code: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let code_line = format!("acporter: {command}: invalid_workspace");
+        assert!(
+            stderr.contains(&code_line),
+            "the {command} error run lacks the static code: {stderr}"
+        );
+        for (stream, text) in [
+            ("stdout", String::from_utf8_lossy(&output.stdout).into_owned()),
+            ("stderr", stderr),
+        ] {
+            for needle in needle_hits(&text, &needles) {
+                offenders.push(format!("cli {command} error {stream}: {needle}"));
+            }
+            for needle in needle_hits(&text, &suffix_needles) {
+                offenders.push(format!("cli {command} error {stream}: {needle}"));
+            }
+            if has_hex64(&text) {
+                offenders.push(format!("cli {command} error {stream}: a 64-character hex run"));
+            }
+        }
+    }
+
+    // A grammar refusal exits 2 before any daemon contact, and its bytes
+    // stay free of scope and payload material.
+    let mut refusing = daemon.command(&["events", "--workspace", marked_str, "--all"]);
+    let usage = refusing.output().expect("the usage error run runs");
+    assert_eq!(usage.status.code(), Some(2), "the usage error exit code");
+    for (stream, text) in [
+        ("stdout", String::from_utf8_lossy(&usage.stdout).into_owned()),
+        ("stderr", String::from_utf8_lossy(&usage.stderr).into_owned()),
+    ] {
+        for needle in needle_hits(&text, &needles) {
+            offenders.push(format!("cli usage error {stream}: {needle}"));
+        }
+        for needle in needle_hits(&text, &suffix_needles) {
+            offenders.push(format!("cli usage error {stream}: {needle}"));
+        }
+        if has_hex64(&text) {
+            offenders.push(format!("cli usage error {stream}: a 64-character hex run"));
+        }
+    }
+
+    // The MCP bridge: all three tools, scanned with their envelopes.
+    let mut tbridge = TelemetryBridgeProc::start(&daemon);
+    let (_, bridge_snapshot) = tbridge.call(10, "acp_telemetry", json!({"cwd": marked_str}));
+    assert!(
+        bridge_snapshot.get("error").is_none(),
+        "acp_telemetry failed: {bridge_snapshot}"
+    );
+    assert!(
+        bridge_snapshot["result"]["structuredContent"].is_object(),
+        "acp_telemetry returned no snapshot: {bridge_snapshot}"
+    );
+    let (_, bridge_history) = tbridge.call(
+        11,
+        "acp_history",
+        json!({"cwd": marked_str, "from": workload_minute - 5, "limit": 60}),
+    );
+    assert!(
+        bridge_history["result"]["structuredContent"]["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "acp_history returned no rows: {bridge_history}"
+    );
+    let (_, bridge_events) = tbridge.call(
+        12,
+        "acp_events",
+        json!({"cwd": marked_str, "from": events_from, "limit": 500}),
+    );
+    assert!(
+        bridge_events["result"]["structuredContent"]["events"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "acp_events returned no events: {bridge_events}"
+    );
+
+    // Deterministic telemetry MCP error replies: argument refusals carry
+    // the static invalid_arguments code before any daemon contact, and a
+    // marked scope the daemon does not serve passes the static
+    // invalid_workspace code through.
+    let (_, bridge_unknown) =
+        tbridge.call(13, "acp_telemetry", json!({"cwd": marked_str, "bogus": 1}));
+    let (_, bridge_mistyped) =
+        tbridge.call(14, "acp_events", json!({"cwd": marked_str, "from": "late"}));
+    let (_, bridge_worker) = tbridge.call(15, "acp_events", json!({"worker": 1}));
+    let (_, bridge_missing) = tbridge.call(16, "acp_telemetry", json!({"cwd": missing_scope}));
+    drop(tbridge);
+    for (what, reply) in [
+        ("acp_telemetry", &bridge_snapshot),
+        ("acp_history", &bridge_history),
+        ("acp_events", &bridge_events),
+    ] {
+        let text = serde_json::to_string(reply).expect("the bridge reply serializes");
+        for needle in needle_hits(&text, &needles) {
+            offenders.push(format!("bridge {what}: {needle}"));
+        }
+        for needle in needle_hits(&text, &suffix_needles) {
+            offenders.push(format!("bridge {what}: {needle}"));
+        }
+        if has_hex64(&text) {
+            offenders.push(format!("bridge {what}: a 64-character hex run"));
+        }
+        for offender in analyst_label_offenders(&reply["result"]["structuredContent"]) {
+            offenders.push(format!("bridge {what} {offender}"));
+        }
+    }
+    for (what, code, reply) in [
+        (
+            "acp_telemetry unknown field",
+            "invalid_arguments",
+            &bridge_unknown,
+        ),
+        ("acp_events mistyped from", "invalid_arguments", &bridge_mistyped),
+        (
+            "acp_events worker without instance",
+            "invalid_arguments",
+            &bridge_worker,
+        ),
+        ("acp_telemetry missing scope", "invalid_workspace", &bridge_missing),
+    ] {
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!(code),
+            "the {what} error reply lacks the static code: {reply}"
+        );
+        assert!(
+            reply.get("result").is_none(),
+            "the {what} error reply carries a result: {reply}"
+        );
+        let text = serde_json::to_string(reply).expect("the bridge reply serializes");
+        for needle in needle_hits(&text, &needles) {
+            offenders.push(format!("bridge {what}: {needle}"));
+        }
+        for needle in needle_hits(&text, &suffix_needles) {
+            offenders.push(format!("bridge {what}: {needle}"));
+        }
+        if has_hex64(&text) {
+            offenders.push(format!("bridge {what}: a 64-character hex run"));
+        }
+    }
+
     for (index, observation) in observations.iter().enumerate() {
         let text = serde_json::to_string(observation).expect("the observation serializes");
         for needle in needle_hits(&text, &needles) {
@@ -2906,6 +3677,9 @@ fn payload_markers_never_reach_telemetry() {
         }
         if has_hex64(&text) {
             offenders.push(format!("observation {index}: a 64-character hex run"));
+        }
+        for needle in needle_hits(&text, &suffix_needles) {
+            offenders.push(format!("observation {index} path-free: {needle}"));
         }
     }
     let mut files = Vec::new();
@@ -2923,18 +3697,52 @@ fn payload_markers_never_reach_telemetry() {
         for needle in needle_hits(&text, &needles) {
             offenders.push(format!("{}: {}", path.display(), needle));
         }
+        for needle in needle_hits(&text, &suffix_needles) {
+            offenders.push(format!("{}: {}", path.display(), needle));
+        }
         if has_hex64(&text) {
             offenders.push(format!("{}: a 64-character hex run", path.display()));
         }
     }
+
+    // The OTLP exporter actually shipped the workload: its endpoint is the
+    // marked config value and its batches carry no identity attributes.
+    let mut export_snap = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            export_snap = snapshot_of(&mut reader, None);
+            export_snap["exporter"]["succeeded"]
+                .as_u64()
+                .is_some_and(|count| count >= 1)
+        }),
+        "no successful export within 20 s: {}",
+        export_snap["exporter"]
+    );
+    let heads = collector.heads.lock().expect("the heads lock").clone();
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.to_ascii_lowercase().contains("metrics-mark_cfg_2b9e")),
+        "the exporter never posted to the marked endpoint: {heads:?}"
+    );
     let bodies = collector.bodies.lock().expect("the bodies lock").clone();
+    assert!(
+        !bodies.is_empty(),
+        "the collector saw no OTLP batches"
+    );
     for (index, body) in bodies.iter().enumerate() {
         let text = String::from_utf8_lossy(body);
         for needle in needle_hits(&text, &needles) {
             offenders.push(format!("collector body {index}: {needle}"));
         }
+        for needle in needle_hits(&text, &suffix_needles) {
+            offenders.push(format!("collector body {index}: {needle}"));
+        }
         if has_hex64(&text) {
             offenders.push(format!("collector body {index}: a 64-character hex run"));
+        }
+        for key in otlp_identity_attribute_hits(body) {
+            offenders.push(format!("collector body {index}: an identity attribute {key}"));
         }
     }
     assert!(
