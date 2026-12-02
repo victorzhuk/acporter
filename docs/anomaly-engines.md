@@ -19,9 +19,9 @@ A possible loop is five distinct failed tool calls of the same kind in one turn 
 
 ## Reading findings
 
-Send `{"id":0,"op":"history"}` over the same-user daemon socket after the normal handshake. The first page accepts optional `cwd`, `source`, `from`, `to`, and `limit`. Bounds are Unix minutes, with `to` exclusive. Rows are newest first. The default page size is 60 and the maximum is 360. For the next page, send `cursor` with the same `cwd` and `source` and no window fields. See [Native telemetry](native-telemetry.md#private-ipc-reads) for cursor errors.
+Use `acporter history` or the read-only `acp_history` MCP tool. See [Telemetry access](telemetry-access.md) for scope, filters and paging. The operator can also send `{"id":0,"op":"history"}` over the same-user daemon socket after the normal handshake.
 
-Each member of `findings` carries `at`, `detector`, `rule`, `severity`, `source`, `workspace`, `label`, and `evidence`. With `cwd`, the query returns that workspace's findings. Omit `cwd` for findings across all workspaces.
+Each member of `findings` carries `at`, `detector`, `rule`, `severity`, `source`, `agent`, `controller`, `workspace`, `label`, and `evidence`. Agent and controller come from the referenced observation, not the detector's finding frame. They may be null.
 
 ## Registering a detector
 
@@ -49,7 +49,7 @@ The daemon and the engine exchange one JSON object per line, with `type` first.
 | Engine to daemon | `{"type":"pong","nonce":1}`. Echo the unsigned 64-bit nonce. |
 | Engine to daemon | `{"type":"finding","seq":42,"rule":"stall","severity":"warning","evidence":{"elapsedMs":120000}}` |
 
-Observations carry `seq`, `kind`, `at`, `workspace`, `source`, `worker`, `measure`, `outcome`, and `tool`. The daemon offers every observation to every engine across workspaces. The queue can drop observations. No observation contains a prompt, answer, argument, title, call ID, handle, or path.
+Observations carry `seq`, `kind`, `at`, `atMs`, `instance`, `workspace`, `source`, `worker`, `agent`, `controller`, `turn`, `measure`, `outcome`, and `tool`. `agent`, `controller`, and `turn` may be null. The daemon offers every observation to every engine across workspaces. The queue can drop observations. No observation contains a prompt, answer, argument, title, call ID, handle, or path.
 
 A finding has exactly the five keys in the example. `seq` is an unsigned 64-bit integer. It must refer to an observation delivered to the current engine process, which retains at most 1024 references. A rule has 1 to 64 characters and matches `[a-z][a-z0-9_]*`. Severity is `info`, `warning`, or `critical`. Evidence holds at most 16 entries with keys matching `[A-Za-z][A-Za-z0-9_]{0,31}` and signed 64-bit integer values.
 

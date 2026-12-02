@@ -6,21 +6,24 @@ Snapshots include worker state, resource samples, rejection and backpressure cou
 
 ## Private IPC reads
 
-Use the same-user daemon socket after the normal handshake. All three operations accept optional `cwd`. It must resolve to an existing absolute directory. An invalid directory returns `invalid_workspace`. To read daemon scope, omit `cwd` and, for `history`, omit `workspace`.
+Use the same-user daemon socket after the normal handshake. These operator operations accept optional `cwd`. It must resolve to an existing absolute directory. An invalid directory returns `invalid_workspace`. To read daemon scope, omit `cwd` and, for `history` and `events`, omit `workspace`. The CLI and read-only MCP use analyst projections and have different default scopes. See [Telemetry access](telemetry-access.md).
 
 | `op` | Request and result |
 |---|---|
 | `snapshot` | `cwd` only. Returns the versioned current view with daemon instance, counters, timing distributions, workers, coverage, and history and export health. Each worker names its workspace key and label; the reply lists the configured sources and, at daemon scope, the known workspaces. |
-| `history` | Select a workspace by `cwd` or a known `workspace` key, not both. Omit both for daemon scope. First page: optional `source`, `from`, `to`, `limit`. Bounds are Unix minutes, with `to` exclusive. Rows are newest first. The default page size is 60 and the maximum is 360. Next page: send `cursor` with the same effective workspace and `source` and no window fields. A cursor from another scope, filter, or instance returns `foreign_cursor`. If pruning removed the next page, `expired_cursor` means start again. Storage failure can return `history_unavailable`. |
-| `observe` | `cwd` only. Streams `observation` frames under the request ID. Each event carries `seq`, `kind`, `at`, `workspace`, `source`, `worker`, `measure`, `outcome`, and `tool`. A full observer table returns `busy`. Slow observers can lose events. Gap events identify dropped coverage without changing workload counters. |
+| `history` | Select a workspace by `cwd` or a known `workspace` key, not both. Omit both for daemon scope. First page: optional `source`, `agent`, `controller`, `from`, `to`, `limit`. Bounds are Unix minutes, with `to` exclusive. Rows are newest first. The default page size is 60 and the maximum is 360. Next page: send `cursor` with the same effective workspace and filters and no window fields. A cursor from another scope, filter, operation, or instance returns `foreign_cursor`. A consumed, evicted or expired cursor returns `expired_cursor`. Storage failure can return `history_unavailable`. |
+| `events` | Select a workspace by `cwd` or `workspace`, not both. Omit both for daemon scope. The first page requires `from` in Unix milliseconds. Optional `to` is exclusive and defaults to now. The window spans at most 24 hours. Optional exact filters are `source`, `agent`, `controller`, `instance`, `worker`, and `kind`. A positive `worker` requires `instance`. `limit` defaults to 500 and accepts 1 through 2000. For the next page, repeat scope and filters with `cursor`, without `from`, `to`, or `limit`. |
+| `observe` | `cwd` only. Streams `observation` frames under the request ID. Normal observations carry `seq`, `kind`, `at`, `atMs`, `instance`, `workspace`, `source`, `worker`, `agent`, `controller`, `turn`, `measure`, `outcome`, and `tool`. A full observer table returns `busy`. Slow observers can lose events. Gap events identify dropped coverage without changing workload counters. |
 
-Live delivery allows 64 subscribers and 256 queued observations per subscriber. History keeps at most 256 active cursors.
+Live delivery allows 64 subscribers and 256 queued observations per subscriber. History and events share at most 256 active single-use cursors. A restart invalidates them.
 
 ## Local history
 
 History lives in `$XDG_STATE_HOME/acporter/telemetry`, or `$HOME/.local/state/acporter/telemetry` if the XDG variable is unset. The daemon owns the directories (0700) and files (0600). A private workspace index maps stable workspace keys to canonical paths and display labels. The history segments use keys, not full workspace paths.
 
 Rotating segments store daemon starts, completed UTC minute aggregates, findings, and coverage gaps. A `data` row has measurements. A `zero` row has known coverage and no matching activity. A `gap` row reports unavailable coverage, such as downtime, storage loss, a truncated write, or an uncovered interval. A restart preserves complete records and marks incomplete tails as gaps. Retention is capped at 14 days and 64 MiB across segments. Storage failure degrades history without blocking turns.
+
+The event journal is separate from minute history, under the `journal` subdirectory. It retains up to three days and 64 MiB. A snapshot reports journal health, retained bytes, the oldest retained time, drops and gaps. A gap can have an unknown loss count. Queue pressure, write errors or a truncated tail can leave event coverage incomplete. Event pages report gaps even when filters hide the gap rows.
 
 ## Optional export
 

@@ -68,6 +68,8 @@ acporter --json close "$handle"
 
 Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, `omp`, and `droid`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, dsh, and droid. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools.
 
+For content-free analyst reads, use `acporter telemetry`, `acporter history`, and `acporter events`. Register the separate read-only MCP server with `acporter setup codex --telemetry`. See [Telemetry access](docs/telemetry-access.md) for scopes, filters, paging, privacy, and other hosts.
+
 ## agy swarm board
 
 Set up a local mirror of live acporter workers for an agy conversation:
@@ -96,4 +98,4 @@ Use the swarm ID printed by setup. The anchor selects the local daemon. Do not c
 
 ## More
 
-[Agent catalog](docs/agents.md) · [Live board](docs/live-board.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)
+[Agent catalog](docs/agents.md) · [Live board](docs/live-board.md) · [Telemetry access](docs/telemetry-access.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)
