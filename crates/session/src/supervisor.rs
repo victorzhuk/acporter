@@ -327,6 +327,8 @@ struct Control {
     cancel: Mutex<Option<Instant>>,
     overflow: AtomicBool,
     worker: WorkerId,
+    /// Whether the worker runs the read-only mount. Its permission requests are refused.
+    read_only: bool,
     began: Mutex<Option<Instant>>,
     first_answer: AtomicBool,
     permission_total: Mutex<Duration>,
@@ -378,7 +380,8 @@ impl Control {
 }
 
 /// Forwards sink events, accumulates the answer within `MAX_ANSWER`, and
-/// turns overflow into an immediate turn cancel.
+/// turns overflow into an immediate turn cancel. A read-only worker's
+/// permission request is refused without reaching the client.
 struct Assembler<'a> {
     inner: &'a mut dyn TurnSink,
     control: &'a Control,
@@ -451,18 +454,24 @@ impl TurnSink for Assembler<'_> {
         });
         let began = Instant::now();
         let control = self.control;
-        let decision = self
-            .inner
-            .permission(request, &|| cancelled() || control.cancel_requested());
+        let decision = if control.read_only {
+            // An approved call would run outside the source's own sandbox.
+            request.decline()
+        } else {
+            let decision = self
+                .inner
+                .permission(request, &|| cancelled() || control.cancel_requested());
+            if self.inner.permission_expired() {
+                self.observer.fact(Fact::Deadline {
+                    worker: self.worker,
+                    phase: DeadlinePhase::Permission,
+                    elapsed: began.elapsed(),
+                });
+            }
+            decision
+        };
         let elapsed = began.elapsed();
         *lock(&control.permission_total) += elapsed;
-        if self.inner.permission_expired() {
-            self.observer.fact(Fact::Deadline {
-                worker: self.worker,
-                phase: DeadlinePhase::Permission,
-                elapsed,
-            });
-        }
         self.observer.fact(Fact::PermissionEnded {
             worker: self.worker,
             elapsed,
@@ -1191,6 +1200,7 @@ impl Supervisor {
             cancel: Mutex::new(None),
             overflow: AtomicBool::new(false),
             worker,
+            read_only: resolved.read_only,
             began: Mutex::new(None),
             first_answer: AtomicBool::new(false),
             permission_total: Mutex::new(Duration::ZERO),
