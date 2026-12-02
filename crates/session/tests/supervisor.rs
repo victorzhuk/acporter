@@ -31,6 +31,21 @@ struct Quiet;
 
 impl TurnSink for Quiet {}
 
+/// Counts the permission requests the client sees and would approve.
+struct Approver(usize);
+
+impl TurnSink for Approver {
+    fn permission(&mut self, request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+        self.0 += 1;
+        request
+            .options
+            .iter()
+            .find(|option| option.kind == "allow_once")
+            .map(|option| Decision::Select(option.id.clone()))
+            .unwrap_or(Decision::Cancel)
+    }
+}
+
 fn token() -> Arc<TurnToken> {
     Arc::new(TurnToken::new())
 }
@@ -1249,6 +1264,23 @@ source = "peer"
 set = [{ id = "mode", name = "Read-only" }]
 "#;
 
+const READER_AGENT: &str = r#"
+[[agent]]
+name = "reviewer"
+description = "Reviews without editing"
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{ id = "mode", name = "Read-only" }]
+"#;
+
+fn reader_with_codex_registry() -> String {
+    let mut text = source_table("codex");
+    text.push_str(READER_AGENT);
+    text
+}
+
 fn writer_with_codex_registry() -> String {
     let mut text = source_table("codex");
     text.push_str(
@@ -1637,6 +1669,98 @@ fn an_ordinary_worker_reaches_the_user_manager() {
         .expect("close");
 }
 
+fn a_qualified_read_only_agent_never_writes_or_gets_approval() {
+    let ws = tempfile::tempdir().unwrap();
+    let alias = tempfile::tempdir().unwrap();
+    let alias_link = alias.path().join("link");
+    symlink(ws.path(), &alias_link).expect("workspace alias symlink");
+    fs::write(ws.path().join("existing.txt"), "before").unwrap();
+    fs::create_dir_all(ws.path().join("nested")).unwrap();
+    fs::write(ws.path().join("nested/old.txt"), "old").unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            (
+                "ACP_PEER_PROBE_ALIAS",
+                alias_link.to_str().expect("unicode alias path"),
+            ),
+        ],
+        &reader_with_codex_registry(),
+    );
+    let denied = "write-probe: launch=denied self=denied modify=denied delete=denied nested=denied child=denied alias=deniedconfig:mode=read-only;";
+    let turn = spawn_agent(
+        &bench.supervisor,
+        "reviewer",
+        None,
+        ws.path(),
+        "write-probe",
+    )()
+    .expect("spawn the qualified read-only agent");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, denied);
+    let handle = turn.handle.expect("handle");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status[0].agent.as_deref(), Some("reviewer"));
+    assert_eq!(status[0].source, "codex");
+
+    let again = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "write-probe", &|| false)
+        .expect("second probe turn");
+    assert_eq!(again.answer, denied);
+
+    let mut approver = Approver(0);
+    let escalated = bench
+        .supervisor
+        .send(&mut approver, &handle, ws.path(), "permission", &|| false)
+        .expect("the permission turn");
+    assert_eq!(escalated.stop_reason, "end_turn");
+    assert_eq!(
+        approver.0, 0,
+        "a read-only worker's request never reaches the client"
+    );
+    assert_eq!(
+        fs::read_to_string(only_state_dir(&bench).join("permission.txt")).unwrap(),
+        "selected:reject\n"
+    );
+
+    let manager = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "manager-probe", &|| false)
+        .expect("the user manager turn");
+    assert_eq!(
+        manager.answer,
+        "manager-probe: private=unreachable bus=unreachableconfig:mode=read-only;"
+    );
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    assert_eq!(
+        fs::read_to_string(ws.path().join("existing.txt")).unwrap(),
+        "before"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("nested/old.txt")).unwrap(),
+        "old"
+    );
+    assert!(!ws.path().join("acp-peer-probe.txt").exists());
+    assert!(!ws.path().join("acp-peer-probe-alias.txt").exists());
+
+    let pinned = spawn_agent(
+        &bench.supervisor,
+        "reviewer",
+        Some("codex"),
+        ws.path(),
+        "notify",
+    )()
+    .expect("spawn the pinned binding");
+    assert_eq!(pinned.answer, "hello worldconfig:mode=read-only;");
+    bench
+        .supervisor
+        .close(&pinned.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -1661,7 +1785,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 22] = [
+    let scenarios: [(&str, fn()); 23] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -1681,6 +1805,10 @@ fn main() {
         (
             "a_pinned_binding_never_falls_through",
             a_pinned_binding_never_falls_through,
+        ),
+        (
+            "a_qualified_read_only_agent_never_writes_or_gets_approval",
+            a_qualified_read_only_agent_never_writes_or_gets_approval,
         ),
         (
             "a_writable_agent_writes_the_workspace",

@@ -96,7 +96,7 @@ impl Agent {
 }
 
 /// Read-only bundles proven to enforce a read-only workspace mount.
-pub const QUALIFIED_READ_ONLY: &[(&str, &[(&str, &str)])] = &[];
+pub const QUALIFIED_READ_ONLY: &[(&str, &[(&str, &str)])] = &[("codex", &[("mode", "Read-only")])];
 
 /// Whether `set` is one of the `QUALIFIED_READ_ONLY` rows for `source`.
 pub fn qualified_read_only(source: &str, set: &[Selection]) -> bool {

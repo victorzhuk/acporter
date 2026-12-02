@@ -1995,6 +1995,19 @@ mod tests {
         assert_eq!(set_keys, ["id", "value"]);
     }
 
+    #[test]
+    fn catalog_marks_the_qualified_read_only_binding_eligible() {
+        let registry = registry_from(
+            "[sources.codex]\ncommand = \"codex-acp\"\n\
+             [[agent]]\nname = \"reviewer\"\ndescription = \"Sealed\"\nread_only = true\n\
+             [[agent.bind]]\nsource = \"codex\"\n\
+             [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n",
+        );
+        let catalog = catalog(&registry);
+        assert_eq!(catalog["agents"][0]["readOnly"], json!(true));
+        assert_eq!(catalog["agents"][0]["eligible"], json!(true));
+    }
+
     /// The reply payload in the units of the guard and of `read_frame`:
     /// the largest possible reply id, without the framing newline.
     fn measured_of(catalog: &Value) -> usize {

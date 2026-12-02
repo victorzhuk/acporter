@@ -1004,7 +1004,7 @@ fn the_read_only_table_qualifies_only_its_rows() {
         id: "mode".to_owned(),
         pick: Pick::Name("Read-only".to_owned()),
     };
-    assert!(!qualified_read_only("codex", std::slice::from_ref(&mode)));
+    assert!(qualified_read_only("codex", std::slice::from_ref(&mode)));
     let role = Selection {
         id: "role".to_owned(),
         pick: Pick::Name("Architect".to_owned()),
@@ -1012,10 +1012,29 @@ fn the_read_only_table_qualifies_only_its_rows() {
     assert!(!qualified_read_only("codex", std::slice::from_ref(&role)));
     assert!(!qualified_read_only("peer", std::slice::from_ref(&mode)));
     assert!(!qualified_read_only("peer", &[]));
+    let effort = Selection {
+        id: "reasoning_effort".to_owned(),
+        pick: Pick::Name("High".to_owned()),
+    };
+    assert!(!qualified_read_only("codex", &[mode.clone(), effort]));
+    assert!(!qualified_read_only(
+        "codex",
+        &[Selection {
+            id: "mode".to_owned(),
+            pick: Pick::Value("Read-only".to_owned()),
+        }]
+    ));
+    assert!(!qualified_read_only(
+        "codex",
+        &[Selection {
+            id: "mode".to_owned(),
+            pick: Pick::Name("Auto review".to_owned()),
+        }]
+    ));
 
     let binding = Binding {
         source: "peer".to_owned(),
-        set: vec![mode],
+        set: vec![mode.clone()],
     };
     let read_only = Agent {
         name: "reviewer".to_owned(),
@@ -1026,6 +1045,15 @@ fn the_read_only_table_qualifies_only_its_rows() {
     };
     assert!(!read_only.binding_is_qualified(&binding));
     assert!(!read_only.eligible());
+    let sealed = Agent {
+        binds: vec![Binding {
+            source: "codex".to_owned(),
+            set: vec![mode],
+        }],
+        ..read_only.clone()
+    };
+    assert!(sealed.binding_is_qualified(&sealed.binds[0]));
+    assert!(sealed.eligible());
 
     let writable = Agent {
         read_only: false,
@@ -1043,11 +1071,8 @@ fn the_read_only_table_qualifies_only_its_rows() {
 
 #[test]
 fn the_read_only_table_holds_the_proven_bundles() {
-    assert_eq!(
-        QUALIFIED_READ_ONLY,
-        &[],
-        "no read-only bundle is proven in this build"
-    );
+    let expected: &[(&str, &[(&str, &str)])] = &[("codex", &[("mode", "Read-only")])];
+    assert_eq!(QUALIFIED_READ_ONLY, expected);
 }
 
 #[test]
