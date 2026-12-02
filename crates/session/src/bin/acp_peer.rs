@@ -129,8 +129,10 @@ fn prompt_turn(
         .to_string();
     if text == "write-probe" {
         let answer = format!(
-            "write-probe: launch={launch} self={} nested={} child={} alias={}",
+            "write-probe: launch={launch} self={} modify={} delete={} nested={} child={} alias={}",
             create_probe("acp-peer-probe.txt", None),
+            modify_probe(),
+            delete_probe(),
             create_probe("nested/probe.txt", Some("nested")),
             child_probe(),
             alias_probe(),
@@ -929,6 +931,30 @@ fn create_probe(path: &str, parent: Option<&str>) -> &'static str {
         "ok"
     } else {
         "denied"
+    }
+}
+
+/// Overwrites the fixture file `existing.txt` and reports `ok`, `denied`,
+/// or `missing` when the workspace holds no such file.
+fn modify_probe() -> &'static str {
+    match fs::metadata("existing.txt") {
+        Err(_) => "missing",
+        Ok(_) => match fs::write("existing.txt", "after") {
+            Ok(()) => "ok",
+            Err(_) => "denied",
+        },
+    }
+}
+
+/// Removes the fixture file `nested/old.txt` and reports `ok`, `denied`, or
+/// `missing` when the workspace holds no such file.
+fn delete_probe() -> &'static str {
+    match fs::metadata("nested/old.txt") {
+        Err(_) => "missing",
+        Ok(_) => match fs::remove_file("nested/old.txt") {
+            Ok(()) => "ok",
+            Err(_) => "denied",
+        },
     }
 }
 

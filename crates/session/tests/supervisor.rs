@@ -1574,6 +1574,9 @@ fn a_writable_agent_writes_the_workspace() {
     let alias = tempfile::tempdir().unwrap();
     let alias_link = alias.path().join("link");
     symlink(ws.path(), &alias_link).expect("workspace alias symlink");
+    fs::write(ws.path().join("existing.txt"), "before").unwrap();
+    fs::create_dir_all(ws.path().join("nested")).unwrap();
+    fs::write(ws.path().join("nested/old.txt"), "old").unwrap();
     let bench = setup_agent(
         Limits::default(),
         &[
@@ -1588,13 +1591,16 @@ fn a_writable_agent_writes_the_workspace() {
     let turn = spawn_agent(&bench.supervisor, "writer", None, ws.path(), "write-probe")()
         .expect("spawn the writable agent");
     assert_eq!(turn.stop_reason, "end_turn");
-    let report = "write-probe: launch=ok self=ok nested=ok child=ok alias=ok";
+    let report = "write-probe: launch=ok self=ok modify=ok delete=ok nested=ok child=ok alias=ok";
     assert_eq!(
         turn.answer,
         format!("{report}config:mode=read-only;"),
         "the probe reports every write and the applied selection"
     );
     let handle = turn.handle.expect("handle");
+    // Restore the deleted fixture so the second turn repeats every probe.
+    fs::create_dir_all(ws.path().join("nested")).unwrap();
+    fs::write(ws.path().join("nested/old.txt"), "old").unwrap();
     let again = bench
         .supervisor
         .send(&mut Quiet, &handle, ws.path(), "write-probe", &|| false)
