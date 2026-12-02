@@ -46,6 +46,11 @@ pub(crate) struct Finding {
     pub rule: String,
     pub severity: &'static str,
     pub source: Option<String>,
+    /// Catalog agent of the observation the finding cites; never supplied
+    /// by a detector.
+    pub agent: Option<String>,
+    /// Controller of the cited observation.
+    pub controller: Option<String>,
     pub evidence: BTreeMap<String, i64>,
 }
 
@@ -57,6 +62,8 @@ impl Finding {
             "rule": self.rule,
             "severity": self.severity,
             "source": self.source,
+            "agent": self.agent,
+            "controller": self.controller,
             "evidence": self.evidence,
         })
     }
@@ -86,6 +93,14 @@ impl Finding {
             },
             source: object
                 .get("source")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            agent: object
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            controller: object
+                .get("controller")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             evidence,
@@ -218,6 +233,13 @@ impl TrafficBody {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct MinuteBody {
     pub source: Option<String>,
+    /// Catalog agent of the bucket; null for legacy records, the daemon
+    /// heartbeat and unattributed traffic.
+    pub agent: Option<String>,
+    /// Starting controller of the bucket.
+    pub controller: Option<String>,
+    /// True for the bucket that collects samples past the label-tuple cap.
+    pub overflow: bool,
     pub turns: u64,
     pub outcomes: BTreeMap<String, u64>,
     pub traffic: TrafficBody,
@@ -229,7 +251,7 @@ pub(crate) struct MinuteBody {
     pub rejections: [u64; 4],
     /// ipc, acp.
     pub backpressure: [u64; 2],
-    /// `<kind>.<status>` counts.
+    /// `<kind>.<status>` counts of distinct terminal tool keys.
     pub tools: BTreeMap<String, u64>,
     /// allow, reject, expiry, cancel, other.
     pub decisions: [u64; 5],
@@ -267,10 +289,22 @@ impl MinuteBody {
         for (slot, entry) in self.backpressure.iter_mut().zip(other.backpressure) {
             *slot += entry;
         }
+        for (key, entry) in &other.tools {
+            *self.tools.entry(key.clone()).or_default() += entry;
+        }
+        for (slot, entry) in self.decisions.iter_mut().zip(other.decisions) {
+            *slot += entry;
+        }
+        self.prompt_bytes += other.prompt_bytes;
+        self.answer_bytes += other.answer_bytes;
+        self.workers_started += other.workers_started;
+        self.workers_closed += other.workers_closed;
+        self.coverage_labels += other.coverage_labels;
+        self.coverage_tools += other.coverage_tools;
     }
 
-    /// The line body of a segment record: `v` first, then `source`, then the
-    /// wire payload.
+    /// The line body of a segment record: `v` first, then the label
+    /// identity, then the wire payload.
     pub fn to_record_json(&self) -> Value {
         let mut out = Map::new();
         out.insert("v".into(), Value::from(VERSION));
@@ -281,6 +315,21 @@ impl MinuteBody {
                 None => Value::Null,
             },
         );
+        out.insert(
+            "agent".into(),
+            match &self.agent {
+                Some(agent) => json!(agent),
+                None => Value::Null,
+            },
+        );
+        out.insert(
+            "controller".into(),
+            match &self.controller {
+                Some(controller) => json!(controller),
+                None => Value::Null,
+            },
+        );
+        out.insert("overflow".into(), Value::from(self.overflow));
         if let Value::Object(rest) = self.to_wire() {
             out.extend(rest);
         }
@@ -288,7 +337,7 @@ impl MinuteBody {
     }
 
     /// The row payload of a history reply: the minute body without `v` and
-    /// `source`.
+    /// the label identity.
     pub fn to_wire(&self) -> Value {
         json!({
             "turns": self.turns,
@@ -308,6 +357,22 @@ impl MinuteBody {
                 "ipc": self.backpressure[0],
                 "acp": self.backpressure[1],
             },
+            "tools": self.tools,
+            "decisions": {
+                "allow": self.decisions[0],
+                "reject": self.decisions[1],
+                "expiry": self.decisions[2],
+                "cancel": self.decisions[3],
+                "other": self.decisions[4],
+            },
+            "promptBytes": self.prompt_bytes,
+            "answerBytes": self.answer_bytes,
+            "workersStarted": self.workers_started,
+            "workersClosed": self.workers_closed,
+            "coverage": {
+                "labels": self.coverage_labels,
+                "tools": self.coverage_tools,
+            },
         })
     }
 
@@ -316,11 +381,17 @@ impl MinuteBody {
         if object.get("v").and_then(Value::as_u64) != Some(VERSION) {
             return None;
         }
-        let mut body = MinuteBody {
-            source: object
-                .get("source")
+        let label = |key: &str| {
+            object
+                .get(key)
                 .and_then(Value::as_str)
-                .map(str::to_owned),
+                .map(str::to_owned)
+        };
+        let mut body = MinuteBody {
+            source: label("source"),
+            agent: label("agent"),
+            controller: label("controller"),
+            overflow: object.get("overflow").and_then(Value::as_bool).unwrap_or(false),
             turns: object.get("turns").and_then(Value::as_u64).unwrap_or(0),
             cold: object.get("cold").and_then(Hist::parse).unwrap_or_default(),
             first_answer: object
@@ -356,6 +427,39 @@ impl MinuteBody {
                 *slot = backpressure.get(key).and_then(Value::as_u64).unwrap_or(0);
             }
         }
+        if let Some(tools) = object.get("tools").and_then(Value::as_object) {
+            for (key, entry) in tools {
+                body.tools.insert(key.clone(), entry.as_u64()?);
+            }
+        }
+        if let Some(decisions) = object.get("decisions").and_then(Value::as_object) {
+            for (slot, key) in body
+                .decisions
+                .iter_mut()
+                .zip(["allow", "reject", "expiry", "cancel", "other"])
+            {
+                *slot = decisions.get(key).and_then(Value::as_u64).unwrap_or(0);
+            }
+        }
+        body.prompt_bytes = object.get("promptBytes").and_then(Value::as_u64).unwrap_or(0);
+        body.answer_bytes = object.get("answerBytes").and_then(Value::as_u64).unwrap_or(0);
+        body.workers_started = object
+            .get("workersStarted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        body.workers_closed = object
+            .get("workersClosed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let coverage = object.get("coverage").and_then(Value::as_object);
+        body.coverage_labels = coverage
+            .and_then(|entry| entry.get("labels"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        body.coverage_tools = coverage
+            .and_then(|entry| entry.get("tools"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         Some(body)
     }
 }
@@ -432,7 +536,12 @@ pub(crate) struct Page {
 pub(crate) enum Row {
     Data {
         minute: u64,
+        /// Echoed from the query filters, null without one.
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
+        /// True when every merged record carried the analyst counters.
+        counters: bool,
         body: Box<MinuteBody>,
     },
     Zero {
@@ -497,6 +606,7 @@ impl History {
             health: Arc::clone(&health),
             workspaces: Arc::clone(&workspaces),
             lost: Vec::new(),
+            finding_rev: 0,
             cursors: Arc::clone(&cursors),
         };
         let mut writer = writer;
@@ -596,6 +706,10 @@ struct Writer {
     health: Arc<Mutex<Health>>,
     workspaces: Arc<Mutex<BTreeMap<String, (PathBuf, String)>>>,
     lost: Vec<LostRange>,
+    /// The revision of the last written finding: wall-clock milliseconds
+    /// pushed past the previous value, so revisions never repeat or go
+    /// backwards within a run even when the clock rolls back.
+    finding_rev: u64,
     cursors: Arc<Mutex<Cursors>>,
 }
 
@@ -621,6 +735,19 @@ pub(crate) struct EventPosition {
     pub seq: u64,
 }
 
+/// Continuation state of a history chain, kept apart from the event
+/// position so each operation extends its own paging independently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryPosition {
+    /// The next minute to emit, walking down.
+    pub minute: u64,
+    /// Findings of `minute` already emitted in a dense split.
+    pub skip: u64,
+    /// Findings written after the first query carry a write revision
+    /// above this and stay invisible to the chain.
+    pub boundary_rev: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Cursor {
     pub operation: Operation,
@@ -636,6 +763,7 @@ pub(crate) struct Cursor {
     pub floor: u64,
     pub limit: u64,
     pub position: Option<EventPosition>,
+    pub history: Option<HistoryPosition>,
 }
 
 /// The fields a continuation request must repeat to reuse a token.
@@ -665,6 +793,11 @@ impl Cursors {
             order: VecDeque::new(),
             table: HashMap::new(),
         }
+    }
+
+    /// The per-run instance id that prefixes every token.
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
     }
 
     /// Stores one continuation and returns its token. A failure to gather
@@ -713,13 +846,34 @@ impl Cursors {
     }
 }
 
+/// One stored finding with its write revision; version 1 records
+/// written before revisions existed predate the field.
+#[derive(Debug, Clone, PartialEq)]
+struct FindingEntry {
+    at: u64,
+    finding: Finding,
+    rev: Option<u64>,
+}
+
+/// The label identity of one stored minute record: source, agent,
+/// controller and whether it collects overflow samples.
+type MinuteBucket = (Option<String>, Option<String>, Option<String>, bool);
+
+/// One loaded minute record and whether it carried the analyst counters;
+/// records without the `overflow` key predate them.
+#[derive(Debug, Default)]
+struct MinuteEntry {
+    body: MinuteBody,
+    counters: bool,
+}
+
 #[derive(Debug, Default)]
 struct PartitionData {
-    minutes: BTreeMap<u64, BTreeMap<Option<String>, MinuteBody>>,
+    minutes: BTreeMap<u64, BTreeMap<MinuteBucket, MinuteEntry>>,
     gaps: Vec<(u64, u64, &'static str)>,
     starts: BTreeSet<u64>,
     heartbeats: BTreeSet<u64>,
-    findings: Vec<(u64, Finding)>,
+    findings: Vec<FindingEntry>,
     oldest_hour: Option<u64>,
 }
 
@@ -803,7 +957,16 @@ impl Writer {
         if self.unavailable {
             return;
         }
-        let (partition, hour, line) = record_wire(&record);
+        let rev = match record {
+            Record::Finding { .. } => {
+                let now =
+                    u64::try_from(super::system_time_millis(SystemTime::now())).unwrap_or(u64::MAX);
+                self.finding_rev = self.finding_rev.saturating_add(1).max(now);
+                self.finding_rev
+            }
+            _ => 0,
+        };
+        let (partition, hour, line) = record_wire(&record, rev);
         if let Err(error) = self.append(&partition, hour, &line) {
             self.degrade(&format!("writing a history record failed: {error}"));
             match record {
@@ -864,6 +1027,8 @@ impl Writer {
                 rule: "history_lost".into(),
                 severity: "warning",
                 source: None,
+                agent: None,
+                controller: None,
                 evidence: BTreeMap::from([
                     ("records".into(), range.records as i64),
                     ("minutes".into(), range.to.saturating_sub(range.from) as i64),
@@ -1047,9 +1212,6 @@ impl Writer {
         to: Option<u64>,
         limit: Option<u64>,
     ) -> Result<Page, HistoryError> {
-        if agent.is_some() || controller.is_some() {
-            return Err(HistoryError::Unavailable);
-        }
         let limit = limit.unwrap_or(60).clamp(1, 360);
         let to_limit = to.unwrap_or_else(now_minute);
         let floor = from.unwrap_or(to_limit.saturating_sub(limit));
@@ -1069,40 +1231,46 @@ impl Writer {
                 cursor: None,
             });
         }
-        let Some(root) = self.root.clone() else {
+        if self.root.is_none() {
             return Err(HistoryError::Unavailable);
+        }
+        let resume = HistoryPosition {
+            minute: to_limit - 1,
+            skip: 0,
+            boundary_rev: self.finding_rev,
         };
-        let rows = rows_between(
-            &root,
+        let (rows, findings, next) = self.fill_page(
             &partition,
             source.as_deref(),
+            agent.as_deref(),
+            controller.as_deref(),
             start,
-            to_limit,
-            self.uid,
+            resume.clone(),
+            (start, to_limit),
         );
-        let findings = findings_between(&root, &partition, start, to_limit, self.uid);
-        let cursor = if start > floor {
-            self.cursors
-                .lock()
-                .expect("history cursors")
-                .insert(Cursor {
-                    operation: Operation::History,
-                    key: key.clone(),
-                    source: source.clone(),
-                    agent: agent.clone(),
-                    controller: controller.clone(),
-                    instance: None,
-                    worker: None,
-                    kind: None,
-                    from: start,
-                    to: to_limit,
-                    floor,
-                    limit,
-                    position: None,
-                })
-        } else {
-            None
-        };
+        let cursor = next
+            .filter(|pos| self.continues(pos, &resume, floor))
+            .and_then(|pos| {
+                self.cursors
+                    .lock()
+                    .expect("history cursors")
+                    .insert(Cursor {
+                        operation: Operation::History,
+                        key: key.clone(),
+                        source: source.clone(),
+                        agent: agent.clone(),
+                        controller: controller.clone(),
+                        instance: None,
+                        worker: None,
+                        kind: None,
+                        from: pos.minute,
+                        to: to_limit,
+                        floor,
+                        limit,
+                        position: None,
+                        history: Some(pos),
+                    })
+            });
         Ok(Page {
             key,
             label,
@@ -1137,6 +1305,9 @@ impl Writer {
             .lock()
             .expect("history cursors")
             .take(token, &binding)?;
+        let Some(resume) = cursor.history else {
+            return Err(HistoryError::ExpiredCursor);
+        };
         let Some(root) = self.root.clone() else {
             return Err(HistoryError::Unavailable);
         };
@@ -1144,120 +1315,530 @@ impl Writer {
             Some(key) => Partition::Workspace(key.clone()),
             None => Partition::Daemon,
         };
-        let limit = cursor.limit.clamp(1, 360);
-        let to_limit = cursor.from;
-        let start = cursor.floor.max(to_limit.saturating_sub(limit));
         let oldest = oldest_segment_hour(&root, &partition);
-        if oldest.is_none_or(|hour| start / 60 < hour) {
+        if oldest.is_none_or(|hour| resume.minute / 60 < hour) {
             return Err(HistoryError::ExpiredCursor);
         }
         let (key, label) = match &partition {
             Partition::Workspace(key) => (Some(key.clone()), self.label_of(key)),
             Partition::Daemon => (None, None),
         };
-        let (rows, findings) = if start >= to_limit {
-            (Vec::new(), Vec::new())
-        } else {
-            (
-                rows_between(
-                    &root,
-                    &partition,
-                    cursor.source.as_deref(),
-                    start,
-                    to_limit,
-                    self.uid,
-                ),
-                findings_between(&root, &partition, start, to_limit, self.uid),
-            )
-        };
-        let next = if start > cursor.floor && start < to_limit {
-            self.cursors
-                .lock()
-                .expect("history cursors")
-                .insert(Cursor {
-                    operation: Operation::History,
-                    key: cursor.key.clone(),
-                    source: cursor.source.clone(),
-                    agent: cursor.agent.clone(),
-                    controller: cursor.controller.clone(),
-                    instance: None,
-                    worker: None,
-                    kind: None,
-                    from: start,
-                    to: to_limit,
-                    floor: cursor.floor,
-                    limit,
-                    position: None,
-                })
-        } else {
-            None
-        };
+        let stop = cursor
+            .floor
+            .max(resume.minute.saturating_add(1).saturating_sub(cursor.limit));
+        let (rows, findings, next) = self.fill_page(
+            &partition,
+            cursor.source.as_deref(),
+            cursor.agent.as_deref(),
+            cursor.controller.as_deref(),
+            stop,
+            resume.clone(),
+            (stop, resume.minute.saturating_add(1)),
+        );
+        let next_cursor = next
+            .filter(|pos| self.continues(pos, &resume, cursor.floor))
+            .and_then(|pos| {
+                self.cursors
+                    .lock()
+                    .expect("history cursors")
+                    .insert(Cursor {
+                        operation: Operation::History,
+                        key: cursor.key.clone(),
+                        source: cursor.source.clone(),
+                        agent: cursor.agent.clone(),
+                        controller: cursor.controller.clone(),
+                        instance: None,
+                        worker: None,
+                        kind: None,
+                        from: pos.minute,
+                        to: cursor.to,
+                        floor: cursor.floor,
+                        limit: cursor.limit,
+                        position: None,
+                        history: Some(pos),
+                    })
+            });
         Ok(Page {
             key,
             label,
-            from: start,
-            to: to_limit,
+            from: stop,
+            to: resume.minute.saturating_add(1),
             rows,
             findings,
-            cursor: next,
+            cursor: next_cursor,
         })
     }
+
+    /// Whether a chain position still owes a page: it stays inside the
+    /// frozen range and makes progress over the position it followed.
+    fn continues(&self, pos: &HistoryPosition, previous: &HistoryPosition, floor: u64) -> bool {
+        pos.minute >= floor && (pos.minute < previous.minute || pos.skip > previous.skip)
+    }
+
+    /// One page of the frozen window: complete minutes newest first
+    /// while they fit the reply budget, and a minute whose row and
+    /// findings alone exceed the budget split into finding chunks that
+    /// repeat only its row. `stop` bounds the walk, `resume` carries the
+    /// chain position and `reply` the from and to members of the reply.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_page(
+        &mut self,
+        partition: &Partition,
+        source: Option<&str>,
+        agent: Option<&str>,
+        controller: Option<&str>,
+        stop: u64,
+        resume: HistoryPosition,
+        reply: (u64, u64),
+    ) -> (Vec<Row>, Vec<PageFinding>, Option<HistoryPosition>) {
+        let Some(root) = self.root.clone() else {
+            return (Vec::new(), Vec::new(), None);
+        };
+        let instance = self
+            .cursors
+            .lock()
+            .expect("history cursors")
+            .instance()
+            .to_owned();
+        let (key, label) = match partition {
+            Partition::Workspace(key) => (Some(key.clone()), self.label_of(key)),
+            Partition::Daemon => (None, None),
+        };
+        let budget = crate::ipc::page_budget();
+        let mut used = super::history_fixed_bytes(
+            key.as_deref(),
+            label.as_deref(),
+            reply.0,
+            reply.1,
+            &instance,
+        );
+        if used >= budget {
+            return (Vec::new(), Vec::new(), None);
+        }
+        let scopes = Scopes::load(&root, partition, self.uid);
+        let sources = scopes.sources();
+        let mut labels: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut entry_cost = |entry: &PageFinding| -> usize {
+            let label = entry.workspace.as_ref().and_then(|key| {
+                labels
+                    .entry(key.clone())
+                    .or_insert_with(|| self.label_of(key))
+                    .clone()
+            });
+            crate::ipc::page_bytes(&super::finding_json(entry, label.as_deref()).to_string())
+        };
+        let row_cost = |row: &Row| -> usize {
+            crate::ipc::page_bytes(&super::row_json(row).to_string())
+        };
+        let daemon_scope = matches!(partition, Partition::Daemon);
+        let mut rows = Vec::new();
+        let mut findings = Vec::new();
+        let mut next = None;
+        if resume.skip > 0 {
+            let mut all = range_findings(
+                &sources,
+                source,
+                agent,
+                controller,
+                resume.minute,
+                resume.minute.saturating_add(1),
+                resume.boundary_rev,
+            );
+            let eligible = all.len() as u64;
+            let row = minute_row(
+                &scopes.target,
+                &scopes.scopes,
+                scopes.daemon(),
+                daemon_scope,
+                source,
+                agent,
+                controller,
+                resume.minute,
+            );
+            let cost = row_cost(&row);
+            let follow = |minute: u64| {
+                (minute > 0).then(|| HistoryPosition {
+                    minute: minute - 1,
+                    skip: 0,
+                    boundary_rev: resume.boundary_rev,
+                })
+            };
+            if (resume.skip as usize) >= all.len() {
+                if used + cost <= budget {
+                    rows.push(row);
+                }
+                return (rows, Vec::new(), follow(resume.minute));
+            }
+            let (chunk, with_row, consumed) =
+                dense_chunk(budget, used, cost, all.split_off(resume.skip as usize), &mut entry_cost);
+            if chunk.is_empty() {
+                if used + cost <= budget {
+                    rows.push(row);
+                }
+                return (rows, Vec::new(), follow(resume.minute));
+            }
+            if with_row {
+                rows.push(row);
+            }
+            findings = chunk;
+            next = if resume.skip + consumed >= eligible {
+                follow(resume.minute)
+            } else {
+                Some(HistoryPosition {
+                    minute: resume.minute,
+                    skip: resume.skip + consumed,
+                    boundary_rev: resume.boundary_rev,
+                })
+            };
+            return (rows, findings, next);
+        }
+        let mut minute = Some(resume.minute);
+        let mut covered: Option<u64> = None;
+        while let Some(current) = minute {
+            if current < stop {
+                break;
+            }
+            let row = minute_row(
+                &scopes.target,
+                &scopes.scopes,
+                scopes.daemon(),
+                daemon_scope,
+                source,
+                agent,
+                controller,
+                current,
+            );
+            let cost = row_cost(&row);
+            let minute_findings = range_findings(
+                &sources,
+                source,
+                agent,
+                controller,
+                current,
+                current.saturating_add(1),
+                resume.boundary_rev,
+            );
+            let mut total = cost;
+            for entry in &minute_findings {
+                total += entry_cost(entry);
+            }
+            if used + total <= budget {
+                used += total;
+                rows.push(row);
+                covered = Some(current);
+                minute = current.checked_sub(1);
+                continue;
+            }
+            if rows.is_empty() && total > budget {
+                let eligible = minute_findings.len() as u64;
+                let (chunk, with_row, consumed) =
+                    dense_chunk(budget, used, cost, minute_findings, &mut entry_cost);
+                if chunk.is_empty() {
+                    if used + cost <= budget {
+                        rows.push(row);
+                    }
+                    next = (current > 0).then(|| HistoryPosition {
+                        minute: current - 1,
+                        skip: 0,
+                        boundary_rev: resume.boundary_rev,
+                    });
+                } else {
+                    if with_row {
+                        rows.push(row);
+                    }
+                    findings = chunk;
+                    next = if consumed >= eligible {
+                        (current > 0).then(|| HistoryPosition {
+                            minute: current - 1,
+                            skip: 0,
+                            boundary_rev: resume.boundary_rev,
+                        })
+                    } else {
+                        Some(HistoryPosition {
+                            minute: current,
+                            skip: consumed,
+                            boundary_rev: resume.boundary_rev,
+                        })
+                    };
+                }
+            } else {
+                next = Some(HistoryPosition {
+                    minute: current,
+                    skip: 0,
+                    boundary_rev: resume.boundary_rev,
+                });
+            }
+            break;
+        }
+        if next.is_none() {
+            next = stop.checked_sub(1).map(|minute| HistoryPosition {
+                minute,
+                skip: 0,
+                boundary_rev: resume.boundary_rev,
+            });
+        }
+        if let Some(low) = covered {
+            findings = range_findings(
+                &sources,
+                source,
+                agent,
+                controller,
+                low,
+                resume.minute.saturating_add(1),
+                resume.boundary_rev,
+            );
+        }
+        (rows, findings, next)
+    }
 }
 
-fn rows_between(
-    root: &Path,
-    partition: &Partition,
+/// The partitions of one query scope, loaded once for rows and findings.
+struct Scopes {
+    target: PartitionData,
+    /// The workspace key of the target partition when it is a workspace.
+    target_key: Option<String>,
+    /// Workspace partitions beside the daemon partition, sorted by key.
+    scopes: Vec<(Partition, PartitionData)>,
+    /// The daemon partition when it is not the target.
+    daemon: Option<PartitionData>,
+}
+
+impl Scopes {
+    fn load(root: &Path, partition: &Partition, uid: u32) -> Scopes {
+        match partition {
+            Partition::Workspace(key) => Scopes {
+                target: load_partition(root, partition, uid),
+                target_key: Some(key.clone()),
+                scopes: Vec::new(),
+                daemon: Some(load_partition(root, &Partition::Daemon, uid)),
+            },
+            Partition::Daemon => {
+                let target = load_partition(root, partition, uid);
+                let mut scopes: Vec<(Partition, PartitionData)> = list_partitions(root)
+                    .into_iter()
+                    .filter(|entry| !matches!(entry, Partition::Daemon))
+                    .map(|entry| {
+                        let data = load_partition(root, &entry, uid);
+                        (entry, data)
+                    })
+                    .collect();
+                scopes.sort_by(|left, right| left.0.cmp(&right.0));
+                Scopes {
+                    target,
+                    target_key: None,
+                    scopes,
+                    daemon: None,
+                }
+            }
+        }
+    }
+
+    /// The coverage reference for rows outside the target partition.
+    fn daemon(&self) -> &PartitionData {
+        self.daemon.as_ref().unwrap_or(&self.target)
+    }
+
+    /// Findings in legacy output order: the daemon partition first,
+    /// then workspace partitions by key, each in stored order. A
+    /// workspace query includes its own target findings beside the
+    /// daemon's.
+    fn sources(&self) -> Vec<(Option<String>, &PartitionData)> {
+        let mut out: Vec<(Option<String>, &PartitionData)> =
+            Vec::with_capacity(self.scopes.len() + 2);
+        if let Some(daemon) = &self.daemon {
+            out.push((None, daemon));
+        } else {
+            out.push((None, &self.target));
+        }
+        if let Some(key) = &self.target_key {
+            out.push((Some(key.clone()), &self.target));
+        }
+        for (partition, data) in &self.scopes {
+            if let Partition::Workspace(key) = partition {
+                out.push((Some(key.clone()), data));
+            }
+        }
+        out
+    }
+}
+
+/// The row of one minute: merged matching records, a coverage gap or
+/// the zero and uncovered states.
+fn minute_row(
+    target: &PartitionData,
+    scopes: &[(Partition, PartitionData)],
+    daemon: &PartitionData,
+    daemon_scope: bool,
     source: Option<&str>,
-    start: u64,
-    end: u64,
-    uid: u32,
-) -> Vec<Row> {
-    let target = load_partition(root, partition, uid);
-    let extra = (!matches!(partition, Partition::Daemon))
-        .then(|| load_partition(root, &Partition::Daemon, uid));
-    let daemon: &PartitionData = extra.as_ref().unwrap_or(&target);
+    agent: Option<&str>,
+    controller: Option<&str>,
+    minute: u64,
+) -> Row {
+    let filtered = source.is_some() || agent.is_some() || controller.is_some();
+    let mut merged: Option<(MinuteBody, bool)> = if daemon_scope && filtered {
+        None
+    } else {
+        filtered_minute_body(target, source, agent, controller, minute)
+    };
+    for (_, scope) in scopes {
+        if let Some((body, counters)) =
+            filtered_minute_body(scope, source, agent, controller, minute)
+        {
+            match &mut merged {
+                Some((total, ok)) => {
+                    total.merge(&body);
+                    *ok &= counters;
+                }
+                None => merged = Some((body, counters)),
+            }
+        }
+    }
+    if let Some((body, counters)) = merged {
+        return Row::Data {
+            minute,
+            source: source.map(str::to_owned),
+            agent: agent.map(str::to_owned),
+            controller: controller.map(str::to_owned),
+            counters,
+            body: Box::new(body),
+        };
+    }
+    if let Some(reason) = gap_at(target, minute).or_else(|| gap_at(daemon, minute)) {
+        return Row::Gap { minute, reason };
+    }
     let now = now_minute();
     let covered_since = daemon.starts.iter().next_back().copied();
-    let mut rows = Vec::with_capacity((end - start) as usize);
-    for minute in (start..end).rev() {
-        if let Some(body) = minute_body(&target, source, minute) {
-            rows.push(Row::Data {
-                minute,
-                source: source.map(str::to_owned),
-                body: Box::new(body),
-            });
-            continue;
+    let covered = daemon.heartbeats.contains(&minute)
+        || covered_since.is_some_and(|begin| minute >= begin && minute <= now);
+    if covered {
+        Row::Zero { minute }
+    } else {
+        Row::Gap {
+            minute,
+            reason: "uncovered",
         }
-        if let Some(reason) = gap_at(&target, minute).or_else(|| gap_at(daemon, minute)) {
-            rows.push(Row::Gap { minute, reason });
-            continue;
-        }
-        let covered = daemon.heartbeats.contains(&minute)
-            || covered_since.is_some_and(|begin| minute >= begin && minute <= now);
-        rows.push(if covered {
-            Row::Zero { minute }
-        } else {
-            Row::Gap {
-                minute,
-                reason: "uncovered",
-            }
-        });
     }
-    rows
 }
 
-fn minute_body(data: &PartitionData, source: Option<&str>, minute: u64) -> Option<MinuteBody> {
-    let records = data.minutes.get(&minute)?;
-    match source {
-        Some(name) => records.get(&Some(name.to_owned())).cloned(),
-        None => {
-            let mut merged = MinuteBody::default();
-            for body in records.values() {
-                merged.merge(body);
+/// The findings of a minute range in legacy output order: partition
+/// major, stored order within each partition, restricted to findings
+/// written at or before `boundary_rev` whose labels match the filters.
+fn range_findings(
+    sources: &[(Option<String>, &PartitionData)],
+    source: Option<&str>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    from_minute: u64,
+    to_minute: u64,
+    boundary_rev: u64,
+) -> Vec<PageFinding> {
+    let mut out = Vec::new();
+    for (workspace, data) in sources {
+        for entry in &data.findings {
+            let minute = entry.at / 60;
+            if minute < from_minute || minute >= to_minute {
+                continue;
             }
-            (!records.is_empty()).then_some(merged)
+            if entry.rev.unwrap_or(0) > boundary_rev {
+                continue;
+            }
+            let matches = entry
+                .finding
+                .source
+                .as_deref()
+                .is_none_or(|label| source.is_none_or(|value| label == value))
+                && entry
+                    .finding
+                    .agent
+                    .as_deref()
+                    .is_none_or(|label| agent.is_none_or(|value| label == value))
+                && entry
+                    .finding
+                    .controller
+                    .as_deref()
+                    .is_none_or(|label| controller.is_none_or(|value| label == value));
+            if !matches {
+                continue;
+            }
+            out.push(PageFinding {
+                finding: entry.finding.clone(),
+                at: entry.at,
+                workspace: workspace.clone(),
+            });
         }
     }
+    out
+}
+
+/// The finding chunk of one dense minute: a greedy prefix beside its
+/// row, a lone finding when the row leaves no room for any, and
+/// permanent skips for findings too large for any page. Returns the
+/// chunk, whether the row fits beside it, and how many findings the
+/// chain consumed.
+fn dense_chunk(
+    budget: usize,
+    used: usize,
+    row_cost: usize,
+    remaining: Vec<PageFinding>,
+    mut cost: impl FnMut(&PageFinding) -> usize,
+) -> (Vec<PageFinding>, bool, u64) {
+    let mut chunk_used = used.saturating_add(row_cost);
+    let mut emitted: Vec<PageFinding> = Vec::new();
+    let mut with_row = true;
+    let mut consumed = 0u64;
+    for entry in remaining {
+        let entry_cost = cost(&entry);
+        if chunk_used + entry_cost <= budget {
+            chunk_used += entry_cost;
+            emitted.push(entry);
+        } else if emitted.is_empty() {
+            if entry_cost > budget {
+                consumed += 1;
+                continue;
+            }
+            with_row = false;
+            emitted.push(entry);
+            break;
+        } else {
+            break;
+        }
+    }
+    consumed += emitted.len() as u64;
+    (emitted, with_row, consumed)
+}
+
+/// Merges the minute records whose label identity matches the filters. An
+/// omitted filter is a wildcard and matches every identity; an exact
+/// filter excludes overflow records and only records whose labels match
+/// every given filter merge. `counters` stays true only while every
+/// merged record carried the analyst counters.
+fn filtered_minute_body(
+    data: &PartitionData,
+    source: Option<&str>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    minute: u64,
+) -> Option<(MinuteBody, bool)> {
+    let records = data.minutes.get(&minute)?;
+    let filtered = source.is_some() || agent.is_some() || controller.is_some();
+    let mut body = MinuteBody::default();
+    let mut matched = 0u64;
+    let mut counters = true;
+    for (bucket, entry) in records {
+        if filtered && bucket.3 {
+            continue;
+        }
+        let matches = source.is_none_or(|value| bucket.0.as_deref() == Some(value))
+            && agent.is_none_or(|value| bucket.1.as_deref() == Some(value))
+            && controller.is_none_or(|value| bucket.2.as_deref() == Some(value));
+        if !matches {
+            continue;
+        }
+        body.merge(&entry.body);
+        counters &= entry.counters;
+        matched += 1;
+    }
+    (matched > 0).then_some((body, counters))
 }
 
 fn gap_at(data: &PartitionData, minute: u64) -> Option<&'static str> {
@@ -1265,42 +1846,6 @@ fn gap_at(data: &PartitionData, minute: u64) -> Option<&'static str> {
         .iter()
         .find(|(from, to, _)| *from <= minute && minute < *to)
         .map(|(_, _, reason)| *reason)
-}
-
-fn findings_between(
-    root: &Path,
-    partition: &Partition,
-    start: u64,
-    end: u64,
-    uid: u32,
-) -> Vec<PageFinding> {
-    let mut partitions = match partition {
-        Partition::Workspace(_) => vec![partition.clone()],
-        Partition::Daemon => list_partitions(root),
-    };
-    partitions.sort_by_key(|entry| match entry {
-        Partition::Daemon => (0, String::new()),
-        Partition::Workspace(key) => (1, key.clone()),
-    });
-    let mut out = Vec::new();
-    for entry in &partitions {
-        let data = load_partition(root, entry, uid);
-        for (at, finding) in data.findings {
-            let minute = at / 60;
-            if minute < start || minute >= end {
-                continue;
-            }
-            out.push(PageFinding {
-                finding,
-                at,
-                workspace: match entry {
-                    Partition::Workspace(key) => Some(key.clone()),
-                    Partition::Daemon => None,
-                },
-            });
-        }
-    }
-    out
 }
 
 fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData {
@@ -1344,10 +1889,20 @@ fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData
                     if source.is_none() {
                         data.heartbeats.insert(first);
                     }
-                    data.minutes
-                        .entry(first)
-                        .or_default()
-                        .insert(source, parsed);
+                    let bucket = (
+                        source,
+                        parsed.agent.clone(),
+                        parsed.controller.clone(),
+                        parsed.overflow,
+                    );
+                    let counters = value.get("overflow").is_some();
+                    data.minutes.entry(first).or_default().insert(
+                        bucket,
+                        MinuteEntry {
+                            body: parsed,
+                            counters,
+                        },
+                    );
                 }
                 "s" => {
                     if body_version(body) != Some(VERSION) {
@@ -1360,7 +1915,12 @@ fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData
                         continue;
                     };
                     if let Some(finding) = Finding::parse(&value) {
-                        data.findings.push((first, finding));
+                        let rev = value.get("r").and_then(Value::as_u64);
+                        data.findings.push(FindingEntry {
+                            at: first,
+                            finding,
+                            rev,
+                        });
                     }
                 }
                 "g" => {
@@ -1464,7 +2024,7 @@ fn body_version(body: &str) -> Option<u64> {
     serde_json::from_str::<Value>(body).ok()?.get("v")?.as_u64()
 }
 
-fn record_wire(record: &Record) -> (Partition, u64, String) {
+fn record_wire(record: &Record, rev: u64) -> (Partition, u64, String) {
     match record {
         Record::Start { at } => {
             let secs = unix_seconds(*at);
@@ -1489,11 +2049,9 @@ fn record_wire(record: &Record) -> (Partition, u64, String) {
             finding,
         } => {
             let secs = unix_seconds(*at);
-            (
-                partition.clone(),
-                secs / 3600,
-                format!("f {secs} {}", finding.to_record_json()),
-            )
+            let mut body = finding.to_record_json();
+            body["r"] = json!(rev);
+            (partition.clone(), secs / 3600, format!("f {secs} {body}"))
         }
         Record::Gap {
             from,
@@ -1524,7 +2082,7 @@ fn coalesce(mut ranges: Vec<(Partition, u64, u64)>) -> Vec<(Partition, u64, u64)
     out
 }
 
-fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(_) => {
@@ -1536,7 +2094,7 @@ fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
     check_private_dir(&metadata, uid)
 }
 
-fn check_private_dir(metadata: &fs::Metadata, uid: u32) -> io::Result<()> {
+pub(crate) fn check_private_dir(metadata: &fs::Metadata, uid: u32) -> io::Result<()> {
     if !metadata.is_dir() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -1558,7 +2116,7 @@ fn partition_accepted(dir: &Path, uid: u32) -> bool {
         .unwrap_or(false)
 }
 
-fn enforce_owner_mode(file: &fs::File) -> io::Result<()> {
+pub(crate) fn enforce_owner_mode(file: &fs::File) -> io::Result<()> {
     if file.metadata()?.mode() & 0o077 != 0 {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
@@ -1702,18 +2260,18 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
-    fn uid_of(path: &Path) -> u32 {
+    pub(crate) fn uid_of(path: &Path) -> u32 {
         fs::metadata(path).unwrap().uid()
     }
 
-    fn temp_history() -> (tempfile::TempDir, Arc<History>) {
+    pub(crate) fn temp_history() -> (tempfile::TempDir, Arc<History>) {
         let dir = tempfile::tempdir().unwrap();
         let history = History::spawn(Some(dir.path().join("telemetry")), uid_of(dir.path()));
         (dir, history)
     }
 
     /// Runs as a barrier: the writer answers only after earlier commands.
-    fn drain(history: &History) {
+    pub(crate) fn drain(history: &History) {
         history
             .query(Query::First {
                 partition: Partition::Daemon,
@@ -1742,6 +2300,7 @@ mod tests {
             floor: 0,
             limit: 60,
             position: None,
+            history: None,
         }
     }
 
@@ -1895,7 +2454,7 @@ mod tests {
         assert!(cursors.take(&newest, &binding).is_ok());
     }
 
-    fn minute_time(minute: u64) -> SystemTime {
+    pub(crate) fn minute_time(minute: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(minute * 60)
     }
 
@@ -1909,7 +2468,7 @@ mod tests {
         out
     }
 
-    fn minute_record(minute: u64, partition: Partition, turns: u64) -> Record {
+    pub(crate) fn minute_record(minute: u64, partition: Partition, turns: u64) -> Record {
         Record::Minute {
             minute,
             partition,
@@ -1965,6 +2524,8 @@ mod tests {
                 rule: "test".into(),
                 severity: "warning",
                 source: Some("peer".into()),
+                agent: Some("z-review-general".into()),
+                controller: Some("main".into()),
                 evidence: BTreeMap::from([("hits".into(), 3)]),
             },
         }));
@@ -1988,6 +2549,7 @@ mod tests {
             minute,
             source,
             body,
+            ..
         } = &page.rows[0]
         else {
             panic!("data row expected")
@@ -2729,6 +3291,8 @@ mod tests {
             rule: "lost".into(),
             severity: "warning",
             source: None,
+            agent: None,
+            controller: None,
             evidence: BTreeMap::from([("records".into(), 1)]),
         };
         let stale_finding = finding
@@ -2806,11 +3370,257 @@ mod tests {
             .unwrap();
         assert!(findings_page.findings.is_empty());
     }
+
+    #[test]
+    fn minute_bodies_merge_additively() {
+        let mut left = MinuteBody {
+            source: Some("a".into()),
+            turns: 1,
+            prompt_bytes: 10,
+            workers_started: 1,
+            decisions: [1, 0, 0, 0, 0],
+            coverage_labels: 2,
+            coverage_tools: 1,
+            tools: BTreeMap::from([("read.completed".into(), 1)]),
+            ..MinuteBody::default()
+        };
+        let right = MinuteBody {
+            source: Some("b".into()),
+            turns: 2,
+            prompt_bytes: 5,
+            workers_closed: 1,
+            decisions: [0, 1, 0, 0, 0],
+            coverage_labels: 3,
+            coverage_tools: 2,
+            tools: BTreeMap::from([
+                ("read.completed".into(), 2),
+                ("edit.failed".into(), 1),
+            ]),
+            ..MinuteBody::default()
+        };
+        left.merge(&right);
+        assert_eq!(left.turns, 3);
+        assert_eq!(left.prompt_bytes, 15);
+        assert_eq!(left.workers_started, 1);
+        assert_eq!(left.workers_closed, 1);
+        assert_eq!(left.decisions, [1, 1, 0, 0, 0]);
+        assert_eq!(left.coverage_labels, 5);
+        assert_eq!(left.coverage_tools, 3);
+        assert_eq!(left.tools["read.completed"], 3);
+        assert_eq!(left.tools["edit.failed"], 1);
+        assert_eq!(left.source.as_deref(), Some("a"), "merge keeps identity");
+        assert_eq!(left.agent, None);
+        assert_eq!(left.controller, None);
+        assert!(!left.overflow);
+    }
+
+    #[test]
+    fn legacy_rows_report_unavailable_counters_and_filters_merge_exactly() {
+        let (dir, history) = temp_history();
+        let base = (now_minute() / 60 - 1) * 60;
+        let partition = Partition::Workspace("w1".into());
+        let labeled = MinuteBody {
+            source: Some("peer".into()),
+            agent: Some("z-review-general".into()),
+            controller: Some("main".into()),
+            turns: 3,
+            prompt_bytes: 42,
+            ..MinuteBody::default()
+        };
+        let overflow = MinuteBody {
+            overflow: true,
+            turns: 5,
+            coverage_labels: 4,
+            ..MinuteBody::default()
+        };
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: partition.clone(),
+            body: Box::new(labeled)
+        }));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: partition.clone(),
+            body: Box::new(overflow)
+        }));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody::default()),
+        }));
+        drain(&history);
+        let segment = dir
+            .path()
+            .join("telemetry")
+            .join("w-w1")
+            .join(segment_name(base / 60));
+        let legacy = format!("m {} {{\"v\":1,\"source\":\"peer\",\"turns\":7}}\n", base);
+        let mut file = OpenOptions::new().append(true).open(&segment).unwrap();
+        file.write_all(legacy.as_bytes()).unwrap();
+        drop(file);
+        let page = history
+            .query(Query::First {
+                partition: partition.clone(),
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let Row::Data {
+            source,
+            agent,
+            controller,
+            counters,
+            body,
+            ..
+        } = &page.rows[0]
+        else {
+            panic!("data row expected")
+        };
+        assert_eq!(*source, None, "without a filter the labels stay null");
+        assert_eq!(*agent, None);
+        assert_eq!(*controller, None);
+        assert!(!*counters, "a merged row with a legacy record is unavailable");
+        assert_eq!(body.turns, 15, "all records merge without a filter");
+        assert_eq!(body.coverage_labels, 4);
+        let filtered = history
+            .query(Query::First {
+                partition: partition.clone(),
+                source: Some("peer".into()),
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let Row::Data {
+            source,
+            agent,
+            counters,
+            body,
+            ..
+        } = &filtered.rows[0]
+        else {
+            panic!("data row expected")
+        };
+        assert_eq!(source.as_deref(), Some("peer"), "the filter echoes back");
+        assert_eq!(*agent, None);
+        assert!(!*counters);
+        assert_eq!(body.turns, 10, "the overflow record is excluded");
+        let by_agent = history
+            .query(Query::First {
+                partition,
+                source: None,
+                agent: Some("z-review-general".into()),
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let Row::Data {
+            agent,
+            counters,
+            body,
+            ..
+        } = &by_agent.rows[0]
+        else {
+            panic!("data row expected")
+        };
+        assert_eq!(agent.as_deref(), Some("z-review-general"));
+        assert!(*counters, "a new record alone reports ok");
+        assert_eq!(body.turns, 3);
+        assert_eq!(body.prompt_bytes, 42);
+        let empty = history
+            .query(Query::First {
+                partition: Partition::Workspace("w1".into()),
+                source: Some("other".into()),
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert!(matches!(&empty.rows[0], Row::Zero { .. }));
+    }
+
+    #[test]
+    fn history_cursors_bind_agent_and_controller() {
+        let (_dir, history) = temp_history();
+        let base = (now_unix_secs() / 3600 - 5) * 60;
+        for offset in 0..120u64 {
+            history.submit(Record::Minute {
+                minute: base + offset,
+                partition: Partition::Daemon,
+                body: Box::new(MinuteBody::default()),
+            });
+            history.submit(Record::Minute {
+                minute: base + offset,
+                partition: Partition::Workspace("w1".into()),
+                body: Box::new(MinuteBody {
+                    agent: Some("z-review-general".into()),
+                    controller: Some("main".into()),
+                    ..MinuteBody::default()
+                }),
+            });
+        }
+        drain(&history);
+        let first = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: Some("z-review-general".into()),
+                controller: Some("main".into()),
+                from: Some(base),
+                to: Some(base + 120),
+                limit: Some(60),
+            })
+            .unwrap();
+        assert_eq!(first.rows.len(), 60);
+        let Row::Data { agent, .. } = &first.rows[0] else {
+            panic!("data row expected")
+        };
+        assert_eq!(agent.as_deref(), Some("z-review-general"));
+        let token = first.cursor.clone().expect("cursor expected");
+        for wrong in [
+            (Some("other".into()), Some("main".into())),
+            (Some("z-review-general".into()), None),
+        ] {
+            assert_eq!(
+                history.query(Query::Next {
+                    cursor: token.clone(),
+                    cwd_key: None,
+                    source: None,
+                    agent: wrong.0,
+                    controller: wrong.1,
+                }),
+                Err(HistoryError::ForeignCursor),
+                "a mismatched label filter stays foreign"
+            );
+        }
+        let second = history
+            .query(Query::Next {
+                cursor: token,
+                cwd_key: None,
+                source: None,
+                agent: Some("z-review-general".into()),
+                controller: Some("main".into()),
+            })
+            .unwrap();
+        assert_eq!(second.from, base, "page two covers the window below page one");
+        assert_eq!(second.rows.len(), 60);
+    }
 }
 
 #[cfg(test)]
 mod properties {
     use super::*;
+    use super::tests::{drain, minute_record, minute_time, temp_history, uid_of};
     use ephyra::{Config, Source, check};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -2854,5 +3664,282 @@ mod properties {
             assert_eq!(covered(&merged), covered(&ranges));
         });
         report.assert_passed();
+    }
+
+    fn dense_finding(minute: u64, partition: Partition, tag: usize, size: usize) -> Record {
+        Record::Finding {
+            at: minute_time(minute) + Duration::from_secs(30),
+            partition,
+            finding: Finding {
+                detector: "collector".into(),
+                rule: format!("dense-{tag}-{}", "x".repeat(size)),
+                severity: "warning",
+                source: None,
+                agent: None,
+                controller: None,
+                evidence: BTreeMap::from([("hits".into(), tag as i64)]),
+            },
+        }
+    }
+
+    /// The bytes a page accounts as the walk sizes them.
+    fn accounted(page: &Page) -> usize {
+        let mut used = super::super::history_fixed_bytes(
+            page.key.as_deref(),
+            page.label.as_deref(),
+            page.from,
+            page.to,
+            &"0".repeat(32),
+        );
+        for row in &page.rows {
+            used += crate::ipc::page_bytes(&super::super::row_json(row).to_string());
+        }
+        for entry in &page.findings {
+            used += crate::ipc::page_bytes(&super::super::finding_json(entry, None).to_string());
+        }
+        used
+    }
+
+    fn next_page(history: &History, token: String) -> Page {
+        history
+            .query(Query::Next {
+                cursor: token,
+                cwd_key: None,
+                source: None,
+                agent: None,
+                controller: None,
+            })
+            .expect("a continuation page")
+    }
+
+    fn minute_of(page: &Page, index: usize) -> u64 {
+        match &page.rows[index] {
+            Row::Data { minute, .. } | Row::Zero { minute } | Row::Gap { minute, .. } => *minute,
+        }
+    }
+
+    #[test]
+    fn dense_minute_splits_into_finding_chunks_that_repeat_only_its_row() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 120;
+        for tag in 0..6usize {
+            assert!(history.submit(dense_finding(base, Partition::Daemon, tag, 90_000)));
+        }
+        drain(&history);
+        let first = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base - 10),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(first.rows.len(), 1, "a dense page carries only its row");
+        assert_eq!(minute_of(&first, 0), base);
+        assert!(!first.findings.is_empty());
+        assert!(first.findings.len() < 6, "the dense minute splits");
+        let mut seen: Vec<i64> = first
+            .findings
+            .iter()
+            .map(|entry| entry.finding.evidence["hits"])
+            .collect();
+        assert!(accounted(&first) <= crate::ipc::page_budget());
+        let mut pages = 1;
+        assert!(first.cursor.is_some(), "a dense split continues");
+        let mut token = first.cursor.clone();
+        while let Some(cursor) = token {
+            let page = next_page(&history, cursor);
+            if !page.findings.is_empty() {
+                assert_eq!(page.rows.len(), 1, "continuations repeat only the split row");
+                assert_eq!(minute_of(&page, 0), base);
+            }
+            assert!(accounted(&page) <= crate::ipc::page_budget());
+            seen.extend(
+                page.findings
+                    .iter()
+                    .map(|entry| entry.finding.evidence["hits"]),
+            );
+            pages += 1;
+            token = page.cursor;
+        }
+        seen.sort();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5], "each finding appears exactly once");
+        assert!(pages >= 2, "the dense minute spanned {pages} pages");
+    }
+
+    #[test]
+    fn ordinary_minutes_shrink_at_complete_minute_boundaries() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 240;
+        for offset in 0..5u64 {
+            for half in 0..2u64 {
+                let tag = (offset * 2 + half) as usize;
+                assert!(history.submit(dense_finding(base + offset, Partition::Daemon, tag, 60_000)));
+            }
+        }
+        drain(&history);
+        let first = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 5),
+                limit: None,
+            })
+            .unwrap();
+        let included: BTreeSet<u64> = first.rows.iter().map(|row| match row {
+            Row::Data { minute, .. } | Row::Zero { minute } | Row::Gap { minute, .. } => *minute,
+        }).collect();
+        assert_eq!(first.rows.len(), included.len());
+        for entry in &first.findings {
+            assert!(
+                included.contains(&(entry.at / 60)),
+                "a page never carries findings of a minute its rows omit"
+            );
+        }
+        assert!(first.findings.len() < 10, "the window shrinks, not truncates");
+        assert!(accounted(&first) <= crate::ipc::page_budget());
+        let mut seen: Vec<i64> = first
+            .findings
+            .iter()
+            .map(|entry| entry.finding.evidence["hits"])
+            .collect();
+        let mut minutes = included;
+        assert!(first.cursor.is_some(), "the remaining minutes continue");
+        let mut token = first.cursor;
+        while let Some(cursor) = token {
+            let page = next_page(&history, cursor);
+            for row in &page.rows {
+                match row {
+                    Row::Data { minute, .. } | Row::Zero { minute } | Row::Gap { minute, .. } => {
+                        assert!(minutes.insert(*minute), "no minute repeats across the chain");
+                    }
+                }
+            }
+            assert!(accounted(&page) <= crate::ipc::page_budget());
+            seen.extend(
+                page.findings
+                    .iter()
+                    .map(|entry| entry.finding.evidence["hits"]),
+            );
+            token = page.cursor;
+        }
+        seen.sort();
+        assert_eq!(seen, (0..10).collect::<Vec<i64>>(), "complete unique coverage");
+        assert_eq!(minutes.len(), 5, "the frozen window stays complete");
+    }
+
+    #[test]
+    fn continuation_freezes_visibility_against_late_appends() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 120;
+        for tag in 0..6usize {
+            assert!(history.submit(dense_finding(base, Partition::Daemon, tag, 90_000)));
+        }
+        drain(&history);
+        let first = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base - 10),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let token = first.cursor.clone().expect("a dense split continues");
+        assert!(history.submit(dense_finding(base, Partition::Daemon, 100, 1_000)));
+        assert!(history.submit(dense_finding(base - 2, Partition::Daemon, 101, 1_000)));
+        drain(&history);
+        assert_eq!(
+            history.query(Query::Next {
+                cursor: token.clone(),
+                cwd_key: None,
+                source: Some("nope".into()),
+                agent: None,
+                controller: None,
+            }),
+            Err(HistoryError::ForeignCursor),
+            "a mismatched filter keeps the token alive"
+        );
+        let mut seen: Vec<i64> = first
+            .findings
+            .iter()
+            .map(|entry| entry.finding.evidence["hits"])
+            .collect();
+        let mut token = Some(token);
+        while let Some(cursor) = token {
+            let page = next_page(&history, cursor);
+            seen.extend(
+                page.findings
+                    .iter()
+                    .map(|entry| entry.finding.evidence["hits"]),
+            );
+            token = page.cursor;
+        }
+        seen.sort();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5], "late appends stay invisible");
+    }
+
+    #[test]
+    fn records_without_revisions_stay_eligible() {
+        let (dir, history) = temp_history();
+        drop(history);
+        let segment_dir = dir.path().join("telemetry/daemon");
+        fs::create_dir_all(&segment_dir).unwrap();
+        let hour = now_minute() / 60;
+        let minute = hour * 60;
+        let finding = format!(
+            "f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"legacy\",\"severity\":\"info\",\"source\":null,\"agent\":null,\"controller\":null,\"evidence\":{{}}}}\n",
+            minute * 60 + 30
+        );
+        fs::write(segment_dir.join(segment_name(hour)), finding).unwrap();
+        let history = History::spawn(Some(dir.path().join("telemetry")), uid_of(dir.path()));
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(minute),
+                to: Some(minute + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(page.findings.len(), 1, "the old record is eligible");
+        assert_eq!(page.findings[0].finding.rule, "legacy");
+    }
+
+    #[test]
+    fn sparse_windows_stay_whole_page_compatible() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 30;
+        assert!(history.submit(minute_record(base, Partition::Daemon, 1)));
+        drain(&history);
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 5),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(page.rows.len(), 5, "every minute of a sparse window fits");
+        assert_eq!(minute_of(&page, 0), base + 4, "newest first");
+        let Row::Data { minute, body, .. } = &page.rows[4] else {
+            panic!("data row expected")
+        };
+        assert_eq!(*minute, base);
+        assert_eq!(body.turns, 1);
+        assert_eq!(page.cursor, None, "a whole window ends the chain");
     }
 }

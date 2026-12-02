@@ -17,7 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use session::observe::{
-    DeadlinePhase, Direction, Fact, Observer, Outcome, ToolKind, ToolStatus, WorkerId,
+    DeadlinePhase, Direction, Fact, Observer, Outcome, PermissionOutcome, ToolKind, ToolStatus,
+    WorkerId,
 };
 use session::registry::{Export, Telemetry};
 use session::supervisor::{Limits, Supervisor};
@@ -302,6 +303,43 @@ fn attribute(state: &mut State, key: Option<String>) -> Option<String> {
 
 type GroupKey = (Option<String>, Option<String>);
 
+/// One minute bucket: workspace key, source, agent, controller and
+/// whether the bucket collects samples past the labeled-tuple cap.
+type MinuteKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+
+/// Labeled tuples one workspace minute keeps; the next new tuple and
+/// every later one land in the reserved overflow bucket.
+const MINUTE_TUPLES: usize = 63;
+
+type LabelTuple = (Option<String>, Option<String>, Option<String>);
+
+/// A detector finding awaiting retention, with the labels of the
+/// observation that produced it.
+type Detection = (
+    detect::Detection,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The slot of a permission decision: allow, reject, expiry, cancel, other.
+fn permission_index(outcome: PermissionOutcome) -> usize {
+    match outcome {
+        PermissionOutcome::Allow => 0,
+        PermissionOutcome::Reject => 1,
+        PermissionOutcome::Expired => 2,
+        PermissionOutcome::Cancel => 3,
+        PermissionOutcome::Other => 4,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct TrafficKey {
     key: Option<String>,
@@ -435,6 +473,8 @@ struct Worker {
 struct Coverage {
     lost: u64,
     overflow: u64,
+    /// Samples redirected to a minute overflow bucket.
+    labels: u64,
 }
 
 /// Minutes of one workspace partition whose records the history refused,
@@ -456,7 +496,11 @@ struct State {
     workers: HashMap<WorkerId, Worker>,
     known_keys: BTreeSet<String>,
     groups: BTreeMap<GroupKey, Aggregate>,
-    minute_groups: BTreeMap<GroupKey, Aggregate>,
+    minute_groups: BTreeMap<MinuteKey, Aggregate>,
+    /// Labeled tuples of the open minute, per workspace key.
+    minute_tuples: BTreeMap<String, BTreeSet<LabelTuple>>,
+    /// Distinct terminal tool keys of the open minute.
+    minute_tools: BTreeSet<(WorkerId, u64, u32)>,
     traffic: BTreeMap<TrafficKey, Traffic>,
     minute_traffic: BTreeMap<TrafficKey, Traffic>,
     coverage: Coverage,
@@ -640,7 +684,7 @@ impl Collector {
     pub(crate) fn rejection(&self, rejection: Rejection) {
         let mut state = lock(&self.state);
         let index = rejection.index();
-        group_update(&mut state, &None, &None, |group| {
+        sample_update(&mut state, &None, &None, None, None, |group| {
             group.rejections[index] += 1;
         });
     }
@@ -652,7 +696,7 @@ impl Collector {
             Link::Acp => 1,
         };
         let mut state = lock(&self.state);
-        group_update(&mut state, &None, &None, |group| {
+        sample_update(&mut state, &None, &None, None, None, |group| {
             group.backpressure[index] += 1;
         });
     }
@@ -743,6 +787,8 @@ impl Collector {
         state: &mut State,
         key: &Option<String>,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
         detection: detect::Detection,
     ) {
         let record = history::Record::Finding {
@@ -753,6 +799,8 @@ impl Collector {
                 rule: detection.rule,
                 severity: detection.severity,
                 source,
+                agent,
+                controller,
                 evidence: detection.evidence,
             },
         };
@@ -774,6 +822,8 @@ impl Collector {
                     rule: finding.rule,
                     severity: finding.severity,
                     source: finding.source,
+                    agent: finding.agent,
+                    controller: finding.controller,
                     evidence: finding.evidence,
                 },
             };
@@ -804,6 +854,8 @@ impl Collector {
                 rule: HISTORY_LOST_RULE.to_owned(),
                 severity: "warning",
                 source: None,
+                agent: None,
+                controller: None,
                 evidence,
             };
             let finding_ok = self.history.submit(history::Record::Finding {
@@ -1046,6 +1098,7 @@ impl Collector {
             json!({
                 "lost": state.coverage.lost,
                 "overflow": state.coverage.overflow,
+                "labels": state.coverage.labels,
                 "sequence": self.seq.load(Ordering::SeqCst),
             }),
         );
@@ -1138,16 +1191,7 @@ impl Collector {
                     .as_ref()
                     .and_then(|key| table.get(key))
                     .map(|(_, label)| label.clone());
-                json!({
-                    "at": entry.at,
-                    "detector": entry.finding.detector,
-                    "rule": entry.finding.rule,
-                    "severity": entry.finding.severity,
-                    "source": entry.finding.source,
-                    "workspace": entry.workspace,
-                    "label": label,
-                    "evidence": entry.finding.evidence,
-                })
+                finding_json(entry, label.as_deref())
             })
             .collect();
         Ok(json!({
@@ -1168,6 +1212,8 @@ impl Collector {
         let _order = lock(&self.publish);
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         observation["seq"] = json!(seq);
+        observation["instance"] = json!(self.instance);
+        observation["atMs"] = json!(system_time_millis(SystemTime::now()));
         self.engines.publish(observation);
         let mut dropped = false;
         let mut subscribers = lock(&self.subscribers);
@@ -1547,15 +1593,26 @@ fn partition_of(key: &Option<String>) -> history::Partition {
     }
 }
 
-/// The minute body of one group, with its traffic keys merged in.
-fn minute_body(
+/// The minute body of one bucket, with its traffic keys merged in. Traffic
+/// always lands in the plain `(key, source)` bucket, so labeled buckets
+/// carry none; sparse pairs redirected past [`MINUTE_TUPLES`] merge into
+/// the one overflow bucket instead.
+#[allow(clippy::too_many_arguments)]
+fn bucket_body(
     key: &Option<String>,
     source: &Option<String>,
+    agent: &Option<String>,
+    controller: &Option<String>,
+    overflow: bool,
     aggregate: Option<&Aggregate>,
     traffic: &BTreeMap<TrafficKey, Traffic>,
+    redirected: &BTreeSet<GroupKey>,
 ) -> history::MinuteBody {
     let mut body = history::MinuteBody {
         source: source.clone(),
+        agent: agent.clone(),
+        controller: controller.clone(),
+        overflow,
         ..Default::default()
     };
     if let Some(aggregate) = aggregate {
@@ -1569,21 +1626,37 @@ fn minute_body(
         body.permission = aggregate.permission.clone();
         body.rejections = aggregate.rejections;
         body.backpressure = aggregate.backpressure;
+        body.tools = aggregate.tools.clone();
+        body.decisions = aggregate.decisions;
+        body.prompt_bytes = aggregate.prompt_bytes;
+        body.answer_bytes = aggregate.answer_bytes;
+        body.workers_started = aggregate.workers_started;
+        body.workers_closed = aggregate.workers_closed;
+        body.coverage_labels = aggregate.coverage_labels;
+        body.coverage_tools = aggregate.coverage_tools;
     }
-    for (entry, amount) in traffic {
-        if entry.key != *key || entry.source != *source {
-            continue;
+    if agent.is_none() && controller.is_none() {
+        for (entry, amount) in traffic {
+            let takes = if overflow {
+                entry.key == *key
+                    && redirected.contains(&(entry.key.clone(), entry.source.clone()))
+            } else {
+                entry.key == *key && entry.source == *source
+            };
+            if !takes {
+                continue;
+            }
+            let link = match entry.link {
+                Link::Ipc => &mut body.traffic.ipc,
+                Link::Acp => &mut body.traffic.acp,
+            };
+            let dir = match entry.way {
+                Way::In => &mut link.inbound,
+                Way::Out => &mut link.outbound,
+            };
+            dir.bytes += amount.bytes;
+            dir.frames += amount.frames;
         }
-        let link = match entry.link {
-            Link::Ipc => &mut body.traffic.ipc,
-            Link::Acp => &mut body.traffic.acp,
-        };
-        let dir = match entry.way {
-            Way::In => &mut link.inbound,
-            Way::Out => &mut link.outbound,
-        };
-        dir.bytes += amount.bytes;
-        dir.frames += amount.frames;
     }
     body
 }
@@ -1601,32 +1674,33 @@ fn minute_body_is_zero(body: &history::MinuteBody) -> bool {
         && body.permission.count == 0
         && body.rejections == [0; 4]
         && body.backpressure == [0; 2]
+        && body.tools.is_empty()
+        && body.decisions == [0; 5]
+        && body.prompt_bytes == 0
+        && body.answer_bytes == 0
+        && body.workers_started == 0
+        && body.workers_closed == 0
+        && body.coverage_labels == 0
+        && body.coverage_tools == 0
 }
 
-/// Drains the minute copies of the minute that ended into one heartbeat
+/// Drains the minute buckets of the minute that ended into one heartbeat
 /// record, the only record of the daemon partition, and one workspace
-/// record per attributed group with any non-zero counter.
+/// record per attributed bucket with any non-zero counter.
 fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
     let mut heartbeat = history::MinuteBody::default();
     let mut records = Vec::new();
-    let mut covered: BTreeSet<GroupKey> = BTreeSet::new();
-    for (group_key, aggregate) in &state.minute_groups {
-        let body = minute_body(
-            &group_key.0,
-            &group_key.1,
-            Some(aggregate),
-            &state.minute_traffic,
-        );
-        covered.insert(group_key.clone());
-        heartbeat.merge(&body);
-        if group_key.0.is_some() && !minute_body_is_zero(&body) {
-            records.push(history::Record::Minute {
-                minute,
-                partition: partition_of(&group_key.0),
-                body: Box::new(body),
-            });
-        }
-    }
+    let covered: BTreeSet<GroupKey> = state
+        .minute_groups
+        .keys()
+        .filter(|bucket| bucket.2.is_none() && bucket.3.is_none() && !bucket.4)
+        .map(|bucket| (bucket.0.clone(), bucket.1.clone()))
+        .collect();
+    // Sparse traffic pairs count against the same labeled-tuple cap:
+    // pairs past it merge their bytes into the one overflow bucket and
+    // coverage records the redirect.
+    let mut plain_pairs: BTreeSet<GroupKey> = BTreeSet::new();
+    let mut redirected: BTreeSet<GroupKey> = BTreeSet::new();
     let traffic_pairs: BTreeSet<GroupKey> = state
         .minute_traffic
         .keys()
@@ -1636,7 +1710,57 @@ fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
         if covered.contains(&pair) {
             continue;
         }
-        let body = minute_body(&pair.0, &pair.1, None, &state.minute_traffic);
+        let Some(key) = pair.0.clone() else {
+            plain_pairs.insert(pair);
+            continue;
+        };
+        let tuple: LabelTuple = (pair.1.clone(), None, None);
+        let tuples = state.minute_tuples.entry(key).or_default();
+        if tuples.contains(&tuple) || tuples.len() < MINUTE_TUPLES {
+            tuples.insert(tuple);
+            plain_pairs.insert(pair);
+        } else {
+            state.coverage.labels += 1;
+            state
+                .minute_groups
+                .entry((pair.0.clone(), None, None, None, true))
+                .or_default()
+                .coverage_labels += 1;
+            redirected.insert(pair);
+        }
+    }
+    for (bucket, aggregate) in &state.minute_groups {
+        let (key, source, agent, controller, overflow) = bucket;
+        let body = bucket_body(
+            key,
+            source,
+            agent,
+            controller,
+            *overflow,
+            Some(aggregate),
+            &state.minute_traffic,
+            &redirected,
+        );
+        heartbeat.merge(&body);
+        if key.is_some() && !minute_body_is_zero(&body) {
+            records.push(history::Record::Minute {
+                minute,
+                partition: partition_of(key),
+                body: Box::new(body),
+            });
+        }
+    }
+    for pair in &plain_pairs {
+        let body = bucket_body(
+            &pair.0,
+            &pair.1,
+            &None,
+            &None,
+            false,
+            None,
+            &state.minute_traffic,
+            &redirected,
+        );
         heartbeat.merge(&body);
         if pair.0.is_some() && !minute_body_is_zero(&body) {
             records.push(history::Record::Minute {
@@ -1656,7 +1780,52 @@ fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
     );
     state.minute_groups.clear();
     state.minute_traffic.clear();
+    state.minute_tuples.clear();
+    state.minute_tools.clear();
     records
+}
+
+/// One finding of a history reply with its workspace display label.
+pub(crate) fn finding_json(entry: &history::PageFinding, label: Option<&str>) -> Value {
+    json!({
+        "at": entry.at,
+        "detector": entry.finding.detector,
+        "rule": entry.finding.rule,
+        "severity": entry.finding.severity,
+        "source": entry.finding.source,
+        "agent": entry.finding.agent,
+        "controller": entry.finding.controller,
+        "workspace": entry.workspace,
+        "label": label,
+        "evidence": entry.finding.evidence,
+    })
+}
+
+/// The accounted bytes of the fixed reply members around the row and
+/// finding arrays: the skeleton is measured with a worst-case cursor
+/// token, so the real page never accounts more fixed cost than this.
+pub(crate) fn history_fixed_bytes(
+    key: Option<&str>,
+    label: Option<&str>,
+    from: u64,
+    to: u64,
+    instance: &str,
+) -> usize {
+    let token = format!("{instance}-{}", "0".repeat(32));
+    let workspace = match key {
+        None => Value::Null,
+        Some(key) => json!({"key": key, "label": label.unwrap_or_default()}),
+    };
+    let skeleton = json!({
+        "v": 1,
+        "workspace": workspace,
+        "from": from,
+        "to": to,
+        "rows": [],
+        "findings": [],
+        "cursor": token,
+    });
+    crate::ipc::page_bytes(&skeleton.to_string())
 }
 
 /// One history row of a reply: data and zero rows carry the minute body,
@@ -1666,6 +1835,9 @@ fn row_json(row: &history::Row) -> Value {
         history::Row::Data {
             minute,
             source,
+            agent,
+            controller,
+            counters,
             body,
         } => {
             let mut object = Map::new();
@@ -1675,7 +1847,19 @@ fn row_json(row: &history::Row) -> Value {
                 "source".into(),
                 source.clone().map(Value::String).unwrap_or(Value::Null),
             );
+            object.insert(
+                "agent".into(),
+                agent.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            object.insert(
+                "controller".into(),
+                controller.clone().map(Value::String).unwrap_or(Value::Null),
+            );
             if let Value::Object(rest) = body.to_wire() {
+                let mut rest = rest;
+                if let Some(coverage) = rest.get_mut("coverage") {
+                    coverage["counters"] = json!(if *counters { "ok" } else { "unavailable" });
+                }
                 object.extend(rest);
             }
             Value::Object(object)
@@ -1687,6 +1871,10 @@ fn row_json(row: &history::Row) -> Value {
             object.insert("source".into(), Value::Null);
             let body = history::MinuteBody::default();
             if let Value::Object(rest) = body.to_wire() {
+                let mut rest = rest;
+                if let Some(coverage) = rest.get_mut("coverage") {
+                    coverage["counters"] = json!("unavailable");
+                }
                 object.extend(rest);
             }
             Value::Object(object)
@@ -1705,6 +1893,8 @@ fn observation_base(
     source: Option<&str>,
     worker: Option<WorkerId>,
     agent: Option<&str>,
+    controller: Option<&str>,
+    turn: u64,
 ) -> Value {
     json!({
         "seq": 0,
@@ -1714,6 +1904,8 @@ fn observation_base(
         "source": source,
         "worker": worker,
         "agent": agent,
+        "controller": controller,
+        "turn": if turn == 0 { Value::Null } else { json!(turn) },
         "measure": {},
         "outcome": Value::Null,
         "tool": Value::Null,
@@ -1726,11 +1918,23 @@ fn observation_base(
 fn worker_context(
     state: &State,
     worker: WorkerId,
-) -> Option<(Option<String>, Option<String>, Option<String>)> {
-    state
-        .workers
-        .get(&worker)
-        .map(|entry| (entry.key.clone(), entry.source.clone(), entry.agent.clone()))
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    state.workers.get(&worker).map_or_else(
+        || (None, None, None, None),
+        |entry| {
+            (
+                entry.key.clone(),
+                entry.source.clone(),
+                entry.agent.clone(),
+                entry.controller.clone(),
+            )
+        },
+    )
 }
 
 fn group_update(
@@ -1740,14 +1944,65 @@ fn group_update(
     update: impl Fn(&mut Aggregate),
 ) {
     let group_key = (key.clone(), source.clone());
-    update(state.groups.entry(group_key.clone()).or_default());
-    update(state.minute_groups.entry(group_key).or_default());
+    update(state.groups.entry(group_key).or_default());
+}
+
+/// Applies one labeled sample to the cumulative group and to its minute
+/// bucket. A workspace sample whose label tuple is new past
+/// [`MINUTE_TUPLES`] lands in the reserved overflow bucket instead and
+/// coverage records the redirect.
+fn minute_update(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    update: impl Fn(&mut Aggregate),
+) {
+    let tuple: LabelTuple = (
+        source.clone(),
+        agent.map(str::to_owned),
+        controller.map(str::to_owned),
+    );
+    let bucket = match key {
+        None => (None, tuple.0, None, None, false),
+        Some(key) => {
+            let tuples = state.minute_tuples.entry(key.clone()).or_default();
+            if tuples.contains(&tuple) || tuples.len() < MINUTE_TUPLES {
+                tuples.insert(tuple.clone());
+                (Some(key.clone()), tuple.0, tuple.1, tuple.2, false)
+            } else {
+                state.coverage.labels += 1;
+                let overflow = state
+                    .minute_groups
+                    .entry((Some(key.clone()), None, None, None, true))
+                    .or_default();
+                overflow.coverage_labels += 1;
+                (Some(key.clone()), None, None, None, true)
+            }
+        }
+    };
+    update(state.minute_groups.entry(bucket).or_default());
+}
+
+/// One fact sample: the cumulative `(key, source)` group and the labeled
+/// minute bucket both advance.
+fn sample_update(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    update: impl Fn(&mut Aggregate),
+) {
+    group_update(state, key, source, &update);
+    minute_update(state, key, source, agent, controller, update);
 }
 
 impl Observer for Collector {
     fn fact(&self, fact: Fact) {
         let mut observation: Option<(Value, Option<String>)> = None;
-        let mut detections: Vec<(detect::Detection, Option<String>, Option<String>)> = Vec::new();
+        let mut detections: Vec<Detection> = Vec::new();
         {
             let mut state = lock(&self.state);
             match fact {
@@ -1755,30 +2010,27 @@ impl Observer for Collector {
                     let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
                     let key = attribute(&mut state, Some(workspace_key(&canonical)));
                     let index = Rejection::Capacity.index();
-                    state
-                        .groups
-                        .entry((key.clone(), None))
-                        .or_default()
-                        .rejections[index] += 1;
-                    state
-                        .minute_groups
-                        .entry((key.clone(), None))
-                        .or_default()
-                        .rejections[index] += 1;
+                    sample_update(&mut state, &key, &None, None, None, |group| {
+                        group.rejections[index] += 1;
+                    });
                     observation = Some((
-                        observation_base("capacity", key.as_deref(), None, None, None),
+                        observation_base("capacity", key.as_deref(), None, None, None, None, 0),
                         key,
                     ));
                 }
                 Fact::Busy { worker } => {
-                    let context = worker_context(&state, worker);
-                    if let Some((key, source, _)) = &context {
-                        let index = Rejection::Busy.index();
-                        group_update(&mut state, key, source, |group| {
+                    let (key, source, agent, controller) = worker_context(&state, worker);
+                    let index = Rejection::Busy.index();
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
                             group.rejections[index] += 1;
-                        });
-                    }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
+                        },
+                    );
                     observation = Some((
                         observation_base(
                             "busy",
@@ -1786,6 +2038,8 @@ impl Observer for Collector {
                             source.as_deref(),
                             Some(worker),
                             agent.as_deref(),
+                            controller.as_deref(),
+                            0,
                         ),
                         key,
                     ));
@@ -1809,7 +2063,7 @@ impl Observer for Collector {
                             key: key.clone(),
                             label: key.as_ref().map(|_| workspace_label(&canonical)),
                             source: source.clone(),
-                            controller,
+                            controller: controller.clone(),
                             model: None,
                             agent: agent.clone(),
                             warm: false,
@@ -1822,6 +2076,9 @@ impl Observer for Collector {
                             resource: ResourceState::default(),
                         },
                     );
+                    sample_update(&mut state, &key, &source, agent.as_deref(), controller.as_deref(), |group| {
+                        group.workers_started += 1;
+                    });
                     observation = Some((
                         observation_base(
                             "worker_started",
@@ -1829,6 +2086,8 @@ impl Observer for Collector {
                             source.as_deref(),
                             Some(worker),
                             agent.as_deref(),
+                            controller.as_deref(),
+                            0,
                         ),
                         key,
                     ));
@@ -1838,30 +2097,44 @@ impl Observer for Collector {
                     elapsed,
                     model,
                 } => {
-                    let context = worker_context(&state, worker);
+                    let (key, source, agent, controller) = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
-                    if let Some((key, source, _)) = &context {
-                        group_update(&mut state, key, source, |group| {
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
                             record_hist(&mut group.cold, ms);
-                        });
-                    }
+                        },
+                    );
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Idle;
-                        entry.model = model;
+                        entry.model =
+                            model.filter(|name| {
+                                session::supervisor::approved_model(Some(name)).is_some()
+                            });
                     }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "worker_ready",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        0,
                     );
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
                 }
-                Fact::TurnBegan { worker, warm, .. } => {
-                    let context = worker_context(&state, worker);
+                Fact::TurnBegan {
+                    worker,
+                    turn,
+                    warm,
+                    prompt_bytes,
+                } => {
+                    let (key, source, agent, controller) = worker_context(&state, worker);
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Busy;
                         entry.warm = warm;
@@ -1873,47 +2146,69 @@ impl Observer for Collector {
                         };
                     }
                     state.loops.turn_began(worker);
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
+                            group.prompt_bytes += prompt_bytes;
+                        },
+                    );
                     let mut value = observation_base(
                         "turn_started",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        turn,
                     );
                     value["measure"] = json!({ "warm": warm });
                     observation = Some((value, key));
                 }
-                Fact::FirstAnswer { worker, elapsed, .. } => {
+                Fact::FirstAnswer {
+                    worker,
+                    turn,
+                    elapsed,
+                } => {
                     let warm = state
                         .workers
                         .get(&worker)
                         .map(|entry| entry.warm)
                         .unwrap_or(false);
-                    let context = worker_context(&state, worker);
-                    if warm && let Some((key, source, _)) = &context {
+                    let (key, source, agent, controller) = worker_context(&state, worker);
+                    if warm {
                         let ms = elapsed.as_secs_f64() * 1000.0;
-                        group_update(&mut state, key, source, |group| {
-                            record_hist(&mut group.first_answer, ms);
-                        });
+                        sample_update(
+                            &mut state,
+                            &key,
+                            &source,
+                            agent.as_deref(),
+                            controller.as_deref(),
+                            |group| {
+                                record_hist(&mut group.first_answer, ms);
+                            },
+                        );
                     }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "first_answer",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        turn,
                     );
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
                 }
-                Fact::PermissionBegan { worker, .. } => {
-                    let context = worker_context(&state, worker);
+                Fact::PermissionBegan { worker, turn } => {
+                    let (key, source, agent, controller) = worker_context(&state, worker);
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.permission_since = Some(Instant::now());
                     }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     observation = Some((
                         observation_base(
                             "permission_wait",
@@ -1921,47 +2216,90 @@ impl Observer for Collector {
                             source.as_deref(),
                             Some(worker),
                             agent.as_deref(),
+                            controller.as_deref(),
+                            turn,
                         ),
                         key,
                     ));
                 }
-                Fact::PermissionEnded { worker, elapsed, .. } => {
-                    let context = worker_context(&state, worker);
+                Fact::PermissionEnded {
+                    worker,
+                    turn,
+                    elapsed,
+                    outcome,
+                } => {
+                    let (key, source, agent, controller) = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
-                    if let Some((key, source, _)) = &context {
-                        group_update(&mut state, key, source, |group| {
+                    let slot = permission_index(outcome);
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
                             record_hist(&mut group.permission, ms);
-                        });
-                    }
+                            group.decisions[slot] += 1;
+                        },
+                    );
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.permission_since = None;
                     }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "permission_decided",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        turn,
                     );
                     value["measure"] = json!({ "elapsedMs": elapsed_ms(elapsed) });
                     observation = Some((value, key));
                 }
                 Fact::ToolCall {
                     worker,
+                    turn,
                     key,
                     kind,
                     status,
-                    ..
                 } => {
-                    let (workspace, source, agent) =
-                        worker_context(&state, worker).unwrap_or((None, None, None));
+                    let (workspace, source, agent, controller) = worker_context(&state, worker);
+                    if status != ToolStatus::Pending {
+                        if key == 0 {
+                            sample_update(
+                                &mut state,
+                                &workspace,
+                                &source,
+                                agent.as_deref(),
+                                controller.as_deref(),
+                                |group| {
+                                    group.coverage_tools += 1;
+                                },
+                            );
+                        } else if state.minute_tools.insert((worker, turn, key)) {
+                            let name =
+                                format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                            sample_update(
+                                &mut state,
+                                &workspace,
+                                &source,
+                                agent.as_deref(),
+                                controller.as_deref(),
+                                |group| {
+                                    *group.tools.entry(name.clone()).or_default() += 1;
+                                },
+                            );
+                        }
+                    }
                     let mut value = observation_base(
                         "tool_call",
                         workspace.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        turn,
                     );
                     value["tool"] = json!({
                         "key": key,
@@ -1973,7 +2311,13 @@ impl Observer for Collector {
                             .loops
                             .tool_call(worker, key, kind, status, Instant::now())
                     {
-                        detections.push((detection, workspace.clone(), source.clone()));
+                        detections.push((
+                            detection,
+                            workspace.clone(),
+                            source.clone(),
+                            agent.clone(),
+                            controller.clone(),
+                        ));
                     }
                     observation = Some((value, workspace));
                 }
@@ -1982,14 +2326,18 @@ impl Observer for Collector {
                         entry.last_activity = Some(Instant::now());
                     }
                 }
-                Fact::Backpressure { worker, .. } => {
-                    let context = worker_context(&state, worker);
-                    if let Some((key, source, _)) = &context {
-                        group_update(&mut state, key, source, |group| {
+                Fact::Backpressure { worker, turn } => {
+                    let (key, source, agent, controller) = worker_context(&state, worker);
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
                             group.backpressure[1] += 1;
-                        });
-                    }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
+                        },
+                    );
                     observation = Some((
                         observation_base(
                             "backpressure",
@@ -1997,39 +2345,49 @@ impl Observer for Collector {
                             source.as_deref(),
                             Some(worker),
                             agent.as_deref(),
+                            controller.as_deref(),
+                            turn,
                         ),
                         key,
                     ));
                 }
                 Fact::TurnEnded {
                     worker,
+                    turn,
                     elapsed,
                     permissions,
                     outcome,
-                    ..
+                    answer_bytes,
                 } => {
                     state.loops.turn_ended(worker);
-                    let context = worker_context(&state, worker);
+                    let (key, source, agent, controller) = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
-                    if let Some((key, source, _)) = &context {
-                        group_update(&mut state, key, source, |group| {
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
                             record_hist(&mut group.turn, ms);
                             group.turns += 1;
                             *group.outcomes.entry(outcome_name(outcome)).or_default() += 1;
-                        });
-                    }
+                            group.answer_bytes += answer_bytes;
+                        },
+                    );
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Idle;
                         entry.began = None;
                         entry.last_outcome = Some(outcome_name(outcome));
                     }
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
                     let mut value = observation_base(
                         "turn_ended",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        turn,
                     );
                     value["measure"] = json!({
                         "elapsedMs": elapsed_ms(elapsed),
@@ -2044,18 +2402,29 @@ impl Observer for Collector {
                     exit,
                 } => {
                     state.loops.turn_ended(worker);
-                    let context = state
+                    let (key, source, agent, controller) = state
                         .workers
                         .remove(&worker)
-                        .map(|entry| (entry.key, entry.source, entry.agent))
-                        .unwrap_or((None, None, None));
-                    let (key, source, agent) = context;
+                        .map(|entry| {
+                            (
+                                entry.key,
+                                entry.source,
+                                entry.agent,
+                                entry.controller,
+                            )
+                        })
+                        .unwrap_or((None, None, None, None));
+                    sample_update(&mut state, &key, &source, agent.as_deref(), controller.as_deref(), |group| {
+                        group.workers_closed += 1;
+                    });
                     let mut value = observation_base(
                         "worker_closed",
                         key.as_deref(),
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        0,
                     );
                     value["measure"] = json!({
                         "expected": expected,
@@ -2064,18 +2433,23 @@ impl Observer for Collector {
                         "exitStatus": exit.status,
                     });
                     if let Some(detection) = detect::exit(expected, exit, worker) {
-                        detections.push((detection, key.clone(), source.clone()));
+                        detections.push((
+                            detection,
+                            key.clone(),
+                            source.clone(),
+                            agent.clone(),
+                            controller.clone(),
+                        ));
                     }
                     observation = Some((value, key));
                 }
                 Fact::Deadline {
                     worker,
+                    turn,
                     phase,
                     elapsed,
-                    ..
                 } => {
-                    let context = worker_context(&state, worker);
-                    let (key, source, agent) = context.unwrap_or((None, None, None));
+                    let (key, source, agent, controller) = worker_context(&state, worker);
                     let limit = match phase {
                         DeadlinePhase::Startup => self.limits.start_timeout,
                         DeadlinePhase::Turn => self.limits.turn_timeout,
@@ -2085,6 +2459,8 @@ impl Observer for Collector {
                         detect::deadline(phase, elapsed, &self.limits, worker),
                         key.clone(),
                         source.clone(),
+                        agent.clone(),
+                        controller.clone(),
                     ));
                     let mut value = observation_base(
                         "deadline_expired",
@@ -2092,6 +2468,8 @@ impl Observer for Collector {
                         source.as_deref(),
                         Some(worker),
                         agent.as_deref(),
+                        controller.as_deref(),
+                        turn,
                     );
                     value["measure"] = json!({
                         "elapsedMs": elapsed_ms(elapsed),
@@ -2133,8 +2511,15 @@ impl Observer for Collector {
                     }
                 }
             }
-            for (detection, key, source) in detections {
-                self.retain_finding(&mut state, &key, source, detection);
+            for (detection, key, source, agent, controller) in detections {
+                self.retain_finding(
+                    &mut state,
+                    &key,
+                    source,
+                    agent,
+                    controller,
+                    detection,
+                );
             }
         }
         if let Some((mut value, key)) = observation {
@@ -2405,12 +2790,16 @@ mod tests {
             [
                 "agent",
                 "at",
+                "atMs",
+                "controller",
+                "instance",
                 "kind",
                 "measure",
                 "outcome",
                 "seq",
                 "source",
                 "tool",
+                "turn",
                 "workspace",
                 "worker"
             ]
@@ -2422,6 +2811,10 @@ mod tests {
         assert_eq!(observation["source"], json!("peer"));
         assert_eq!(observation["worker"], json!(7));
         assert_eq!(observation["agent"], Value::Null);
+        assert_eq!(observation["controller"], Value::Null);
+        assert_eq!(observation["turn"], Value::Null);
+        assert_eq!(observation["instance"], collector.instance);
+        assert!(observation["atMs"].is_u64());
         assert_eq!(observation["measure"], json!({}));
     }
 
@@ -2460,7 +2853,7 @@ mod tests {
         let collector = noop_collector();
         let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
         for worker in 1..=300u64 {
-            let mut value = observation_base("tool_call", None, None, Some(worker), None);
+            let mut value = observation_base("tool_call", None, None, Some(worker), None, None, 0);
             collector.publish(&mut value, None);
         }
         for _ in 0..QUEUE_CAP {
@@ -2469,7 +2862,7 @@ mod tests {
                 .expect("the queued observation arrives");
             assert_eq!(value["kind"], json!("tool_call"));
         }
-        let mut value = observation_base("tool_call", None, None, Some(301), None);
+        let mut value = observation_base("tool_call", None, None, Some(301), None, None, 0);
         collector.publish(&mut value, None);
         let gap = receiver
             .recv_timeout(Duration::from_secs(1))
@@ -2664,8 +3057,17 @@ mod tests {
         };
         state
             .minute_groups
-            .insert((Some("k".to_owned()), Some("peer".to_owned())), attributed);
-        state.minute_groups.insert((None, None), unattributed);
+            .insert(
+                (
+                    Some("k".to_owned()),
+                    Some("peer".to_owned()),
+                    None,
+                    None,
+                    false,
+                ),
+                attributed,
+            );
+        state.minute_groups.insert((None, None, None, None, false), unattributed);
         state.minute_traffic.insert(
             TrafficKey {
                 key: None,
@@ -2886,6 +3288,341 @@ mod tests {
         assert_eq!(watch["name"], json!("watch"));
         assert_eq!(watch["state"], json!("backoff"));
         collector.engines.halt();
+    }
+
+    #[test]
+    fn minute_tuples_cap_at_63_and_redirect_the_rest() {
+        let mut state = State::default();
+        let key = Some("k".to_owned());
+        for index in 0..65usize {
+            let source = Some(format!("s{index}"));
+            minute_update(&mut state, &key, &source, Some("agent"), Some("main"), |g| {
+                g.turns += 1;
+            });
+        }
+        minute_update(
+            &mut state,
+            &key,
+            &Some("s0".to_owned()),
+            Some("agent"),
+            Some("main"),
+            |g| g.turns += 1,
+        );
+        let labeled = state
+            .minute_groups
+            .iter()
+            .filter(|(bucket, _)| bucket.0.as_deref() == Some("k") && !bucket.4)
+            .count();
+        assert_eq!(labeled, 63, "the cap holds labeled tuples");
+        let overflow = state
+            .minute_groups
+            .get(&(key.clone(), None, None, None, true))
+            .expect("the overflow bucket exists");
+        assert_eq!(overflow.turns, 2, "tuples 64 and 65 land in overflow");
+        assert_eq!(state.coverage.labels, 2);
+        assert_eq!(
+            state
+                .minute_groups
+                .get(&(key, Some("s0".into()), Some("agent".into()), Some("main".into()), false))
+                .map(|group| group.turns),
+            Some(2),
+            "a repeat stays in its own bucket"
+        );
+        let mut unattributed = State::default();
+        for index in 0..70usize {
+            minute_update(
+                &mut unattributed,
+                &None,
+                &Some(format!("u{index}")),
+                Some("a"),
+                Some("c"),
+                |g| g.turns += 1,
+            );
+        }
+        assert_eq!(unattributed.coverage.labels, 0, "no accounting without a key");
+        let mut sourced = State::default();
+        let other = Some("w".to_owned());
+        for index in 0..65usize {
+            minute_update(&mut sourced, &other, &Some(format!("src{index}")), None, None, |g| {
+                g.turns += 1;
+            });
+        }
+        assert_eq!(sourced.minute_groups.len(), 64, "63 sources plus overflow");
+        assert_eq!(sourced.coverage.labels, 2);
+        let plain = sourced
+            .minute_groups
+            .get(&(other.clone(), Some("src0".into()), None, None, false))
+            .expect("the ordinary null-label bucket stays labeled");
+        assert_eq!(plain.turns, 1);
+        let records = close_minute(&mut sourced, 60);
+        let minute_records = records.len() - 1;
+        assert_eq!(minute_records, 64);
+        let overflow_record = records
+            .iter()
+            .find_map(|record| match record {
+                history::Record::Minute { body, .. } if body.overflow => Some(body.as_ref()),
+                _ => None,
+            })
+            .expect("the overflow record is written");
+        assert_eq!(overflow_record.turns, 2);
+        assert_eq!(overflow_record.coverage_labels, 2);
+        assert_eq!(overflow_record.source, None);
+        assert_eq!(overflow_record.agent, None);
+        assert_eq!(overflow_record.controller, None);
+    }
+
+    #[test]
+    fn facts_count_bytes_decisions_tools_and_lifecycle_into_minutes() {
+        let collector = noop_collector();
+        let (dir, _key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: Some("main".into()),
+            agent: Some("z-review-general".into()),
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 1,
+            warm: false,
+            prompt_bytes: 120,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 5,
+            kind: ToolKind::Read,
+            status: ToolStatus::Pending,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 5,
+            kind: ToolKind::Read,
+            status: ToolStatus::Completed,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 5,
+            kind: ToolKind::Read,
+            status: ToolStatus::Completed,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 0,
+            kind: ToolKind::Read,
+            status: ToolStatus::Completed,
+        });
+        collector.fact(Fact::PermissionEnded {
+            worker: 1,
+            turn: 1,
+            elapsed: Duration::from_millis(40),
+            outcome: PermissionOutcome::Reject,
+        });
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            turn: 1,
+            elapsed: Duration::from_millis(900),
+            permissions: Duration::ZERO,
+            outcome: Outcome::EndTurn,
+            answer_bytes: 300,
+        });
+        collector.fact(Fact::Closed {
+            worker: 1,
+            expected: true,
+            exit: session::observe::Exit::default(),
+        });
+        let records = {
+            let mut state = lock(&collector.state);
+            close_minute(&mut state, 60)
+        };
+        let body = records
+            .iter()
+            .find_map(|record| match record {
+                history::Record::Minute { minute: _, partition, body }
+                    if matches!(partition, history::Partition::Workspace(_))
+                        && body.source.as_deref() == Some("peer")
+                        && body.agent.as_deref() == Some("z-review-general")
+                        && body.controller.as_deref() == Some("main")
+                        && !body.overflow =>
+                {
+                    Some(body.as_ref())
+                }
+                _ => None,
+            })
+            .expect("the labeled minute record");
+        assert_eq!(body.prompt_bytes, 120);
+        assert_eq!(body.answer_bytes, 300);
+        assert_eq!(body.tools.get("read.completed"), Some(&1));
+        assert_eq!(body.decisions, [0, 1, 0, 0, 0]);
+        assert_eq!(body.workers_started, 1);
+        assert_eq!(body.workers_closed, 1);
+        assert_eq!(body.coverage_tools, 1);
+        assert_eq!(body.turns, 1);
+        let heartbeat = records
+            .iter()
+            .find_map(|record| match record {
+                history::Record::Minute {
+                    minute: _,
+                    partition: history::Partition::Daemon,
+                    body,
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .expect("the heartbeat record");
+        assert_eq!(heartbeat.prompt_bytes, 120);
+        assert_eq!(heartbeat.answer_bytes, 300);
+        assert_eq!(heartbeat.workers_started, 1);
+        assert_eq!(heartbeat.workers_closed, 1);
+        assert_eq!(heartbeat.traffic.acp, history::LinkTraffic::default());
+    }
+
+    #[test]
+    fn sparse_traffic_crosses_the_tuple_cap_into_overflow() {
+        let mut state = State::default();
+        let key = Some("k".to_owned());
+        for index in 0..63usize {
+            minute_update(&mut state, &key, &Some(format!("s{index}")), None, None, |_| {});
+        }
+        for source in ["sparse-a", "sparse-b"] {
+            state.minute_traffic.insert(
+                TrafficKey {
+                    key: key.clone(),
+                    source: Some(source.into()),
+                    op: Operation::Status,
+                    link: Link::Ipc,
+                    way: Way::In,
+                },
+                Traffic {
+                    bytes: 100,
+                    frames: 2,
+                },
+            );
+        }
+        state.minute_traffic.insert(
+            TrafficKey {
+                key: key.clone(),
+                source: Some("s0".into()),
+                op: Operation::Status,
+                link: Link::Ipc,
+                way: Way::In,
+            },
+            Traffic {
+                bytes: 7,
+                frames: 1,
+            },
+        );
+        let records = close_minute(&mut state, 60);
+        let mut overflow_bytes = None;
+        let mut heartbeat_bytes = 0u64;
+        let mut workspace_records = 0;
+        let mut sparse_records = 0;
+        for record in &records {
+            let history::Record::Minute {
+                partition,
+                body,
+                ..
+            } = record
+            else {
+                continue;
+            };
+            heartbeat_bytes += match partition {
+                history::Partition::Daemon => body.traffic.ipc.inbound.bytes,
+                history::Partition::Workspace(_) => {
+                    workspace_records += 1;
+                    if body.overflow {
+                        overflow_bytes = Some(body.traffic.ipc.inbound.bytes);
+                    }
+                    if body
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| source.starts_with("sparse"))
+                    {
+                        sparse_records += 1;
+                    }
+                    0
+                }
+            };
+        }
+        assert_eq!(
+            overflow_bytes,
+            Some(200),
+            "redirected traffic merges into one overflow bucket"
+        );
+        assert_eq!(
+            sparse_records, 0,
+            "sparse sources never keep their own record past the cap"
+        );
+        assert_eq!(
+            workspace_records, 2,
+            "one overflow record and the covered s0 record persist"
+        );
+        assert_eq!(heartbeat_bytes, 207, "totals stay exact");
+        assert_eq!(
+            state.coverage.labels, 2,
+            "the traffic redirect is counted like a sample redirect"
+        );
+    }
+
+    #[test]
+    fn snapshots_publish_only_approved_models() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: None,
+        });
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(10),
+            model: Some("Gemini 3.8 Flash".into()),
+        });
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        let model = |snapshot: &Value| {
+            snapshot["workers"]
+                .as_array()
+                .and_then(|rows| rows.first())
+                .expect("the worker is listed")["model"]
+                .clone()
+        };
+        assert_eq!(model(&collector.snapshot(&scope)), json!("Gemini 3.8 Flash"));
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(10),
+            model: Some("/opt/models/local.gguf".into()),
+        });
+        assert_eq!(
+            model(&collector.snapshot(&scope)),
+            Value::Null,
+            "a path label is never published"
+        );
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(10),
+            model: Some("glm-5.3-flash".into()),
+        });
+        assert_eq!(
+            model(&collector.snapshot(&scope)),
+            Value::Null,
+            "an unapproved label is never published"
+        );
+        let daemon = collector.scope(None).expect("the daemon scope resolves");
+        let snapshot = collector.snapshot(&daemon);
+        let row = snapshot["workers"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .expect("the worker is listed");
+        assert_eq!(row["workspace"], json!(key));
     }
 }
 

@@ -20,6 +20,33 @@ pub const REVISION: u64 = 1;
 /// The daemon build identity reported in the hello reply.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
+/// Reserve for the fixed members around one history or events page: the
+/// `{"id":N,"ok":…}` daemon reply wrapper, the JSON-RPC members and
+/// result envelope of the modern telemetry bridge, and a normal numeric
+/// JSON-RPC id.
+pub(crate) const PAGE_RESERVE: usize = 512;
+
+/// The page cost of one serialized fragment: its compact JSON bytes
+/// plus one byte per quote or backslash for the escaped MCP text copy
+/// and one separator byte.
+pub(crate) fn page_bytes(compact: &str) -> usize {
+    compact.len()
+        + 1
+        + compact
+            .bytes()
+            .filter(|&byte| byte == b'"' || byte == b'\\')
+            .count()
+}
+
+/// The largest page that provably fits one IPC frame and the modern
+/// telemetry bridge envelope when the page travels as compact JSON plus
+/// its escaped text copy: the escaped copy of any page is at most its
+/// compact length again, so half of the frame minus the reserve bounds
+/// every accounted fragment.
+pub(crate) fn page_budget() -> usize {
+    MAX_FRAME.saturating_sub(PAGE_RESERVE) / 2
+}
+
 const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, events, observe, interrupt, kill, message, agents";
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
 const EVENTS_MAX_LIMIT: u64 = 2000;

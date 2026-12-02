@@ -125,6 +125,10 @@ pub(crate) struct EngineFinding {
     pub source: Option<String>,
     /// Workspace key of the cited observation.
     pub key: Option<String>,
+    /// Catalog agent of the cited observation.
+    pub agent: Option<String>,
+    /// Controller of the cited observation.
+    pub controller: Option<String>,
     pub evidence: BTreeMap<String, i64>,
     pub at: SystemTime,
 }
@@ -198,6 +202,8 @@ impl Phase {
 struct Ref {
     key: Option<String>,
     source: Option<String>,
+    agent: Option<String>,
+    controller: Option<String>,
 }
 
 /// The live state of one configured engine.
@@ -348,6 +354,8 @@ impl Engine {
             Ref {
                 key: frame["workspace"].as_str().map(str::to_owned),
                 source: frame["source"].as_str().map(str::to_owned),
+                agent: frame["agent"].as_str().map(str::to_owned),
+                controller: frame["controller"].as_str().map(str::to_owned),
             },
         );
         while state.refs.len() > REF_CAP {
@@ -812,6 +820,8 @@ impl Engine {
             severity,
             source: known.source.clone(),
             key: known.key.clone(),
+            agent: known.agent.clone(),
+            controller: known.controller.clone(),
             evidence,
             at: SystemTime::now(),
         };
@@ -1013,7 +1023,7 @@ mod tests {
     }
 
     fn observation(seq: u64, key: Option<&str>) -> Value {
-        let mut value = observation_base("tool_call", key, Some("peer"), Some(1), None);
+        let mut value = observation_base("tool_call", key, Some("peer"), Some(1), None, None, 0);
         value["seq"] = json!(seq);
         value
     }
