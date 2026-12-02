@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use session::acp::{Decision, Permission, TurnSink, Update};
@@ -25,7 +25,7 @@ use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, Turn
 
 use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc::{self, FrameReader, Input, Request};
-use crate::telemetry::{Collector, Link, Operation, Rejection, Scope, Traffic, Way, history};
+use crate::telemetry::{self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal};
 
 /// Operations one connection may keep in flight.
 const MAX_IN_FLIGHT: usize = 64;
@@ -916,6 +916,189 @@ impl Connection {
         let _ = self.write(&reply, Class::Observation);
     }
 
+    /// One events page: the scan is bounded by the frozen committed
+    /// prefix, the cursor binds to the scope and every filter, and the
+    /// reply carries only content-free rows plus gap coverage.
+    fn reply_events(self: &Arc<Self>, id: u64, read: EventsRead) {
+        let EventsRead {
+            cwd,
+            workspace,
+            from,
+            to,
+            source,
+            agent,
+            controller,
+            instance,
+            worker,
+            kind,
+            limit,
+            cursor,
+        } = read;
+        let cwd_text = match cwd.as_deref().map(Path::new) {
+            None => None,
+            Some(path) => path.to_str(),
+        };
+        let key = match workspace.as_deref() {
+            Some(key) => {
+                if !self.shared.collector.known_workspace(key) {
+                    let _ = self.write(&unknown_workspace(id), Class::Observation);
+                    return;
+                }
+                Some(key.to_owned())
+            }
+            None => {
+                if cwd.is_some() && cwd_text.is_none() {
+                    let _ = self.write(&invalid_workspace(id), Class::Observation);
+                    return;
+                }
+                match self.shared.collector.scope(cwd_text) {
+                    Ok(Scope::Workspace { key, .. }) => Some(key),
+                    Ok(Scope::Daemon) => None,
+                    Err(()) => {
+                        let _ = self.write(&invalid_workspace(id), Class::Observation);
+                        return;
+                    }
+                }
+            }
+        };
+        let cursors = self.shared.collector.cursors();
+        let mut request = journal::ReplayRequest {
+            from,
+            to: to.unwrap_or_else(now_millis),
+            key,
+            source,
+            agent,
+            controller,
+            instance,
+            worker,
+            kind,
+            limit: limit.clamp(1, 2000) as usize,
+            prefix: None,
+            resume: None,
+            floor: 0,
+        };
+        // A first page with the default `to` still owes the window rule,
+        // and the check runs before any scan.
+        if cursor.is_none()
+            && let Some(message) = ipc::window_error(request.from, request.to)
+        {
+            let _ = self.write(
+                &ipc::error(Some(id), "invalid_request", message),
+                Class::Observation,
+            );
+            return;
+        }
+        if let Some(token) = cursor.as_deref() {
+            let binding = history::Binding {
+                operation: history::Operation::Events,
+                key: request.key.as_deref(),
+                source: request.source.as_deref(),
+                agent: request.agent.as_deref(),
+                controller: request.controller.as_deref(),
+                instance: request.instance.as_deref(),
+                worker: request.worker,
+                kind: request.kind.as_deref(),
+            };
+            let stored = match cursors.lock().expect("telemetry cursors").take(token, &binding) {
+                Ok(stored) => stored,
+                Err(history::HistoryError::ForeignCursor) => {
+                    let _ = self.write(
+                        &ipc::error(
+                            Some(id),
+                            "foreign_cursor",
+                            "the cursor belongs to another scope, filter or daemon instance",
+                        ),
+                        Class::Observation,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    let _ = self.write(
+                        &ipc::error(
+                            Some(id),
+                            "expired_cursor",
+                            "retention removed the page this cursor points to; start a fresh query",
+                        ),
+                        Class::Observation,
+                    );
+                    return;
+                }
+            };
+            request.from = stored.from;
+            request.to = stored.to;
+            request.prefix = Some(stored.prefix);
+            request.resume = stored.position;
+            request.floor = stored.floor;
+            request.limit = stored.limit as usize;
+        }
+        let page = match self.shared.collector.replay(&request) {
+            Ok(page) => page,
+            Err(journal::ReplayError::Unavailable) => {
+                let _ = self.write(
+                    &ipc::error(
+                        Some(id),
+                        "journal_unavailable",
+                        "the event journal is unavailable",
+                    ),
+                    Class::Observation,
+                );
+                return;
+            }
+            Err(journal::ReplayError::ExpiredCursor) => {
+                let _ = self.write(
+                    &ipc::error(
+                        Some(id),
+                        "expired_cursor",
+                        "retention removed the page this cursor points to; start a fresh query",
+                    ),
+                    Class::Observation,
+                );
+                return;
+            }
+        };
+        let workspace_value = match &request.key {
+            None => Value::Null,
+            Some(key) => telemetry::analyst_workspace(key),
+        };
+        let continuation = match page.position.as_ref() {
+            Some(position) if page.floor > 0 => {
+                let cursor = history::Cursor {
+                    operation: history::Operation::Events,
+                    key: request.key.clone(),
+                    source: request.source.clone(),
+                    agent: request.agent.clone(),
+                    controller: request.controller.clone(),
+                    instance: request.instance.clone(),
+                    worker: request.worker,
+                    kind: request.kind.clone(),
+                    from: request.from,
+                    to: request.to,
+                    prefix: page.prefix,
+                    floor: page.floor,
+                    limit: request.limit as u64,
+                    position: Some(position.clone()),
+                    history: None,
+                };
+                cursors.lock().expect("telemetry cursors").insert(cursor)
+            }
+            _ => None,
+        };
+        let reply = ipc::ok(
+            id,
+            json!({
+                "v": 1,
+                "workspace": workspace_value,
+                "from": request.from,
+                "to": request.to,
+                "retainedFrom": page.retained_from,
+                "events": page.rows,
+                "cursor": continuation,
+                "coverage": { "gaps": page.gaps, "lost": page.lost },
+            }),
+        );
+        let _ = self.write(&reply, Class::Observation);
+    }
+
     /// Authorization gate for broker-owned workers. `Some` carries the exact
     /// error code and message to reply with; `None` lets the request pass.
     /// Handle-addressed operations stay allowed: the handle is the capability.
@@ -1004,14 +1187,36 @@ impl Connection {
                 );
                 return;
             }
-            Request::Events { .. } => {
-                let _ = self.write(
-                    &ipc::error(
-                        Some(id),
-                        "journal_unavailable",
-                        "the event journal is unavailable",
-                    ),
-                    Class::Observation,
+            Request::Events {
+                cwd,
+                workspace,
+                from,
+                to,
+                source,
+                agent,
+                controller,
+                instance,
+                worker,
+                kind,
+                limit,
+                cursor,
+            } => {
+                self.reply_events(
+                    id,
+                    EventsRead {
+                        cwd,
+                        workspace,
+                        from,
+                        to,
+                        source,
+                        agent,
+                        controller,
+                        instance,
+                        worker,
+                        kind,
+                        limit,
+                        cursor,
+                    },
                 );
                 return;
             }
@@ -1549,6 +1754,32 @@ impl HistoryRead {
             analyst,
         }
     }
+}
+
+/// One events request resolved to its scope, filters and window; the
+/// projection is content-free, so no analyst flag exists.
+struct EventsRead {
+    cwd: Option<PathBuf>,
+    workspace: Option<String>,
+    from: u64,
+    to: Option<u64>,
+    source: Option<String>,
+    agent: Option<String>,
+    controller: Option<String>,
+    instance: Option<String>,
+    worker: Option<u64>,
+    kind: Option<String>,
+    limit: u64,
+    cursor: Option<String>,
+}
+
+/// Unix milliseconds of the request time; the default end of a first
+/// events window.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|span| span.as_secs() as u64 * 1000 + u64::from(span.subsec_millis()))
+        .unwrap_or(0)
 }
 
 fn parse_line(line: &str) -> Result<Input, &'static str> {

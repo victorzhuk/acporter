@@ -13,8 +13,10 @@
 //! open. A foreign or otherwise unsafe path is never opened, chmoded,
 //! truncated or deleted.
 
+use std::cmp::Ordering as Cmp;
+use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::telemetry::history::{check_private_dir, ensure_private_dir};
+use crate::telemetry::history::{EventPosition, check_private_dir, ensure_private_dir};
 use crate::telemetry::rfc3339;
 
 /// Queued lines and gaps; further publishes are dropped and later reported
@@ -161,11 +163,38 @@ impl Producer {
     }
 }
 
+/// The shared scan view of the journal: its directory, its owner and
+/// the committed prefix the writer publishes as it extends the newest
+/// segment. The prefix is one coherent `(segment, bytes)` pair under a
+/// short lock that is never held across storage work, so a replay
+/// samples a consistent boundary without taking any writer lock.
+struct ScanState {
+    root: Option<PathBuf>,
+    uid: u32,
+    prefix: Mutex<(u64, u64)>,
+}
+
+impl ScanState {
+    fn publish(&self, segment_ms: u64, bytes: u64) {
+        *self.prefix.lock().expect("journal prefix") = (segment_ms, bytes);
+    }
+
+    fn add_bytes(&self, bytes: u64) {
+        let mut prefix = self.prefix.lock().expect("journal prefix");
+        prefix.1 = prefix.1.saturating_add(bytes);
+    }
+
+    fn sample(&self) -> (u64, u64) {
+        *self.prefix.lock().expect("journal prefix")
+    }
+}
+
 pub(crate) struct Journal {
     available: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
     dropped: Arc<AtomicU64>,
     producer: Arc<Mutex<Producer>>,
+    scan: Arc<ScanState>,
     /// The serialized-line cap, enforced before a line enters the queue.
     max_line: usize,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
@@ -195,6 +224,11 @@ impl Journal {
         spawn_writer: bool,
     ) -> (Arc<Journal>, Option<Receiver<Command>>) {
         let (commands, incoming) = sync_channel(caps.queue);
+        let scan = Arc::new(ScanState {
+            root: dir.clone(),
+            uid,
+            prefix: Mutex::new((0, 0)),
+        });
         let available = Arc::new(AtomicBool::new(dir.is_some()));
         let status = Arc::new(Mutex::new(Status {
             state: if dir.is_some() { "ok" } else { "unavailable" },
@@ -209,8 +243,7 @@ impl Journal {
         let max_line = caps.max_line;
         let mut writer = Writer {
             instance,
-            root: dir,
-            uid,
+            scan: Arc::clone(&scan),
             caps,
             clock,
             available: Arc::clone(&available),
@@ -225,7 +258,7 @@ impl Journal {
             last_segment_ms: 0,
             rolled_back: false,
         };
-        if writer.root.is_none() {
+        if writer.scan.root.is_none() {
             writer.mark_unavailable(None);
         }
         let mut pending_incoming = Some(incoming);
@@ -241,6 +274,7 @@ impl Journal {
             status,
             dropped,
             producer,
+            scan,
             max_line,
             handle: Mutex::new(handle),
         });
@@ -359,6 +393,141 @@ impl Journal {
         let (journal, incoming) = Self::build(instance.to_owned(), dir, uid, caps, clock, false);
         (journal, incoming.expect("the journal receiver"))
     }
+
+    /// Publishes a committed prefix for tests over seeded segments.
+    #[cfg(test)]
+    pub(crate) fn seed_prefix(&self, segment_ms: u64, bytes: u64) {
+        self.scan.publish(segment_ms, bytes);
+    }
+
+    /// Adds committed bytes for tests, as the writer does per line.
+    #[cfg(test)]
+    pub(crate) fn add_prefix_bytes(&self, bytes: u64) {
+        self.scan.add_bytes(bytes);
+    }
+
+    /// The sampled committed prefix, for coherence assertions.
+    #[cfg(test)]
+    pub(crate) fn prefix_sample(&self) -> (u64, u64) {
+        self.scan.sample()
+    }
+
+    /// One bounded replay page over the frozen window and prefix. The
+    /// scan never locks the writer: it reads only accepted private
+    /// segments, honors the frozen or sampled committed prefix, and
+    /// counts gap coverage even when the row filters hide the envelopes.
+    /// The emitted rows are the newest matching prefix that fits the
+    /// page budget; everything below is counted, never dropped.
+    pub(crate) fn replay(&self, request: &ReplayRequest) -> Result<ReplayPage, ReplayError> {
+        let Some(root) = self.scan.root.clone() else {
+            return Err(ReplayError::Unavailable);
+        };
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if check_private_dir(&metadata, self.scan.uid).is_ok() => {}
+            // The lazy directory appears with the first write; until it
+            // exists a first page is simply empty. A frozen prefix still
+            // needs the storage it points into, and anything else unsafe
+            // stays unavailable.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && request.prefix.is_none() =>
+            {
+                return Ok(ReplayPage {
+                    prefix: self.scan.sample(),
+                    rows: Vec::new(),
+                    position: None,
+                    floor: 0,
+                    gaps: 0,
+                    lost: Some(0),
+                    retained_from: None,
+                });
+            }
+            _ => return Err(ReplayError::Unavailable),
+        }
+        let mut segments: Vec<(u64, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let Some(ms) = parse_segment_name(&entry.file_name().to_string_lossy()) else {
+                    continue;
+                };
+                let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if !segment_accepted(&metadata, self.scan.uid) {
+                    continue;
+                }
+                segments.push((ms, entry.path()));
+            }
+        }
+        segments.sort_unstable_by_key(|(ms, _)| *ms);
+        let retained_from = segments.first().map(|(ms, _)| *ms);
+        let prefix = request.prefix.unwrap_or_else(|| self.scan.sample());
+        let mut accum = Accum {
+            heap: BinaryHeap::new(),
+            limit: request.limit.max(1),
+            matched: 0,
+            gaps: 0,
+            lost_sum: 0,
+            lost_unknown: false,
+        };
+        for (ms, path) in segments.iter().rev() {
+            if *ms > prefix.0 {
+                continue;
+            }
+            let cap = (*ms == prefix.0).then_some(prefix.1);
+            // A failed segment scan is reported rather than skipped, so a
+            // replay never silently hides rows behind an IO error.
+            scan_segment(path, self.scan.uid, cap, MAX_LINE, |offset, bytes| {
+                accum.line(*ms, offset, bytes, request);
+            })
+            .map_err(|_| ReplayError::Unavailable)?;
+        }
+        if accum.matched < request.floor {
+            return Err(ReplayError::ExpiredCursor);
+        }
+        let mut kept: Vec<Candidate> = accum.heap.into_vec();
+        kept.sort_unstable_by(|a, b| key_newer(a.key(), b.key()));
+        // Rows are re-read, projected and accounted at their true encoded
+        // size, so the emitted array and its envelope provably fit one
+        // frame.
+        let mut rows: Vec<Value> = Vec::new();
+        let mut used = 0usize;
+        let mut position: Option<EventPosition> = None;
+        let budget = crate::ipc::page_budget();
+        for candidate in &kept {
+            let path = root.join(segment_name(candidate.segment_ms));
+            let Some(raw) = read_line_at(&path, self.scan.uid, candidate) else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            let Some(row) = project_event(raw, request) else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            let cost = crate::ipc::page_bytes(&row.to_string());
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            position = Some(EventPosition {
+                at_ms: candidate.at_ms,
+                instance: candidate.instance.clone(),
+                seq: candidate.seq,
+                segment_ms: candidate.segment_ms,
+                offset: candidate.offset,
+            });
+            rows.push(row);
+        }
+        let floor = accum.matched.saturating_sub(rows.len() as u64);
+        let lost = (!accum.lost_unknown).then_some(accum.lost_sum);
+        Ok(ReplayPage {
+            prefix,
+            rows,
+            position,
+            floor,
+            gaps: accum.gaps,
+            lost,
+            retained_from,
+        })
+    }
 }
 
 /// One open segment and the bytes already in it.
@@ -373,8 +542,7 @@ struct Active {
 
 struct Writer {
     instance: String,
-    root: Option<PathBuf>,
-    uid: u32,
+    scan: Arc<ScanState>,
     caps: Caps,
     clock: Clock,
     available: Arc<AtomicBool>,
@@ -420,7 +588,7 @@ impl Writer {
     }
 
     fn recover(&mut self) {
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.scan.root.clone() else {
             return;
         };
         // A fresh daemon keeps the directory lazy: recovery only inspects a
@@ -428,7 +596,7 @@ impl Writer {
         let Ok(metadata) = fs::symlink_metadata(&root) else {
             return;
         };
-        if check_private_dir(&metadata, self.uid).is_err() {
+        if check_private_dir(&metadata, self.scan.uid).is_err() {
             self.mark_unavailable(Some("unsafe_directory"));
             return;
         }
@@ -442,7 +610,7 @@ impl Writer {
                 let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
                     continue;
                 };
-                if !segment_accepted(&metadata, self.uid) {
+                if !segment_accepted(&metadata, self.scan.uid) {
                     unsafe_segment = true;
                     continue;
                 }
@@ -455,8 +623,12 @@ impl Writer {
         }
         if let Some(&newest) = segments.last() {
             let path = root.join(segment_name(newest));
+            let sampled = fs::symlink_metadata(&path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            self.scan.publish(newest, sampled);
             self.last_segment_ms = newest;
-            match read_tail(&path, self.uid) {
+            match read_tail(&path, self.scan.uid) {
                 Some(Tail::Complete) => self.reopen = Some(newest),
                 Some(Tail::Truncated { last_seq }) => {
                     self.note_error("truncated_tail");
@@ -624,6 +796,7 @@ impl Writer {
             Ok(()) => {
                 let active = self.active.as_mut().expect("the active segment");
                 active.bytes += size;
+                self.scan.add_bytes(size);
                 let mut status = self.status.lock().expect("journal status");
                 status.retained_bytes += size;
                 if status.state == "degraded" {
@@ -641,6 +814,7 @@ impl Writer {
                         let partial = metadata.len().saturating_sub(pre);
                         if partial > 0 {
                             self.status.lock().expect("journal status").retained_bytes += partial;
+                            self.scan.add_bytes(partial);
                         }
                     }
                 }
@@ -666,10 +840,10 @@ impl Writer {
         if self.active.is_some() {
             return true;
         }
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.scan.root.clone() else {
             return false;
         };
-        if ensure_private_dir(&root, self.uid).is_err() {
+        if ensure_private_dir(&root, self.scan.uid).is_err() {
             self.note_error("unsafe_directory");
             return false;
         }
@@ -691,7 +865,7 @@ impl Writer {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         let file = if reopen_ms.is_some() {
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if segment_accepted(&metadata, self.uid) => options.open(&path),
+                Ok(metadata) if segment_accepted(&metadata, self.scan.uid) => options.open(&path),
                 _ => {
                     self.note_error("unsafe_segment");
                     return false;
@@ -713,7 +887,7 @@ impl Writer {
             self.note_error("write_failed");
             return false;
         };
-        if !segment_accepted(&metadata, self.uid) {
+        if !segment_accepted(&metadata, self.scan.uid) {
             self.note_error("unsafe_segment");
             return false;
         }
@@ -724,6 +898,7 @@ impl Writer {
             stamp_ms: stamp,
             bytes,
         });
+        self.scan.publish(name_ms, bytes);
         let mut status = self.status.lock().expect("journal status");
         status.retained_from = Some(match status.retained_from {
             Some(from) => from.min(name_ms),
@@ -742,11 +917,11 @@ impl Writer {
         if self.unavailable {
             return true;
         }
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.scan.root.clone() else {
             return true;
         };
         match fs::symlink_metadata(&root) {
-            Ok(metadata) if check_private_dir(&metadata, self.uid).is_ok() => {}
+            Ok(metadata) if check_private_dir(&metadata, self.scan.uid).is_ok() => {}
             Ok(_) => {
                 self.note_error("unsafe_directory");
                 return false;
@@ -775,7 +950,7 @@ impl Writer {
                 let Ok(metadata) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if !segment_accepted(&metadata, self.uid) {
+                if !segment_accepted(&metadata, self.scan.uid) {
                     continue;
                 }
                 if active_path.as_ref() == Some(&path) {
@@ -868,7 +1043,7 @@ fn read_tail(path: &Path, uid: u32) -> Option<Tail> {
     let mut last_seq = None;
     let mut complete = false;
     let mut saw_line = false;
-    let scanned = scan_lines(&mut reader, MAX_LINE, |bytes| {
+    let scanned = scan_lines(&mut reader, MAX_LINE, |_offset, bytes| {
         saw_line = true;
         complete = true;
         let text = String::from_utf8_lossy(bytes);
@@ -896,22 +1071,29 @@ fn read_tail(path: &Path, uid: u32) -> Option<Tail> {
 }
 
 /// Walks newline-terminated lines with a bounded buffer: `line` receives
-/// each complete line without its newline, and the return value says
-/// whether the stream ends mid-line. A line past `max` bytes is discarded
-/// in chunks, never buffered whole, and is reported once as an empty
-/// slice. A replay consumer shares this reader, so no scan can grow with
-/// the file content.
+/// each line's true start offset and its bytes without the newline, and
+/// the return value says whether the stream ends mid-line. A line past
+/// `max` bytes is discarded in chunks, never buffered whole, and is
+/// reported once as an empty slice, complete or not. A replay consumer
+/// shares this reader, so no scan can grow with the file content.
 fn scan_lines<R: BufRead>(
     reader: &mut R,
     max: usize,
-    mut line: impl FnMut(&[u8]),
+    mut line: impl FnMut(u64, &[u8]),
 ) -> std::io::Result<bool> {
     let mut held: Vec<u8> = Vec::new();
     let mut overflow = false;
+    let mut start: u64 = 0;
+    // The start of the line being read: a line that spans buffer chunks
+    // keeps the offset where it began, not where its newline lands.
+    let mut line_start: u64 = 0;
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
             return Ok(overflow || !held.is_empty());
+        }
+        if held.is_empty() && !overflow {
+            line_start = start;
         }
         let consumed;
         match available.iter().position(|byte| *byte == b'\n') {
@@ -919,9 +1101,12 @@ fn scan_lines<R: BufRead>(
                 consumed = offset + 1;
                 if overflow {
                     overflow = false;
+                } else if held.len() + offset > max {
+                    held.clear();
+                    line(line_start, &[]);
                 } else {
                     held.extend_from_slice(&available[..offset]);
-                    line(&held);
+                    line(line_start, &held);
                     held.clear();
                 }
             }
@@ -932,13 +1117,519 @@ fn scan_lines<R: BufRead>(
                     if held.len() > max {
                         held.clear();
                         overflow = true;
-                        line(&[]);
+                        line(line_start, &[]);
                     }
                 }
             }
         }
+        start += consumed as u64;
         reader.consume(consumed);
     }
+}
+
+/// The read-ahead of one segment scan; a scan never holds more than one
+/// bounded line plus this buffer.
+const READ_BUF: usize = 64 << 10;
+
+/// One bounded replay page request over the committed prefix.
+pub(crate) struct ReplayRequest {
+    /// The frozen half-open window in milliseconds.
+    pub from: u64,
+    pub to: u64,
+    /// The workspace key of a scoped query; `None` reads every workspace.
+    pub key: Option<String>,
+    pub source: Option<String>,
+    pub agent: Option<String>,
+    pub controller: Option<String>,
+    pub instance: Option<String>,
+    pub worker: Option<u64>,
+    pub kind: Option<String>,
+    /// The row cap of the page.
+    pub limit: usize,
+    /// The frozen `(segment, bytes)` prefix; `None` samples the writer's
+    /// published prefix, so a first page never depends on rows the writer
+    /// has not finished writing.
+    pub prefix: Option<(u64, u64)>,
+    /// The last emitted row of the previous page; the page resumes
+    /// strictly below it.
+    pub resume: Option<EventPosition>,
+    /// The eligible-row count below `resume` the previous page recorded;
+    /// a smaller count means retention removed visible rows.
+    pub floor: u64,
+}
+
+/// One replay page and the coverage of its frozen window.
+pub(crate) struct ReplayPage {
+    /// The committed prefix this page ran under, so a chain freezes it.
+    pub prefix: (u64, u64),
+    /// Matching rows, newest first, a prefix of the matching sequence.
+    pub rows: Vec<Value>,
+    /// The last emitted row, with its private tie-break.
+    pub position: Option<EventPosition>,
+    /// Eligible rows below `position` under the frozen prefix.
+    pub floor: u64,
+    /// Gap envelopes of the window, counted even when filters hide them.
+    pub gaps: u64,
+    /// The summed gap loss; `None` when any gap lost count is unknown.
+    pub lost: Option<u64>,
+    /// The oldest retained segment, in milliseconds.
+    pub retained_from: Option<u64>,
+}
+
+/// Why a replay produced no page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayError {
+    /// The journal directory is missing or unsafe, or a segment read failed.
+    Unavailable,
+    /// Retention removed rows the cursor still counts.
+    ExpiredCursor,
+}
+
+/// One replayable candidate: its public key, its private physical
+/// tie-break, and the encoded cost of emitting it.
+#[derive(Clone)]
+struct Candidate {
+    at_ms: u64,
+    instance: String,
+    seq: Option<u64>,
+    segment_ms: u64,
+    offset: u64,
+    len: usize,
+}
+
+impl Candidate {
+    fn key(&self) -> (u64, &str, Option<u64>, u64, u64) {
+        (
+            self.at_ms,
+            &self.instance,
+            self.seq,
+            self.segment_ms,
+            self.offset,
+        )
+    }
+}
+
+/// The replay order: `(atMs, instance, seq)` descending with a null seq
+/// below numeric values, then the private tie-break of segment id and
+/// line byte offset, newest first. The order is total: two candidates
+/// compare equal only when they are the same physical line.
+fn key_newer(
+    (a_at, a_instance, a_seq, a_segment, a_offset): (u64, &str, Option<u64>, u64, u64),
+    (b_at, b_instance, b_seq, b_segment, b_offset): (u64, &str, Option<u64>, u64, u64),
+) -> Cmp {
+    b_at
+        .cmp(&a_at)
+        .then_with(|| b_instance.cmp(a_instance))
+        .then_with(|| match (a_seq, b_seq) {
+            (Some(a), Some(b)) => b.cmp(&a),
+            (Some(_), None) => Cmp::Greater,
+            (None, Some(_)) => Cmp::Less,
+            (None, None) => Cmp::Equal,
+        })
+        .then_with(|| b_segment.cmp(&a_segment))
+        .then_with(|| b_offset.cmp(&a_offset))
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.segment_ms == other.segment_ms && self.offset == other.offset
+    }
+}
+
+impl Eq for Candidate {}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Cmp {
+        // The heap evicts its maximum, so its ordering is the replay
+        // order reversed and the retained set's oldest row sits on top.
+        key_newer(self.key(), other.key())
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Cmp> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The bounded accumulator of one scan: the newest `limit` matching rows
+/// by replay order, the matching rows counted below them, and the gap
+/// coverage of the frozen window.
+struct Accum {
+    heap: BinaryHeap<Candidate>,
+    limit: usize,
+    matched: u64,
+    gaps: u64,
+    lost_sum: u64,
+    lost_unknown: bool,
+}
+
+impl Accum {
+    /// Examines one complete segment line at its true start offset. An
+    /// unusable or non-matching line is skipped without allocating.
+    fn line(&mut self, segment_ms: u64, offset: u64, bytes: &[u8], request: &ReplayRequest) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text.trim_end()) else {
+            return;
+        };
+        let Some(at_ms) = value.get("atMs").and_then(Value::as_u64) else {
+            return;
+        };
+        if at_ms < request.from || at_ms >= request.to {
+            return;
+        }
+        // Gap coverage counts every gap of the window even when the row
+        // filters would hide the envelope itself. An envelope carries no
+        // workspace identity, so the count discloses none.
+        if value.get("kind").and_then(Value::as_str) == Some("gap") {
+            self.gaps += 1;
+            match value.get("measure").and_then(|measure| measure.get("lost")) {
+                Some(lost) => match lost.as_u64() {
+                    Some(count) => self.lost_sum += count,
+                    None => self.lost_unknown = true,
+                },
+                None => self.lost_unknown = true,
+            }
+        }
+        if !row_matches(&value, request) {
+            return;
+        }
+        let Some(instance) = value.get("instance").and_then(Value::as_str) else {
+            return;
+        };
+        let candidate = Candidate {
+            at_ms,
+            instance: instance.to_owned(),
+            seq: value.get("seq").and_then(Value::as_u64),
+            segment_ms,
+            offset,
+            len: bytes.len(),
+        };
+        if let Some(resume) = &request.resume
+            && key_newer(candidate.key(), resume.key()) != Cmp::Greater
+        {
+            // At or above the resume position: already emitted by the
+            // page that stored it.
+            return;
+        }
+        self.matched += 1;
+        self.retain(candidate);
+    }
+
+    /// Keeps the candidate among the newest `limit` rows. Every row it
+    /// displaces or passes by stays counted below the emitted prefix.
+    fn retain(&mut self, candidate: Candidate) {
+        if self.heap.len() < self.limit {
+            self.heap.push(candidate);
+            return;
+        }
+        let enters = self
+            .heap
+            .peek()
+            .is_some_and(|oldest| key_newer(candidate.key(), oldest.key()) == Cmp::Less);
+        if enters {
+            self.heap.push(candidate);
+            let _ = self.heap.pop();
+        }
+    }
+}
+
+/// Streams the complete lines of one accepted segment in file order,
+/// handing each line's true start offset and bytes to `line`. `cap`
+/// bounds the read at a frozen prefix length; a partial write inside the
+/// cap has its newline outside it and is never reported. The path and
+/// the open descriptor are vetted like every other open, so a non-regular
+/// or foreign entry is neither read nor waited on.
+fn scan_segment(
+    path: &Path,
+    uid: u32,
+    cap: Option<u64>,
+    max_line: usize,
+    mut line: impl FnMut(u64, &[u8]),
+) -> std::io::Result<()> {
+    if !segment_accepted(&fs::symlink_metadata(path)?, uid) {
+        return Ok(());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    if !segment_accepted(&file.metadata()?, uid) {
+        return Ok(());
+    }
+    let mut reader = BufReader::with_capacity(READ_BUF, file.take(cap.unwrap_or(u64::MAX)));
+    scan_lines(&mut reader, max_line, line)?;
+    Ok(())
+}
+
+/// Re-reads one candidate for emission: the segment is re-vetted, the
+/// line is re-parsed and its key must match, so a pruned, replaced or
+/// torn line fails the page instead of emitting foreign content.
+fn read_line_at(path: &Path, uid: u32, candidate: &Candidate) -> Option<Value> {
+    if !segment_accepted(&fs::symlink_metadata(path).ok()?, uid) {
+        return None;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !segment_accepted(&file.metadata().ok()?, uid) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(candidate.offset)).ok()?;
+    let mut bytes = vec![0u8; candidate.len];
+    file.read_exact(&mut bytes).ok()?;
+    let mut newline = [0u8; 1];
+    match file.read(&mut newline) {
+        Ok(1) if newline[0] == b'\n' => {}
+        _ => return None,
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let value: Value = serde_json::from_str(text.trim_end()).ok()?;
+    let at_ms = value.get("atMs").and_then(Value::as_u64)?;
+    let instance = value.get("instance").and_then(Value::as_str)?;
+    let seq = value.get("seq").and_then(Value::as_u64);
+    (at_ms == candidate.at_ms && instance == candidate.instance && seq == candidate.seq)
+        .then_some(value)
+}
+
+/// The event kinds the collector emits; a stored row of any other kind
+/// is not replayable content.
+const EVENT_KINDS: [&str; 14] = [
+    "capacity",
+    "busy",
+    "worker_started",
+    "worker_ready",
+    "turn_started",
+    "first_answer",
+    "permission_wait",
+    "permission_decided",
+    "tool_call",
+    "backpressure",
+    "turn_ended",
+    "worker_closed",
+    "deadline_expired",
+    "gap",
+];
+
+/// The turn outcomes and deadline phases the collector writes as the
+/// `outcome` field.
+const OUTCOMES: [&str; 11] = [
+    "end_turn",
+    "cancelled",
+    "other",
+    "timeout",
+    "output_limit",
+    "worker_error",
+    "protocol",
+    "failed",
+    "startup",
+    "turn",
+    "permission",
+];
+
+/// The tool kinds and statuses of a tool-call observation.
+const TOOL_KINDS: [&str; 5] = ["read", "edit", "execute", "other", "unknown"];
+const TOOL_STATUSES: [&str; 4] = ["pending", "completed", "failed", "other"];
+
+/// The controller hosts `session::peer` attributes from `/proc`; the set
+/// is closed, so a historical record replays without a current
+/// registration.
+const CONTROLLERS: [&str; 8] = [
+    "codex", "agy", "omp", "dsh", "pi", "gemini", "tern", "droid",
+];
+
+/// The `u64 | null` projection of a stored field; another type fails the
+/// row.
+fn number_or_null(value: Option<&Value>) -> Option<Value> {
+    match value {
+        None | Some(Value::Null) => Some(Value::Null),
+        Some(value) => value.as_u64().map(|number| json!(number)),
+    }
+}
+
+/// The producer type of one measure entry: phase lengths are `u64`, the
+/// `Exit` fields and gap bounds are `u64 | null`, and the warm,
+/// expectation and OOM flags are booleans. An entry outside its type is
+/// dropped, so stored text can never surface as a number or a status.
+fn producer_measure(name: &str, value: &Value) -> Option<Value> {
+    match name {
+        "elapsedMs" | "permissionMs" | "limitMs" => value.as_u64().map(|n| json!(n)),
+        "afterSeq" | "lost" | "exitCode" | "exitStatus" => number_or_null(Some(value)),
+        "warm" | "expected" | "oom" => value.as_bool().map(|flag| json!(flag)),
+        _ => None,
+    }
+}
+
+/// The `string | null` projection of one label. A non-string fails the
+/// row; a string outside the `safe` shape nulls out, so a stored path,
+/// control sequence or unknown name cannot ride into an analyst field.
+fn label_or_null(value: Option<&Value>, safe: impl Fn(&str) -> bool) -> Option<Value> {
+    match value {
+        None | Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(text)) => {
+            let keep = !text.is_empty() && !text.chars().any(char::is_control) && safe(text);
+            Some(if keep { json!(text) } else { Value::Null })
+        }
+        Some(_) => None,
+    }
+}
+
+/// The source registry permits multiword, unbounded names, so only
+/// structural hygiene applies: no path separators, no controls.
+fn safe_source(text: &str) -> bool {
+    !text.contains('/') && !text.contains('\\')
+}
+
+/// The agent name shape of `session::registry`: lower-case words with
+/// digits and dashes, at most 64 characters.
+fn safe_agent(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && name.chars().count() <= 64
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The controller vocabulary of `session::peer`.
+fn safe_controller(text: &str) -> bool {
+    CONTROLLERS.contains(&text)
+}
+
+/// Whether one stored or projected row satisfies the request's scope and
+/// filters.
+fn row_matches(value: &Value, request: &ReplayRequest) -> bool {
+    let present = |name: &str, want: &Option<String>| -> bool {
+        match want {
+            None => true,
+            Some(want) => value.get(name).and_then(Value::as_str) == Some(want.as_str()),
+        }
+    };
+    if !present("workspace", &request.key)
+        || !present("source", &request.source)
+        || !present("agent", &request.agent)
+        || !present("controller", &request.controller)
+        || !present("instance", &request.instance)
+        || !present("kind", &request.kind)
+    {
+        return false;
+    }
+    if let Some(worker) = request.worker
+        && value.get("worker").and_then(Value::as_u64) != Some(worker)
+    {
+        return false;
+    }
+    true
+}
+
+/// Rebuilds one stored row from the emitter's allowlist. Unknown fields
+/// and measure entries outside their producer types are dropped, so no
+/// stored path, error text or payload field can surface; a known field
+/// of the wrong type, an unknown kind, an instance that is not the 32
+/// hex identity, or an outcome or tool word outside the emitter
+/// vocabulary fails the row; a workspace that is not a well-formed
+/// opaque key and a path-like or control-containing label null out.
+/// `at` is re-rendered from `atMs` with the shared formatter, never
+/// echoed from storage. The projected row must still match the request,
+/// so a replaced line can never pass behind its recorded key. Segment
+/// ownership is storage provenance, not authentication: the same user
+/// can write any byte, so every value is checked against what the
+/// collector can emit.
+fn project_event(value: Value, request: &ReplayRequest) -> Option<Value> {
+    let stored = value.as_object()?;
+    let kind = stored.get("kind")?.as_str()?;
+    if !EVENT_KINDS.contains(&kind) {
+        return None;
+    }
+    let instance = stored.get("instance")?.as_str()?;
+    let at_ms = stored.get("atMs")?.as_u64()?;
+    let hex_instance = instance.len() == 32
+        && instance
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !hex_instance {
+        return None;
+    }
+    let mut row = serde_json::Map::new();
+    for name in ["seq", "worker", "turn"] {
+        if let Some(value) = stored.get(name) {
+            row.insert(name.into(), number_or_null(Some(value))?);
+        }
+    }
+    row.insert("kind".into(), json!(kind));
+    row.insert("at".into(), json!(rfc3339(u128::from(at_ms))));
+    row.insert("atMs".into(), json!(at_ms));
+    row.insert("instance".into(), json!(instance));
+    match stored.get("workspace") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            let key = value
+                .as_str()
+                .filter(|key| crate::telemetry::analyst_key(key));
+            row.insert(
+                "workspace".into(),
+                key.map(|key| json!(key)).unwrap_or(Value::Null),
+            );
+        }
+    }
+    if let Some(value) = stored.get("source") {
+        row.insert("source".into(), label_or_null(Some(value), safe_source)?);
+    }
+    if let Some(value) = stored.get("agent") {
+        row.insert("agent".into(), label_or_null(Some(value), safe_agent)?);
+    }
+    if let Some(value) = stored.get("controller") {
+        row.insert(
+            "controller".into(),
+            label_or_null(Some(value), safe_controller)?,
+        );
+    }
+    match stored.get("measure") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(entries)) => {
+            let mut clean = serde_json::Map::new();
+            for (name, value) in entries {
+                if let Some(typed) = producer_measure(name, value) {
+                    clean.insert(name.clone(), typed);
+                }
+            }
+            row.insert("measure".into(), Value::Object(clean));
+        }
+        Some(_) => return None,
+    }
+    match stored.get("outcome") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(outcome)) if OUTCOMES.contains(&outcome.as_str()) => {
+            row.insert("outcome".into(), json!(outcome));
+        }
+        Some(_) => return None,
+    }
+    match stored.get("tool") {
+        None | Some(Value::Null) => {}
+        Some(tool) => {
+            let key = tool.get("key").and_then(Value::as_u64);
+            let kind = tool.get("kind").and_then(Value::as_str);
+            let status = tool.get("status").and_then(Value::as_str);
+            match (key, kind, status) {
+                (Some(key), Some(kind), Some(status))
+                    if TOOL_KINDS.contains(&kind) && TOOL_STATUSES.contains(&status) =>
+                {
+                    row.insert(
+                        "tool".into(),
+                        json!({ "key": key, "kind": kind, "status": status }),
+                    );
+                }
+                _ => return None,
+            }
+        }
+    }
+    let row = Value::Object(row);
+    row_matches(&row, request).then_some(row)
 }
 
 fn gap_envelope(instance: &str, after_seq: Option<u64>, lost: Option<u64>, now: u64) -> String {
@@ -983,10 +1674,13 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Caps, Clock, Command, Journal, Writer, real_clock};
+    use super::{
+        Caps, Clock, Command, Journal, ReplayError, ReplayPage, ReplayRequest, Writer, project_event,
+        real_clock, segment_name,
+    };
     use crate::endpoint::current_uid;
 
-    const INSTANCE: &str = "jtest";
+    const INSTANCE: &str = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
 
     fn now_ms() -> u64 {
         SystemTime::now()
@@ -997,7 +1691,7 @@ mod tests {
 
     fn observation(seq: u64, at_ms: u64) -> Value {
         json!({
-            "kind": "turn_began",
+            "kind": "turn_started",
             "seq": seq,
             "atMs": at_ms,
             "instance": INSTANCE,
@@ -1007,6 +1701,417 @@ mod tests {
 
     fn uid() -> u32 {
         current_uid().expect("the user identity")
+    }
+
+    /// Writes one owned private segment with compact JSON lines.
+    fn seed_segment(root: &Path, ms: u64, lines: &[Value]) {
+        let mut body = String::new();
+        for line in lines {
+            body.push_str(&line.to_string());
+            body.push('\n');
+        }
+        let path = root.join(segment_name(ms));
+        fs::write(&path, body).expect("the segment");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("the mode");
+    }
+
+    fn row(seq: u64, at_ms: u64, kind: &str, workspace: Value) -> Value {
+        json!({
+            "seq": seq,
+            "kind": kind,
+            "atMs": at_ms,
+            "instance": INSTANCE,
+            "workspace": workspace,
+            "measure": {},
+        })
+    }
+
+    fn gap(seq: u64, at_ms: u64, lost: Value) -> Value {
+        json!({
+            "seq": seq,
+            "kind": "gap",
+            "atMs": at_ms,
+            "instance": INSTANCE,
+            "workspace": Value::Null,
+            "measure": { "afterSeq": seq, "lost": lost },
+        })
+    }
+
+    fn replay_request(limit: usize) -> ReplayRequest {
+        ReplayRequest {
+            from: 0,
+            to: u64::MAX,
+            key: None,
+            source: None,
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+            limit,
+            prefix: None,
+            resume: None,
+            floor: 0,
+        }
+    }
+
+    fn seqs(page: &ReplayPage) -> Vec<u64> {
+        page.rows
+            .iter()
+            .map(|row| row.get("seq").and_then(Value::as_u64).unwrap_or(u64::MAX))
+            .collect()
+    }
+
+    #[test]
+    fn replay_orders_rows_counts_hidden_gaps_and_freezes_the_prefix() {
+        let (dir, root) = private_root();
+        let older = root.clone();
+        seed_segment(
+            &older,
+            1000,
+            &[
+                row(1, 1005, "turn_started", Value::Null),
+                row(2, 1005, "tool_call", Value::Null),
+                gap(3, 1010, json!(2)),
+            ],
+        );
+        seed_segment(&root, 2000, &[row(4, 1005, "turn_started", Value::Null)]);
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(2000, 1 << 20);
+        let page = journal.replay(&replay_request(10)).expect("the page");
+        // Newest atMs first; the 1005 tie breaks by seq inside the same
+        // instance, and the gap envelope at 1010 leads.
+        assert_eq!(seqs(&page), [3, 4, 2, 1]);
+        assert_eq!(page.retained_from, Some(1000));
+        assert_eq!(page.gaps, 1);
+        assert_eq!(page.lost, Some(2));
+
+        // The kind filter hides the envelope; coverage still counts it.
+        let mut request = replay_request(10);
+        request.kind = Some("turn_started".to_owned());
+        let page = journal.replay(&request).expect("the filtered page");
+        assert_eq!(seqs(&page), [4, 1]);
+        assert_eq!(page.gaps, 1);
+
+        // A frozen prefix shorter than the newest segment drops its tail.
+        let tail = fs::symlink_metadata(root.join(segment_name(2000)))
+            .expect("the segment")
+            .len()
+            - 1;
+        let mut request = replay_request(10);
+        request.prefix = Some((2000, tail));
+        let page = journal.replay(&request).expect("the frozen page");
+        assert_eq!(seqs(&page), [3, 2, 1]);
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn replay_pages_strictly_below_the_position_and_expires_on_pruned_rows() {
+        let (dir, root) = private_root();
+        seed_segment(
+            &root,
+            1000,
+            &[
+                row(1, 1010, "turn_started", Value::Null),
+                row(2, 1020, "turn_started", Value::Null),
+                row(3, 1030, "turn_started", Value::Null),
+            ],
+        );
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 1 << 20);
+        let first = journal.replay(&replay_request(2)).expect("the first page");
+        assert_eq!(seqs(&first), [3, 2]);
+        assert_eq!(first.floor, 1);
+
+        // The continuation resumes strictly below the emitted position and
+        // stores the eligible count below its own position.
+        let mut request = replay_request(2);
+        request.resume = first.position.clone();
+        request.floor = first.floor;
+        let second = journal.replay(&request).expect("the second page");
+        assert_eq!(seqs(&second), [1]);
+        assert_eq!(second.floor, 0);
+
+        // A count above the retained rows means the chain expired.
+        let mut request = replay_request(2);
+        request.resume = first.position;
+        request.floor = 2;
+        assert!(matches!(
+            journal.replay(&request),
+            Err(ReplayError::ExpiredCursor)
+        ));
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn projection_allowlists_the_emitter_shape() {
+        let mut stored = row(1, 1005, "turn_started", json!("abc123"));
+        // A stored `at` never echoes: the projection re-renders it from
+        // `atMs`, so hostile text in the field cannot surface.
+        stored["at"] = json!("/home/zhuk/secret");
+        stored["path"] = json!("/home/zhuk/secret");
+        stored["measure"] = json!({ "warm": true, "bogus": 1, "elapsedMs": 12 });
+        let projected = project_event(stored, &replay_request(10)).expect("the row");
+        assert_eq!(projected["workspace"], json!("abc123"));
+        assert_eq!(projected["at"], json!("1970-01-01T00:00:01.005Z"));
+        assert_eq!(projected["measure"], json!({ "warm": true, "elapsedMs": 12 }));
+        assert_eq!(projected.get("path"), None);
+
+        let masked = project_event(
+            row(2, 1006, "turn_started", json!("/home/zhuk/secret")),
+            &replay_request(10),
+        )
+        .expect("the row");
+        assert_eq!(masked["workspace"], Value::Null);
+
+        assert_eq!(
+            project_event(row(3, 1007, "mystery", Value::Null), &replay_request(10)),
+            None
+        );
+    }
+
+    #[test]
+    fn projection_enforces_producer_types_and_labels() {
+        // The exit measures are numbers: the numeric `Exit.status` of the
+        // emitter survives, the string form of a tampered row drops.
+        let mut closed = row(1, 1008, "worker_closed", Value::Null);
+        closed["measure"] = json!({
+            "expected": true,
+            "oom": false,
+            "exitCode": 0,
+            "exitStatus": 137,
+        });
+        let projected = project_event(closed, &replay_request(10)).expect("the row");
+        assert_eq!(
+            projected["measure"],
+            json!({
+                "expected": true,
+                "oom": false,
+                "exitCode": 0,
+                "exitStatus": 137,
+            })
+        );
+        assert!(projected["measure"]["exitStatus"].is_u64());
+
+        let mut forged = row(2, 1009, "worker_closed", Value::Null);
+        forged["measure"] = json!({ "exitStatus": "signal 9 carried secrets", "lost": "many" });
+        let projected = project_event(forged, &replay_request(10)).expect("the row");
+        assert_eq!(projected["measure"], json!({}));
+
+        // Labels survive when safe: a multiword unbounded source, a
+        // registry-shaped agent, a known controller host.
+        let mut labeled = row(3, 1010, "tool_call", Value::Null);
+        labeled["source"] = json!("web crawler");
+        labeled["agent"] = json!("web-agent");
+        labeled["controller"] = json!("omp");
+        labeled["outcome"] = json!("failed");
+        labeled["tool"] = json!({ "key": 7, "kind": "read", "status": "completed" });
+        let projected = project_event(labeled, &replay_request(10)).expect("the row");
+        assert_eq!(projected["source"], json!("web crawler"));
+        assert_eq!(projected["agent"], json!("web-agent"));
+        assert_eq!(projected["controller"], json!("omp"));
+        assert_eq!(projected["outcome"], json!("failed"));
+        assert_eq!(
+            projected["tool"],
+            json!({ "key": 7, "kind": "read", "status": "completed" })
+        );
+
+        // Path-like, malformed and foreign labels null out; the row
+        // itself stays.
+        let mut hostile = row(4, 1011, "tool_call", Value::Null);
+        hostile["source"] = json!("/home/zhuk/secret");
+        hostile["agent"] = json!("Not An Agent");
+        hostile["controller"] = json!("mystery-host");
+        let projected = project_event(hostile, &replay_request(10)).expect("the row");
+        assert_eq!(projected["source"], Value::Null);
+        assert_eq!(projected["agent"], Value::Null);
+        assert_eq!(projected["controller"], Value::Null);
+
+        let mut control = row(5, 1012, "tool_call", Value::Null);
+        control["source"] = json!("log\u{0007}\u{001b}[31m");
+        let projected = project_event(control, &replay_request(10)).expect("the row");
+        assert_eq!(projected["source"], Value::Null);
+
+        // Words outside the emitter vocabularies fail the row.
+        let mut lie = row(6, 1013, "turn_ended", Value::Null);
+        lie["outcome"] = json!("exploded /home/zhuk/secret");
+        assert_eq!(project_event(lie, &replay_request(10)), None);
+
+        let mut alien_tool = row(7, 1014, "tool_call", Value::Null);
+        alien_tool["tool"] = json!({ "key": 1, "kind": "read /etc/shadow", "status": "completed" });
+        assert_eq!(project_event(alien_tool, &replay_request(10)), None);
+
+        // The instance is the 32-hex identity; anything else fails.
+        let mut alien = row(8, 1015, "turn_started", Value::Null);
+        alien["instance"] = json!("jtest");
+        assert_eq!(project_event(alien, &replay_request(10)), None);
+    }
+
+    #[test]
+    fn replay_counts_unknown_gap_loss_and_drops_the_bad_measure() {
+        let (dir, root) = private_root();
+        seed_segment(&root, 1000, &[gap(1, 1010, json!("many"))]);
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 1 << 20);
+        let page = journal.replay(&replay_request(10)).expect("the page");
+        assert_eq!(page.gaps, 1);
+        assert_eq!(page.lost, None);
+        assert_eq!(page.rows[0]["measure"], json!({ "afterSeq": 1 }));
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn an_empty_window_returns_an_empty_page() {
+        let (dir, root) = private_root();
+        seed_segment(&root, 1000, &[row(1, 1005, "turn_started", Value::Null)]);
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 1 << 20);
+        let mut request = replay_request(10);
+        request.from = 1005;
+        request.to = 1005;
+        let page = journal.replay(&request).expect("the page");
+        assert!(page.rows.is_empty());
+        assert_eq!(page.gaps, 0);
+        assert_eq!(page.lost, Some(0));
+        assert_eq!(page.position, None);
+        assert_eq!(page.floor, 0);
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn a_missing_lazy_directory_is_an_empty_first_page() {
+        let dir = tempfile::tempdir().expect("the temp dir");
+        let root = dir.path().join("journal");
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        let page = journal.replay(&replay_request(10)).expect("the page");
+        assert!(page.rows.is_empty());
+        assert_eq!(page.retained_from, None);
+        // A frozen prefix needs the storage it points into.
+        let mut request = replay_request(10);
+        request.prefix = Some((1000, 10));
+        assert!(matches!(
+            journal.replay(&request),
+            Err(ReplayError::Unavailable)
+        ));
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn replay_skips_an_unsafe_segment_without_failing() {
+        let (dir, root) = private_root();
+        seed_segment(&root, 1000, &[row(1, 1005, "turn_started", Value::Null)]);
+        let foreign = root.join(segment_name(500));
+        fs::write(&foreign, row(0, 500, "turn_started", Value::Null).to_string())
+            .expect("the segment");
+        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o644)).expect("the mode");
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 1 << 20);
+        let page = journal.replay(&replay_request(10)).expect("the page");
+        assert_eq!(seqs(&page), [1]);
+        assert_eq!(page.retained_from, Some(1000));
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_committed_prefix_publishes_and_samples_as_one_pair() {
+        let journal = Journal::producer_only(
+            INSTANCE,
+            None,
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 100);
+        assert_eq!(journal.prefix_sample(), (1000, 100));
+        journal.add_prefix_bytes(50);
+        assert_eq!(journal.prefix_sample(), (1000, 150));
+        drop(journal);
+    }
+
+    #[test]
+    fn the_page_stops_at_the_array_budget_and_counts_the_rest() {
+        let (dir, root) = private_root();
+        let filler = "x".repeat(48 * 1024);
+        let mut lines = Vec::new();
+        for seq in 1..=12u64 {
+            let mut line = row(seq, 1000 + seq, "turn_started", Value::Null);
+            // A source label is provider-chosen, multiword and unbounded,
+            // so the projected rows stay large through a legitimate field
+            // and the budget binds; no unsafe value passes.
+            line["source"] = json!(filler);
+            lines.push(line);
+        }
+        seed_segment(&root, 1000, &lines);
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 1 << 20);
+        let page = journal.replay(&replay_request(12)).expect("the page");
+        assert!(page.rows.len() < 12);
+        let total: usize = page
+            .rows
+            .iter()
+            .map(|row| crate::ipc::page_bytes(&row.to_string()))
+            .sum();
+        assert!(total <= crate::ipc::page_budget());
+        assert_eq!(page.floor, 12 - page.rows.len() as u64);
+        assert_eq!(seqs(&page)[0], 12);
+        drop(journal);
+        drop(dir);
     }
 
     /// Every line across the segments, oldest segment first.
@@ -1112,11 +2217,10 @@ mod tests {
 
     /// A writer driven on the test thread over the channels of a
     /// producer-only journal, so every step is synchronous.
-    fn driven_writer(journal: &Journal, root: PathBuf, caps: Caps, clock: Clock) -> Writer {
+    fn driven_writer(journal: &Journal, _root: PathBuf, caps: Caps, clock: Clock) -> Writer {
         Writer {
             instance: INSTANCE.to_owned(),
-            root: Some(root),
-            uid: uid(),
+            scan: Arc::clone(&journal.scan),
             caps,
             clock,
             available: Arc::clone(&journal.available),
@@ -1163,7 +2267,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let line: Value = serde_json::from_str(&lines[0]).expect("the line");
         assert_eq!(line["seq"], 1);
-        assert_eq!(line["kind"], "turn_began");
+        assert_eq!(line["kind"], "turn_started");
         let health = journal.health();
         assert_eq!(health.state, "ok");
         assert_eq!(health.dropped, 0);
@@ -1346,7 +2450,7 @@ mod tests {
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
         for seq in 1..=10 {
             journal.publish(&json!({
-                "kind": "turn_began",
+                "kind": "turn_started",
                 "seq": seq,
                 "atMs": now_ms(),
                 "instance": INSTANCE,
@@ -1400,7 +2504,7 @@ mod tests {
         let before = journal.health().retained_bytes;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("read-only");
         journal.publish(&json!({
-            "kind": "turn_began",
+            "kind": "turn_started",
             "seq": 3,
             "atMs": now_ms(),
             "instance": INSTANCE,
@@ -1526,7 +2630,7 @@ mod tests {
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
         journal.publish(&json!({
-            "kind": "turn_began",
+            "kind": "turn_started",
             "seq": 1,
             "atMs": now_ms(),
             "instance": INSTANCE,
@@ -1566,7 +2670,7 @@ mod tests {
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
         journal.publish(&json!({
-            "kind": "turn_began",
+            "kind": "turn_started",
             "seq": 1,
             "atMs": now_ms(),
             "instance": INSTANCE,
@@ -1575,7 +2679,7 @@ mod tests {
         }));
         journal.publish(&observation(2, now_ms()));
         journal.publish(&json!({
-            "kind": "turn_began",
+            "kind": "turn_started",
             "seq": 3,
             "atMs": now_ms(),
             "instance": INSTANCE,
@@ -1600,7 +2704,7 @@ mod tests {
         );
         assert!(kinds[0].1["measure"]["afterSeq"].is_null());
         assert_eq!(kinds[0].1["measure"]["lost"], 1);
-        assert_eq!(kinds[1].0, "turn_began");
+        assert_eq!(kinds[1].0, "turn_started");
         assert_eq!(kinds[1].1["seq"], 2);
         assert_eq!(
             kinds[2].0, "gap",
@@ -1608,7 +2712,7 @@ mod tests {
         );
         assert_eq!(kinds[2].1["measure"]["afterSeq"], 2);
         assert_eq!(kinds[2].1["measure"]["lost"], 1);
-        assert_eq!(kinds[3].0, "turn_began");
+        assert_eq!(kinds[3].0, "turn_started");
         assert_eq!(kinds[3].1["seq"], 4);
         let health = journal.health();
         assert_eq!(health.dropped, 2);
@@ -1905,7 +3009,10 @@ mod tests {
         let caps = Caps {
             queue: 256,
             max_line: 4096,
-            journal_bytes: 200,
+            // The 32-hex test instance widens the padded line, so the cap
+            // still holds the newest segment plus one line while the
+            // oldest closed segment must make room.
+            journal_bytes: 240,
             retention_ms: u64::MAX / 2,
         };
         let (journal, _incoming) = Journal::producer_only(
@@ -1923,7 +3030,7 @@ mod tests {
         // segment goes during the append, without any idle tick.
         writer.write_line(
             &json!({
-                "kind": "turn_began",
+                "kind": "turn_started",
                 "seq": 3,
                 "atMs": now_ms(),
                 "instance": INSTANCE,
@@ -1946,7 +3053,7 @@ mod tests {
             .filter_map(|entry| fs::symlink_metadata(entry.path()).ok())
             .map(|metadata| metadata.len())
             .sum();
-        assert!(total <= 200, "the prospective total {total} fits the cap");
+        assert!(total <= 240, "the prospective total {total} fits the cap");
         assert_eq!(journal.health().retained_bytes, total);
         let last = fs::read_to_string(fresh_segment(&root)).expect("the segment");
         assert!(last.contains("\"seq\":3"));
@@ -1982,7 +3089,7 @@ mod tests {
         // pushing the retained set past the cap.
         writer.write_line(
             &json!({
-                "kind": "turn_began",
+                "kind": "turn_started",
                 "seq": 3,
                 "atMs": now_ms(),
                 "instance": INSTANCE,
@@ -2008,7 +3115,7 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("restored");
         writer.write_line(
             &json!({
-                "kind": "turn_began",
+                "kind": "turn_started",
                 "seq": 4,
                 "atMs": now_ms(),
                 "instance": INSTANCE,
@@ -2097,7 +3204,7 @@ mod tests {
         );
         journal.publish(&observation(1, now_ms()));
         journal.publish(&json!({
-            "kind": "turn_began",
+            "kind": "turn_started",
             "seq": 2,
             "atMs": now_ms(),
             "instance": INSTANCE,
@@ -2325,7 +3432,7 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("read-only");
         writer.write_line(
             &json!({
-                "kind": "turn_began",
+                "kind": "turn_started",
                 "seq": 2,
                 "atMs": now_ms(),
                 "instance": INSTANCE,

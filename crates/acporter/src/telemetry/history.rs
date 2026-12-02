@@ -732,7 +732,26 @@ pub(crate) enum Operation {
 pub(crate) struct EventPosition {
     pub at_ms: u64,
     pub instance: String,
-    pub seq: u64,
+    /// The row sequence; a gap envelope can carry none.
+    pub seq: Option<u64>,
+    /// The private tie-break inside a physical tie on the public key: the
+    /// segment id and line byte offset of the row. Never serialized to a
+    /// client.
+    pub segment_ms: u64,
+    pub offset: u64,
+}
+
+impl EventPosition {
+    /// The replay-order key of the position.
+    pub(crate) fn key(&self) -> (u64, &str, Option<u64>, u64, u64) {
+        (
+            self.at_ms,
+            &self.instance,
+            self.seq,
+            self.segment_ms,
+            self.offset,
+        )
+    }
 }
 
 /// Continuation state of a history chain, kept apart from the event
@@ -760,6 +779,9 @@ pub(crate) struct Cursor {
     pub kind: Option<String>,
     pub from: u64,
     pub to: u64,
+    /// The frozen `(segment, bytes)` committed prefix of an events chain;
+    /// history chains carry none.
+    pub prefix: (u64, u64),
     pub floor: u64,
     pub limit: u64,
     pub position: Option<EventPosition>,
@@ -1265,6 +1287,7 @@ impl Writer {
                         kind: None,
                         from: pos.minute,
                         to: to_limit,
+                        prefix: (0, 0),
                         floor,
                         limit,
                         position: None,
@@ -1352,6 +1375,7 @@ impl Writer {
                         kind: None,
                         from: pos.minute,
                         to: cursor.to,
+                        prefix: (0, 0),
                         floor: cursor.floor,
                         limit: cursor.limit,
                         position: None,
@@ -2297,6 +2321,7 @@ mod tests {
             kind: None,
             from: 120,
             to: 240,
+            prefix: (0, 0),
             floor: 0,
             limit: 60,
             position: None,

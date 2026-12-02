@@ -1233,6 +1233,19 @@ impl Collector {
         mask_history_for_analyst(page)
     }
 
+    /// One replay page of the event journal over its committed prefix.
+    pub(crate) fn replay(
+        &self,
+        request: &journal::ReplayRequest,
+    ) -> Result<journal::ReplayPage, journal::ReplayError> {
+        self.journal.replay(request)
+    }
+
+    /// The shared continuation table of history and events chains.
+    pub(crate) fn cursors(&self) -> Arc<Mutex<history::Cursors>> {
+        self.history.cursors()
+    }
+
     /// Delivers one observation in publication order: sequence numbers are
     /// assigned under the publish guard, so a subscriber never sees a later
     /// observation before an earlier one.
@@ -1881,7 +1894,7 @@ fn members_mut<'a>(
 /// Whether a workspace key is a well-formed opaque identifier: hex
 /// text only, so a key retained from a foreign store cannot carry
 /// content into an analyst field.
-fn analyst_key(key: &str) -> bool {
+pub(crate) fn analyst_key(key: &str) -> bool {
     !key.is_empty() && key.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -1905,6 +1918,17 @@ fn mask_key(object: &mut Map<String, Value>, key_member: &str) {
     if key.is_none() {
         object.insert(key_member.into(), Value::Null);
     }
+}
+
+/// The analyst projection of one events-reply workspace member: the same
+/// validated opaque `ws-` stand-in as the private history page, never a
+/// raw label or path.
+pub(crate) fn analyst_workspace(key: &str) -> Value {
+    let mut object = Map::new();
+    object.insert("key".into(), json!(key));
+    object.insert("label".into(), Value::Null);
+    mask_key(&mut object, "key");
+    Value::Object(object)
 }
 
 /// One finding of a history reply with its workspace display label.

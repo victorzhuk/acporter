@@ -47,6 +47,15 @@ pub(crate) fn page_budget() -> usize {
     MAX_FRAME.saturating_sub(PAGE_RESERVE) / 2
 }
 
+/// The shared window rule of the events parse and the daemon's default
+/// `to`: the window must not be inverted and spans at most 24 hours.
+pub(crate) fn window_error(from: u64, to: u64) -> Option<&'static str> {
+    if to < from {
+        return Some("to must not precede from");
+    }
+    (to - from > EVENTS_MAX_WINDOW).then_some("an events window spans at most 24 hours")
+}
+
 const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents";
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
 const EVENTS_MAX_LIMIT: u64 = 2000;
@@ -404,13 +413,10 @@ fn events_of(object: &Map<String, Value>) -> Result<Request, &'static str> {
     let from = optional_u64(object, "from", "an events request needs from")?
         .ok_or("an events request needs from")?;
     let to = optional_u64(object, "to", "to must not precede from")?;
-    if let Some(to) = to {
-        if to < from {
-            return Err("to must not precede from");
-        }
-        if to - from > EVENTS_MAX_WINDOW {
-            return Err("an events window spans at most 24 hours");
-        }
+    if let Some(to) = to
+        && let Some(message) = window_error(from, to)
+    {
+        return Err(message);
     }
     let limit = match optional_u64(object, "limit", "limit must be between 1 and 2000")? {
         Some(limit) if (1..=EVENTS_MAX_LIMIT).contains(&limit) => limit,
@@ -1535,6 +1541,57 @@ mod tests {
         ] {
             assert_eq!(parse(&frame), Err(message), "frame {frame}");
         }
+    }
+
+    #[test]
+    fn window_error_is_the_shared_span_rule() {
+        assert_eq!(window_error(5, 4), Some("to must not precede from"));
+        assert_eq!(
+            window_error(0, 86_400_001),
+            Some("an events window spans at most 24 hours")
+        );
+        assert_eq!(window_error(5, 5), None);
+        assert_eq!(window_error(0, 86_400_000), None);
+    }
+
+    #[test]
+    fn an_omitted_events_limit_serializes_as_the_parse_default() {
+        let request = Request::Events {
+            cwd: None,
+            workspace: None,
+            from: 4,
+            to: None,
+            source: None,
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+            limit: 0,
+            cursor: None,
+        };
+        let frame: Value = serde_json::from_str(&request.frame(7)).expect("the frame");
+        assert!(frame.get("limit").is_none(), "a zero limit is omitted");
+        assert_eq!(
+            parse(&frame),
+            Ok(Input::Request(
+                7,
+                Request::Events {
+                    cwd: None,
+                    workspace: None,
+                    from: 4,
+                    to: None,
+                    source: None,
+                    agent: None,
+                    controller: None,
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    limit: EVENTS_DEFAULT_LIMIT,
+                    cursor: None,
+                }
+            ))
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 mod support;
 
-use support::{Daemon, Reply, private_dir};
+use support::{Daemon, MAX_FRAME, Reply, private_dir};
 
 const MODERN_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -188,11 +188,18 @@ impl Bridge {
     /// Sends one JSON-RPC request line and reads its reply; the bridge
     /// answers before it reads again.
     fn rpc(&mut self, request: &Value) -> Value {
+        self.rpc_measured(request).1
+    }
+
+    /// One reply with the raw byte length of the complete encoded MCP
+    /// line, so a scenario can measure the actual framing.
+    fn rpc_measured(&mut self, request: &Value) -> (usize, Value) {
         writeln!(self.stdin, "{request}").expect("the request is written");
         self.stdin.flush().expect("the request is flushed");
         let mut line = String::new();
         self.stdout.read_line(&mut line).expect("the reply is read");
-        serde_json::from_str(line.trim()).expect("one JSON-RPC reply")
+        let parsed = serde_json::from_str(line.trim()).expect("one JSON-RPC reply");
+        (line.trim_end_matches(['\r', '\n']).len(), parsed)
     }
 
     /// Sends one notification, which by the protocol gets no reply.
@@ -756,4 +763,132 @@ fn an_unresolvable_endpoint_ends_the_bridge() {
         "endpoint resolution never echoes its own detail"
     );
     assert!(output.stdout.is_empty());
+}
+
+/// A modern `acp_events` chain over the fixture daemon: the continuation
+/// repeats only the cursor, both pages traverse without duplication, and
+/// the actual complete encoded MCP line is measured against the framing
+/// bound.
+#[test]
+fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
+    let row = |seq: u64, at_ms: u64| {
+        json!({
+            "seq": seq,
+            "kind": "turn_started",
+            "at": "2026-01-01T00:00:00.000Z",
+            "atMs": at_ms,
+            "instance": "c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5",
+            "workspace": null,
+            "source": "peer",
+            "worker": 1,
+            "agent": "peer",
+            "controller": "omp",
+            "turn": 1,
+            "measure": {},
+            "outcome": null,
+            "tool": null,
+        })
+    };
+    let first_rows: Vec<Value> = (0..12u64)
+        .map(|index| row(100 - index, 50_000 - index * 1000))
+        .collect();
+    let page1 = json!({
+        "v": 1,
+        "workspace": null,
+        "from": 1_000,
+        "to": 60_000,
+        "retainedFrom": 1_000,
+        "events": first_rows,
+        "cursor": "instance-tok1",
+        "coverage": {"gaps": 0, "lost": 0},
+    });
+    let page2 = json!({
+        "v": 1,
+        "workspace": null,
+        "from": 1_000,
+        "to": 60_000,
+        "retainedFrom": 1_000,
+        "events": [row(88, 37_000)],
+        "cursor": null,
+        "coverage": {"gaps": 0, "lost": 0},
+    });
+    let fake = fake_daemon(vec![
+        ("events", Scripted::Ok(page1.clone())),
+        ("events", Scripted::Ok(page2.clone())),
+    ]);
+    let mut bridge = start_bridge(fake._dir.path());
+
+    let (measured1, first) = bridge.rpc_measured(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": modern_params(&json!({
+            "name": "acp_events",
+            "arguments": {"from": 1_000, "to": 60_000, "limit": 12},
+        })),
+    }));
+    let structured1 = first["result"]["structuredContent"].clone();
+    assert_eq!(structured1["cursor"], json!("instance-tok1"));
+    assert_eq!(
+        structured1["events"].as_array().map(Vec::len),
+        Some(12),
+        "page one traverses: {structured1}"
+    );
+
+    // The complete encoded line carries the page twice, once as the
+    // escaped text copy, and stays inside the framing bound.
+    let compact = serde_json::to_string(&page1).expect("the page encodes");
+    assert!(
+        measured1 >= 2 * compact.len(),
+        "the encoded line duplicates the page: {measured1} bytes vs compact {}",
+        compact.len()
+    );
+    assert!(
+        measured1 + 1 <= MAX_FRAME,
+        "the complete encoded MCP line fits the framing bound: {measured1} bytes"
+    );
+
+    let (measured2, second) = bridge.rpc_measured(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": modern_params(&json!({
+            "name": "acp_events",
+            "arguments": {"cursor": "instance-tok1"},
+        })),
+    }));
+    let structured2 = second["result"]["structuredContent"].clone();
+    assert_eq!(structured2["cursor"], Value::Null, "the chain ends");
+    assert!(measured2 + 1 <= MAX_FRAME, "page two fits: {measured2} bytes");
+
+    // The continuation repeats only the cursor: the frozen window and the
+    // limit travel in the token, not in the request.
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "one daemon frame per page");
+    assert_eq!(requests[0]["from"], json!(1_000));
+    assert_eq!(requests[0]["limit"], json!(12));
+    assert_eq!(requests[1]["cursor"], json!("instance-tok1"));
+    assert!(
+        ["from", "to", "limit"]
+            .iter()
+            .all(|field| requests[1].get(*field).is_none()),
+        "the continuation carries no window: {:?}",
+        requests[1]
+    );
+    assert_eq!(fake.connections(), 2, "one connection per page");
+
+    // Both pages traverse without duplication.
+    let mut seqs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for page in [&structured1, &structured2] {
+        seqs.extend(
+            page["events"]
+                .as_array()
+                .expect("the page rows")
+                .iter()
+                .map(|row| row["seq"].as_u64().expect("the seq")),
+        );
+    }
+    assert_eq!(seqs.len(), 13, "no row repeats across pages: {seqs:?}");
+    drop(bridge);
+    drop(fake);
 }

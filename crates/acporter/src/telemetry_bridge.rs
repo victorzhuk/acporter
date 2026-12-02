@@ -16,7 +16,7 @@ use crate::analyst::{code_line, events_window_error, read_code, EVENT_LOOKBACK_M
 use crate::client::{CallError, Client};
 use crate::endpoint;
 use crate::help;
-use crate::ipc::Request;
+use crate::ipc::{self, Request};
 use crate::mcp::{
     self, Identity, Inbound, Legacy, LegacyState, McpError, Parsed,
 };
@@ -363,9 +363,31 @@ fn route_request(server: &mut Server, id: &Value, method: &str, params: &Value) 
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(error) => error.reply(id),
     };
-    if !emit(server, &message) {
+    if !emit_bounded(server, &message, id) {
         process::exit(1);
     }
+}
+
+/// Emits one reply within the client's framing bound. A complete reply
+/// that would not fit as one line — a near-cap page under the modern
+/// envelope's escaped duplicate — is replaced by a bounded static
+/// protocol error carrying the original id; a reply even that cannot
+/// carry reports failure and the process ends.
+fn emit_bounded(server: &mut Server, message: &Value, id: &Value) -> bool {
+    let line = message.to_string();
+    if line.len() + 1 <= ipc::MAX_FRAME {
+        return emit(server, &message);
+    }
+    let error = McpError {
+        code: -32603,
+        message: "the reply exceeds the message size limit".to_owned(),
+        data: None,
+    };
+    let reply = error.reply(id);
+    if reply.to_string().len() + 1 > ipc::MAX_FRAME {
+        return false;
+    }
+    emit(server, &reply)
 }
 
 fn modern_request(
