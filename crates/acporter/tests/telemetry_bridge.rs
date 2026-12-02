@@ -892,3 +892,69 @@ fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
     drop(bridge);
     drop(fake);
 }
+
+/// An encoded id beyond the page reserve is refused with a static
+/// bounded error and a null id before any dispatch, on malformed calls
+/// too, and the daemon never sees the request.
+#[test]
+fn oversized_ids_are_refused_with_null_before_any_contact() {
+    let fake = fake_daemon(vec![(
+        "analyst-snapshot",
+        Scripted::Ok(json!({"scope": {}})),
+    )]);
+    let mut bridge = start_bridge(fake._dir.path());
+    let oversized = "x".repeat(600);
+
+    let refused = bridge.rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": oversized,
+        "method": "tools/call",
+        "params": modern_params(&json!({"name": "acp_telemetry", "arguments": {"cwd": "/w"}})),
+    }));
+    assert_eq!(
+        refused["id"],
+        Value::Null,
+        "an oversized id is never echoed"
+    );
+    assert_eq!(refused["error"]["code"], json!(-32600));
+    assert_eq!(
+        refused["error"]["message"],
+        json!("Invalid Request: the id exceeds the size limit")
+    );
+
+    let malformed = bridge.rpc(&json!({
+        "jsonrpc": "1.0",
+        "id": oversized,
+        "method": "tools/call",
+        "params": {},
+    }));
+    assert_eq!(
+        malformed["id"],
+        Value::Null,
+        "a malformed reply never echoes an oversized id either"
+    );
+    assert_eq!(malformed["error"]["code"], json!(-32600));
+
+    // An encoded id within the reserve still traverses and is echoed.
+    let at_cap = "y".repeat(510);
+    let echoed = bridge.rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": at_cap,
+        "method": "tools/call",
+        "params": modern_params(&json!({"name": "acp_telemetry", "arguments": {"cwd": "/w"}})),
+    }));
+    assert_eq!(echoed["id"], json!(at_cap), "an at-cap id is echoed");
+    assert_eq!(
+        echoed["result"]["structuredContent"],
+        json!({"scope": {}}),
+        "the capped request dispatched"
+    );
+    assert_eq!(
+        fake.request_count(),
+        1,
+        "only the at-cap request reached the daemon"
+    );
+    assert_eq!(fake.connections(), 1, "refusals never connect");
+    drop(bridge);
+    drop(fake);
+}

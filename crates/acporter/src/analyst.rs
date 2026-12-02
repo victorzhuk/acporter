@@ -6,7 +6,7 @@
 //! safe human projection prints on terminals and redirects alike.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -107,7 +107,9 @@ impl Given {
 }
 
 /// Parses the command's flags: each known flag at most once, values
-/// verbatim (a flag-looking value stays data), no operands.
+/// verbatim (a flag-looking value stays data), no operands. The
+/// `--json` marker is refused even as a value: the output mode
+/// belongs before the command, never inside filter data.
 fn parse(args: &[&str], flags: &[Flag]) -> Result<Given, ()> {
     let mut given = Given {
         flags: Vec::with_capacity(args.len()),
@@ -122,6 +124,7 @@ fn parse(args: &[&str], flags: &[Flag]) -> Result<Given, ()> {
         }
         let value = if takes_value {
             match values.next() {
+                Some(&"--json") => return Err(()),
                 Some(value) => Some(value.to_owned()),
                 None => return Err(()),
             }
@@ -149,22 +152,38 @@ fn scope(given: &Given, command: &str) -> Result<(bool, Option<String>), (i32, S
 }
 
 /// The workspace selector of one request: `--all` reads every
-/// workspace, a path selects it, and without either the current
-/// directory is read.
+/// workspace, an absolute path selects it, a relative path joins the
+/// current directory, and without either the current directory is
+/// read.
 fn selector(all: bool, workspace: Option<String>) -> Result<Option<String>, (i32, String)> {
     if all {
         return Ok(None);
     }
-    if let Some(path) = workspace {
+    let Some(path) = workspace else {
+        return text_path(directory()?).map(Some);
+    };
+    if Path::new(&path).is_absolute() {
         return Ok(Some(path));
     }
-    match env::current_dir() {
-        Ok(dir) => match dir.into_os_string().into_string() {
-            Ok(path) => Ok(Some(path)),
-            Err(_) => Err((1, CWD_UTF8_ERROR.to_owned())),
-        },
-        Err(_) => Err((1, CWD_ERROR.to_owned())),
-    }
+    // The daemon only names absolute paths, so a relative selection
+    // travels as the caller's path under the caller's directory.
+    let mut dir = directory()?;
+    dir.push(&path);
+    text_path(dir).map(Some)
+}
+
+/// The current directory; the error of the operating system is never
+/// echoed.
+fn directory() -> Result<PathBuf, (i32, String)> {
+    env::current_dir().map_err(|_| (1, CWD_ERROR.to_owned()))
+}
+
+/// A path as text; anything the operating system handed over that is
+/// not valid UTF-8 stays a static failure.
+fn text_path(path: PathBuf) -> Result<String, (i32, String)> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| (1, CWD_UTF8_ERROR.to_owned()))
 }
 
 fn telemetry_request(args: &[&str]) -> Result<Request, (i32, String)> {
@@ -553,8 +572,8 @@ fn history_text(value: &Value) -> String {
     lines.join("\n")
 }
 
-/// The events page as text: one line per event, then coverage, then the
-/// continuation cursor.
+/// The events page as text: one line per event with its daemon
+/// instance, then coverage, then the continuation cursor.
 fn events_text(value: &Value) -> String {
     let Some(object) = value.as_object() else {
         return json_line(value);
@@ -569,7 +588,7 @@ fn events_text(value: &Value) -> String {
             None => number(&event.get("atMs").cloned().unwrap_or(Value::Null)),
         };
         lines.push(format!(
-            "{} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} instance={}",
             count(event, "seq"),
             at,
             text(event, "kind"),
@@ -580,6 +599,7 @@ fn events_text(value: &Value) -> String {
                 None => "-".to_owned(),
             },
             dash(event, "outcome"),
+            dash(event, "instance"),
         ));
     }
     if let Some(coverage) = object.get("coverage") {
@@ -681,6 +701,7 @@ mod tests {
         );
         refused("telemetry", &["--all", "--workspace", "/w"]);
         refused("telemetry", &["--workspace", ""]);
+        refused("telemetry", &["--workspace", "--json"]);
         refused("telemetry", &["--bogus"]);
         refused("telemetry", &["--workspace"]);
         refused("telemetry", &["--all", "--all"]);
@@ -710,7 +731,21 @@ mod tests {
         refused("history", &["--cursor", "t1", "--limit", "5"]);
         refused("history", &["--from", "-1"]);
         refused("history", &["--source", ""]);
+        refused("history", &["--source", "--json"]);
         refused("history", &["--agent"]);
+    }
+
+    #[test]
+    fn only_the_json_marker_is_refused_as_a_value() {
+        let request = request_of("history", &["--source", "--all"]);
+        let Request::AnalystHistory { source, .. } = request else {
+            panic!("history expected");
+        };
+        assert_eq!(
+            source.as_deref(),
+            Some("--all"),
+            "a flag-looking filter value stays data"
+        );
     }
 
     #[test]
@@ -729,6 +764,7 @@ mod tests {
         refused("events", &["--worker", "0", "--instance", "i"]);
         refused("events", &["--cursor", "t1", "--to", "5"]);
         refused("events", &["--instance", ""]);
+        refused("events", &["--kind", "--json"]);
         let now = now_ms().expect("the test clock reads");
         refused(
             "events",
@@ -802,7 +838,7 @@ mod tests {
         let value = json!({
             "events": [
                 {"seq": 7, "at": "2026-01-01T00:00:07Z", "kind": "turn_ended", "source": "peer",
-                 "agent": "probe", "worker": 1, "outcome": "end_turn"},
+                 "agent": "probe", "worker": 1, "outcome": "end_turn", "instance": "aaaa-bbbb"},
                 {"seq": 8, "atMs": 5, "kind": "capacity", "source": null, "agent": null,
                  "worker": null, "outcome": null},
             ],
@@ -812,7 +848,7 @@ mod tests {
         });
         assert_eq!(
             events_text(&value),
-            "7 2026-01-01T00:00:07Z turn_ended peer probe 1 end_turn\n8 5 capacity - - - -\nCoverage: gaps=1 lost=3 retainedFrom=45"
+            "7 2026-01-01T00:00:07Z turn_ended peer probe 1 end_turn instance=aaaa-bbbb\n8 5 capacity - - - - instance=-\nCoverage: gaps=1 lost=3 retainedFrom=45"
         );
         assert_eq!(events_text(&json!({"events": []})), "No events in this window.");
     }

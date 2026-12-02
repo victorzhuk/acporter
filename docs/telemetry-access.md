@@ -23,6 +23,8 @@ History bounds are Unix **minutes**, with an exclusive `--to`. The end defaults 
 
 Event bounds are Unix **milliseconds**, in a half-open interval of at most 24 hours. `--to` defaults to now and `--from` to one hour before the end. Equal bounds produce an empty window. The default limit is 500 and the allowed range is 1 through 2000. Filters match exact, non-empty values. A positive `--worker` requires `--instance`, because worker numbers can repeat after restart.
 
+Each event carries its daemon instance and sequence. Text rows show the instance as `instance=<id>`.
+
 For the next history or events page, supply the returned `--cursor` and repeat the same scope and filters. Omit `--from`, `--to` and `--limit`. A byte cap can make a page shorter than the requested limit. Cursors are single-use and cannot cross operations, scopes, filters or daemon restarts. A foreign cursor returns `foreign_cursor`; a consumed, evicted or expired cursor returns `expired_cursor`. Retention can expire a continuation. Start a new query after expiry.
 
 ## MCP setup

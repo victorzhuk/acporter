@@ -979,3 +979,162 @@ fn an_unresolvable_endpoint_is_daemon_unavailable() {
     );
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn a_relative_workspace_joins_the_calling_directory() {
+    let fixture = fixture_daemon(vec![
+        ("analyst-snapshot", Scripted::Ok(json!({"scope": {}}))),
+        ("analyst-snapshot", Scripted::Ok(json!({"scope": {}}))),
+        ("analyst-history", Scripted::Ok(json!({"rows": [], "findings": []}))),
+    ]);
+    let dir = fixture._dir.path();
+    let sub = dir.join("probe-rel");
+    std::fs::create_dir(&sub).expect("the relative workspace exists");
+
+    let output = run_in(
+        &["--json", "telemetry", "--workspace", "probe-rel"],
+        dir,
+        Some(dir),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_in(&["--json", "telemetry", "--workspace", "."], dir, Some(dir));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_in(
+        &["--json", "history", "--workspace", sub.to_str().unwrap()],
+        dir,
+        Some(dir),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(
+        requests[0]["cwd"],
+        json!(sub.to_str().unwrap()),
+        "a relative path travels joined to the calling directory"
+    );
+    assert_eq!(
+        requests[1]["cwd"],
+        json!(format!("{}/.", dir.to_str().unwrap())),
+        "the dot directory joins too; the daemon canonicalizes"
+    );
+    assert_eq!(
+        requests[2]["cwd"],
+        json!(sub.to_str().unwrap()),
+        "an absolute path passes through unchanged"
+    );
+}
+
+#[test]
+fn a_misplaced_json_marker_is_a_usage_error() {
+    assert_usage(
+        &["telemetry", "--workspace", "--json"],
+        &usage_line(TELEMETRY, "telemetry"),
+    );
+    assert_usage(
+        &["history", "--source", "--json"],
+        &usage_line(HISTORY, "history"),
+    );
+    assert_usage(
+        &["events", "--kind", "--json"],
+        &usage_line(EVENTS, "events"),
+    );
+    assert_usage(
+        &["--json", "history", "--source", "--json"],
+        &usage_line(HISTORY, "history"),
+    );
+
+    // Another flag-looking value stays filter data: the grammar
+    // passes and the failure is the daemon connection, not the usage.
+    let output = run_in(
+        &["history", "--source", "--all"],
+        std::path::Path::new("/nonexistent"),
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: history: daemon_unavailable\n"
+    );
+}
+
+#[test]
+fn human_events_name_their_daemon_instance_across_restarts() {
+    let row = |instance: &str| {
+        json!({
+            "seq": 7,
+            "at": "2026-01-01T00:00:07Z",
+            "atMs": 7000,
+            "kind": "turn_ended",
+            "source": "peer",
+            "agent": "probe",
+            "controller": "omp",
+            "worker": 1,
+            "instance": instance,
+            "outcome": "end_turn",
+        })
+    };
+    let fixture = fixture_daemon(vec![
+        (
+            "events",
+            Scripted::Ok(json!({
+                "events": [row("c0d1e2f3-0001")],
+                "coverage": {"gaps": 0, "lost": null},
+            })),
+        ),
+        (
+            "events",
+            Scripted::Ok(json!({
+                "events": [row("c0d1e2f3-0002")],
+                "coverage": {"gaps": 0, "lost": null},
+            })),
+        ),
+    ]);
+    let dir = fixture._dir.path();
+
+    let first = run_in(&["events", "--from", "1000", "--to", "2000"], dir, None);
+    let second = run_in(&["events", "--from", "1000", "--to", "2000"], dir, None);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&second.stdout)
+    );
+    let lines: Vec<&str> = out.lines().filter(|line| line.starts_with("7 ")).collect();
+    assert_eq!(lines.len(), 2, "one event line per read: {out}");
+    assert!(
+        lines[0].contains("instance=c0d1e2f3-0001"),
+        "the first restart is named: {out}"
+    );
+    assert!(
+        lines[1].contains("instance=c0d1e2f3-0002"),
+        "the same seq and worker carry their own instance per restart: {out}"
+    );
+    assert_eq!(fixture.requests().len(), 2, "one daemon frame per read");
+}

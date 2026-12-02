@@ -37,6 +37,11 @@ const IDENTITY: Identity = Identity {
 const TIMEOUT_MESSAGE: &str = "the daemon did not answer in time";
 const UNAVAILABLE_MESSAGE: &str = "the daemon socket is unreachable";
 
+/// The largest encoded id a reply echoes, inside the fixed IPC page
+/// reserve: the bounded static error still fits one frame with such an
+/// id attached, whatever the daemon returned.
+const ID_LIMIT: usize = ipc::PAGE_RESERVE;
+
 /// The type of one tool argument.
 enum Kind {
     Str,
@@ -330,6 +335,10 @@ fn handle_text(server: &mut Server, text: &str) {
     };
     match mcp::classify(&message) {
         Parsed::Invalid { id } => {
+            if oversized(&id) {
+                emit(server, &oversized_id().reply(&Value::Null));
+                return;
+            }
             let error = McpError {
                 code: -32600,
                 message: "Invalid Request".to_owned(),
@@ -350,6 +359,10 @@ fn handle_text(server: &mut Server, text: &str) {
 }
 
 fn route_request(server: &mut Server, id: &Value, method: &str, params: &Value) {
+    if oversized(id) {
+        emit(server, &oversized_id().reply(&Value::Null));
+        return;
+    }
     let outcome = if mcp::is_modern(params) {
         if let Err(error) = mcp::modern_guard(params) {
             Err(error)
@@ -388,6 +401,25 @@ fn emit_bounded(server: &mut Server, message: &Value, id: &Value) -> bool {
         return false;
     }
     emit(server, &reply)
+}
+
+/// Whether a reply can still carry this id: its encoded form stays
+/// within the page reserve. Requests beyond it are refused before any
+/// dispatch, so a huge string id can neither reach the daemon nor
+/// consume a cursor.
+fn oversized(id: &Value) -> bool {
+    id.to_string().len() > ID_LIMIT
+}
+
+/// The static bounded error of an id the bridge refuses to echo: the
+/// reply carries a null id, so it stays one frame whatever the client
+/// sent.
+fn oversized_id() -> McpError {
+    McpError {
+        code: -32600,
+        message: "Invalid Request: the id exceeds the size limit".to_owned(),
+        data: None,
+    }
 }
 
 fn modern_request(
@@ -714,5 +746,22 @@ mod tests {
             daemon_message("daemon_error"),
             "the daemon refused the request"
         );
+    }
+
+    #[test]
+    fn oversized_ids_get_the_static_bounded_error() {
+        let error = oversized_id();
+        assert_eq!(error.code, -32600);
+        assert_eq!(
+            error.message,
+            "Invalid Request: the id exceeds the size limit"
+        );
+        assert_eq!(error.reply(&Value::Null)["id"], Value::Null);
+        assert!(oversized(&json!("x".repeat(600))), "a huge string id");
+        assert!(
+            !oversized(&json!("x".repeat(510))),
+            "an encoded id at the reserve still echoes"
+        );
+        assert!(!oversized(&json!(7)), "a numeric id always echoes");
     }
 }
