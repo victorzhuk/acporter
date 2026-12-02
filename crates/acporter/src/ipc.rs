@@ -47,7 +47,7 @@ pub(crate) fn page_budget() -> usize {
     MAX_FRAME.saturating_sub(PAGE_RESERVE) / 2
 }
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, events, observe, interrupt, kill, message, agents";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents";
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
 const EVENTS_MAX_LIMIT: u64 = 2000;
 const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
@@ -131,7 +131,21 @@ pub enum Request {
     Snapshot {
         cwd: Option<String>,
     },
+    AnalystSnapshot {
+        cwd: Option<String>,
+    },
     History {
+        cwd: Option<String>,
+        workspace: Option<String>,
+        source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        cursor: Option<String>,
+        limit: Option<u64>,
+    },
+    AnalystHistory {
         cwd: Option<String>,
         workspace: Option<String>,
         source: Option<String>,
@@ -187,13 +201,13 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             Ok(Input::Request(id, request_of(op, object)?))
         }
         "agents" => Ok(Input::Request(id_of(object)?, Request::Agents)),
-        "snapshot" | "observe" => {
+        "snapshot" | "analyst-snapshot" | "observe" => {
             let id = id_of(object)?;
             let cwd = optional_cwd(object)?;
-            let request = if op == "snapshot" {
-                Request::Snapshot { cwd }
-            } else {
-                Request::Observe { cwd }
+            let request = match op {
+                "snapshot" => Request::Snapshot { cwd },
+                "analyst-snapshot" => Request::AnalystSnapshot { cwd },
+                _ => Request::Observe { cwd },
             };
             Ok(Input::Request(id, request))
         }
@@ -218,7 +232,8 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             };
             Ok(Input::Request(id, request))
         }
-        "history" => Ok(Input::Request(id_of(object)?, history_of(object)?)),
+        "history" => Ok(Input::Request(id_of(object)?, history_of(object, false)?)),
+        "analyst-history" => Ok(Input::Request(id_of(object)?, history_of(object, true)?)),
         "events" => Ok(Input::Request(id_of(object)?, events_of(object)?)),
         "decision" => Ok(Input::Decision {
             id: id_of(object)?,
@@ -279,7 +294,7 @@ fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static
     }
 }
 
-fn history_of(object: &Map<String, Value>) -> Result<Request, &'static str> {
+fn history_of(object: &Map<String, Value>, analyst: bool) -> Result<Request, &'static str> {
     if object
         .keys()
         .any(|key| !HISTORY_FIELDS.contains(&key.as_str()))
@@ -298,16 +313,32 @@ fn history_of(object: &Map<String, Value>) -> Result<Request, &'static str> {
     if cwd.is_some() && workspace.is_some() {
         return Err("a history request takes cwd or workspace, not both");
     }
+    let source = optional_string(object, "source", "source must be a non-empty string")?;
+    let agent = optional_string(object, "agent", "agent must be a non-empty string")?;
+    let controller = optional_string(
+        object,
+        "controller",
+        "controller must be a non-empty string",
+    )?;
+    if analyst {
+        return Ok(Request::AnalystHistory {
+            cwd,
+            workspace,
+            source,
+            agent,
+            controller,
+            from,
+            to,
+            cursor,
+            limit,
+        });
+    }
     Ok(Request::History {
         cwd,
         workspace,
-        source: optional_string(object, "source", "source must be a non-empty string")?,
-        agent: optional_string(object, "agent", "agent must be a non-empty string")?,
-        controller: optional_string(
-            object,
-            "controller",
-            "controller must be a non-empty string",
-        )?,
+        source,
+        agent,
+        controller,
         from,
         to,
         cursor,
@@ -644,6 +675,65 @@ pub fn repeated_key(text: &str) -> bool {
     serde::de::DeserializeSeed::deserialize(Unique, &mut deserializer).is_err()
 }
 
+/// The shared fields of an operator and an analyst history request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryFields<'a> {
+    cwd: &'a Option<String>,
+    workspace: &'a Option<String>,
+    source: &'a Option<String>,
+    agent: &'a Option<String>,
+    controller: &'a Option<String>,
+    from: &'a Option<u64>,
+    to: &'a Option<u64>,
+    cursor: &'a Option<String>,
+    limit: &'a Option<u64>,
+}
+
+/// One snapshot frame under its operation tag: the analyst tag selects
+/// the fail-closed projection on a current daemon and is refused by an
+/// old one.
+fn snapshot_frame(id: u64, op: &str, cwd: &Option<String>) -> String {
+    let mut frame = json!({ "id": id, "op": op });
+    if let Some(cwd) = cwd {
+        frame["cwd"] = json!(cwd);
+    }
+    line(&frame)
+}
+
+/// One history frame under its operation tag, with identical fields
+/// for both audiences.
+fn history_frame(id: u64, op: &str, read: &HistoryFields) -> String {
+    let mut frame = json!({ "id": id, "op": op });
+    if let Some(cwd) = &read.cwd {
+        frame["cwd"] = json!(cwd);
+    }
+    if let Some(workspace) = &read.workspace {
+        frame["workspace"] = json!(workspace);
+    }
+    if let Some(source) = &read.source {
+        frame["source"] = json!(source);
+    }
+    if let Some(agent) = &read.agent {
+        frame["agent"] = json!(agent);
+    }
+    if let Some(controller) = &read.controller {
+        frame["controller"] = json!(controller);
+    }
+    if let Some(from) = &read.from {
+        frame["from"] = json!(from);
+    }
+    if let Some(to) = &read.to {
+        frame["to"] = json!(to);
+    }
+    if let Some(cursor) = &read.cursor {
+        frame["cursor"] = json!(cursor);
+    }
+    if let Some(limit) = &read.limit {
+        frame["limit"] = json!(limit);
+    }
+    line(&frame)
+}
+
 impl Request {
     /// The client frame for this request under the operation id.
     pub fn frame(&self, id: u64) -> String {
@@ -685,13 +775,8 @@ impl Request {
             Request::Close { cwd, handle } => line(&json!(
                 { "id": id, "op": "close", "cwd": cwd, "handle": handle }
             )),
-            Request::Snapshot { cwd } => {
-                let mut frame = json!({ "id": id, "op": "snapshot" });
-                if let Some(cwd) = cwd {
-                    frame["cwd"] = json!(cwd);
-                }
-                line(&frame)
-            }
+            Request::Snapshot { cwd } => snapshot_frame(id, "snapshot", cwd),
+            Request::AnalystSnapshot { cwd } => snapshot_frame(id, "analyst-snapshot", cwd),
             Request::History {
                 cwd,
                 workspace,
@@ -702,37 +787,46 @@ impl Request {
                 to,
                 cursor,
                 limit,
-            } => {
-                let mut frame = json!({ "id": id, "op": "history" });
-                if let Some(cwd) = cwd {
-                    frame["cwd"] = json!(cwd);
-                }
-                if let Some(workspace) = workspace {
-                    frame["workspace"] = json!(workspace);
-                }
-                if let Some(source) = source {
-                    frame["source"] = json!(source);
-                }
-                if let Some(agent) = agent {
-                    frame["agent"] = json!(agent);
-                }
-                if let Some(controller) = controller {
-                    frame["controller"] = json!(controller);
-                }
-                if let Some(from) = from {
-                    frame["from"] = json!(from);
-                }
-                if let Some(to) = to {
-                    frame["to"] = json!(to);
-                }
-                if let Some(cursor) = cursor {
-                    frame["cursor"] = json!(cursor);
-                }
-                if let Some(limit) = limit {
-                    frame["limit"] = json!(limit);
-                }
-                line(&frame)
-            }
+            } => history_frame(
+                id,
+                "history",
+                &HistoryFields {
+                    cwd,
+                    workspace,
+                    source,
+                    agent,
+                    controller,
+                    from,
+                    to,
+                    cursor,
+                    limit,
+                },
+            ),
+            Request::AnalystHistory {
+                cwd,
+                workspace,
+                source,
+                agent,
+                controller,
+                from,
+                to,
+                cursor,
+                limit,
+            } => history_frame(
+                id,
+                "analyst-history",
+                &HistoryFields {
+                    cwd,
+                    workspace,
+                    source,
+                    agent,
+                    controller,
+                    from,
+                    to,
+                    cursor,
+                    limit,
+                },
+            ),
             Request::Events {
                 cwd,
                 workspace,
@@ -1487,6 +1581,75 @@ mod tests {
             cursor: Some("i-0123".into()),
         };
         assert_round_trip(page, 33);
+        assert_round_trip(
+            Request::AnalystHistory {
+                cwd: Some("/ws".into()),
+                workspace: None,
+                source: Some("peer".into()),
+                agent: None,
+                controller: None,
+                from: Some(1),
+                to: None,
+                cursor: None,
+                limit: None,
+            },
+            34,
+        );
+        assert_round_trip(Request::AnalystSnapshot { cwd: None }, 35);
+    }
+
+    #[test]
+    fn analyst_tags_share_the_history_grammar() {
+        assert_eq!(
+            parse(&json!({"id":41,"op":"analyst-snapshot"})),
+            Ok(Input::Request(41, Request::AnalystSnapshot { cwd: None }))
+        );
+        assert_eq!(
+            parse(&json!({"id":42,"op":"analyst-snapshot","cwd":"/ws"})),
+            Ok(Input::Request(
+                42,
+                Request::AnalystSnapshot {
+                    cwd: Some("/ws".into())
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":43,"op":"analyst-history","workspace":"k","limit":5})),
+            Ok(Input::Request(
+                43,
+                Request::AnalystHistory {
+                    cwd: None,
+                    workspace: Some("k".into()),
+                    source: None,
+                    agent: None,
+                    controller: None,
+                    from: None,
+                    to: None,
+                    cursor: None,
+                    limit: Some(5),
+                }
+            ))
+        );
+        for (frame, message) in [
+            (
+                json!({"id":44,"op":"analyst-history","frobnicate":1}),
+                "a history request carries an unknown field",
+            ),
+            (
+                json!({"id":45,"op":"analyst-history","agent":""}),
+                "agent must be a non-empty string",
+            ),
+            (
+                json!({"id":46,"op":"analyst-history","cursor":"ab","from":1}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":47,"op":"analyst-history","cwd":"/a","workspace":"k"}),
+                "a history request takes cwd or workspace, not both",
+            ),
+        ] {
+            assert_eq!(parse(&frame), Err(message), "frame {frame}");
+        }
     }
 
     fn assert_round_trip(request: Request, id: u64) {

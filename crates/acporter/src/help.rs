@@ -24,6 +24,12 @@ Setup and service:
   daemon   Run the daemon that owns the sessions and the socket.
   install  Install a tagged release binary and its user unit.
 
+Analyst:
+  telemetry        Print the live telemetry snapshot.
+  history          Print minute history rows and findings.
+  events           Print retained journal events.
+  telemetry-bridge Serve the read-only telemetry tools over stdio.
+
 Integration:
   stdio-bridge  Serve the MCP tools over stdio for an MCP client.
   gate          Start a source under the supervisor's release handshake.
@@ -33,7 +39,8 @@ Integration:
 Options:
   -h, --help  Show this page; 'acporter help COMMAND' shows one command.
   --version   Print the version and exit.
-  --json      Force machine output for spawn, send, status, close, agents.
+  --json      Force machine output for spawn, send, status, close,
+              agents, telemetry, history, events.
 
 Next steps:
   acporter setup codex
@@ -49,7 +56,7 @@ pub(crate) const MISSING: &str = "missing command. Run 'acporter --help'.";
 /// `acporter:` body when the global machine-output prefix aims at a
 /// command without machine output, or at nothing.
 pub(crate) const JSON_SCOPE: &str =
-    "--json applies only to spawn, send, status, close, agents. Run 'acporter --help'.";
+    "--json applies only to spawn, send, status, close, agents, telemetry, history, events. Run 'acporter --help'.";
 
 /// `acporter:` body for a repeated global machine-output prefix.
 pub(crate) const JSON_REPEATED: &str = "--json given more than once. Run 'acporter --help'.";
@@ -60,7 +67,7 @@ struct Command {
     body: &'static str,
 }
 
-const COMMANDS: [Command; 13] = [
+const COMMANDS: [Command; 17] = [
     Command {
         name: "daemon",
         synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
@@ -246,7 +253,7 @@ Example:
     },
     Command {
         name: "setup",
-        synopsis: "acporter setup <HOST> [--profile <NAME>] [--verify]",
+        synopsis: "acporter setup <HOST> [--profile <NAME>] [--telemetry] [--verify]",
         body: "Print how to register a parent host, or verify an applied
 one.
 
@@ -298,6 +305,89 @@ operators do not run this command by hand.
 
 Example:
   acporter gate --env PATH -- /path/to/source",
+    },
+    Command {
+        name: "telemetry",
+        synopsis: "acporter telemetry [--all | --workspace <PATH>]",
+        body: "Print the live telemetry snapshot: scope, slots, workers,
+turns and outcomes, rejections, coverage, storage health and the
+anomaly engines.
+
+Without scope flags the current directory is read; '--all' reads
+every workspace and '--workspace <PATH>' reads one. Content-free
+by contract: no prompts, answers or paths are printed.
+
+  --all             Read every workspace.
+  --workspace PATH  Read this workspace only.
+
+The global prefix 'acporter --json telemetry' prints the daemon's
+reply as one compact JSON line.
+
+Example:
+  acporter telemetry --all",
+    },
+    Command {
+        name: "history",
+        synopsis: "acporter history [--all | --workspace <PATH>] [--source <S>] [--agent <A>] [--controller <C>] [--from <MIN>] [--to <MIN>] [--limit <N>] [--cursor <T>]",
+        body: "Print minute history rows and findings, newest minute
+first. One row per minute: the minute, the source, the agent and
+controller labels, its turns, outcomes, tools and rejections.
+
+Without scope flags the current directory is read. from and to
+are Unix minutes and the window end defaults to now. A cursor
+page repeats the filters and carries no from, to or limit.
+
+  --source S       Only this source.
+  --agent A        Only this agent label.
+  --controller C   Only this controller.
+  --from MIN       Window start, Unix minutes.
+  --to MIN         Window end, Unix minutes.
+  --limit N        Rows per page.
+  --cursor T       Continue a previous page.
+
+Example:
+  acporter history --all --from 29000000 --limit 20",
+    },
+    Command {
+        name: "events",
+        synopsis: "acporter events [--all | --workspace <PATH>] [--from <MS>] [--to <MS>] [--source <S>] [--agent <A>] [--controller <C>] [--instance <I>] [--worker <N>] [--kind <K>] [--limit <N>] [--cursor <T>]",
+        body: "Print retained journal events, newest first: sequence,
+time, kind, source, agent, worker and outcome. Content-free by
+contract.
+
+Without scope flags the current directory is read. from and to
+are Unix milliseconds in a half-open window of at most 24 hours;
+to defaults to now and from defaults to one hour before the
+window end. A worker filter needs its instance. A cursor page
+repeats the filters and carries no from, to or limit.
+
+  --from MS        Window start, Unix milliseconds.
+  --to MS          Window end, Unix milliseconds.
+  --source S       Only this source.
+  --agent A        Only this agent label.
+  --controller C   Only this controller.
+  --instance I     Daemon instance the events belong to.
+  --worker N       Worker number within that instance.
+  --kind K         Only this event kind.
+  --limit N        Events per page, 1 to 2000.
+  --cursor T       Continue a previous page.
+
+Example:
+  acporter events --all --kind turn_ended",
+    },
+    Command {
+        name: "telemetry-bridge",
+        synopsis: "acporter telemetry-bridge",
+        body: "Serve the read-only telemetry tools over stdio for an MCP
+client: acp_telemetry, acp_history and acp_events.
+
+Started by the MCP client configuration that
+'acporter setup <HOST> --telemetry' prints, not by hand. It reads
+JSON-RPC lines on stdin and answers on stdout; it never starts,
+drives or closes a session.
+
+Example:
+  acporter telemetry-bridge",
     },
 ];
 

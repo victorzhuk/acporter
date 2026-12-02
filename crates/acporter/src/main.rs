@@ -1,3 +1,4 @@
+mod analyst;
 mod board;
 mod cli;
 mod client;
@@ -11,6 +12,7 @@ mod mcp;
 mod setup;
 mod swarm;
 mod telemetry;
+mod telemetry_bridge;
 
 use std::{env, ffi::OsString, process::ExitCode};
 
@@ -66,13 +68,24 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             }
         }
         "swarm" | "swarm-setup" => swarm::run(name, rest),
+        "telemetry" | "history" | "events" => {
+            let Some(rest) = rest
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Err((2, help::usage_error(name)));
+            };
+            analyst::run(name, &rest, json)
+        }
+        "telemetry-bridge" => telemetry_bridge::run(rest),
         _ => Err((2, help::unknown(Some(name)))),
     }
 }
 
 /// Reserves the global `--json` prefix for the five one-shot session
-/// commands: repeat it, aim it at another command, or give it nothing
-/// to aim at, and the command never runs.
+/// commands and the three analyst reads: repeat it, aim it at another
+/// command, or give it nothing to aim at, and the command never runs.
 fn global_json<'a>(
     name: &'a str,
     rest: &'a [OsString],
@@ -90,7 +103,10 @@ fn global_json<'a>(
         Some(command) => command,
         None => return Err((2, help::unknown(None))),
     };
-    if !matches!(command, "spawn" | "send" | "status" | "close" | "agents") {
+    if !matches!(
+        command,
+        "spawn" | "send" | "status" | "close" | "agents" | "telemetry" | "history" | "events"
+    ) {
         return Err((2, help::JSON_SCOPE.to_owned()));
     }
     Ok((command, tail, true))

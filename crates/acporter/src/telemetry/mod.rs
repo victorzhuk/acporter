@@ -1220,6 +1220,19 @@ impl Collector {
         }))
     }
 
+    /// The analyst projection of the scoped snapshot: labels that name
+    /// filesystem components collapse to opaque stand-ins and runtime
+    /// error detail collapses to null. The operator shape stays the
+    /// single source of truth; this pass only removes members.
+    pub(crate) fn analyst_snapshot(&self, scope: &Scope) -> Value {
+        mask_snapshot_for_analyst(self.snapshot(scope))
+    }
+
+    /// The analyst projection of one history page.
+    pub(crate) fn analyst_history_page(&self, page: Value) -> Value {
+        mask_history_for_analyst(page)
+    }
+
     /// Delivers one observation in publication order: sequence numbers are
     /// assigned under the publish guard, so a subscriber never sees a later
     /// observation before an earlier one.
@@ -1799,6 +1812,99 @@ fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
     state.minute_tuples.clear();
     state.minute_tools.clear();
     records
+}
+
+/// The analyst projection of one snapshot: filesystem-derived labels
+/// collapse to opaque stand-ins and runtime error detail collapses to
+/// null. Approved display labels, opaque keys and every counter stay.
+fn mask_snapshot_for_analyst(mut snapshot: Value) -> Value {
+    let Some(object) = snapshot.as_object_mut() else {
+        return snapshot;
+    };
+    if let Some(scope) = object.get_mut("scope").and_then(Value::as_object_mut) {
+        // The daemon scope keeps its `*` sentinel; only a workspace
+        // scope carries a key to mask.
+        if scope
+            .get("workspace")
+            .map(Value::is_string)
+            .unwrap_or(false)
+        {
+            mask_key(scope, "workspace");
+        }
+    }
+    for worker in members_mut(object, "workers") {
+        mask_key(worker, "workspace");
+    }
+    for workspace in members_mut(object, "workspaces") {
+        mask_key(workspace, "key");
+    }
+    for member in ["history", "exporter"] {
+        if let Some(health) = object.get_mut(member).and_then(Value::as_object_mut) {
+            health.insert("lastError".into(), Value::Null);
+        }
+    }
+    for engine in members_mut(object, "engines") {
+        engine.insert("lastError".into(), Value::Null);
+    }
+    snapshot
+}
+
+/// The analyst projection of one history page: the page workspace and
+/// finding labels collapse to opaque stand-ins; rows keep their
+/// registered source, agent and controller labels.
+fn mask_history_for_analyst(mut page: Value) -> Value {
+    let Some(object) = page.as_object_mut() else {
+        return page;
+    };
+    if let Some(workspace) = object.get_mut("workspace").and_then(Value::as_object_mut) {
+        mask_key(workspace, "key");
+    }
+    for finding in members_mut(object, "findings") {
+        mask_key(finding, "workspace");
+    }
+    page
+}
+
+/// The mutable objects of one array member.
+fn members_mut<'a>(
+    object: &'a mut Map<String, Value>,
+    member: &str,
+) -> impl Iterator<Item = &'a mut Map<String, Value>> + 'a {
+    object
+        .get_mut(member)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+}
+
+/// Whether a workspace key is a well-formed opaque identifier: hex
+/// text only, so a key retained from a foreign store cannot carry
+/// content into an analyst field.
+fn analyst_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Masks one keyed row for the analyst: the label becomes a short
+/// prefix of a well-formed key, and a missing or malformed key nulls
+/// the label and the key together; never filesystem-derived text.
+fn mask_key(object: &mut Map<String, Value>, key_member: &str) {
+    let key = object
+        .get(key_member)
+        .and_then(Value::as_str)
+        .filter(|key| analyst_key(key))
+        .map(str::to_owned);
+    let label = key
+        .as_deref()
+        .map(|key| {
+            let head: String = key.chars().take(8).collect();
+            Value::String(format!("ws-{head}"))
+        })
+        .unwrap_or(Value::Null);
+    object.insert("label".into(), label);
+    if key.is_none() {
+        object.insert(key_member.into(), Value::Null);
+    }
 }
 
 /// One finding of a history reply with its workspace display label.
@@ -3643,6 +3749,138 @@ mod tests {
             .and_then(|rows| rows.first())
             .expect("the worker is listed");
         assert_eq!(row["workspace"], json!(key));
+    }
+
+    #[test]
+    fn the_analyst_projection_masks_labels_and_runtime_errors() {
+        let key = "00112233".repeat(4);
+        let label = "probe-parent/probe-ws";
+        let snapshot = json!({
+            "scope": {"workspace": key, "label": label},
+            "workers": [{"workspace": key, "label": label}],
+            "workspaces": [{"key": key, "label": label}],
+            "history": {"state": "ok", "retainedBytes": 1, "lastError": "denied: /probe/path"},
+            "exporter": {"mode": "noop", "lastError": "export failed: MARK_EXPORT_5b3c"},
+            "engines": [{"name": "slow", "state": "ready", "lastError": "spawn failed: /probe/x"}],
+        });
+        let safe = mask_snapshot_for_analyst(snapshot);
+        assert_eq!(safe["scope"]["label"], json!("ws-00112233"));
+        assert_eq!(safe["workers"][0]["label"], json!("ws-00112233"));
+        assert_eq!(safe["workspaces"][0]["label"], json!("ws-00112233"));
+        assert_eq!(safe["history"]["lastError"], Value::Null);
+        assert_eq!(safe["exporter"]["lastError"], Value::Null);
+        assert_eq!(safe["engines"][0]["lastError"], Value::Null);
+        assert_eq!(safe["engines"][0]["state"], json!("ready"));
+        let page = json!({
+            "workspace": {"key": key, "label": label},
+            "rows": [{"at": 60, "state": "data", "source": "peer"}],
+            "findings": [{"workspace": key, "label": label}],
+        });
+        let safe = mask_history_for_analyst(page);
+        assert_eq!(safe["workspace"]["label"], json!("ws-00112233"));
+        assert_eq!(safe["findings"][0]["label"], json!("ws-00112233"));
+        assert_eq!(safe["rows"][0]["source"], json!("peer"));
+    }
+
+    #[test]
+    fn an_analyst_snapshot_hides_the_workspace_marker() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: None,
+        });
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        let safe = collector.analyst_snapshot(&scope);
+        let text = safe.to_string();
+        assert!(
+            !text.contains(&workspace_label(&canonical)),
+            "the path label never reaches the analyst: {text}"
+        );
+        assert_eq!(safe["scope"]["workspace"], json!(key));
+        assert!(safe["scope"]["label"].as_str().unwrap().starts_with("ws-"));
+        let operator = collector.snapshot(&scope);
+        assert_eq!(
+            operator["scope"]["label"],
+            json!(workspace_label(&canonical)),
+            "the operator shape keeps its label"
+        );
+    }
+
+    #[test]
+    fn malformed_workspace_keys_never_reach_the_analyst() {
+        let multibyte = "ключёвый-путь";
+        let snapshot = json!({
+            "scope": {"workspace": multibyte, "label": "probe-parent/probe-ws"},
+            "workers": [{"workspace": multibyte, "label": "probe-parent/probe-ws"}],
+            "workspaces": [{"key": multibyte, "label": "probe-parent/probe-ws"}],
+            "history": {"state": "degraded", "retainedBytes": 1,
+                        "lastError": "denied: /probe/path",
+                        "journal": {"state": "degraded", "lastError": "write_failed"}},
+            "exporter": {"mode": "noop", "lastError": "export failed: MARK_EXPORT_5b3c"},
+            "engines": [{"name": "slow", "state": "ready",
+                         "lastError": "spawn failed: /probe/x"}],
+        });
+        let safe = mask_snapshot_for_analyst(snapshot);
+        let text = safe.to_string();
+        assert!(
+            !text.contains("ключ"),
+            "the multibyte key never reaches the analyst: {text}"
+        );
+        assert!(!text.contains("probe-parent"), "{text}");
+        assert!(!text.contains("MARK_EXPORT_5b3c"), "{text}");
+        assert_eq!(safe["scope"]["workspace"], Value::Null);
+        assert_eq!(safe["workers"][0]["workspace"], Value::Null);
+        assert_eq!(safe["workspaces"][0]["key"], Value::Null);
+        for row in [&safe["scope"], &safe["workers"][0], &safe["workspaces"][0]] {
+            assert_eq!(row["label"], Value::Null, "{row}");
+        }
+        assert_eq!(safe["history"]["lastError"], Value::Null);
+        assert_eq!(
+            safe["history"]["journal"]["lastError"],
+            json!("write_failed"),
+            "the journal's static code stays"
+        );
+        assert_eq!(safe["exporter"]["lastError"], Value::Null);
+        assert_eq!(safe["engines"][0]["lastError"], Value::Null);
+        let page = json!({
+            "workspace": {"key": multibyte, "label": "probe-parent/probe-ws"},
+            "findings": [{"workspace": multibyte, "label": "probe-parent/probe-ws"}],
+        });
+        let safe = mask_history_for_analyst(page);
+        let text = safe.to_string();
+        assert!(!text.contains("ключ"), "{text}");
+        assert_eq!(safe["workspace"]["key"], Value::Null);
+        assert_eq!(safe["workspace"]["label"], Value::Null);
+        assert_eq!(safe["findings"][0]["workspace"], Value::Null);
+        assert_eq!(safe["findings"][0]["label"], Value::Null);
+    }
+
+    #[test]
+    fn the_analyst_projection_keeps_the_daemon_scope_sentinel() {
+        let snapshot = json!({
+            "scope": {"workspace": Value::Null, "label": "*"},
+            "workers": [],
+            "workspaces": [],
+        });
+        let safe = mask_snapshot_for_analyst(snapshot);
+        assert_eq!(safe["scope"]["workspace"], Value::Null);
+        assert_eq!(safe["scope"]["label"], json!("*"));
+        let collector = noop_collector();
+        let scope = collector.scope(None).expect("the daemon scope resolves");
+        let safe = collector.analyst_snapshot(&scope);
+        assert_eq!(safe["scope"]["workspace"], Value::Null);
+        assert_eq!(
+            safe["scope"]["label"],
+            json!("*"),
+            "the real generation keeps its sentinel: {safe}"
+        );
     }
 }
 

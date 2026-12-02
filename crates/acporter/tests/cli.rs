@@ -15,7 +15,11 @@ const BOARD: &str = "acporter board [--all]";
 const SWARM: &str = "acporter swarm [--watch | --roster-only] [--db <PATH>] <ID>...";
 const SWARM_SETUP: &str = "acporter swarm-setup --conversation <ID> [--app-data-dir <PATH>]";
 const BRIDGE: &str = "acporter stdio-bridge";
-const SETUP: &str = "acporter setup <HOST> [--profile <NAME>] [--verify]";
+const SETUP: &str = "acporter setup <HOST> [--profile <NAME>] [--telemetry] [--verify]";
+const TELEMETRY: &str = "acporter telemetry [--all | --workspace <PATH>]";
+const HISTORY: &str = "acporter history [--all | --workspace <PATH>] [--source <S>] [--agent <A>] [--controller <C>] [--from <MIN>] [--to <MIN>] [--limit <N>] [--cursor <T>]";
+const EVENTS: &str = "acporter events [--all | --workspace <PATH>] [--from <MS>] [--to <MS>] [--source <S>] [--agent <A>] [--controller <C>] [--instance <I>] [--worker <N>] [--kind <K>] [--limit <N>] [--cursor <T>]";
+const TELEMETRY_BRIDGE: &str = "acporter telemetry-bridge";
 const INSTALL: &str = "acporter install <TAG> --unit <PATH>";
 const GATE: &str = "acporter gate [--env NAME]... -- PROGRAM [ARG...]";
 
@@ -199,6 +203,49 @@ fn command_grammar_errors_name_their_syntax() {
             "swarm-setup",
         ),
         (vec!["stdio-bridge", "x"], BRIDGE, "stdio-bridge"),
+        (
+            vec!["telemetry", "--all", "--workspace", "/w"],
+            TELEMETRY,
+            "telemetry",
+        ),
+        (vec!["telemetry", "--workspace"], TELEMETRY, "telemetry"),
+        (vec!["telemetry", "--workspace", ""], TELEMETRY, "telemetry"),
+        (vec!["telemetry", "--all", "--all"], TELEMETRY, "telemetry"),
+        (vec!["telemetry", "extra"], TELEMETRY, "telemetry"),
+        (
+            vec!["history", "--cursor", "t", "--from", "5"],
+            HISTORY,
+            "history",
+        ),
+        (vec!["history", "--limit", "x"], HISTORY, "history"),
+        (vec!["history", "--source", ""], HISTORY, "history"),
+        (vec!["history", "--agent"], HISTORY, "history"),
+        (
+            vec!["events", "--from", "2000", "--to", "1000"],
+            EVENTS,
+            "events",
+        ),
+        (
+            vec!["events", "--from", "0", "--to", "86400001"],
+            EVENTS,
+            "events",
+        ),
+        (vec!["events", "--limit", "0"], EVENTS, "events"),
+        (vec!["events", "--limit", "2001"], EVENTS, "events"),
+        (vec!["events", "--worker", "2"], EVENTS, "events"),
+        (
+            vec!["events", "--worker", "0", "--instance", "i"],
+            EVENTS,
+            "events",
+        ),
+        (vec!["events", "--cursor", "t", "--to", "5"], EVENTS, "events"),
+        (vec!["events", "--instance", ""], EVENTS, "events"),
+        (vec!["events", "--from", "0"], EVENTS, "events"),
+        (
+            vec!["telemetry-bridge", "x"],
+            TELEMETRY_BRIDGE,
+            "telemetry-bridge",
+        ),
         (vec!["setup"], SETUP, "setup"),
         (vec!["setup", "omp", "--profile"], SETUP, "setup"),
         (
@@ -323,6 +370,10 @@ fn every_command_has_a_help_page() {
         ("swarm", SWARM, "--roster-only"),
         ("swarm-setup", SWARM_SETUP, "--conversation <ID>"),
         ("stdio-bridge", BRIDGE, "stdio-bridge"),
+        ("telemetry", TELEMETRY, "--workspace PATH"),
+        ("history", HISTORY, "--from MIN"),
+        ("events", EVENTS, "--instance I"),
+        ("telemetry-bridge", TELEMETRY_BRIDGE, "acp_events"),
         ("setup", SETUP, "--verify"),
         ("install", INSTALL, "--unit <PATH>"),
         ("gate", GATE, "--env NAME"),
@@ -366,6 +417,10 @@ fn command_help_with_extra_operands_is_a_usage_error() {
         ("swarm", SWARM),
         ("swarm-setup", SWARM_SETUP),
         ("stdio-bridge", BRIDGE),
+        ("telemetry", TELEMETRY),
+        ("history", HISTORY),
+        ("events", EVENTS),
+        ("telemetry-bridge", TELEMETRY_BRIDGE),
         ("setup", SETUP),
         ("install", INSTALL),
         ("gate", GATE),
@@ -435,7 +490,7 @@ fn the_global_json_prefix_dispatches_the_session_command() {
 
 #[test]
 fn the_global_json_prefix_stays_scoped() {
-    let scope = "acporter: --json applies only to spawn, send, status, close, agents. Run 'acporter --help'.\n";
+    let scope = "acporter: --json applies only to spawn, send, status, close, agents, telemetry, history, events. Run 'acporter --help'.\n";
     for args in [
         vec!["--json"],
         vec!["--json", "help"],
@@ -445,6 +500,7 @@ fn the_global_json_prefix_stays_scoped() {
         vec!["--json", "install", "v1.0.0", "--unit", "x"],
         vec!["--json", "gate", "--", "true"],
         vec!["--json", "stdio-bridge"],
+        vec!["--json", "telemetry-bridge"],
     ] {
         assert_usage(&args, scope);
     }
@@ -542,4 +598,384 @@ fn install_preflight_fails_before_any_change() {
         "stderr: {stderr}"
     );
     assert_eq!(stderr.lines().count(), 1);
+}
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+mod support;
+
+use support::private_dir;
+
+/// One scripted reply of the fixture daemon: the payload under `ok`,
+/// or the static code and message under `error`.
+enum Scripted {
+    Ok(Value),
+    Error(&'static str, &'static str),
+}
+
+/// A scripted daemon socket in a private runtime directory: hello
+/// always answers with revision 1, every non-hello frame and every
+/// connection is recorded, so a test proves exactly how many requests
+/// one analyst command made.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    requests: Arc<Mutex<Vec<Value>>>,
+    connections: Arc<Mutex<usize>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Fixture {
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn connections(&self) -> usize {
+        *self.connections.lock().unwrap()
+    }
+}
+
+fn fixture_daemon(script: Vec<(&'static str, Scripted)>) -> Fixture {
+    let dir = private_dir();
+    let listener =
+        UnixListener::bind(dir.path().join("acporter.sock")).expect("the fixture socket binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the socket turns nonblocking");
+    let mut queue: HashMap<String, VecDeque<Scripted>> = HashMap::new();
+    for (op, reply) in script {
+        queue.entry(op.to_owned()).or_default().push_back(reply);
+    }
+    let queue = Arc::new(Mutex::new(queue));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let connections = Arc::new(Mutex::new(0usize));
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server_requests = Arc::clone(&requests);
+    let server_connections = Arc::clone(&connections);
+    let handle = thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    *server_connections.lock().unwrap() += 1;
+                    serve(stream, Arc::clone(&queue), Arc::clone(&server_requests));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Fixture {
+        _dir: dir,
+        requests,
+        connections,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn serve(
+    stream: UnixStream,
+    queue: Arc<Mutex<HashMap<String, VecDeque<Scripted>>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+) {
+    let mut reader = BufReader::new(&stream);
+    let mut writer = BufWriter::new(&stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+            break;
+        };
+        if frame.get("op").and_then(Value::as_str) == Some("hello") {
+            writeln!(writer, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#)
+                .expect("the hello reply is written");
+            writer.flush().expect("the hello reply is flushed");
+        } else {
+            requests.lock().unwrap().push(frame.clone());
+            let op = frame
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let id = frame.get("id").cloned().unwrap_or(json!(0));
+            let scripted = queue
+                .lock()
+                .unwrap()
+                .get_mut(&op)
+                .and_then(VecDeque::pop_front);
+            let reply = match scripted {
+                Some(Scripted::Ok(value)) => json!({"id": id, "ok": value}),
+                Some(Scripted::Error(code, message)) => {
+                    json!({"id": id, "error": {"code": code, "message": message}})
+                }
+                None => json!({
+                    "id": id,
+                    "error": {"code": "unscripted", "message": "the fixture has no reply"},
+                }),
+            };
+            writeln!(writer, "{reply}").expect("the fixture reply is written");
+            writer.flush().expect("the fixture reply is flushed");
+        }
+        line.clear();
+    }
+}
+
+fn run_in(args: &[&str], runtime: &std::path::Path, cwd: Option<&std::path::Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acporter"));
+    command.args(args).env_clear().env("XDG_RUNTIME_DIR", runtime);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    command.output().expect("the binary runs")
+}
+
+#[test]
+fn analyst_reads_print_compact_json_and_scoped_frames() {
+    let ws = private_dir();
+    let snapshot_ok = json!({"scope": {"workspace": "abc"}, "slots": {"used": 1}});
+    let events_ok = json!({"events": [], "coverage": {"gaps": 0}});
+    let fixture = fixture_daemon(vec![
+        ("analyst-snapshot", Scripted::Ok(snapshot_ok.clone())),
+        ("analyst-history", Scripted::Ok(json!({"rows": [], "findings": []}))),
+        ("events", Scripted::Ok(events_ok.clone())),
+        ("events", Scripted::Ok(events_ok.clone())),
+    ]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "telemetry", "--workspace", "/w"], dir, None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{snapshot_ok}\n"),
+        "--json prints the daemon ok value as one compact line"
+    );
+
+    let output = run_in(&["--json", "history", "--all", "--source", "peer"], dir, None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"rows\":[],\"findings\":[]}\n"
+    );
+
+    let output = run_in(&["events", "--from", "1000", "--to", "2000"], dir, Some(ws.path()));
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Coverage: gaps=0 lost=- retainedFrom=-\n",
+        "an empty page still prints its coverage footer"
+    );
+
+    let output = run_in(
+        &["events", "--cursor", "t1", "--instance", "i", "--worker", "1"],
+        dir,
+        None,
+    );
+    assert_eq!(output.status.code(), Some(0));
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 4, "one daemon frame per read");
+    assert_eq!(requests[0]["op"], json!("analyst-snapshot"));
+    assert_eq!(requests[0]["cwd"], json!("/w"));
+    assert_eq!(requests[1]["op"], json!("analyst-history"));
+    assert!(requests[1].get("cwd").is_none(), "--all sends no cwd");
+    assert_eq!(requests[1]["source"], json!("peer"));
+    assert_eq!(requests[2]["op"], json!("events"));
+    assert_eq!(
+        requests[2]["cwd"],
+        json!(ws.path().to_str().unwrap()),
+        "the default scope is the current directory"
+    );
+    assert_eq!(requests[2]["from"], json!(1000));
+    assert_eq!(requests[2]["to"], json!(2000));
+    assert!(requests[2].get("limit").is_none(), "an omitted limit stays unset");
+    assert!(requests[2].get("workspace").is_none());
+    assert_eq!(requests[3]["cursor"], json!("t1"));
+    assert_eq!(requests[3]["instance"], json!("i"));
+    assert_eq!(requests[3]["worker"], json!(1));
+    assert!(
+        ["from", "to", "limit"]
+            .iter()
+            .all(|field| requests[3].get(*field).is_none()),
+        "a cursor page keeps the frozen range"
+    );
+    assert_eq!(fixture.connections(), 4, "one connection per read");
+}
+
+#[test]
+fn an_old_daemon_refusal_ends_one_analyst_read_without_a_fallback() {
+    let fixture = fixture_daemon(vec![(
+        "analyst-snapshot",
+        Scripted::Error(
+            "invalid_request",
+            "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, events, observe, interrupt, kill, message, agents",
+        ),
+    )]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "telemetry", "--workspace", "/w"], dir, None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: telemetry: invalid_request\n",
+        "the old daemon's refusal prints as its static code"
+    );
+    assert!(output.stdout.is_empty());
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1, "exactly one request");
+    assert_eq!(requests[0]["op"], json!("analyst-snapshot"));
+    assert_eq!(fixture.connections(), 1, "no retry under the legacy tag");
+}
+
+#[test]
+fn analyst_failures_print_one_static_line_without_retry() {
+    let fixture = fixture_daemon(vec![
+        (
+            "analyst-history",
+            Scripted::Error("invalid_workspace", "the daemon's own words are never echoed"),
+        ),
+        ("events", Scripted::Error("foreign_cursor", "more daemon words")),
+    ]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "history", "--workspace", "/w"], dir, None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: history: invalid_workspace\n",
+        "the daemon refusal prints as its static code"
+    );
+    assert!(output.stdout.is_empty());
+
+    let output = run_in(
+        &["events", "--instance", "i", "--from", "1000", "--to", "2000"],
+        dir,
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: events: foreign_cursor\n"
+    );
+
+    assert_eq!(fixture.requests().len(), 2, "one request per command, no retry");
+    assert_eq!(fixture.connections(), 2);
+}
+
+#[test]
+fn a_non_utf8_working_directory_is_a_static_failure() {
+    let dir = private_dir();
+    let bad = dir.path().join(OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir(&bad).expect("the fixture directory is created");
+    let output = run_in(&["telemetry"], dir.as_ref(), Some(&bad));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: the working directory is not valid UTF-8\n",
+        "the operating system error is never echoed"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn analyst_reads_fail_as_one_static_line_without_a_daemon() {
+    for (args, line) in [
+        (
+            vec!["telemetry"],
+            "acporter: telemetry: daemon_unavailable",
+        ),
+        (
+            vec!["--json", "telemetry"],
+            "acporter: telemetry: daemon_unavailable",
+        ),
+        (
+            vec!["history", "--all"],
+            "acporter: history: daemon_unavailable",
+        ),
+        (
+            vec!["events", "--limit", "5"],
+            "acporter: events: daemon_unavailable",
+        ),
+    ] {
+        let output = run_in(&args, std::path::Path::new("/nonexistent"), None);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("{line}\n"),
+            "args {args:?}"
+        );
+        assert!(output.stdout.is_empty(), "args {args:?}");
+    }
+}
+
+#[test]
+fn unknown_fault_codes_collapse_to_daemon_error() {
+    let fixture = fixture_daemon(vec![
+        (
+            "history",
+            Scripted::Error("MARK_CODE_4a7f", "MARK_WORDS probe-parent/probe-ws"),
+        ),
+        (
+            "events",
+            Scripted::Error("leave_MARK_9c1d:path", "more marker words"),
+        ),
+    ]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "history", "--workspace", "/w"], dir, None);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr, "acporter: history: daemon_error\n", "{stderr}");
+    assert!(!stderr.contains("MARK"), "the marker never prints: {stderr}");
+    assert!(output.stdout.is_empty());
+
+    let output = run_in(&["events", "--from", "1000", "--to", "2000"], dir, None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: events: daemon_error\n"
+    );
+    assert_eq!(
+        fixture.requests().len(),
+        2,
+        "one request per command, no retry"
+    );
+    assert_eq!(fixture.connections(), 2);
+}
+
+#[test]
+fn an_unresolvable_endpoint_is_daemon_unavailable() {
+    let dir = private_dir();
+    let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .args(["--json", "telemetry"])
+        .env_clear()
+        .current_dir(dir.path())
+        .output()
+        .expect("the binary runs");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: telemetry: daemon_unavailable\n",
+        "endpoint resolution never echoes its own detail"
+    );
+    assert!(output.stdout.is_empty());
 }

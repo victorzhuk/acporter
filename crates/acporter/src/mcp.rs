@@ -275,20 +275,52 @@ fn tool_entry(tool: &Tool) -> Value {
     entry
 }
 
-fn server_info() -> Value {
-    json!({"name": "acporter", "version": crate::ipc::BUILD})
+/// The protocol identity one bridge serves: its server name and the
+/// instructions line both revisions present to clients.
+pub(crate) struct Identity {
+    pub(crate) name: &'static str,
+    pub(crate) instructions: &'static str,
+}
+
+impl Identity {
+    /// The serverInfo value of this identity.
+    pub(crate) fn server_info(&self) -> Value {
+        json!({"name": self.name, "version": crate::ipc::BUILD})
+    }
+}
+
+/// The identity of the session bridge.
+const IDENTITY: Identity = Identity {
+    name: "acporter",
+    instructions: INSTRUCTIONS,
+};
+
+/// The modern `server/discover` result for one identity: the public
+/// cache scope, since the result does not depend on any client state.
+pub(crate) fn discover_result(identity: &Identity) -> Value {
+    let mut meta = Map::new();
+    meta.insert(SERVER_INFO_META.to_string(), identity.server_info());
+    json!({
+        "resultType": "complete",
+        "supportedVersions": [MODERN],
+        "capabilities": {"tools": {}},
+        "_meta": Value::Object(meta),
+        "instructions": identity.instructions,
+        "ttlMs": 3_600_000i64,
+        "cacheScope": "public",
+    })
 }
 
 /// One JSON-RPC error reply.
 #[derive(Debug)]
-struct McpError {
-    code: i64,
-    message: String,
-    data: Option<Value>,
+pub(crate) struct McpError {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+    pub(crate) data: Option<Value>,
 }
 
 impl McpError {
-    fn invalid_params(message: impl Into<String>) -> McpError {
+    pub(crate) fn invalid_params(message: impl Into<String>) -> McpError {
         McpError {
             code: -32602,
             message: message.into(),
@@ -296,7 +328,7 @@ impl McpError {
         }
     }
 
-    fn method_not_found(message: impl Into<String>) -> McpError {
+    pub(crate) fn method_not_found(message: impl Into<String>) -> McpError {
         McpError {
             code: -32601,
             message: message.into(),
@@ -304,7 +336,7 @@ impl McpError {
         }
     }
 
-    fn reply(&self, id: &Value) -> Value {
+    pub(crate) fn reply(&self, id: &Value) -> Value {
         let mut error = json!({"code": self.code, "message": self.message});
         if let Some(data) = &self.data {
             error["data"] = data.clone();
@@ -314,7 +346,7 @@ impl McpError {
 }
 
 /// One inbound line after the JSON-RPC envelope check.
-enum Parsed {
+pub(crate) enum Parsed {
     /// Not a valid JSON-RPC message: `-32600` with this id.
     Invalid {
         id: Value,
@@ -335,7 +367,7 @@ enum Parsed {
 }
 
 /// Pure envelope classification: era and state are decided later.
-fn classify(message: &Value) -> Parsed {
+pub(crate) fn classify(message: &Value) -> Parsed {
     let Some(object) = message.as_object() else {
         return Parsed::Invalid { id: Value::Null };
     };
@@ -384,7 +416,7 @@ fn classify(message: &Value) -> Parsed {
 
 /// Modern requests must name the supported version and present client
 /// capabilities before any method dispatch.
-fn modern_guard(params: &Value) -> Result<(), McpError> {
+pub(crate) fn modern_guard(params: &Value) -> Result<(), McpError> {
     let meta = &params["_meta"];
     if !meta.get(CLIENT_CAPABILITIES).is_some_and(Value::is_object) {
         return Err(McpError::invalid_params(
@@ -403,7 +435,7 @@ fn modern_guard(params: &Value) -> Result<(), McpError> {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum LegacyState {
+pub(crate) enum LegacyState {
     #[default]
     Fresh,
     Initializing,
@@ -411,13 +443,20 @@ enum LegacyState {
 }
 
 #[derive(Default)]
-struct Legacy {
-    state: LegacyState,
-    elicitation: bool,
+pub(crate) struct Legacy {
+    pub(crate) state: LegacyState,
+    pub(crate) elicitation: bool,
 }
 
-/// The legacy `initialize` decision, pure so the error table is testable.
-fn legacy_initialize(legacy: &mut Legacy, params: &Value) -> Result<Value, McpError> {
+/// The legacy `initialize` decision, pure so the error table is
+/// testable. `capabilities` carries the client capabilities the caller
+/// serves elicitation with; the envelope carries `identity`.
+pub(crate) fn legacy_initialize(
+    legacy: &mut Legacy,
+    identity: &Identity,
+    capabilities: &Value,
+    params: &Value,
+) -> Result<Value, McpError> {
     if params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -433,15 +472,14 @@ fn legacy_initialize(legacy: &mut Legacy, params: &Value) -> Result<Value, McpEr
         });
     }
     legacy.state = LegacyState::Initializing;
-    legacy.elicitation = params
-        .get("capabilities")
-        .and_then(|caps| caps.get("elicitation"))
+    legacy.elicitation = capabilities
+        .get("elicitation")
         .is_some_and(form_elicitation);
     Ok(json!({
         "protocolVersion": PROTOCOL,
         "capabilities": {"tools": {}},
-        "serverInfo": server_info(),
-        "instructions": INSTRUCTIONS,
+        "serverInfo": identity.server_info(),
+        "instructions": identity.instructions,
     }))
 }
 
@@ -610,6 +648,7 @@ struct Site {
 struct Server {
     workspace: Result<PathBuf, String>,
     socket: PathBuf,
+    identity: Identity,
     client: Mutex<Option<Arc<Client>>>,
     out: io::Stdout,
     inflight: AtomicUsize,
@@ -640,6 +679,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let server = Arc::new(Server {
         workspace,
         socket,
+        identity: IDENTITY,
         client: Mutex::new(None),
         out: io::stdout(),
         inflight: AtomicUsize::new(0),
@@ -658,7 +698,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
 }
 
 #[derive(Debug, PartialEq)]
-enum Inbound {
+pub(crate) enum Inbound {
     Eof,
     Rejected,
     Text(String),
@@ -677,7 +717,7 @@ enum Step {
 /// Reads one newline-terminated line within `MAX_LINE`: chunks arrive
 /// through `fill_buf`, an oversized line is dropped whole and the
 /// reader is left positioned after its newline.
-fn read_line(reader: &mut impl BufRead) -> Inbound {
+pub(crate) fn read_line(reader: &mut impl BufRead) -> Inbound {
     let mut bytes = Vec::new();
     loop {
         let step = {
@@ -738,7 +778,7 @@ fn skip_line(reader: &mut impl BufRead) {
     }
 }
 
-fn decode_line(bytes: Vec<u8>) -> Inbound {
+pub(crate) fn decode_line(bytes: Vec<u8>) -> Inbound {
     if bytes.len() > MAX_LINE {
         return Inbound::Rejected;
     }
@@ -834,7 +874,7 @@ enum Outcome {
 }
 
 /// Whether the request params carry the modern protocol marker.
-fn is_modern(params: &Value) -> bool {
+pub(crate) fn is_modern(params: &Value) -> bool {
     params
         .get("_meta")
         .and_then(Value::as_object)
@@ -864,19 +904,7 @@ fn modern_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
     }
     match method {
         "ping" => Outcome::Result(json!({"resultType": "complete"})),
-        "server/discover" => {
-            let mut meta = Map::new();
-            meta.insert(SERVER_INFO_META.to_string(), server_info());
-            Outcome::Result(json!({
-                "resultType": "complete",
-                "supportedVersions": [MODERN],
-                "capabilities": {"tools": {}},
-                "_meta": Value::Object(meta),
-                "instructions": INSTRUCTIONS,
-                "ttlMs": 3_600_000i64,
-                "cacheScope": "public",
-            }))
-        }
+        "server/discover" => Outcome::Result(discover_result(&server.identity)),
         "tools/list" => {
             if params.get("cursor").is_some() {
                 return Outcome::Error(McpError::invalid_params("cursor is not supported"));
@@ -894,7 +922,8 @@ fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
     match method {
         "initialize" => {
             let mut legacy = server.legacy.lock().unwrap();
-            match legacy_initialize(&mut legacy, params) {
+            let capabilities = params.get("capabilities").cloned().unwrap_or_else(|| json!({}));
+            match legacy_initialize(&mut legacy, &server.identity, &capabilities, params) {
                 Ok(result) => Outcome::Result(result),
                 Err(error) => Outcome::Error(error),
             }
@@ -1020,7 +1049,7 @@ fn start_discovery(server: &Arc<Server>, id: Value, modern: bool) -> Outcome {
 /// The `tools/list` envelope. The listing follows the agent catalog, so
 /// the modern shape caches privately; the static `server/discover`
 /// result keeps its public scope.
-fn tools_list_result(modern: bool, tools: &Value) -> Value {
+pub(crate) fn tools_list_result(modern: bool, tools: &Value) -> Value {
     if modern {
         json!({
             "resultType": "complete",
@@ -1253,18 +1282,23 @@ fn tool_failure(server: &Arc<Server>, id: &Value, modern: bool, code: &str, mess
     let value = json!({"code": code, "message": message});
     reply(
         server,
-        &json!({"jsonrpc": "2.0", "id": id, "result": envelope(modern, &value, true)}),
+        &json!({"jsonrpc": "2.0", "id": id, "result": envelope(&server.identity, modern, &value, true)}),
     );
 }
 
 fn tool_success(server: &Arc<Server>, id: &Value, modern: bool, ok: &Value) {
     reply(
         server,
-        &json!({"jsonrpc": "2.0", "id": id, "result": envelope(modern, ok, false)}),
+        &json!({"jsonrpc": "2.0", "id": id, "result": envelope(&server.identity, modern, ok, false)}),
     );
 }
 
-fn envelope(modern: bool, structured: &Value, error: bool) -> Value {
+pub(crate) fn envelope(
+    identity: &Identity,
+    modern: bool,
+    structured: &Value,
+    error: bool,
+) -> Value {
     let text = serde_json::to_string(structured).expect("tool values are valid JSON");
     let mut result = json!({
         "content": [{"type": "text", "text": text}],
@@ -1273,7 +1307,7 @@ fn envelope(modern: bool, structured: &Value, error: bool) -> Value {
     });
     if modern {
         let mut meta = Map::new();
-        meta.insert(SERVER_INFO_META.to_string(), server_info());
+        meta.insert(SERVER_INFO_META.to_string(), identity.server_info());
         result["resultType"] = json!("complete");
         result["_meta"] = Value::Object(meta);
     }
@@ -2291,27 +2325,44 @@ mod tests {
     #[test]
     fn legacy_handshake_table() {
         let mut legacy = Legacy::default();
-        let error =
-            legacy_initialize(&mut legacy, &json!({"protocolVersion": 1})).expect_err("string");
+        let error = legacy_initialize(
+            &mut legacy,
+            &IDENTITY,
+            &json!({}),
+            &json!({"protocolVersion": 1}),
+        )
+        .expect_err("string");
         assert_eq!(error.code, -32602);
 
-        let init = legacy_initialize(&mut legacy, &json!({"protocolVersion": PROTOCOL}))
-            .expect("the first initialize passes");
+        let init = legacy_initialize(
+            &mut legacy,
+            &IDENTITY,
+            &json!({}),
+            &json!({"protocolVersion": PROTOCOL}),
+        )
+        .expect("the first initialize passes");
         assert_eq!(init["protocolVersion"], PROTOCOL);
         assert_eq!(init["capabilities"]["tools"], json!({}));
         assert_eq!(init["serverInfo"]["name"], "acporter");
         assert_eq!(init["instructions"], INSTRUCTIONS);
         assert!(!legacy.elicitation, "no elicitation was negotiated");
 
-        let error = legacy_initialize(&mut legacy, &json!({"protocolVersion": PROTOCOL}))
-            .expect_err("the second initialize fails");
+        let error = legacy_initialize(
+            &mut legacy,
+            &IDENTITY,
+            &json!({}),
+            &json!({"protocolVersion": PROTOCOL}),
+        )
+        .expect_err("the second initialize fails");
         assert_eq!(error.code, -32600);
         assert_eq!(error.message, "Invalid Request: already initialized");
 
         let mut eliciting = Legacy::default();
         legacy_initialize(
             &mut eliciting,
-            &json!({"protocolVersion": PROTOCOL, "capabilities": {"elicitation": {}}}),
+            &IDENTITY,
+            &json!({"elicitation": {}}),
+            &json!({"protocolVersion": PROTOCOL}),
         )
         .expect("the first initialize passes");
         assert!(eliciting.elicitation, "elicitation is negotiated");
@@ -2319,7 +2370,9 @@ mod tests {
         let mut url_only = Legacy::default();
         legacy_initialize(
             &mut url_only,
-            &json!({"protocolVersion": PROTOCOL, "capabilities": {"elicitation": {"url": {}}}}),
+            &IDENTITY,
+            &json!({"elicitation": {"url": {}}}),
+            &json!({"protocolVersion": PROTOCOL}),
         )
         .expect("the first initialize passes");
         assert!(
@@ -3140,6 +3193,7 @@ mod tests {
         Arc::new(Server {
             workspace: Ok(PathBuf::from("/tmp")),
             socket: PathBuf::from("/tmp/acporter-test.sock"),
+            identity: IDENTITY,
             client: Mutex::new(None),
             out: io::stdout(),
             inflight: AtomicUsize::new(0),

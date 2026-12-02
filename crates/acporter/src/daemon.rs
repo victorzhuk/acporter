@@ -726,7 +726,9 @@ impl Connection {
     fn count_request(&self, request: &Request, bytes: u64) {
         match request {
             Request::Snapshot { .. }
+            | Request::AnalystSnapshot { .. }
             | Request::History { .. }
+            | Request::AnalystHistory { .. }
             | Request::Events { .. }
             | Request::Observe { .. }
             | Request::Agents => {}
@@ -809,6 +811,111 @@ impl Connection {
         lock(&self.ops).get(&id).map(|op| op.class())
     }
 
+    /// One snapshot reply shared by both audiences: the operator shape,
+    /// or the analyst's fail-closed projection of it.
+    fn reply_snapshot(self: &Arc<Self>, id: u64, cwd: Option<&str>, analyst: bool) {
+        let scope = match self.shared.collector.scope(cwd) {
+            Ok(scope) => scope,
+            Err(()) => {
+                let _ = self.write(&invalid_workspace(id), Class::Observation);
+                return;
+            }
+        };
+        let snapshot = if analyst {
+            self.shared.collector.analyst_snapshot(&scope)
+        } else {
+            self.shared.collector.snapshot(&scope)
+        };
+        let _ = self.write(&ipc::ok(id, snapshot), Class::Observation);
+    }
+
+    /// One history reply shared by both audiences; the analyst gets the
+    /// masked page and a static unavailable code.
+    fn reply_history(self: &Arc<Self>, id: u64, read: HistoryRead) {
+        let HistoryRead {
+            cwd,
+            workspace,
+            source,
+            agent,
+            controller,
+            from,
+            to,
+            cursor,
+            limit,
+            analyst,
+        } = read;
+        let key = match workspace.as_deref() {
+            Some(key) => {
+                if !self.shared.collector.known_workspace(key) {
+                    let _ = self.write(&unknown_workspace(id), Class::Observation);
+                    return;
+                }
+                Some(key.to_owned())
+            }
+            None => match self.shared.collector.scope(cwd.as_deref()) {
+                Ok(Scope::Workspace { key, .. }) => Some(key),
+                Ok(Scope::Daemon) => None,
+                Err(()) => {
+                    let _ = self.write(&invalid_workspace(id), Class::Observation);
+                    return;
+                }
+            },
+        };
+        let query = match cursor {
+            Some(cursor) => history::Query::Next {
+                cursor,
+                cwd_key: key.clone(),
+                source,
+                agent,
+                controller,
+            },
+            None => history::Query::First {
+                partition: match key {
+                    Some(key) => history::Partition::Workspace(key),
+                    None => history::Partition::Daemon,
+                },
+                source,
+                agent,
+                controller,
+                from,
+                to,
+                limit,
+            },
+        };
+        let reply = match self.shared.collector.history(query) {
+            Ok(value) => {
+                let value = if analyst {
+                    self.shared.collector.analyst_history_page(value)
+                } else {
+                    value
+                };
+                ipc::ok(id, value)
+            }
+            Err(history::HistoryError::ForeignCursor) => ipc::error(
+                Some(id),
+                "foreign_cursor",
+                "the cursor belongs to another scope, filter or daemon instance",
+            ),
+            Err(history::HistoryError::ExpiredCursor) => ipc::error(
+                Some(id),
+                "expired_cursor",
+                "retention removed the page this cursor points to; start a fresh query",
+            ),
+            Err(history::HistoryError::Unavailable) => {
+                let message = if analyst {
+                    "history storage is unavailable".to_owned()
+                } else {
+                    self.shared
+                        .collector
+                        .history_last_error()
+                        .unwrap_or_else(|| "history storage is unavailable".to_owned())
+                };
+                ipc::error(Some(id), "history_unavailable", &message)
+            }
+        };
+        let _ = self.write(&reply, Class::Observation);
+    }
+
     /// Authorization gate for broker-owned workers. `Some` carries the exact
     /// error code and message to reply with; `None` lets the request pass.
     /// Handle-addressed operations stay allowed: the handle is the capability.
@@ -829,7 +936,9 @@ impl Connection {
             | Request::Send { .. }
             | Request::Close { .. }
             | Request::Snapshot { .. }
+            | Request::AnalystSnapshot { .. }
             | Request::History { .. }
+            | Request::AnalystHistory { .. }
             | Request::Events { .. }
             | Request::Observe { .. }
             | Request::Agents => None,
@@ -850,17 +959,11 @@ impl Connection {
                 return;
             }
             Request::Snapshot { cwd } => {
-                let scope = match self.shared.collector.scope(cwd.as_deref()) {
-                    Ok(scope) => scope,
-                    Err(()) => {
-                        let _ = self.write(&invalid_workspace(id), Class::Observation);
-                        return;
-                    }
-                };
-                let _ = self.write(
-                    &ipc::ok(id, self.shared.collector.snapshot(&scope)),
-                    Class::Observation,
-                );
+                self.reply_snapshot(id, cwd.as_deref(), false);
+                return;
+            }
+            Request::AnalystSnapshot { cwd } => {
+                self.reply_snapshot(id, cwd.as_deref(), true);
                 return;
             }
             Request::History {
@@ -874,66 +977,31 @@ impl Connection {
                 cursor,
                 limit,
             } => {
-                let key = match workspace.as_deref() {
-                    Some(key) => {
-                        if !self.shared.collector.known_workspace(key) {
-                            let _ = self.write(&unknown_workspace(id), Class::Observation);
-                            return;
-                        }
-                        Some(key.to_owned())
-                    }
-                    None => match self.shared.collector.scope(cwd.as_deref()) {
-                        Ok(Scope::Workspace { key, .. }) => Some(key),
-                        Ok(Scope::Daemon) => None,
-                        Err(()) => {
-                            let _ = self.write(&invalid_workspace(id), Class::Observation);
-                            return;
-                        }
-                    },
-                };
-                let query = match cursor {
-                    Some(cursor) => history::Query::Next {
-                        cursor,
-                        cwd_key: key.clone(),
-                        source,
-                        agent,
-                        controller,
-                    },
-                    None => history::Query::First {
-                        partition: match key {
-                            Some(key) => history::Partition::Workspace(key),
-                            None => history::Partition::Daemon,
-                        },
-                        source,
-                        agent,
-                        controller,
-                        from,
-                        to,
-                        limit,
-                    },
-                };
-                let reply = match self.shared.collector.history(query) {
-                    Ok(value) => ipc::ok(id, value),
-                    Err(history::HistoryError::ForeignCursor) => ipc::error(
-                        Some(id),
-                        "foreign_cursor",
-                        "the cursor belongs to another scope, filter or daemon instance",
+                self.reply_history(
+                    id,
+                    HistoryRead::new(
+                        cwd, workspace, source, agent, controller, from, to, cursor, limit, false,
                     ),
-                    Err(history::HistoryError::ExpiredCursor) => ipc::error(
-                        Some(id),
-                        "expired_cursor",
-                        "retention removed the page this cursor points to; start a fresh query",
+                );
+                return;
+            }
+            Request::AnalystHistory {
+                cwd,
+                workspace,
+                source,
+                agent,
+                controller,
+                from,
+                to,
+                cursor,
+                limit,
+            } => {
+                self.reply_history(
+                    id,
+                    HistoryRead::new(
+                        cwd, workspace, source, agent, controller, from, to, cursor, limit, true,
                     ),
-                    Err(history::HistoryError::Unavailable) => {
-                        let message = self
-                            .shared
-                            .collector
-                            .history_last_error()
-                            .unwrap_or_else(|| "history storage is unavailable".to_owned());
-                        ipc::error(Some(id), "history_unavailable", &message)
-                    }
-                };
-                let _ = self.write(&reply, Class::Observation);
+                );
                 return;
             }
             Request::Events { .. } => {
@@ -1436,6 +1504,50 @@ impl Connection {
         }
         self.shared.collector.unsubscribe(subscriber);
         lock(&self.ops).remove(&id);
+    }
+}
+
+/// One history read shared by the operator and analyst requests; the
+/// flag only selects the projection.
+struct HistoryRead {
+    cwd: Option<String>,
+    workspace: Option<String>,
+    source: Option<String>,
+    agent: Option<String>,
+    controller: Option<String>,
+    from: Option<u64>,
+    to: Option<u64>,
+    cursor: Option<String>,
+    limit: Option<u64>,
+    analyst: bool,
+}
+
+impl HistoryRead {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        cwd: Option<String>,
+        workspace: Option<String>,
+        source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        cursor: Option<String>,
+        limit: Option<u64>,
+        analyst: bool,
+    ) -> Self {
+        Self {
+            cwd,
+            workspace,
+            source,
+            agent,
+            controller,
+            from,
+            to,
+            cursor,
+            limit,
+            analyst,
+        }
     }
 }
 
