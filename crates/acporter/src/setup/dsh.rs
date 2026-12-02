@@ -53,7 +53,7 @@ pub(super) fn host(
 fn matches_launch(definition: &yaml::Definition, registration: &Registration) -> bool {
     let command = registration.command.to_string_lossy();
     definition.command.as_deref() == Some(command.as_ref())
-        && matches!(&definition.args, Some(args) if args.len() == 1 && args[0] == "stdio-bridge")
+        && matches!(&definition.args, Some(args) if registration.has_args(args))
 }
 
 /// The owned facts a patch file contributes to a classification. The
@@ -82,21 +82,23 @@ fn parsed<'text>(text: &'text str, path: &Path) -> Result<Vec<Yaml<'text>>, Setu
     Ok(docs)
 }
 
-fn documents_of(bytes: &[u8], path: &Path) -> Result<Documents, SetupError> {
+fn documents_of(bytes: &[u8], path: &Path, name: &str) -> Result<Documents, SetupError> {
     let text = str::from_utf8(bytes).map_err(|_| not_utf8(path))?;
     let docs = parsed(text, path)?;
-    let first = docs.iter().flat_map(yaml::definitions).next();
-    let inserted_id = docs
+    let first = docs
         .iter()
-        .any(|doc| yaml::has_inserted_id(doc, "mcp-acporter"));
+        .flat_map(|doc| yaml::definitions(doc, name))
+        .next();
+    let id = format!("mcp-{name}");
+    let inserted_id = docs.iter().any(|doc| yaml::has_inserted_id(doc, &id));
     Ok(Documents { first, inserted_id })
 }
 
-fn read_documents(path: &Path) -> Result<Option<Documents>, SetupError> {
+fn read_documents(path: &Path, name: &str) -> Result<Option<Documents>, SetupError> {
     let Some(bytes) = read_optional(path)? else {
         return Ok(None);
     };
-    documents_of(&bytes, path).map(Some)
+    documents_of(&bytes, path, name).map(Some)
 }
 
 fn outcome(
@@ -124,7 +126,10 @@ impl Dsh {
     fn entry_text(&self, registration: &Registration) -> String {
         let command = yaml::quoted(&registration.command.to_string_lossy());
         format!(
-            "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: {command}\n        args:\n          - stdio-bridge\n"
+            "- insert:\n    - id: {id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {name}\n        transport: stdio\n        command: {command}\n        args:\n          - {subcommand}\n",
+            id = format!("mcp-{}", registration.name),
+            name = registration.name,
+            subcommand = registration.subcommand(),
         )
     }
 
@@ -133,7 +138,7 @@ impl Dsh {
         destination: Option<Documents>,
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
-        if let Some(documents) = read_documents(&self.home_layer)?
+        if let Some(documents) = read_documents(&self.home_layer, registration.name)?
             && let Some(definition) = documents.first
         {
             return outcome(&definition, &self.home_layer, registration);
@@ -145,7 +150,10 @@ impl Dsh {
             if documents.inserted_id {
                 return Err(SetupError::Unrecognized {
                     source: self.destination.clone(),
-                    reason: "a row with id mcp-acporter already exists".into(),
+                    reason: format!(
+                        "a row with id mcp-{} already exists",
+                        registration.name
+                    ),
                 });
             }
         }
@@ -177,7 +185,7 @@ impl Host for Dsh {
     ) -> Result<Classification, SetupError> {
         let destination = previous
             .as_ref()
-            .map(|snapshot| documents_of(&snapshot.bytes, &self.destination))
+            .map(|snapshot| documents_of(&snapshot.bytes, &self.destination, registration.name))
             .transpose()?;
         self.classify_from(destination, registration)
     }
@@ -204,7 +212,10 @@ impl Host for Dsh {
             Err(SetupError::Unrecognized { reason, .. }) => return Err(reader("dsh", reason)),
             Err(error) => return Err(error),
         };
-        let definitions: Vec<yaml::Definition> = docs.iter().flat_map(yaml::definitions).collect();
+        let definitions: Vec<yaml::Definition> = docs
+            .iter()
+            .flat_map(|doc| yaml::definitions(doc, registration.name))
+            .collect();
         match definitions.as_slice() {
             [] => Err(shadow("dsh --dump-config lists no acporter row")),
             [definition] if matches_launch(definition, registration) && !definition.disabled => {
@@ -222,7 +233,7 @@ impl Host for Dsh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::test_registration;
+    use crate::setup::tests::{test_registration, test_telemetry_registration};
     use std::{collections::HashMap, fs};
 
     const PROFILE: &str = "acp";
@@ -460,6 +471,53 @@ mod tests {
             classified_with(home, Some("name: x\n"), None),
             Err(SetupError::Unrecognized { .. })
         ));
+    }
+
+    #[test]
+    fn the_telemetry_registration_classifies_its_own_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let profile_dir = prepare(home);
+        let destination = profile_dir.join("cordis.patch.yml");
+        let registration = test_telemetry_registration();
+        let command = command_of(&registration);
+        let classified = |text: &str| {
+            let snapshot = (!text.is_empty()).then(|| Snapshot {
+                path: destination.clone(),
+                bytes: text.as_bytes().to_vec(),
+                mode: 0o644,
+                dev: 1,
+                ino: 1,
+            });
+            host_for(home).classify(&snapshot, &registration)
+        };
+        let row = format!(
+            "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter-telemetry\n    command: {}\n    args:\n      - telemetry-bridge\n",
+            yaml::quoted(&command)
+        );
+
+        // The session row is absent for the telemetry registration.
+        assert_eq!(classified(plain_row("/bin/acporter").as_str()), Ok(Classification::Absent));
+        assert_eq!(
+            classified(&row),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
+        let conflicting = "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter-telemetry\n    command: /bin/other\n    args:\n      - telemetry-bridge\n";
+        assert_eq!(
+            classified(conflicting),
+            Err(SetupError::Conflict {
+                source: destination.clone()
+            })
+        );
+        let collision = "- insert:\n    - id: mcp-acporter-telemetry\n      name: '@deepseek-ai/other'\n      config: {}\n";
+        match classified(collision) {
+            Err(SetupError::Unrecognized { reason, .. }) => {
+                assert_eq!(reason, "a row with id mcp-acporter-telemetry already exists");
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
     }
 
     #[test]

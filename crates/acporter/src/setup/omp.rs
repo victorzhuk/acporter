@@ -90,9 +90,10 @@ fn is_omp_profile(name: &str) -> bool {
 pub(super) fn json_entry(
     root: &Map<String, Value>,
     source: &Path,
+    name: &str,
 ) -> Result<Option<Value>, SetupError> {
     match root.get("mcpServers") {
-        Some(Value::Object(servers)) => Ok(servers.get("acporter").cloned()),
+        Some(Value::Object(servers)) => Ok(servers.get(name).cloned()),
         Some(_) => Err(SetupError::Unrecognized {
             source: source.to_path_buf(),
             reason: "mcpServers is not a JSON object".into(),
@@ -111,7 +112,11 @@ impl Omp {
         let hidden = root
             .get("disabledServers")
             .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("acporter")));
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str() == Some(registration.name))
+            });
         if hidden {
             return Err(SetupError::Disabled {
                 source: self.destination.clone(),
@@ -120,13 +125,17 @@ impl Omp {
         let dot_bytes = read_optional(&self.dot_mcp)?;
         let dot_root = parse_mcp_json(dot_bytes.as_deref(), &self.dot_mcp)?;
         let codex_bytes = read_optional(&self.codex_base)?;
-        let codex_entry = codex::read_entry(codex_bytes.as_deref(), &self.codex_base)?;
+        let codex_entry =
+            codex::read_entry(codex_bytes.as_deref(), &self.codex_base, registration.name)?;
         let layers = [
             (
                 self.destination.clone(),
-                json_entry(&root, &self.destination)?,
+                json_entry(&root, &self.destination, registration.name)?,
             ),
-            (self.dot_mcp.clone(), json_entry(&dot_root, &self.dot_mcp)?),
+            (
+                self.dot_mcp.clone(),
+                json_entry(&dot_root, &self.dot_mcp, registration.name)?,
+            ),
             (self.codex_base.clone(), codex_entry.map(Value::Object)),
         ];
         for (source, entry) in layers {
@@ -162,10 +171,13 @@ impl Host for Omp {
     }
 
     fn register(&self, registration: &Registration) -> String {
+        let command = registration.command.to_string_lossy();
         format!(
-            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"acporter\": {{\n  \"command\": \"{}\",\n  \"args\": [\"stdio-bridge\"]\n}}\n```",
+            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"{name}\": {{\n  \"command\": \"{command}\",\n  \"args\": [\"{subcommand}\"]\n}}\n```",
             self.destination.display(),
-            registration.command.to_string_lossy()
+            name = registration.name,
+            command = command,
+            subcommand = registration.subcommand(),
         )
     }
 
@@ -197,7 +209,7 @@ impl Host for Omp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::test_registration;
+    use crate::setup::tests::{test_registration, test_telemetry_registration};
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
@@ -371,6 +383,39 @@ mod tests {
             json!({"mcpServers": {"acporter": entry(&[])}, "disabledServers": ["acporter"]});
         assert_source(
             classified(&hidden.to_string()).unwrap_err(),
+            destination.to_str().unwrap(),
+        );
+    }
+
+    #[test]
+    fn the_telemetry_registration_classifies_its_own_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().to_path_buf();
+        let destination = root.join(".omp/agent/mcp.json");
+        let host = host(None, home_env(&root, &[])).unwrap();
+        let registration = test_telemetry_registration();
+        let classified =
+            |text: &str| host.classify(&snapshot(&destination, text), &registration);
+
+        // The session entry is absent for the telemetry registration.
+        assert_eq!(
+            classified(&servers_table(entry(&[]))),
+            Ok(Classification::Absent)
+        );
+        let matching =
+            json!({"mcpServers": {"acporter-telemetry": {"command": "/bin/acporter", "args": ["telemetry-bridge"]}}})
+                .to_string();
+        assert_eq!(
+            classified(&matching),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
+        let conflicting =
+            json!({"mcpServers": {"acporter-telemetry": {"command": "/bin/other", "args": ["telemetry-bridge"]}}})
+                .to_string();
+        assert_source(
+            classified(&conflicting).unwrap_err(),
             destination.to_str().unwrap(),
         );
     }

@@ -120,7 +120,7 @@ impl Droid {
             }
             let bytes = read_capped(&path)?;
             let root = parse_mcp_json(bytes.as_deref(), &path)?;
-            let Some(entry) = omp::json_entry(&root, &path)? else {
+            let Some(entry) = omp::json_entry(&root, &path, registration.name)? else {
                 continue;
             };
             return match launch_of(&entry, registration) {
@@ -142,7 +142,7 @@ impl Droid {
     ) -> Result<Classification, SetupError> {
         self.refuse_project_override(registration)?;
         let root = parse_mcp_json(destination_bytes, &self.destination)?;
-        let Some(entry) = omp::json_entry(&root, &self.destination)? else {
+        let Some(entry) = omp::json_entry(&root, &self.destination, registration.name)? else {
             return Ok(Classification::Absent);
         };
         match launch_matches(&entry, registration) {
@@ -176,9 +176,11 @@ impl Host for Droid {
 
     fn register(&self, registration: &Registration) -> String {
         format!(
-            "1. Register, in a shell:\n\n```sh\ndroid mcp add acporter {} stdio-bridge\n```\n\nThis writes {}.",
-            shell_word(&registration.command.to_string_lossy()),
-            self.destination.display()
+            "1. Register, in a shell:\n\n```sh\ndroid mcp add {name} {command} {subcommand}\n```\n\nThis writes {}.",
+            self.destination.display(),
+            name = registration.name,
+            command = shell_word(&registration.command.to_string_lossy()),
+            subcommand = registration.subcommand(),
         )
     }
 
@@ -195,7 +197,7 @@ impl Host for Droid {
 
     fn readback(
         &self,
-        _registration: &Registration,
+        registration: &Registration,
         _expected_source: &Path,
     ) -> Result<String, SetupError> {
         // Stats without following links, so a dangling config symlink at
@@ -233,7 +235,7 @@ impl Host for Droid {
             };
             return Err(reader("droid mcp list", detail));
         }
-        listed_row(&output.stdout)
+        listed_row(&output.stdout, registration.name)
     }
 }
 
@@ -320,13 +322,13 @@ fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, SetupError> {
     Ok(Some(bytes))
 }
 
-/// Reads the one `acporter` row of `droid mcp list`: the native columns
-/// must be exactly `acporter connected user stdio`, and the row carries
+/// Reads the one `<name>` row of `droid mcp list`: the native columns
+/// must be exactly `<name> connected user stdio`, and the row carries
 /// no launch tail to compare against.
-fn listed_row(stdout: &[u8]) -> Result<String, SetupError> {
+fn listed_row(stdout: &[u8], name: &str) -> Result<String, SetupError> {
     const SHADOWED: &str = "the effective acporter registration comes from droid mcp list";
     let text = String::from_utf8_lossy(stdout);
-    let Some(line) = text.lines().find(|line| is_acporter_row(line)) else {
+    let Some(line) = text.lines().find(|line| is_named_row(line, name)) else {
         return Err(reader("droid mcp list", SHADOWED.to_owned()));
     };
     let cleaned = clean_line(line);
@@ -334,7 +336,7 @@ fn listed_row(stdout: &[u8]) -> Result<String, SetupError> {
     if tokens.get(1) != Some(&"connected") {
         return Err(reader(
             "droid mcp list",
-            "the acporter row is not connected".into(),
+            format!("the {name} row is not connected"),
         ));
     }
     if tokens.get(2) != Some(&"user") || tokens.get(3) != Some(&"stdio") {
@@ -356,18 +358,18 @@ fn clean_line(line: &str) -> String {
         .collect()
 }
 
-/// Whether `line` names `acporter` in its first column, so a row that
-/// only mentions it elsewhere is not matched.
-fn is_acporter_row(line: &str) -> bool {
+/// Whether `line` names `name` in its first column, so a row that only
+/// mentions it elsewhere is not matched.
+fn is_named_row(line: &str, name: &str) -> bool {
     let cleaned = clean_line(line);
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    tokens.first() == Some(&"acporter")
+    tokens.first() == Some(&name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::test_registration;
+    use crate::setup::tests::{test_registration, test_telemetry_registration};
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
@@ -556,6 +558,41 @@ mod tests {
     }
 
     #[test]
+    fn the_telemetry_registration_classifies_its_own_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let droid = droid_in(cwd.path(), home.path());
+        let registration = test_telemetry_registration();
+        let table = |entry: Value| json!({"mcpServers": entry}).to_string();
+
+        // The session entry is absent for the telemetry registration.
+        let session = json!({"mcpServers": {"acporter": entry(&[])}}).to_string();
+        assert_eq!(
+            droid.classify(&snapshot(&droid.destination, &session), &registration),
+            Ok(Classification::Absent)
+        );
+        let matching = table(json!({
+            "acporter-telemetry": entry(&[("args", json!(["telemetry-bridge"]))])
+        }));
+        assert_eq!(
+            droid.classify(&snapshot(&droid.destination, &matching), &registration),
+            Ok(Classification::Present {
+                source: droid.destination.clone()
+            })
+        );
+        let conflicting = table(json!({
+            "acporter-telemetry": entry(&[
+                ("args", json!(["telemetry-bridge"])),
+                ("command", json!("/bin/other"))
+            ])
+        }));
+        assert!(matches!(
+            droid.classify(&snapshot(&droid.destination, &conflicting), &registration),
+            Err(SetupError::Conflict { .. })
+        ));
+    }
+
+    #[test]
     fn the_project_scan_refuses_only_within_its_boundary() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().to_path_buf();
@@ -690,7 +727,7 @@ mod tests {
             "{header}other      failed    project  stdio          \u{2014}  \u{2014}\n\
              acporter  connected  user    stdio          4  2025-11-25\n"
         );
-        assert_eq!(listed_row(listed.as_bytes()).unwrap(), evidence);
+        assert_eq!(listed_row(listed.as_bytes(), "acporter").unwrap(), evidence);
         let shadowed = "the effective acporter registration comes from droid mcp list";
         for (name, output) in [
             (
@@ -720,7 +757,7 @@ mod tests {
                 format!("{header}other  connected  user  stdio  acporter\n"),
             ),
         ] {
-            match listed_row(output.as_bytes()) {
+            match listed_row(output.as_bytes(), "acporter") {
                 Err(SetupError::Reader { program, detail }) => {
                     assert_eq!(program, "droid mcp list", "{name}");
                     if name == "wrong state" || name == "state prefix" {

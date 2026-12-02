@@ -14,7 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Registration, SetupError, TOOLS, reader};
+use super::{Probe, Registration, SetupError, reader};
 
 /// One finished host command: captured stdout and its exit status.
 pub(crate) struct HostOutput {
@@ -273,11 +273,17 @@ impl Drop for JsonlTalk {
     }
 }
 
-/// Proves the registered command serves the stdio-bridge protocol and
-/// lists the session tools, within a 10 second deadline.
-pub(super) fn bridge_lists_tools(registration: &Registration) -> Result<(), SetupError> {
+/// Proves the registered command serves the bridge protocol and lists
+/// the probe's tools, within a 10 second deadline. The telemetry probe
+/// requires exactly its three tools, each named once and read-only;
+/// the session probe requires all four names and tolerates a superset.
+pub(super) fn bridge_lists_tools(
+    registration: &Registration,
+    probe: Probe,
+) -> Result<(), SetupError> {
     let failure = || SetupError::Bridge {
         command: registration.command.to_string_lossy().into_owned(),
+        probe,
     };
     let started = Instant::now();
     let deadline = started + Duration::from_secs(10);
@@ -313,18 +319,50 @@ pub(super) fn bridge_lists_tools(registration: &Registration) -> Result<(), Setu
             .get("result")
             .and_then(|result| result.get("tools"))
             .and_then(Value::as_array);
+        let expected = probe.tools();
         let listed = tools.is_some_and(|tools| {
-            TOOLS.iter().all(|tool| {
-                tools.iter().any(|item| {
-                    item.as_str() == Some(*tool)
-                        || item.get("name").and_then(Value::as_str) == Some(*tool)
-                })
-            })
+            if probe.exact() {
+                exact_tools(tools, expected)
+            } else {
+                let names: Vec<&str> = tools
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_str().or_else(|| item.get("name").and_then(Value::as_str))
+                    })
+                    .collect();
+                expected.iter().all(|tool| names.contains(tool))
+            }
         });
         if listed { Ok(()) } else { Err(failure()) }
     })();
     talk.finish();
     listed
+}
+
+/// The telemetry list must hold exactly the required entries: each an
+/// object naming one required tool once, with `readOnlyHint` set.
+fn exact_tools(tools: &[Value], expected: &[&str]) -> bool {
+    if tools.len() != expected.len() {
+        return false;
+    }
+    let mut seen = Vec::with_capacity(expected.len());
+    for item in tools {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        if !expected.contains(&name) || seen.contains(&name) {
+            return false;
+        }
+        let read_only = item
+            .get("annotations")
+            .and_then(|annotations| annotations.get("readOnlyHint"))
+            .and_then(Value::as_bool);
+        if read_only != Some(true) {
+            return false;
+        }
+        seen.push(name);
+    }
+    true
 }
 
 fn stop(child: &mut Child, grace: Duration) -> io::Result<()> {
@@ -337,4 +375,134 @@ fn stop(child: &mut Child, grace: Duration) -> io::Result<()> {
     }
     let _ = child.kill();
     child.wait().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    /// A registration whose command is a script answering the MCP
+    /// handshake with `tools`; the directory keeps the script alive.
+    fn fake_bridge(
+        name: &'static str,
+        subcommand: &str,
+        tools: &[&str],
+    ) -> (Registration, tempfile::TempDir) {
+        let names = tools
+            .iter()
+            .map(|tool| {
+                format!(r#"{{"name": "{tool}", "annotations": {{"readOnlyHint": true}}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        fake_bridge_entries(name, subcommand, &names)
+    }
+
+    /// A bridge whose `tools/list` reply carries `entries` verbatim.
+    fn fake_bridge_entries(
+        name: &'static str,
+        subcommand: &str,
+        entries: &str,
+    ) -> (Registration, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncat <<'EOF'\n{{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {{}}}}\n{{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": {{\"tools\": [{entries}]}}}}\nEOF\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        (
+            Registration {
+                name,
+                command: path.into_os_string(),
+                args: vec![OsStr::new(subcommand).to_owned()],
+            },
+            dir,
+        )
+    }
+
+    #[test]
+    fn the_session_probe_tolerates_extra_tools_and_telemetry_does_not() {
+        let (registration, _dir) = fake_bridge(
+            "acporter",
+            "stdio-bridge",
+            &["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_extra"],
+        );
+        assert!(bridge_lists_tools(&registration, Probe::Session).is_ok());
+
+        let (registration, _dir) = fake_bridge(
+            "acporter",
+            "stdio-bridge",
+            &["acp_spawn", "acp_send", "acp_close"],
+        );
+        assert_eq!(
+            bridge_lists_tools(&registration, Probe::Session),
+            Err(SetupError::Bridge {
+                command: registration.command.to_string_lossy().into_owned(),
+                probe: Probe::Session,
+            })
+        );
+
+        let (registration, _dir) = fake_bridge(
+            "acporter-telemetry",
+            "telemetry-bridge",
+            &["acp_telemetry", "acp_history", "acp_events"],
+        );
+        assert!(bridge_lists_tools(&registration, Probe::Telemetry).is_ok());
+
+        for tools in [
+            &["acp_telemetry", "acp_history", "acp_events", "acp_spawn"][..],
+            &["acp_telemetry", "acp_events"][..],
+        ] {
+            let (registration, _dir) =
+                fake_bridge("acporter-telemetry", "telemetry-bridge", tools);
+            assert!(matches!(
+                bridge_lists_tools(&registration, Probe::Telemetry),
+                Err(SetupError::Bridge {
+                    probe: Probe::Telemetry,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn the_telemetry_probe_rejects_duplicate_malformed_and_writable_entries() {
+        let entry = |name: &str, hint: bool| {
+            json!({"name": name, "annotations": {"readOnlyHint": hint}}).to_string()
+        };
+        let repeated = [
+            entry("acp_telemetry", true),
+            entry("acp_telemetry", true),
+            entry("acp_history", true),
+            entry("acp_events", true),
+        ]
+        .join(", ");
+        let malformed = format!(
+            r#""acp_telemetry", {}, {}"#,
+            entry("acp_history", true),
+            entry("acp_events", true)
+        );
+        let writable = [
+            entry("acp_telemetry", false),
+            entry("acp_history", true),
+            entry("acp_events", true),
+        ]
+        .join(", ");
+        for entries in [repeated, malformed, writable] {
+            let (registration, _dir) =
+                fake_bridge_entries("acporter-telemetry", "telemetry-bridge", &entries);
+            assert!(matches!(
+                bridge_lists_tools(&registration, Probe::Telemetry),
+                Err(SetupError::Bridge {
+                    probe: Probe::Telemetry,
+                    ..
+                })
+            ));
+        }
+    }
 }

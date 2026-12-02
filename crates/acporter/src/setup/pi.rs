@@ -9,7 +9,7 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, TOOLS,
+    Classification, ENTRY_SHAPE, Host, Launch, Probe, Registration, SetupError, Snapshot,
     absolute_home, launch_of, parse_mcp_json, reader,
 };
 
@@ -69,7 +69,7 @@ impl Pi {
             }
             None => return Ok(Classification::Absent),
         };
-        let Some(entry) = servers.get("acporter") else {
+        let Some(entry) = servers.get(registration.name) else {
             return Ok(Classification::Absent);
         };
         match launch_of(entry, registration) {
@@ -108,9 +108,11 @@ impl Host for Pi {
 
     fn register(&self, registration: &Registration) -> String {
         format!(
-            "1. Register, in a shell:\n\n```sh\npi mcp add acporter -- {} stdio-bridge\n```\n\nThis writes {}.",
-            registration.command.to_string_lossy(),
-            self.destination.display()
+            "1. Register, in a shell:\n\n```sh\npi mcp add {name} -- {command} {subcommand}\n```\n\nThis writes {}.",
+            self.destination.display(),
+            name = registration.name,
+            command = registration.command.to_string_lossy(),
+            subcommand = registration.subcommand(),
         )
     }
 
@@ -124,7 +126,7 @@ impl Host for Pi {
 
     fn readback(
         &self,
-        _registration: &Registration,
+        registration: &Registration,
         _expected_source: &Path,
     ) -> Result<String, SetupError> {
         // `pi mcp list` exits nonzero when any enabled server is broken, so
@@ -153,7 +155,9 @@ impl Host for Pi {
             .ok_or_else(|| reader("pi mcp list", "the output has no servers list".into()))?;
         let server = servers
             .iter()
-            .find(|server| server.get("name").and_then(Value::as_str) == Some("acporter"))
+            .find(|server| {
+                server.get("name").and_then(Value::as_str) == Some(registration.name)
+            })
             .ok_or_else(|| super::shadow("pi mcp list"))?;
         let enabled = server
             .get("enabled")
@@ -174,8 +178,10 @@ impl Host for Pi {
             return Err(reader("pi mcp list", detail));
         }
         let tools = server.get("tools");
-        let missing: Vec<&str> = TOOLS
-            .into_iter()
+        let missing: Vec<&str> = Probe::of(registration)
+            .tools()
+            .iter()
+            .copied()
             .filter(|tool| !super::has_tool(tools, tool))
             .collect();
         if !missing.is_empty() {
@@ -205,7 +211,7 @@ impl Host for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::test_registration;
+    use crate::setup::tests::{test_registration, test_telemetry_registration};
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -242,6 +248,33 @@ mod tests {
 
     fn table(entries: Value) -> String {
         json!({"mcpServers": {"acporter": entries}}).to_string()
+    }
+
+    #[test]
+    fn the_telemetry_registration_classifies_its_own_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let registration = test_telemetry_registration();
+        let classified = |text: &str| {
+            let host = host(env(&[("PI_CODING_AGENT_DIR", dir.path().to_str().unwrap())])).unwrap();
+            host.classify(&snapshot(text), &registration)
+        };
+        assert_eq!(
+            classified(&table(entry("/bin/acporter", &[]))),
+            Ok(Classification::Absent)
+        );
+        let matching = json!({"mcpServers": {"acporter-telemetry": {"command": "/bin/acporter", "args": ["telemetry-bridge"]}}}).to_string();
+        assert_eq!(
+            classified(&matching),
+            Ok(Classification::Present {
+                source: path.join("mcp.json")
+            })
+        );
+        let conflicting = json!({"mcpServers": {"acporter-telemetry": {"command": "/bin/other", "args": ["telemetry-bridge"]}}}).to_string();
+        assert!(matches!(
+            classified(&conflicting),
+            Err(SetupError::Conflict { .. })
+        ));
     }
 
     #[test]

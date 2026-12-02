@@ -48,10 +48,12 @@ pub(super) fn host(
     })
 }
 
-/// The `mcp_servers.acporter` entry as JSON fields, for omp's base-file import.
+/// The `mcp_servers.<name>` entry as JSON fields, for omp's base-file
+/// import.
 pub(super) fn read_entry(
     bytes: Option<&[u8]>,
     source: &Path,
+    name: &str,
 ) -> Result<Option<Map<String, Value>>, SetupError> {
     let Some(bytes) = bytes else {
         return Ok(None);
@@ -68,7 +70,7 @@ pub(super) fn read_entry(
         Some(servers) => servers.as_table().ok_or_else(|| unknown_shape(source))?,
         None => return Ok(None),
     };
-    let entry = match servers.get("acporter") {
+    let entry = match servers.get(name) {
         Some(entry) => entry.as_table().ok_or_else(|| unknown_shape(source))?,
         None => return Ok(None),
     };
@@ -145,14 +147,14 @@ impl Codex {
     /// The effective entry (base overlaid by the profile file), the raw
     /// profile-layer entry, and whether the base file holds an acporter
     /// entry, so shape errors can tell the two files apart.
-    fn effective(&self, overlay: Option<&[u8]>) -> Result<EntryLayers, SetupError> {
+    fn effective(&self, overlay: Option<&[u8]>, name: &str) -> Result<EntryLayers, SetupError> {
         let Some(_profile) = &self.profile else {
-            let entry = read_entry(overlay, &self.destination)?;
+            let entry = read_entry(overlay, &self.destination, name)?;
             let present = entry.is_some();
             return Ok((entry, None, present));
         };
-        let base = read_entry(read_optional(&self.base)?.as_deref(), &self.base)?;
-        let overlay_entry = read_entry(overlay, &self.destination)?;
+        let base = read_entry(read_optional(&self.base)?.as_deref(), &self.base, name)?;
+        let overlay_entry = read_entry(overlay, &self.destination, name)?;
         let Some(base_entry) = base else {
             return Ok((overlay_entry.clone(), overlay_entry, false));
         };
@@ -171,7 +173,7 @@ impl Codex {
         overlay: Option<&[u8]>,
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
-        let (effective, overlay_entry, base_present) = self.effective(overlay)?;
+        let (effective, overlay_entry, base_present) = self.effective(overlay, registration.name)?;
         let Some(entry) = effective else {
             return Ok(Classification::Absent);
         };
@@ -233,12 +235,15 @@ impl Host for Codex {
     }
 
     fn register(&self, registration: &Registration) -> String {
+        let command = registration.command.to_string_lossy();
         let mut text = format!(
-            "1. Register, in a shell:\n\n```sh\ncodex mcp add acporter -- {} stdio-bridge\n```\n\nThis writes {}.\nSet tool_timeout_sec = {} on [mcp_servers.acporter] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
-            registration.command.to_string_lossy(),
+            "1. Register, in a shell:\n\n```sh\ncodex mcp add {name} -- {command} {subcommand}\n```\n\nThis writes {}.\nSet tool_timeout_sec = {} on [mcp_servers.{name}] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
             self.base.display(),
             TOOL_TIMEOUT_MIN_SECS,
-            self.destination.display()
+            self.destination.display(),
+            name = registration.name,
+            command = command,
+            subcommand = registration.subcommand(),
         );
         if let Some(profile) = &self.profile {
             text.push_str(&format!(
@@ -265,10 +270,23 @@ impl Host for Codex {
         registration: &Registration,
         _expected_source: &Path,
     ) -> Result<String, SetupError> {
-        let args: Vec<&str> = match &self.profile {
-            Some(name) => vec!["--profile", name, "mcp", "get", "acporter", "--json"],
-            None => vec!["mcp", "get", "acporter", "--json"],
+        let args: Vec<String> = match &self.profile {
+            Some(name) => vec![
+                "--profile".into(),
+                name.into(),
+                "mcp".into(),
+                "get".into(),
+                registration.name.into(),
+                "--json".into(),
+            ],
+            None => vec![
+                "mcp".into(),
+                "get".into(),
+                registration.name.into(),
+                "--json".into(),
+            ],
         };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = run_host("codex", &args, Duration::from_secs(60))?;
         if output.code != Some(0) {
             return Err(reader(
@@ -303,6 +321,7 @@ impl Host for Codex {
             ));
         };
         let registered = registration.command.to_string_lossy().into_owned();
+        let subcommand = registration.subcommand();
         let launch_matches = transport.get("type").and_then(Value::as_str) == Some("stdio")
             && transport
                 .get("command")
@@ -311,7 +330,9 @@ impl Host for Codex {
             && transport
                 .get("args")
                 .and_then(Value::as_array)
-                .is_some_and(|args| args.len() == 1 && args[0].as_str() == Some("stdio-bridge"));
+                .is_some_and(|args| {
+                    args.len() == 1 && args[0].as_str() == Some(subcommand.as_ref())
+                });
         if !launch_matches {
             return Err(shadow("codex mcp get"));
         }
@@ -342,7 +363,7 @@ fn timeout_is_sufficient(value: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::setup::snapshot;
-    use crate::setup::tests::test_registration;
+    use crate::setup::tests::{test_registration, test_telemetry_registration};
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
@@ -568,16 +589,20 @@ mod tests {
     #[test]
     fn read_entry_validates_types_for_the_omp_import() {
         let source = Path::new("config.toml");
-        assert_eq!(read_entry(None, source).unwrap(), None);
-        assert_eq!(read_entry(Some(b"# empty\n"), source).unwrap(), None);
+        assert_eq!(read_entry(None, source, "acporter").unwrap(), None);
         assert_eq!(
-            read_entry(Some(b"[mcp_servers]\nother = 1\n"), source).unwrap(),
+            read_entry(Some(b"# empty\n"), source, "acporter").unwrap(),
+            None
+        );
+        assert_eq!(
+            read_entry(Some(b"[mcp_servers]\nother = 1\n"), source, "acporter").unwrap(),
             None
         );
 
         let full = read_entry(
             Some(b"[mcp_servers.acporter]\ncommand = '/bin/acporter'\nargs = ['stdio-bridge']\nenabled = false\n"),
             source,
+            "acporter",
         )
         .unwrap()
         .unwrap();
@@ -588,12 +613,27 @@ mod tests {
         assert_eq!(full.get("args"), Some(&json!(["stdio-bridge"])));
         assert_eq!(full.get("enabled"), Some(&Value::Bool(false)));
 
-        let url_only = read_entry(Some(b"[mcp_servers.acporter]\nurl = 'http://x'\n"), source)
-            .unwrap()
-            .unwrap();
+        let url_only = read_entry(
+            Some(b"[mcp_servers.acporter]\nurl = 'http://x'\n"),
+            source,
+            "acporter",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             url_only.get("url"),
             Some(&Value::String("http://x".to_owned()))
+        );
+
+        // Another name reads only its own table.
+        assert_eq!(
+            read_entry(
+                Some(b"[mcp_servers.acporter]\nurl = 'http://x'\n"),
+                source,
+                "acporter-telemetry",
+            )
+            .unwrap(),
+            None
         );
 
         for broken in [
@@ -604,10 +644,42 @@ mod tests {
             b"\xff",
         ] {
             assert!(matches!(
-                read_entry(Some(broken), source),
+                read_entry(Some(broken), source, "acporter"),
                 Err(SetupError::Unrecognized { .. })
             ));
         }
+    }
+
+    #[test]
+    fn the_telemetry_registration_classifies_its_own_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let base = path.join("config.toml");
+        let host = host_in(&path, None);
+        let registration = test_telemetry_registration();
+        let classified = |entry: &str| {
+            fs::write(&base, format!("[mcp_servers.acporter-telemetry]\n{entry}")).unwrap();
+            host.classify(&snapshot(&base).unwrap(), &registration)
+        };
+
+        // The session entry is absent for the telemetry registration.
+        fs::write(
+            &base,
+            table("command = '/bin/acporter'\nargs = ['stdio-bridge']\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.classify(&snapshot(&base).unwrap(), &registration),
+            Ok(Classification::Absent)
+        );
+        assert_eq!(
+            classified("command = '/bin/acporter'\nargs = ['telemetry-bridge']\n"),
+            Ok(Classification::Present { source: base.clone() })
+        );
+        assert_eq!(
+            classified("command = '/bin/other'\nargs = ['telemetry-bridge']\n"),
+            Err(SetupError::Conflict { source: base.clone() })
+        );
     }
 
     #[test]

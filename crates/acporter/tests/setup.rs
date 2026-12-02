@@ -432,6 +432,299 @@ fn instructions_name_the_registration_and_write_nothing() {
 }
 
 #[test]
+fn telemetry_instructions_print_the_read_only_bridge_and_write_nothing() {
+    for host in ["agy", "codex", "pi", "omp", "dsh", "droid"] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let mut args: Vec<&str> = vec!["setup", host, "--telemetry"];
+        let flag = if host == "dsh" {
+            prepare_dsh(home.path());
+            args.extend(["--profile", "acp"]);
+            " --profile acp"
+        } else {
+            ""
+        };
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{host}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{host}");
+        assert_eq!(tree(home.path()), before, "{host} wrote files");
+        let target = if host == "dsh" {
+            "dsh profile acp"
+        } else {
+            host
+        };
+        assert_line(
+            &output,
+            &format!(
+                "Register acporter-telemetry in {target} as a read-only stdio MCP server."
+            ),
+        );
+        assert_line(
+            &output,
+            &format!("acporter setup {host}{flag} --telemetry --verify"),
+        );
+        match host {
+            "agy" => assert_line(
+                &output,
+                &format!("agy mcp add acporter-telemetry {EXE} telemetry-bridge"),
+            ),
+            "codex" => {
+                assert_line(
+                    &output,
+                    &format!("codex mcp add acporter-telemetry -- {EXE} telemetry-bridge"),
+                );
+                assert_line(
+                    &output,
+                    &format!(
+                        "Set tool_timeout_sec = 1865 on [mcp_servers.acporter-telemetry] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
+                        home.path().join(".codex/config.toml").display()
+                    ),
+                );
+            }
+            "pi" => assert_line(
+                &output,
+                &format!("pi mcp add acporter-telemetry -- {EXE} telemetry-bridge"),
+            ),
+            "omp" => {
+                assert_trimmed_line(&output, "\"acporter-telemetry\": {");
+                assert_trimmed_line(&output, &format!("\"command\": \"{EXE}\","));
+                assert_trimmed_line(&output, "\"args\": [\"telemetry-bridge\"]");
+            }
+            "dsh" => {
+                assert_trimmed_line(&output, "- id: mcp-acporter-telemetry");
+                assert_trimmed_line(&output, "serverName: acporter-telemetry");
+                assert_trimmed_line(&output, "- telemetry-bridge");
+            }
+            "droid" => assert_line(
+                &output,
+                &format!("droid mcp add acporter-telemetry {EXE} telemetry-bridge"),
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn telemetry_flags_reject_fleet_and_repeats_without_writing() {
+    for (args, fragment) in [
+        (
+            vec!["setup", "omp", "--telemetry", "--telemetry"],
+            "invalid arguments",
+        ),
+        (vec!["setup", "omp", "--fleet"], "does not accept --fleet"),
+        (
+            vec!["setup", "omp", "--telemetry", "--fleet"],
+            "does not accept --fleet",
+        ),
+        (
+            vec!["setup", "omp", "--telemetry", "--fleet", "x"],
+            "does not accept --fleet",
+        ),
+        (vec!["setup", "dsh", "--fleet"], "does not accept --fleet"),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{args:?} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(text.starts_with("acporter: "), "{args:?}: {text}");
+        assert!(text.contains(fragment), "{args:?}: {text}");
+        assert_eq!(tree(home.path()), before, "{args:?} wrote files");
+    }
+
+    // The selected profile and telemetry mode both reach the printed command.
+    let home = tempfile::tempdir().expect("temporary home");
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--profile", "work", "--telemetry"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_line(
+        &output,
+        "Register acporter-telemetry in omp profile work as a read-only stdio MCP server.",
+    );
+    assert_line(
+        &output,
+        "acporter setup omp --profile work --telemetry --verify",
+    );
+    assert_line(
+        &output,
+        &format!(
+            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.",
+            home.path()
+                .join(".omp/profiles/work/agent/mcp.json")
+                .display()
+        ),
+    );
+}
+
+#[test]
+fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
+    for (host, args, dsh) in [
+        ("agy", vec!["setup", "agy", "--telemetry", "--verify"], false),
+        (
+            "codex",
+            vec!["setup", "codex", "--telemetry", "--verify"],
+            false,
+        ),
+        ("pi", vec!["setup", "pi", "--telemetry", "--verify"], false),
+        ("omp", vec!["setup", "omp", "--telemetry", "--verify"], false),
+        (
+            "dsh",
+            vec![
+                "setup",
+                "dsh",
+                "--profile",
+                "acp",
+                "--telemetry",
+                "--verify",
+            ],
+            true,
+        ),
+        (
+            "droid",
+            vec!["setup", "droid", "--telemetry", "--verify"],
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        if dsh {
+            prepare_dsh(home.path());
+        }
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{host}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{host} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(
+            text.starts_with(&format!("acporter: setup {host}: ")),
+            "{host}: {text}"
+        );
+        assert!(text.contains("does not register acporter"), "{host}: {text}");
+        assert_eq!(tree(home.path()), before, "{host} verify wrote");
+    }
+
+    // A file holding only the session registration is bare for telemetry.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(home.path(), ".omp/agent", &omp_registration());
+    let before = tree(home.path());
+    let output = run(home.path(), &["setup", "omp", "--telemetry", "--verify"], &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("does not register acporter"));
+    assert_eq!(tree(home.path()), before, "verify wrote");
+
+    // A telemetry entry with another launch is a conflict.
+    let mismatched = |name: &str| {
+        json!({"mcpServers": {name: {"command": "/bin/other", "args": ["telemetry-bridge"]}}})
+            .to_string()
+    };
+    for (host, args, write) in [
+        (
+            "pi",
+            vec!["setup", "pi", "--telemetry", "--verify"],
+            &(|home: &Path| {
+                write_agent_fixture(home, ".pi/agent", &mismatched("acporter-telemetry"))
+            }) as &dyn Fn(&Path) -> PathBuf,
+        ),
+        (
+            "omp",
+            vec!["setup", "omp", "--telemetry", "--verify"],
+            &|home: &Path| {
+                write_agent_fixture(home, ".omp/agent", &mismatched("acporter-telemetry"))
+            },
+        ),
+        (
+            "agy",
+            vec!["setup", "agy", "--telemetry", "--verify"],
+            &|home: &Path| write_agy_fixture(home, &mismatched("acporter-telemetry")),
+        ),
+        (
+            "codex",
+            vec!["setup", "codex", "--telemetry", "--verify"],
+            &|home: &Path| {
+                write_codex_fixture(
+                    home,
+                    "[mcp_servers.acporter-telemetry]\ncommand = \"/bin/other\"\nargs = [\"telemetry-bridge\"]\n",
+                )
+            },
+        ),
+        (
+            "dsh",
+            vec![
+                "setup",
+                "dsh",
+                "--profile",
+                "acp",
+                "--telemetry",
+                "--verify",
+            ],
+            &|home: &Path| {
+                let destination = prepare_dsh(home);
+                fs::write(
+                    &destination,
+                    "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter-telemetry\n    command: /bin/other\n    args:\n      - telemetry-bridge\n",
+                )
+                .expect("fixture written");
+                destination
+            },
+        ),
+        (
+            "droid",
+            vec!["setup", "droid", "--telemetry", "--verify"],
+            &|home: &Path| {
+                write_droid_fixture(
+                    home,
+                    r#"{"mcpServers": {"acporter-telemetry": {"type": "stdio", "command": "/bin/other", "args": ["telemetry-bridge"], "disabled": false}}}"#,
+                )
+            },
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = write(home.path());
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{host}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{host} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(
+            text.starts_with(&format!("acporter: setup {host}: ")),
+            "{host}: {text}"
+        );
+        assert!(
+            text.contains("already registers acporter with a different command"),
+            "{host}: {text}"
+        );
+        assert!(
+            text.contains(destination.to_str().expect("utf-8 destination")),
+            "{host}: {text}"
+        );
+        assert_eq!(tree(home.path()), before, "{host} verify wrote");
+    }
+}
+
+#[test]
 fn profiles_name_their_destination() {
     for env_name in ["", "OMP_PROFILE", "PI_PROFILE"] {
         let home = tempfile::tempdir().expect("temporary home");

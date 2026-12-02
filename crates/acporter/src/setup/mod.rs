@@ -56,6 +56,7 @@ pub enum SetupError {
     },
     Bridge {
         command: String,
+        probe: Probe,
     },
     Reader {
         program: String,
@@ -108,9 +109,11 @@ impl std::fmt::Display for SetupError {
                 home.display()
             ),
             Self::HostUnavailable { program } => write!(formatter, "{program} is not on PATH"),
-            Self::Bridge { command } => write!(
+            Self::Bridge { command, probe } => write!(
                 formatter,
-                "{command} stdio-bridge did not list the session tools"
+                "{command} {} did not list the {} tools",
+                probe.subcommand(),
+                probe.tools_word()
             ),
             Self::Reader { program, detail } => write!(
                 formatter,
@@ -165,10 +168,29 @@ fn state_text(path: &Option<PathBuf>, reason: impl std::fmt::Display) -> String 
     }
 }
 
-/// The command and arguments a host must launch for this binary.
+/// The server identity, command and arguments a host must launch for
+/// this binary: the session bridge, or `--telemetry`'s read-only
+/// telemetry bridge.
 pub(super) struct Registration {
+    pub(super) name: &'static str,
     pub(super) command: OsString,
     pub(super) args: Vec<OsString>,
+}
+
+impl Registration {
+    /// The single bridge argument: `stdio-bridge` or `telemetry-bridge`.
+    fn subcommand(&self) -> std::borrow::Cow<'_, str> {
+        self.args[0].to_string_lossy()
+    }
+
+    /// Whether `args` is exactly this registration's argument list.
+    fn has_args<S: AsRef<str>>(&self, args: &[S]) -> bool {
+        args.len() == self.args.len()
+            && args
+                .iter()
+                .zip(&self.args)
+                .all(|(arg, want)| arg.as_ref() == want.to_string_lossy().as_ref())
+    }
 }
 
 /// The destination file as it exists, with the identity `install` and
@@ -229,6 +251,54 @@ pub(super) const ENTRY_SHAPE: &str = "the acporter entry has an unknown shape";
 /// The four tools the stdio-bridge must list.
 pub(super) const TOOLS: [&str; 4] = ["acp_spawn", "acp_send", "acp_close", "acp_status"];
 
+/// The three tools the telemetry-bridge must list exactly.
+pub(super) const TELEMETRY_TOOLS: [&str; 3] = ["acp_telemetry", "acp_history", "acp_events"];
+
+/// Which bridge `--verify` proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probe {
+    Session,
+    Telemetry,
+}
+
+impl Probe {
+    /// The probe for `registration`'s server identity.
+    pub(super) fn of(registration: &Registration) -> Probe {
+        if registration.name == "acporter-telemetry" {
+            Probe::Telemetry
+        } else {
+            Probe::Session
+        }
+    }
+
+    /// The tool names the probe requires.
+    pub(super) fn tools(self) -> &'static [&'static str] {
+        match self {
+            Probe::Session => &TOOLS,
+            Probe::Telemetry => &TELEMETRY_TOOLS,
+        }
+    }
+
+    /// Whether the listed tools must equal `tools` exactly.
+    fn exact(self) -> bool {
+        matches!(self, Probe::Telemetry)
+    }
+
+    fn subcommand(self) -> &'static str {
+        match self {
+            Probe::Session => "stdio-bridge",
+            Probe::Telemetry => "telemetry-bridge",
+        }
+    }
+
+    fn tools_word(self) -> &'static str {
+        match self {
+            Probe::Session => "session",
+            Probe::Telemetry => "telemetry",
+        }
+    }
+}
+
 pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let Some((name, flags)) = args.split_first() else {
         return Err((2, help::usage_error("setup")));
@@ -238,6 +308,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     };
     let mut profile: Option<String> = None;
     let mut verify = false;
+    let mut telemetry = false;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         let Some(flag) = flag.to_str() else {
@@ -256,6 +327,14 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             }
             "--verify" if verify => return Err((2, help::usage_error("setup"))),
             "--verify" => verify = true,
+            "--telemetry" if telemetry => return Err((2, help::usage_error("setup"))),
+            "--telemetry" => telemetry = true,
+            "--fleet" => {
+                return Err((
+                    2,
+                    format!("setup does not accept --fleet. {}", help::usage("setup")),
+                ))
+            }
             _ => return Err((2, help::usage_error("setup"))),
         }
     }
@@ -332,12 +411,13 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 .map_err(|error| fail(host_name, error))?,
         ),
     };
-    let registration = build_registration().map_err(|error| fail(host_name, error))?;
+    let registration = build_registration(telemetry).map_err(|error| fail(host_name, error))?;
+    let probe = Probe::of(&registration);
     if verify {
-        verify_registration(host_name, host.as_ref(), &registration)
+        verify_registration(host_name, host.as_ref(), &registration, probe)
     } else {
         cli::print_result(
-            instructions(host_name, host.as_ref(), &registration).trim_end_matches('\n'),
+            instructions(host_name, host.as_ref(), &registration, probe).trim_end_matches('\n'),
         )
     }
 }
@@ -348,7 +428,12 @@ fn fail(host_name: &str, error: SetupError) -> (i32, String) {
 
 /// The instruction for one host: what to register, where, and how to
 /// prove it.
-fn instructions(host_name: &str, host: &dyn Host, registration: &Registration) -> String {
+fn instructions(
+    host_name: &str,
+    host: &dyn Host,
+    registration: &Registration,
+    probe: Probe,
+) -> String {
     let target = match host.profile() {
         Some(profile) if host_name == "dsh" => format!("dsh profile {profile}"),
         Some(profile) => format!("{host_name} profile {profile}"),
@@ -358,9 +443,18 @@ fn instructions(host_name: &str, host: &dyn Host, registration: &Registration) -
         .profile()
         .map(|profile| format!(" --profile {profile}"))
         .unwrap_or_default();
+    let telemetry_flag = match probe {
+        Probe::Session => "",
+        Probe::Telemetry => " --telemetry",
+    };
+    let read_only = match probe {
+        Probe::Session => "",
+        Probe::Telemetry => "read-only ",
+    };
     format!(
-        "Register acporter in {target} as a stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag} --verify\n```\n\n{PASS}",
-        host.register(registration)
+        "Register {name} in {target} as a {read_only}stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag}{telemetry_flag} --verify\n```\n\n{PASS}",
+        host.register(registration),
+        name = registration.name
     )
 }
 
@@ -374,6 +468,7 @@ fn verify_registration(
     host_name: &str,
     host: &dyn Host,
     registration: &Registration,
+    probe: Probe,
 ) -> Result<(), (i32, String)> {
     let destination = host.destination().to_path_buf();
     let previous = snapshot(&destination).map_err(|error| fail(host_name, error))?;
@@ -399,7 +494,7 @@ fn verify_registration(
             },
         ));
     }
-    bridge_lists_tools(registration).map_err(|error| fail(host_name, error))?;
+    bridge_lists_tools(registration, probe).map_err(|error| fail(host_name, error))?;
     let evidence = host
         .readback(registration, &source)
         .map_err(|error| fail(host_name, error))?;
@@ -441,7 +536,7 @@ fn is_omp_profile(name: &str) -> bool {
     })
 }
 
-fn build_registration() -> Result<Registration, SetupError> {
+fn build_registration(telemetry: bool) -> Result<Registration, SetupError> {
     let refused = |reason: String| SetupError::Unrecognized {
         source: PathBuf::from("the running binary"),
         reason,
@@ -453,9 +548,15 @@ fn build_registration() -> Result<Registration, SetupError> {
     let command = command
         .to_str()
         .ok_or_else(|| refused("is not valid UTF-8".into()))?;
+    let (name, subcommand) = if telemetry {
+        ("acporter-telemetry", "telemetry-bridge")
+    } else {
+        ("acporter", "stdio-bridge")
+    };
     Ok(Registration {
+        name,
         command: OsString::from(command),
-        args: vec![OsString::from("stdio-bridge")],
+        args: vec![OsString::from(subcommand)],
     })
 }
 
@@ -560,7 +661,7 @@ fn launch_of(entry: &Value, registration: &Registration) -> Launch {
         }
         Some(_) => return Launch::Unknown,
     };
-    if command != registration.command.to_string_lossy() || args != ["stdio-bridge"] {
+    if command != registration.command.to_string_lossy() || !registration.has_args(&args) {
         return Launch::Mismatch;
     }
     Launch::Match
@@ -712,8 +813,17 @@ mod tests {
 
     pub fn test_registration() -> Registration {
         Registration {
+            name: "acporter",
             command: OsString::from("/bin/acporter"),
             args: vec![OsString::from("stdio-bridge")],
+        }
+    }
+
+    pub fn test_telemetry_registration() -> Registration {
+        Registration {
+            name: "acporter-telemetry",
+            command: OsString::from("/bin/acporter"),
+            args: vec![OsString::from("telemetry-bridge")],
         }
     }
 
@@ -787,6 +897,22 @@ mod tests {
         assert_eq!(
             launch_of(&json!({"command": command, "args": [1]}), &registration),
             Launch::Unknown
+        );
+
+        let telemetry = test_telemetry_registration();
+        assert_eq!(
+            launch_of(
+                &json!({"command": command, "args": ["telemetry-bridge"]}),
+                &telemetry
+            ),
+            Launch::Match
+        );
+        assert_eq!(
+            launch_of(
+                &json!({"command": command, "args": ["stdio-bridge"]}),
+                &telemetry
+            ),
+            Launch::Mismatch
         );
     }
 
