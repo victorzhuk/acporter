@@ -8,7 +8,7 @@
 //! workspaces are named by a one-way key derived from the canonical path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,6 +27,7 @@ pub(crate) mod detect;
 pub(crate) mod engine;
 pub(crate) mod export;
 pub(crate) mod history;
+pub(crate) mod journal;
 
 pub(crate) use history::BOUNDS as HISTOGRAM_BOUNDS;
 
@@ -536,6 +537,7 @@ pub(crate) struct Collector {
     next_subscriber: AtomicU64,
     seq: AtomicU64,
     history: Arc<history::History>,
+    journal: Arc<journal::Journal>,
     limits: Limits,
     instance: String,
     started: SystemTime,
@@ -548,12 +550,16 @@ pub(crate) struct Collector {
 
 impl Collector {
     /// Starts the collector. An `Otlp` export with an unusable endpoint is
-    /// a configuration error; `Noop` starts no exporter thread.
+    /// a configuration error; `Noop` starts no exporter thread. The journal
+    /// lives beside the history under `<history dir>/journal`, or stays
+    /// unavailable without a state directory.
     pub(crate) fn start(
         settings: Telemetry,
         limits: Limits,
         history: Arc<history::History>,
         known_sources: BTreeSet<String>,
+        journal_dir: Option<PathBuf>,
+        uid: u32,
     ) -> Result<Arc<Collector>, String> {
         let endpoint = match settings.export {
             Export::Noop => None,
@@ -567,6 +573,7 @@ impl Collector {
         };
         let (findings, engine_findings) = sync_channel(engine::FINDING_QUEUE);
         let engines = engine::Engines::start(&settings.detectors, findings);
+        let journal = journal::Journal::start(history.instance(), journal_dir, uid);
         let collector = Arc::new(Self {
             state: Mutex::new(State::default()),
             publish: Mutex::new(()),
@@ -575,6 +582,7 @@ impl Collector {
             seq: AtomicU64::new(0),
             instance: history.instance().to_owned(),
             history,
+            journal,
             limits,
             started: SystemTime::now(),
             settings,
@@ -911,7 +919,13 @@ impl Collector {
         }
     }
 
-    /// The scoped snapshot of every counter, histogram and worker.
+    /// Drains the journal on the daemon's signal stop path: the queue and
+    /// the pending gap reach the segments before the process exits.
+    pub(crate) fn stop(&self) {
+        self.journal.stop();
+    }
+
+    /// One coherent health sample of the collector state, under one lock.
     pub(crate) fn snapshot(&self, scope: &Scope) -> Value {
         let (key_filter, scope_json) = match scope {
             Scope::Workspace { key, label } => (
@@ -925,6 +939,7 @@ impl Collector {
             "state": health.state,
             "retainedBytes": health.retained_bytes,
             "lastError": health.last_error,
+            "journal": self.journal.health().value(),
         });
         let exporter = self.export_health_json();
         let (sample_age, sampled_at, members) = {
@@ -1215,6 +1230,7 @@ impl Collector {
         observation["instance"] = json!(self.instance);
         observation["atMs"] = json!(system_time_millis(SystemTime::now()));
         self.engines.publish(observation);
+        self.journal.publish(observation);
         let mut dropped = false;
         let mut subscribers = lock(&self.subscribers);
         subscribers.retain_mut(|subscriber| {
@@ -2542,6 +2558,8 @@ mod tests {
             Limits::default(),
             history,
             BTreeSet::from(["peer".to_owned()]),
+            None,
+            0,
         )
         .expect("the collector starts")
     }
@@ -3130,6 +3148,8 @@ mod tests {
             Limits::default(),
             history,
             BTreeSet::from(["peer".to_owned()]),
+            None,
+            0,
         )
         .expect("the collector starts");
         (dir, collector)

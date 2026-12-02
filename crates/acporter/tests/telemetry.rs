@@ -3497,3 +3497,65 @@ impl Drop for VectorFixture {
         }
     }
 }
+
+/// One disposable daemon run: a fixture turn publishes observations, the
+/// signal stop drains the journal, and the persisted event carries the
+/// matching instance and sequence.
+#[ignore]
+#[test]
+fn the_journal_persists_a_fixture_event_and_drains_at_the_signal() {
+    require_prerequisites();
+    let ws = private_dir();
+    let mut daemon = Daemon::start(&[], &[], &[]);
+    // The observer registers before the turn, so the fixture frame set is
+    // known before the signal lands.
+    let stream = observe_stream(&daemon, None, Duration::from_secs(30));
+    ok_of(
+        daemon
+            .client()
+            .call(spawn(ws.path(), "peer", "notify"), CALL),
+    );
+    let frames = stream.stop();
+    let fixture = frames
+        .iter()
+        .find(|frame| frame.get("seq").is_some() && frame.get("instance").is_some())
+        .expect("the turn publishes observations")
+        .clone();
+    let seq = fixture["seq"].as_u64().expect("the sequence");
+    let instance = fixture["instance"]
+        .as_str()
+        .expect("the instance")
+        .to_owned();
+    let kind = fixture["kind"].as_str().expect("the kind").to_owned();
+
+    // The journal reports its drained state while the daemon still runs.
+    let mut client = daemon.client();
+    let health = snapshot_of(&mut client, None)["history"]["journal"].clone();
+    drop(client);
+    assert_eq!(health["state"], "ok", "the live journal stays healthy");
+    assert_eq!(health["dropped"], 0);
+    assert_eq!(health["gaps"], 0);
+
+    let status = daemon.terminate().expect("the daemon process is running");
+    assert!(status.success(), "the signal stop exits cleanly: {status}");
+
+    let root = daemon.telemetry_dir().join("journal");
+    let mut persisted = None;
+    for entry in fs::read_dir(&root).expect("the journal directory") {
+        let path = entry.expect("the entry").path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if value["kind"] == kind && value["seq"] == seq && value["instance"] == instance {
+                persisted = Some(value);
+            }
+        }
+    }
+    let persisted = persisted.expect("the fixture event is persisted in the journal");
+    assert_eq!(persisted["instance"], instance);
+    assert_eq!(persisted["seq"], seq);
+}

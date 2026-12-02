@@ -218,6 +218,18 @@ impl Daemon {
         }
     }
 
+    /// SIGTERM, then wait: the daemon's graceful signal path.
+    pub fn terminate(&mut self) -> Option<ExitStatus> {
+        match self.child.as_mut() {
+            Some(child) => {
+                let _ = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+            }
+            None => return None,
+        }
+        let mut child = self.child.take()?;
+        child.wait().ok()
+    }
+
     pub fn poll_exit(&mut self) -> Option<ExitStatus> {
         self.child.as_mut()?.try_wait().ok().flatten()
     }

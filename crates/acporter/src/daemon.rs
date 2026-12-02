@@ -7,9 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -53,12 +54,15 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 .filter(|value| Path::new(value).is_absolute())
                 .map(|value| PathBuf::from(value).join(".local/state/acporter/telemetry"))
         });
+    let journal_dir = history_dir.as_ref().map(|dir| dir.join("journal"));
     let history = history::History::spawn(history_dir, uid);
     let collector = Collector::start(
         telemetry_settings,
         limits.clone(),
         Arc::clone(&history),
         known_sources.clone(),
+        journal_dir,
+        uid,
     )
     .map_err(|error| (1, format!("cannot start telemetry: {error}")))?;
     let endpoint =
@@ -111,8 +115,53 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     });
 
     eprintln!("acporter: listening on {}", endpoint.socket.display());
-    for stream in endpoint.listener.incoming() {
-        let Ok(stream) = stream else { continue };
+    let (signal_read, signal_write) = match install_signal_pipe() {
+        Ok(ends) => ends,
+        Err(error) => return Err((1, format!("cannot install the signal handlers: {error}"))),
+    };
+    let mut polls = [
+        libc::pollfd {
+            fd: endpoint.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: signal_read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if polls[1].revents & libc::POLLIN != 0 {
+            // Drain every recorded signal, then take the stop path, where
+            // the journal Stop flushes the queue and the pending gap.
+            let mut drained = [0u8; 64];
+            loop {
+                let read = unsafe {
+                    libc::read(polls[1].fd, drained.as_mut_ptr().cast(), drained.len())
+                };
+                if read <= 0 {
+                    break;
+                }
+            }
+            break;
+        }
+        if polls[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+            break;
+        }
+        if polls[0].revents & libc::POLLIN == 0 {
+            continue;
+        }
+        let Ok((stream, _)) = endpoint.listener.accept() else {
+            continue;
+        };
         if !endpoint.admits(&stream) {
             continue;
         }
@@ -155,6 +204,9 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         });
         thread::spawn(move || connection.serve());
     }
+    shared.collector.stop();
+    restore_signal_pipe();
+    drop(signal_write);
     Ok(())
 }
 
@@ -1654,6 +1706,8 @@ mod tests {
             Limits::default(),
             history::History::spawn(None, 0),
             BTreeSet::new(),
+            None,
+            0,
         )
         .expect("the collector starts");
         let (mut mine, theirs) = UnixStream::pair().expect("a socket pair opens");
@@ -1700,6 +1754,8 @@ mod tests {
             Limits::default(),
             history::History::spawn(None, 0),
             BTreeSet::new(),
+            None,
+            0,
         )
         .expect("the collector starts");
         // Initial hello failures stay handshake, and every observation
@@ -2077,5 +2133,95 @@ mod tests {
         assert!(source.chars().count() < slack);
         assert!(measured_of(&multibyte) > ipc::MAX_FRAME);
         assert!(catalog_overflow(&multibyte).is_some());
+    }
+}
+
+/// The self-pipe that records SIGTERM and SIGINT for the listener loop.
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn record_signal(_: libc::c_int) {
+    let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe {
+            libc::write(fd, std::ptr::addr_of!(byte).cast(), 1);
+        }
+    }
+}
+
+/// Installs the SIGTERM and SIGINT self-pipe before the listener loop. The
+/// handler is async-signal-safe (one byte into a nonblocking pipe), and both
+/// ends are closed on exec, so no child inherits them. Returns the read and
+/// write ends.
+fn install_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    SIGNAL_PIPE.store(write_fd, Ordering::SeqCst);
+    let handler_fn: extern "C" fn(libc::c_int) = record_signal;
+    let handler = libc::sigaction {
+        sa_sigaction: handler_fn as usize,
+        sa_mask: unsafe { std::mem::zeroed() },
+        sa_flags: libc::SA_RESTART,
+        sa_restorer: None,
+    };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        if unsafe { libc::sigaction(signal, &handler, std::ptr::null_mut()) } != 0 {
+            let error = io::Error::last_os_error();
+            SIGNAL_PIPE.store(-1, Ordering::SeqCst);
+            unsafe {
+                libc::close(write_fd);
+                libc::close(read_fd);
+            }
+            return Err(error);
+        }
+    }
+    Ok(unsafe {
+        (
+            OwnedFd::from_raw_fd(read_fd),
+            OwnedFd::from_raw_fd(write_fd),
+        )
+    })
+}
+
+/// Restores the default disposition, so a fork of a later run is never bound
+/// to a handler whose pipe is gone.
+fn restore_signal_pipe() {
+    let default = libc::sigaction {
+        sa_sigaction: libc::SIG_DFL as usize,
+        sa_mask: unsafe { std::mem::zeroed() },
+        sa_flags: 0,
+        sa_restorer: None,
+    };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::sigaction(signal, &default, std::ptr::null_mut()) };
+    }
+    SIGNAL_PIPE.store(-1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use std::os::fd::AsRawFd;
+
+    /// The process signal path stays a daemon concern: SIGTERM and SIGINT
+    /// land on the self-pipe the poll loop watches.
+    #[test]
+    fn the_self_pipe_records_a_terminating_signal() {
+        let (read, write) = super::install_signal_pipe().expect("the self-pipe");
+        let _ = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        let mut polls = [libc::pollfd {
+            fd: read.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let ready = unsafe { libc::poll(polls.as_mut_ptr(), 1, 5_000) };
+        assert_eq!(ready, 1, "the signal reaches the self-pipe");
+        let mut byte = [0u8; 1];
+        let count = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(count, 1);
+        drop(write);
+        super::restore_signal_pipe();
     }
 }
