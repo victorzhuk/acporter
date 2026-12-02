@@ -1112,4 +1112,26 @@ set = [{ id = "autonomy_level", value = "auto-medium" }]
         agent.binds[0].set[0].pick,
         Pick::Value("auto-medium".into())
     );
+    assert!(!agent.eligible());
+
+    let (_, registry) = user(
+        r#"[sources.codex]
+command = "codex-acp"
+args = []
+env = ["CODEX_API_KEY", "OPENAI_API_KEY"]
+
+[[agent]]
+name = "z-review-general"
+description = "Reviews a change for acceptance gaps. Read-only."
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{ id = "mode", name = "Read-only" }]
+"#,
+    );
+    let agent = registry.agent("z-review-general").unwrap();
+    assert!(agent.read_only);
+    assert!(agent.binding_is_qualified(&agent.binds[0]));
+    assert!(agent.eligible());
 }

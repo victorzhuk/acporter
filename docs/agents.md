@@ -42,7 +42,25 @@ Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and 
 
 ## Read-only agents
 
-A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount. No binding is qualified in this build.
+A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount, and the daemon refuses the worker's approval requests without prompting the client. This build qualifies one binding: Codex with mode Read-only.
+
+```toml
+[sources.codex]
+command = "codex-acp"
+args = []
+env = ["CODEX_API_KEY", "OPENAI_API_KEY"]
+
+[[agent]]
+name = "z-review-general"
+description = "Reviews a change for acceptance gaps. Read-only."
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{ id = "mode", name = "Read-only" }]
+```
+
+`acporter agents` shows `z-review-general` as `read-only`. The source table is the operator's registration of the Codex ACP adapter; this build packages no Codex profile.
 
 For example, this binding is not qualified:
 
@@ -61,7 +79,7 @@ set = [{ id = "autonomy_level", value = "auto-medium" }]
 
 ## Scope of read-only
 
-The mount covers workspace contents through every tool of the worker. It does not cover paths outside the workspace, provider authentication, session bookkeeping, credential isolation, or a malicious same-user operator.
+The mount covers workspace contents through every tool of the worker. It does not cover paths outside the workspace, provider authentication, session bookkeeping, credential isolation, or a malicious same-user operator. A read-only worker also cannot reach the user runtime directory, so its commands cannot start another unit to write for it. Other same-user sockets are not covered.
 
 ## List the catalog
 
@@ -78,7 +96,15 @@ The table lists configured sources after the agent rows. Qualification does not 
 
 ## Acceptance record
 
-The read-only qualification proof did not run, so no binding is qualified. Qualify the exact bundle again after a Codex update or a source profile change.
+Qualified on 2026-12-02 against Codex CLI 0.173.0 through `@agentclientprotocol/codex-acp` 2.9.0.
+
+```text
+READONLY_TURNS | first | edit=1 | execute=2 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_TURNS | later | edit=1 | execute=0 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=not-run | readonly=pass | later=pass | control=not-run
+```
+
+Each turn ran the qualified Read-only binding through the production launch path, which mounts the workspace read-only and hides the user runtime directory. Each turn met one denied write and one approval request that the daemon refused without prompting the client, then stopped with `cancelled`; the workspace stayed unchanged. An earlier staged run had shown the mount itself refusing Codex: with its default sandbox enabled, Codex CLI 0.173.0 could not start its shell tool on the read-only mount because its bubblewrap sandbox failed to create the workspace `.git` entry. Qualify the exact bundle again after a Codex update or a source profile change.
 
 ## Rollback
 
