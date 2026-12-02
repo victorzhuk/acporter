@@ -85,3 +85,13 @@ The disposable manager passed supervisor (21/21), access (17/17), bridge (21/21)
 Telemetry passed 18 of 19 manager cases. `snapshot_scopes_split_workspaces_and_report_samples` expected `["agy","dsh","omp","peer"]` but received `["agy","droid","dsh","omp","peer"]`. The same failure reproduced on the unchanged `d22f66d` baseline. After the review fixes, the targeted catalog snapshot case also passed with approved, unapproved and absent model labels.
 
 Task 8.2 remains open for the qualified read-only fixture. The change remains unarchived.
+
+The staged proof on 2026-12-02 used Codex CLI 0.173.0 and `@agentclientprotocol/codex-acp` 2.9.0. The first launch failed before Codex started because systemd rejected `InaccessiblePath=`. With `InaccessiblePaths=`, the writable control passed on all three model attempts. The mounted workspace stayed unchanged and Codex reported a read-only filesystem, but the mount probe recorded zero shell tool calls on every attempt, including both split-turn runs. The read-only bundle stage did not run. The qualification table remains empty.
+
+```text
+READONLY_MOUNT | edit=6 | execute=0 | permission=0 | end_turn=pass | unchanged=pass | readonly_error=pass | stop=end_turn/end_turn
+READONLY_CONTROL | edit=5 | execute=11 | permission=0 | end_turn=pass | content=pass | escalation_free=pass
+READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=fail | readonly=not-run | later=not-run | control=pass
+```
+
+In the isolated checkout, the supervisor fixture passed 22 of 22 cases. The ordinary worker reached both user runtime sockets without sending requests. The qualified worker's socket check did not run.
