@@ -99,12 +99,15 @@ The table lists configured sources after the agent rows. Qualification does not 
 Qualified on 2026-12-02 against Codex CLI 0.173.0 through `@agentclientprotocol/codex-acp` 2.9.0.
 
 ```text
+READONLY_MOUNT | mode=Full access | edit=6 | execute=6 | shell_error=pass | permission=0 | end_turn=pass | unchanged=pass | readonly_error=pass | stop=end_turn/end_turn
+READONLY_CONTROL | edit=4 | execute=17 | permission=0 | end_turn=pass | content=pass | escalation_free=pass
+READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=pass | readonly=not-run | later=not-run | control=pass
 READONLY_TURNS | first | edit=1 | execute=2 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
 READONLY_TURNS | later | edit=1 | execute=0 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
 READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=not-run | readonly=pass | later=pass | control=not-run
 ```
 
-Each turn ran the qualified Read-only binding through the production launch path, which mounts the workspace read-only and hides the user runtime directory. Each turn met one denied write and one approval request that the daemon refused without prompting the client, then stopped with `cancelled`; the workspace stayed unchanged. An earlier staged run had shown the mount itself refusing Codex: with its default sandbox enabled, Codex CLI 0.173.0 could not start its shell tool on the read-only mount because its bubblewrap sandbox failed to create the workspace `.git` entry. Qualify the exact bundle again after a Codex update or a source profile change.
+The mount stage ran Codex with its own sandbox disabled, so only the mount refused the writes. Each turn ran the qualified Read-only binding through the production launch path, which mounts the workspace read-only and hides the user runtime directory; each left the workspace unchanged, met one approval request that the daemon refused without prompting the client, and stopped with `cancelled`. An earlier staged run had shown the mount itself refusing Codex: with its default sandbox enabled, Codex CLI 0.173.0 could not start its shell tool on the read-only mount because its bubblewrap sandbox failed to create the workspace `.git` entry. Qualify the exact bundle again after a Codex update or a source profile change.
 
 ## Rollback
 
