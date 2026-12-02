@@ -5,6 +5,7 @@ use std::{
     fmt,
     io::{self, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -19,7 +20,39 @@ pub const REVISION: u64 = 1;
 /// The daemon build identity reported in the hello reply.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, observe, interrupt, kill, message, agents";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, history, events, observe, interrupt, kill, message, agents";
+const EVENTS_DEFAULT_LIMIT: u64 = 500;
+const EVENTS_MAX_LIMIT: u64 = 2000;
+const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
+const HISTORY_FIELDS: [&str; 11] = [
+    "id",
+    "op",
+    "cwd",
+    "workspace",
+    "source",
+    "agent",
+    "controller",
+    "from",
+    "to",
+    "cursor",
+    "limit",
+];
+const EVENTS_FIELDS: [&str; 14] = [
+    "id",
+    "op",
+    "cwd",
+    "workspace",
+    "from",
+    "to",
+    "source",
+    "agent",
+    "controller",
+    "instance",
+    "worker",
+    "kind",
+    "limit",
+    "cursor",
+];
 const WORKER_MESSAGE: &str = "worker must be a positive integer";
 const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
 const UPDATE_TEXT_CUT: usize = 256;
@@ -75,10 +108,26 @@ pub enum Request {
         cwd: Option<String>,
         workspace: Option<String>,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
         from: Option<u64>,
         to: Option<u64>,
         cursor: Option<String>,
         limit: Option<u64>,
+    },
+    Events {
+        cwd: Option<PathBuf>,
+        workspace: Option<String>,
+        from: u64,
+        to: Option<u64>,
+        source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
+        instance: Option<String>,
+        worker: Option<u64>,
+        kind: Option<String>,
+        limit: u64,
+        cursor: Option<String>,
     },
     Observe {
         cwd: Option<String>,
@@ -142,34 +191,8 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             };
             Ok(Input::Request(id, request))
         }
-        "history" => {
-            let id = id_of(object)?;
-            let cursor = optional_string(object, "cursor", "cursor must be a non-empty string")?;
-            let from = optional_u64(object, "from", "from must be a non-negative integer")?;
-            let to = optional_u64(object, "to", "to must be a non-negative integer")?;
-            let limit = optional_u64(object, "limit", "limit must be a non-negative integer")?;
-            if cursor.is_some() && (from.is_some() || to.is_some() || limit.is_some()) {
-                return Err("a cursor page carries no from, to or limit");
-            }
-            let cwd = optional_cwd(object)?;
-            let workspace =
-                optional_string(object, "workspace", "workspace must be a non-empty string")?;
-            if cwd.is_some() && workspace.is_some() {
-                return Err("a history request takes cwd or workspace, not both");
-            }
-            Ok(Input::Request(
-                id,
-                Request::History {
-                    cwd,
-                    workspace,
-                    source: optional_string(object, "source", "source must be a non-empty string")?,
-                    from,
-                    to,
-                    cursor,
-                    limit,
-                },
-            ))
-        }
+        "history" => Ok(Input::Request(id_of(object)?, history_of(object)?)),
+        "events" => Ok(Input::Request(id_of(object)?, events_of(object)?)),
         "decision" => Ok(Input::Decision {
             id: id_of(object)?,
             action: action_of(object)?,
@@ -227,6 +250,129 @@ fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static
             handle: string_of(object, "handle", "handle must be a string")?,
         }),
     }
+}
+
+fn history_of(object: &Map<String, Value>) -> Result<Request, &'static str> {
+    if object
+        .keys()
+        .any(|key| !HISTORY_FIELDS.contains(&key.as_str()))
+    {
+        return Err("a history request carries an unknown field");
+    }
+    let cursor = optional_string(object, "cursor", "cursor must be a non-empty string")?;
+    let from = optional_u64(object, "from", "from must be a non-negative integer")?;
+    let to = optional_u64(object, "to", "to must be a non-negative integer")?;
+    let limit = optional_u64(object, "limit", "limit must be a non-negative integer")?;
+    if cursor.is_some() && (from.is_some() || to.is_some() || limit.is_some()) {
+        return Err("a cursor page carries no from, to or limit");
+    }
+    let cwd = optional_cwd(object)?;
+    let workspace = optional_string(object, "workspace", "workspace must be a non-empty string")?;
+    if cwd.is_some() && workspace.is_some() {
+        return Err("a history request takes cwd or workspace, not both");
+    }
+    Ok(Request::History {
+        cwd,
+        workspace,
+        source: optional_string(object, "source", "source must be a non-empty string")?,
+        agent: optional_string(object, "agent", "agent must be a non-empty string")?,
+        controller: optional_string(
+            object,
+            "controller",
+            "controller must be a non-empty string",
+        )?,
+        from,
+        to,
+        cursor,
+        limit,
+    })
+}
+
+fn events_of(object: &Map<String, Value>) -> Result<Request, &'static str> {
+    if object
+        .keys()
+        .any(|key| !EVENTS_FIELDS.contains(&key.as_str()))
+    {
+        return Err("an events request carries an unknown field");
+    }
+    let cwd = optional_cwd(object)?.map(PathBuf::from);
+    let workspace = optional_string(object, "workspace", "workspace must be a non-empty string")?;
+    if cwd.is_some() && workspace.is_some() {
+        return Err("an events request takes cwd or workspace, not both");
+    }
+    let source = optional_string(object, "source", "source must be a non-empty string")?;
+    let agent = optional_string(object, "agent", "agent must be a non-empty string")?;
+    let controller = optional_string(
+        object,
+        "controller",
+        "controller must be a non-empty string",
+    )?;
+    let instance = optional_string(object, "instance", "instance must be a non-empty string")?;
+    let kind = optional_string(object, "kind", "kind must be a non-empty string")?;
+    let worker = match object.get("worker") {
+        None | Some(Value::Null) => None,
+        Some(value) => value
+            .as_u64()
+            .filter(|worker| *worker > 0)
+            .map(Some)
+            .ok_or(WORKER_MESSAGE)?,
+    };
+    let cursor = optional_string(object, "cursor", "cursor must be a non-empty string")?;
+    if worker.is_some() && instance.is_none() {
+        return Err("a worker filter requires its instance");
+    }
+    if cursor.is_some() {
+        let carries_window = ["from", "to", "limit"]
+            .iter()
+            .any(|field| object.get(*field).is_some_and(|value| !value.is_null()));
+        if carries_window {
+            return Err("a cursor page carries no from, to or limit");
+        }
+        return Ok(Request::Events {
+            cwd,
+            workspace,
+            from: 0,
+            to: None,
+            source,
+            agent,
+            controller,
+            instance,
+            worker,
+            kind,
+            limit: 0,
+            cursor,
+        });
+    }
+    let from = optional_u64(object, "from", "an events request needs from")?
+        .ok_or("an events request needs from")?;
+    let to = optional_u64(object, "to", "to must not precede from")?;
+    if let Some(to) = to {
+        if to < from {
+            return Err("to must not precede from");
+        }
+        if to - from > EVENTS_MAX_WINDOW {
+            return Err("an events window spans at most 24 hours");
+        }
+    }
+    let limit = match optional_u64(object, "limit", "limit must be between 1 and 2000")? {
+        Some(limit) if (1..=EVENTS_MAX_LIMIT).contains(&limit) => limit,
+        Some(_) => return Err("limit must be between 1 and 2000"),
+        None => EVENTS_DEFAULT_LIMIT,
+    };
+    Ok(Request::Events {
+        cwd,
+        workspace,
+        from,
+        to,
+        source,
+        agent,
+        controller,
+        instance,
+        worker,
+        kind,
+        limit,
+        cursor: None,
+    })
 }
 
 fn id_of(object: &Map<String, Value>) -> Result<u64, &'static str> {
@@ -523,6 +669,8 @@ impl Request {
                 cwd,
                 workspace,
                 source,
+                agent,
+                controller,
                 from,
                 to,
                 cursor,
@@ -538,6 +686,12 @@ impl Request {
                 if let Some(source) = source {
                     frame["source"] = json!(source);
                 }
+                if let Some(agent) = agent {
+                    frame["agent"] = json!(agent);
+                }
+                if let Some(controller) = controller {
+                    frame["controller"] = json!(controller);
+                }
                 if let Some(from) = from {
                     frame["from"] = json!(from);
                 }
@@ -549,6 +703,59 @@ impl Request {
                 }
                 if let Some(limit) = limit {
                     frame["limit"] = json!(limit);
+                }
+                line(&frame)
+            }
+            Request::Events {
+                cwd,
+                workspace,
+                from,
+                to,
+                source,
+                agent,
+                controller,
+                instance,
+                worker,
+                kind,
+                limit,
+                cursor,
+            } => {
+                let mut frame = json!({ "id": id, "op": "events" });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                if let Some(workspace) = workspace {
+                    frame["workspace"] = json!(workspace);
+                }
+                if cursor.is_none() {
+                    frame["from"] = json!(from);
+                    if *limit > 0 {
+                        frame["limit"] = json!(limit);
+                    }
+                }
+                if let Some(to) = to {
+                    frame["to"] = json!(to);
+                }
+                if let Some(source) = source {
+                    frame["source"] = json!(source);
+                }
+                if let Some(agent) = agent {
+                    frame["agent"] = json!(agent);
+                }
+                if let Some(controller) = controller {
+                    frame["controller"] = json!(controller);
+                }
+                if let Some(instance) = instance {
+                    frame["instance"] = json!(instance);
+                }
+                if let Some(worker) = worker {
+                    frame["worker"] = json!(worker);
+                }
+                if let Some(kind) = kind {
+                    frame["kind"] = json!(kind);
+                }
+                if let Some(cursor) = cursor {
+                    frame["cursor"] = json!(cursor);
                 }
                 line(&frame)
             }
@@ -939,7 +1146,7 @@ mod tests {
         );
         assert_eq!(
             parse(
-                &json!({"id":15,"op":"history","cwd":"/ws","source":"peer","from":1,"to":2,"limit":30})
+                &json!({"id":15,"op":"history","cwd":"/ws","source":"peer","agent":"reviewer","controller":"lead","from":1,"to":2,"limit":30})
             ),
             Ok(Input::Request(
                 15,
@@ -947,6 +1154,8 @@ mod tests {
                     cwd: Some("/ws".into()),
                     workspace: None,
                     source: Some("peer".into()),
+                    agent: Some("reviewer".into()),
+                    controller: Some("lead".into()),
                     from: Some(1),
                     to: Some(2),
                     cursor: None,
@@ -962,6 +1171,8 @@ mod tests {
                     cwd: None,
                     workspace: None,
                     source: None,
+                    agent: None,
+                    controller: None,
                     from: None,
                     to: None,
                     cursor: Some("ab".into()),
@@ -977,6 +1188,8 @@ mod tests {
                     cwd: None,
                     workspace: Some("k".into()),
                     source: None,
+                    agent: None,
+                    controller: None,
                     from: None,
                     to: None,
                     cursor: None,
@@ -1033,10 +1246,226 @@ mod tests {
                 json!({"id":12,"op":"history","cwd":"/ws","workspace":"k"}),
                 "a history request takes cwd or workspace, not both",
             ),
+            (
+                json!({"id":13,"op":"history","agent":""}),
+                "agent must be a non-empty string",
+            ),
+            (
+                json!({"id":14,"op":"history","controller":7}),
+                "controller must be a non-empty string",
+            ),
+            (
+                json!({"id":15,"op":"history","frobnicate":1}),
+                "a history request carries an unknown field",
+            ),
             (json!({"id":9,"op":"frobnicate"}), OP_MESSAGE),
         ] {
             assert_eq!(parse(&frame), Err(message), "frame {frame}");
         }
+    }
+
+    #[test]
+    fn parse_accepts_events_requests() {
+        assert_eq!(
+            parse(&json!({
+                "id": 21, "op": "events", "cwd": "/ws", "from": 10, "to": 20,
+                "source": "peer", "agent": "reviewer", "controller": "lead",
+                "instance": "abc", "worker": 2, "kind": "turn_ended", "limit": 50
+            })),
+            Ok(Input::Request(
+                21,
+                Request::Events {
+                    cwd: Some("/ws".into()),
+                    workspace: None,
+                    from: 10,
+                    to: Some(20),
+                    source: Some("peer".into()),
+                    agent: Some("reviewer".into()),
+                    controller: Some("lead".into()),
+                    instance: Some("abc".into()),
+                    worker: Some(2),
+                    kind: Some("turn_ended".into()),
+                    limit: 50,
+                    cursor: None,
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":22,"op":"events","workspace":"k","cursor":"abc-1"})),
+            Ok(Input::Request(
+                22,
+                Request::Events {
+                    cwd: None,
+                    workspace: Some("k".into()),
+                    from: 0,
+                    to: None,
+                    source: None,
+                    agent: None,
+                    controller: None,
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    limit: 0,
+                    cursor: Some("abc-1".into()),
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":23,"op":"events","from":0})),
+            Ok(Input::Request(
+                23,
+                Request::Events {
+                    cwd: None,
+                    workspace: None,
+                    from: 0,
+                    to: None,
+                    source: None,
+                    agent: None,
+                    controller: None,
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    limit: 500,
+                    cursor: None,
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&json!({"id":24,"op":"events","from":7,"to":7})),
+            Ok(Input::Request(
+                24,
+                Request::Events {
+                    cwd: None,
+                    workspace: None,
+                    from: 7,
+                    to: Some(7),
+                    source: None,
+                    agent: None,
+                    controller: None,
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    limit: 500,
+                    cursor: None,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_events_requests() {
+        for (frame, message) in [
+            (
+                json!({"id":1,"op":"events","from":0,"cwd":"/ws","workspace":"k"}),
+                "an events request takes cwd or workspace, not both",
+            ),
+            (
+                json!({"id":2,"op":"events","from":0,"frobnicate":1}),
+                "an events request carries an unknown field",
+            ),
+            (
+                json!({"id":3,"op":"events"}),
+                "an events request needs from",
+            ),
+            (
+                json!({"id":4,"op":"events","from":-1}),
+                "an events request needs from",
+            ),
+            (
+                json!({"id":5,"op":"events","from":5,"to":4}),
+                "to must not precede from",
+            ),
+            (
+                json!({"id":6,"op":"events","from":0,"to":86_400_001}),
+                "an events window spans at most 24 hours",
+            ),
+            (
+                json!({"id":7,"op":"events","from":0,"limit":0}),
+                "limit must be between 1 and 2000",
+            ),
+            (
+                json!({"id":8,"op":"events","from":0,"limit":2001}),
+                "limit must be between 1 and 2000",
+            ),
+            (
+                json!({"id":9,"op":"events","from":0,"worker":1}),
+                "a worker filter requires its instance",
+            ),
+            (
+                json!({"id":10,"op":"events","cursor":"i-1","from":0}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":11,"op":"events","cursor":"i-1","to":1}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":12,"op":"events","cursor":"i-1","limit":1}),
+                "a cursor page carries no from, to or limit",
+            ),
+            (
+                json!({"id":13,"op":"events","from":0,"agent":""}),
+                "agent must be a non-empty string",
+            ),
+            (
+                json!({"id":14,"op":"events","from":0,"controller":""}),
+                "controller must be a non-empty string",
+            ),
+        ] {
+            assert_eq!(parse(&frame), Err(message), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn request_frames_round_trip() {
+        let history = Request::History {
+            cwd: None,
+            workspace: Some("k".into()),
+            source: Some("peer".into()),
+            agent: Some("reviewer".into()),
+            controller: Some("lead".into()),
+            from: Some(1),
+            to: Some(2),
+            cursor: None,
+            limit: Some(30),
+        };
+        assert_round_trip(history, 31);
+        let events = Request::Events {
+            cwd: Some("/ws".into()),
+            workspace: None,
+            from: 4,
+            to: Some(9),
+            source: Some("peer".into()),
+            agent: Some("reviewer".into()),
+            controller: Some("lead".into()),
+            instance: Some("i".into()),
+            worker: Some(2),
+            kind: Some("turn_ended".into()),
+            limit: 7,
+            cursor: None,
+        };
+        assert_round_trip(events, 32);
+        let page = Request::Events {
+            cwd: None,
+            workspace: None,
+            from: 0,
+            to: None,
+            source: Some("peer".into()),
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+            limit: 0,
+            cursor: Some("i-0123".into()),
+        };
+        assert_round_trip(page, 33);
+    }
+
+    fn assert_round_trip(request: Request, id: u64) {
+        let frame = request.frame(id);
+        let value: Value = serde_json::from_str(frame.trim_end()).expect("the frame is JSON");
+        assert_eq!(parse(&value), Ok(Input::Request(id, request)));
     }
 
     #[test]

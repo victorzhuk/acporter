@@ -229,6 +229,18 @@ pub(crate) struct MinuteBody {
     pub rejections: [u64; 4],
     /// ipc, acp.
     pub backpressure: [u64; 2],
+    /// `<kind>.<status>` counts.
+    pub tools: BTreeMap<String, u64>,
+    /// allow, reject, expiry, cancel, other.
+    pub decisions: [u64; 5],
+    pub prompt_bytes: u64,
+    pub answer_bytes: u64,
+    pub workers_started: u64,
+    pub workers_closed: u64,
+    /// Samples redirected to the overflow bucket.
+    pub coverage_labels: u64,
+    /// Tool keys skipped as unattributable.
+    pub coverage_tools: u64,
 }
 
 impl MinuteBody {
@@ -374,6 +386,8 @@ pub(crate) enum Query {
     First {
         partition: Partition,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
         from: Option<u64>,
         to: Option<u64>,
         limit: Option<u64>,
@@ -382,6 +396,8 @@ pub(crate) enum Query {
         cursor: String,
         cwd_key: Option<String>,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
     },
 }
 
@@ -455,6 +471,9 @@ pub(crate) struct History {
     available: Arc<AtomicBool>,
     health: Arc<Mutex<Health>>,
     workspaces: Arc<Mutex<BTreeMap<String, (PathBuf, String)>>>,
+    cursors: Arc<Mutex<Cursors>>,
+    /// The per-run daemon instance id, shared with the collector snapshot.
+    instance: String,
 }
 
 impl History {
@@ -467,6 +486,9 @@ impl History {
             last_error: None,
         }));
         let workspaces = Arc::new(Mutex::new(BTreeMap::new()));
+        let instance =
+            random_hex(16).unwrap_or_else(|| format!("{:032x}", unix_seconds(SystemTime::now())));
+        let cursors = Arc::new(Mutex::new(Cursors::new(instance.clone())));
         let writer = Writer {
             root: dir,
             uid,
@@ -475,7 +497,7 @@ impl History {
             health: Arc::clone(&health),
             workspaces: Arc::clone(&workspaces),
             lost: Vec::new(),
-            cursors: Cursors::default(),
+            cursors: Arc::clone(&cursors),
         };
         let mut writer = writer;
         writer.recover();
@@ -489,6 +511,8 @@ impl History {
             available,
             health,
             workspaces,
+            cursors,
+            instance,
         })
     }
 
@@ -547,6 +571,15 @@ impl History {
         Arc::clone(&self.workspaces)
     }
 
+    pub(crate) fn cursors(&self) -> Arc<Mutex<Cursors>> {
+        Arc::clone(&self.cursors)
+    }
+
+    /// The per-run daemon instance id; also the prefix of every cursor token.
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
+    }
+
     fn send(&self, command: Command) -> bool {
         if !self.available.load(Ordering::Relaxed) {
             return false;
@@ -563,7 +596,7 @@ struct Writer {
     health: Arc<Mutex<Health>>,
     workspaces: Arc<Mutex<BTreeMap<String, (PathBuf, String)>>>,
     lost: Vec<LostRange>,
-    cursors: Cursors,
+    cursors: Arc<Mutex<Cursors>>,
 }
 
 struct LostRange {
@@ -574,25 +607,71 @@ struct LostRange {
     gap_written: bool,
 }
 
-#[derive(Default)]
-struct Cursors {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operation {
+    History,
+    Events,
+}
+
+/// The newest row of an event page; the next page continues strictly below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EventPosition {
+    pub at_ms: u64,
+    pub instance: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    pub operation: Operation,
+    pub key: Option<String>,
+    pub source: Option<String>,
+    pub agent: Option<String>,
+    pub controller: Option<String>,
+    pub instance: Option<String>,
+    pub worker: Option<u64>,
+    pub kind: Option<String>,
+    pub from: u64,
+    pub to: u64,
+    pub floor: u64,
+    pub limit: u64,
+    pub position: Option<EventPosition>,
+}
+
+/// The fields a continuation request must repeat to reuse a token.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Binding<'a> {
+    pub operation: Operation,
+    pub key: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub agent: Option<&'a str>,
+    pub controller: Option<&'a str>,
+    pub instance: Option<&'a str>,
+    pub worker: Option<u64>,
+    pub kind: Option<&'a str>,
+}
+
+/// The continuation tokens of one daemon run, oldest evicted first.
+pub(crate) struct Cursors {
+    instance: String,
     order: VecDeque<String>,
     table: HashMap<String, Cursor>,
 }
 
-#[derive(Clone)]
-struct Cursor {
-    key: Option<String>,
-    source: Option<String>,
-    floor: u64,
-    from: u64,
-    limit: u64,
-}
-
 impl Cursors {
-    fn insert(&mut self, cursor: Cursor) -> String {
-        let token =
-            random_hex(16).unwrap_or_else(|| format!("{:032x}", unix_seconds(SystemTime::now())));
+    pub(crate) fn new(instance: String) -> Cursors {
+        Cursors {
+            instance,
+            order: VecDeque::new(),
+            table: HashMap::new(),
+        }
+    }
+
+    /// Stores one continuation and returns its token. A failure to gather
+    /// entropy yields no token, so the page ends without a cursor.
+    pub(crate) fn insert(&mut self, cursor: Cursor) -> Option<String> {
+        let suffix = random_hex(16)?;
+        let token = format!("{}-{suffix}", self.instance);
         while self.order.len() >= CURSOR_CAP {
             if let Some(oldest) = self.order.pop_front() {
                 self.table.remove(&oldest);
@@ -600,12 +679,37 @@ impl Cursors {
         }
         self.order.push_back(token.clone());
         self.table.insert(token.clone(), cursor);
-        token
+        Some(token)
     }
 
-    fn remove(&mut self, token: &str) {
-        self.table.remove(token);
+    /// Consumes the token when its instance, operation and filters match the
+    /// request. A token for another instance or binding survives the attempt.
+    pub(crate) fn take(
+        &mut self,
+        token: &str,
+        binding: &Binding<'_>,
+    ) -> Result<Cursor, HistoryError> {
+        match token.split_once('-') {
+            Some((prefix, suffix)) if prefix == self.instance && !suffix.is_empty() => {}
+            _ => return Err(HistoryError::ForeignCursor),
+        }
+        let Some(cursor) = self.table.get(token) else {
+            return Err(HistoryError::ExpiredCursor);
+        };
+        let binds = cursor.operation == binding.operation
+            && cursor.key.as_deref() == binding.key
+            && cursor.source.as_deref() == binding.source
+            && cursor.agent.as_deref() == binding.agent
+            && cursor.controller.as_deref() == binding.controller
+            && cursor.instance.as_deref() == binding.instance
+            && cursor.worker == binding.worker
+            && cursor.kind.as_deref() == binding.kind;
+        if !binds {
+            return Err(HistoryError::ForeignCursor);
+        }
+        let cursor = self.table.remove(token).expect("the cursor was found");
         self.order.retain(|existing| existing != token);
+        Ok(cursor)
     }
 }
 
@@ -909,15 +1013,19 @@ impl Writer {
             Query::First {
                 partition,
                 source,
+                agent,
+                controller,
                 from,
                 to,
                 limit,
-            } => self.page_first(partition, source, from, to, limit),
+            } => self.page_first(partition, source, agent, controller, from, to, limit),
             Query::Next {
                 cursor,
                 cwd_key,
                 source,
-            } => self.page_next(&cursor, cwd_key, source),
+                agent,
+                controller,
+            } => self.page_next(&cursor, cwd_key, source, agent, controller),
         }
     }
 
@@ -933,10 +1041,15 @@ impl Writer {
         &mut self,
         partition: Partition,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
         from: Option<u64>,
         to: Option<u64>,
         limit: Option<u64>,
     ) -> Result<Page, HistoryError> {
+        if agent.is_some() || controller.is_some() {
+            return Err(HistoryError::Unavailable);
+        }
         let limit = limit.unwrap_or(60).clamp(1, 360);
         let to_limit = to.unwrap_or_else(now_minute);
         let floor = from.unwrap_or(to_limit.saturating_sub(limit));
@@ -968,15 +1081,28 @@ impl Writer {
             self.uid,
         );
         let findings = findings_between(&root, &partition, start, to_limit, self.uid);
-        let cursor = (start > floor).then(|| {
-            self.cursors.insert(Cursor {
-                key: key.clone(),
-                source: source.clone(),
-                floor,
-                from: start,
-                limit,
-            })
-        });
+        let cursor = if start > floor {
+            self.cursors
+                .lock()
+                .expect("history cursors")
+                .insert(Cursor {
+                    operation: Operation::History,
+                    key: key.clone(),
+                    source: source.clone(),
+                    agent: agent.clone(),
+                    controller: controller.clone(),
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    from: start,
+                    to: to_limit,
+                    floor,
+                    limit,
+                    position: None,
+                })
+        } else {
+            None
+        };
         Ok(Page {
             key,
             label,
@@ -993,13 +1119,24 @@ impl Writer {
         token: &str,
         cwd_key: Option<String>,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
     ) -> Result<Page, HistoryError> {
-        let Some(cursor) = self.cursors.table.get(token).cloned() else {
-            return Err(HistoryError::ForeignCursor);
+        let binding = Binding {
+            operation: Operation::History,
+            key: cwd_key.as_deref(),
+            source: source.as_deref(),
+            agent: agent.as_deref(),
+            controller: controller.as_deref(),
+            instance: None,
+            worker: None,
+            kind: None,
         };
-        if cursor.key != cwd_key || cursor.source != source {
-            return Err(HistoryError::ForeignCursor);
-        }
+        let cursor = self
+            .cursors
+            .lock()
+            .expect("history cursors")
+            .take(token, &binding)?;
         let Some(root) = self.root.clone() else {
             return Err(HistoryError::Unavailable);
         };
@@ -1012,10 +1149,8 @@ impl Writer {
         let start = cursor.floor.max(to_limit.saturating_sub(limit));
         let oldest = oldest_segment_hour(&root, &partition);
         if oldest.is_none_or(|hour| start / 60 < hour) {
-            self.cursors.remove(token);
             return Err(HistoryError::ExpiredCursor);
         }
-        self.cursors.remove(token);
         let (key, label) = match &partition {
             Partition::Workspace(key) => (Some(key.clone()), self.label_of(key)),
             Partition::Daemon => (None, None),
@@ -1035,15 +1170,28 @@ impl Writer {
                 findings_between(&root, &partition, start, to_limit, self.uid),
             )
         };
-        let next = (start > cursor.floor && start < to_limit).then(|| {
-            self.cursors.insert(Cursor {
-                key: cursor.key.clone(),
-                source: cursor.source.clone(),
-                floor: cursor.floor,
-                from: start,
-                limit,
-            })
-        });
+        let next = if start > cursor.floor && start < to_limit {
+            self.cursors
+                .lock()
+                .expect("history cursors")
+                .insert(Cursor {
+                    operation: Operation::History,
+                    key: cursor.key.clone(),
+                    source: cursor.source.clone(),
+                    agent: cursor.agent.clone(),
+                    controller: cursor.controller.clone(),
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    from: start,
+                    to: to_limit,
+                    floor: cursor.floor,
+                    limit,
+                    position: None,
+                })
+        } else {
+            None
+        };
         Ok(Page {
             key,
             label,
@@ -1570,11 +1718,181 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(1),
                 to: Some(1),
                 limit: None,
             })
             .ok();
+    }
+
+    fn cursor(operation: Operation, key: Option<&str>, agent: Option<&str>) -> Cursor {
+        Cursor {
+            operation,
+            key: key.map(str::to_owned),
+            source: None,
+            agent: agent.map(str::to_owned),
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+            from: 120,
+            to: 240,
+            floor: 0,
+            limit: 60,
+            position: None,
+        }
+    }
+
+    #[test]
+    fn cursor_table_rejects_foreign_tokens_without_consuming_them() {
+        let mut cursors = Cursors::new("run1".into());
+        let token = cursors
+            .insert(cursor(Operation::History, Some("k"), Some("reviewer")))
+            .expect("a token");
+        assert!(token.starts_with("run1-"));
+        assert_eq!(token.len(), "run1-".len() + 32);
+        let suffix = token
+            .strip_prefix("run1-")
+            .expect("the token carries its instance");
+        let binding = Binding {
+            operation: Operation::History,
+            key: Some("k"),
+            source: None,
+            agent: Some("reviewer"),
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+        };
+        assert_eq!(
+            cursors.take(&format!("run2-{suffix}"), &binding),
+            Err(HistoryError::ForeignCursor)
+        );
+        assert_eq!(
+            cursors.take(suffix, &binding),
+            Err(HistoryError::ForeignCursor),
+            "a token without an instance prefix is foreign"
+        );
+        for wrong in [
+            Binding {
+                key: Some("other"),
+                ..binding
+            },
+            Binding {
+                agent: Some("other"),
+                ..binding
+            },
+            Binding {
+                operation: Operation::Events,
+                ..binding
+            },
+        ] {
+            assert_eq!(
+                cursors.take(&token, &wrong),
+                Err(HistoryError::ForeignCursor)
+            );
+        }
+        let taken = cursors.take(&token, &binding).expect("the token is valid");
+        assert_eq!(taken.agent.as_deref(), Some("reviewer"));
+        assert_eq!(
+            cursors.take(&token, &binding),
+            Err(HistoryError::ExpiredCursor)
+        );
+    }
+
+    #[test]
+    fn cursor_table_binds_event_filters_and_prefixes() {
+        let mut cursors = Cursors::new("run1".into());
+        let mut event = cursor(Operation::Events, Some("k"), None);
+        event.instance = Some("agent1".into());
+        event.worker = Some(2);
+        event.kind = Some("turn_ended".into());
+        let token = cursors.insert(event).expect("a token");
+        assert!(
+            token.starts_with("run1-"),
+            "the token prefix is the shared daemon instance"
+        );
+        let binding = Binding {
+            operation: Operation::Events,
+            key: Some("k"),
+            source: None,
+            agent: None,
+            controller: None,
+            instance: Some("agent1"),
+            worker: Some(2),
+            kind: Some("turn_ended"),
+        };
+        let suffix = token
+            .strip_prefix("run1-")
+            .expect("the token carries its instance");
+        assert_eq!(
+            cursors.take(&format!("run2-{suffix}"), &binding),
+            Err(HistoryError::ForeignCursor),
+            "a foreign instance prefix stays foreign with equal filters"
+        );
+        for wrong in [
+            Binding {
+                instance: Some("agent2"),
+                ..binding
+            },
+            Binding {
+                worker: Some(3),
+                ..binding
+            },
+            Binding {
+                kind: Some("permission_ended"),
+                ..binding
+            },
+        ] {
+            assert_eq!(
+                cursors.take(&token, &wrong),
+                Err(HistoryError::ForeignCursor)
+            );
+        }
+        let taken = cursors
+            .take(&token, &binding)
+            .expect("the token survives mismatched event filters");
+        assert_eq!(taken.instance.as_deref(), Some("agent1"));
+        assert_eq!(taken.worker, Some(2));
+        assert_eq!(taken.kind.as_deref(), Some("turn_ended"));
+        assert_eq!(
+            cursors.take(&token, &binding),
+            Err(HistoryError::ExpiredCursor)
+        );
+    }
+
+    #[test]
+    fn cursor_table_evicts_the_oldest_token() {
+        let mut cursors = Cursors::new("run1".into());
+        let binding = Binding {
+            operation: Operation::History,
+            key: Some("k"),
+            source: None,
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+        };
+        let mut tokens = Vec::new();
+        for _ in 0..CURSOR_CAP {
+            tokens.push(
+                cursors
+                    .insert(cursor(Operation::History, Some("k"), None))
+                    .expect("a token"),
+            );
+        }
+        let oldest = tokens.remove(0);
+        let newest = cursors
+            .insert(cursor(Operation::History, Some("k"), None))
+            .expect("a token");
+        assert_eq!(
+            cursors.take(&oldest, &binding),
+            Err(HistoryError::ExpiredCursor)
+        );
+        assert!(cursors.take(&newest, &binding).is_ok());
     }
 
     fn minute_time(minute: u64) -> SystemTime {
@@ -1656,6 +1974,8 @@ mod tests {
             .query(Query::First {
                 partition: partition.clone(),
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(base),
                 to: Some(base + 2),
                 limit: None,
@@ -1693,6 +2013,8 @@ mod tests {
             .query(Query::First {
                 partition,
                 source: Some("peer".into()),
+                agent: None,
+                controller: None,
                 from: Some(base),
                 to: Some(base + 2),
                 limit: None,
@@ -1734,6 +2056,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(base),
                 to: Some(base + 3),
                 limit: None,
@@ -1824,6 +2148,8 @@ mod tests {
             history.query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: None,
                 to: None,
                 limit: None,
@@ -1880,6 +2206,8 @@ mod tests {
             .query(Query::First {
                 partition: partition.clone(),
                 source: Some("peer".into()),
+                agent: None,
+                controller: None,
                 from: Some(base),
                 to: Some(base + 4),
                 limit: None,
@@ -1943,6 +2271,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(base),
                 to: Some(base + 120),
                 limit: Some(60),
@@ -1955,7 +2285,9 @@ mod tests {
             history.query(Query::Next {
                 cursor: token.clone(),
                 cwd_key: Some("elsewhere".into()),
-                source: None
+                source: None,
+                agent: None,
+                controller: None
             }),
             Err(HistoryError::ForeignCursor)
         );
@@ -1963,7 +2295,9 @@ mod tests {
             history.query(Query::Next {
                 cursor: token.clone(),
                 cwd_key: None,
-                source: Some("peer".into())
+                source: Some("peer".into()),
+                agent: None,
+                controller: None
             }),
             Err(HistoryError::ForeignCursor)
         );
@@ -1977,7 +2311,9 @@ mod tests {
             history.query(Query::Next {
                 cursor: token.clone(),
                 cwd_key: None,
-                source: None
+                source: None,
+                agent: None,
+                controller: None
             }),
             Err(HistoryError::ExpiredCursor)
         );
@@ -1985,15 +2321,19 @@ mod tests {
             history.query(Query::Next {
                 cursor: token,
                 cwd_key: None,
-                source: None
+                source: None,
+                agent: None,
+                controller: None
             }),
-            Err(HistoryError::ForeignCursor)
+            Err(HistoryError::ExpiredCursor)
         );
         assert!(
             history
                 .query(Query::First {
                     partition: Partition::Daemon,
                     source: None,
+                    agent: None,
+                    controller: None,
                     from: Some(base + 60),
                     to: Some(base + 120),
                     limit: Some(60),
@@ -2036,6 +2376,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Workspace("wkey".into()),
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(base - 50),
                 to: Some(base + 6),
                 limit: None,
@@ -2091,6 +2433,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(now),
                 to: Some(now + 1),
                 limit: None,
@@ -2119,6 +2463,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(base),
                 to: Some(base + 90),
                 limit: Some(30),
@@ -2131,6 +2477,8 @@ mod tests {
                 cursor: token.clone(),
                 cwd_key: None,
                 source: None,
+                agent: None,
+                controller: None,
             })
             .unwrap();
         assert_eq!(second.from, base + 30);
@@ -2139,9 +2487,11 @@ mod tests {
             history.query(Query::Next {
                 cursor: token,
                 cwd_key: None,
-                source: None
+                source: None,
+                agent: None,
+                controller: None
             }),
-            Err(HistoryError::ForeignCursor)
+            Err(HistoryError::ExpiredCursor)
         );
         let last_token = second.cursor.expect("cursor expected");
         let final_page = history
@@ -2149,6 +2499,8 @@ mod tests {
                 cursor: last_token.clone(),
                 cwd_key: None,
                 source: None,
+                agent: None,
+                controller: None,
             })
             .unwrap();
         assert_eq!(final_page.from, base);
@@ -2157,9 +2509,11 @@ mod tests {
             history.query(Query::Next {
                 cursor: last_token,
                 cwd_key: None,
-                source: None
+                source: None,
+                agent: None,
+                controller: None
             }),
-            Err(HistoryError::ForeignCursor)
+            Err(HistoryError::ExpiredCursor)
         );
     }
 
@@ -2270,6 +2624,8 @@ mod tests {
                 .query(Query::First {
                     partition: Partition::Workspace(key.into()),
                     source: None,
+                    agent: None,
+                    controller: None,
                     from: Some(minute),
                     to: Some(minute + 1),
                     limit: None,
@@ -2326,6 +2682,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(minute),
                 to: Some(minute + 1),
                 limit: None,
@@ -2392,6 +2750,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(minute),
                 to: Some(minute + 1),
                 limit: None,
@@ -2412,6 +2772,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(minute - 5),
                 to: Some(minute - 3),
                 limit: None,
@@ -2435,6 +2797,8 @@ mod tests {
             .query(Query::First {
                 partition: Partition::Daemon,
                 source: None,
+                agent: None,
+                controller: None,
                 from: Some(minute - 30),
                 to: Some(minute + 1),
                 limit: None,

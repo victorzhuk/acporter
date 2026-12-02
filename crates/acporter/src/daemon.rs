@@ -675,6 +675,7 @@ impl Connection {
         match request {
             Request::Snapshot { .. }
             | Request::History { .. }
+            | Request::Events { .. }
             | Request::Observe { .. }
             | Request::Agents => {}
             Request::Status { cwd, .. } => {
@@ -777,6 +778,7 @@ impl Connection {
             | Request::Close { .. }
             | Request::Snapshot { .. }
             | Request::History { .. }
+            | Request::Events { .. }
             | Request::Observe { .. }
             | Request::Agents => None,
         }
@@ -813,6 +815,8 @@ impl Connection {
                 cwd,
                 workspace,
                 source,
+                agent,
+                controller,
                 from,
                 to,
                 cursor,
@@ -840,6 +844,8 @@ impl Connection {
                         cursor,
                         cwd_key: key.clone(),
                         source,
+                        agent,
+                        controller,
                     },
                     None => history::Query::First {
                         partition: match key {
@@ -847,6 +853,8 @@ impl Connection {
                             None => history::Partition::Daemon,
                         },
                         source,
+                        agent,
+                        controller,
                         from,
                         to,
                         limit,
@@ -874,6 +882,17 @@ impl Connection {
                     }
                 };
                 let _ = self.write(&reply, Class::Observation);
+                return;
+            }
+            Request::Events { .. } => {
+                let _ = self.write(
+                    &ipc::error(
+                        Some(id),
+                        "journal_unavailable",
+                        "the event journal is unavailable",
+                    ),
+                    Class::Observation,
+                );
                 return;
             }
             Request::Observe { cwd } => {

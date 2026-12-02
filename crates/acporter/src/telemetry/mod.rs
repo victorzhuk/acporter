@@ -321,6 +321,14 @@ struct Aggregate {
     permission: history::Hist,
     rejections: [u64; 4],
     backpressure: [u64; 2],
+    tools: BTreeMap<String, u64>,
+    decisions: [u64; 5],
+    prompt_bytes: u64,
+    answer_bytes: u64,
+    workers_started: u64,
+    workers_closed: u64,
+    coverage_labels: u64,
+    coverage_tools: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,10 +529,9 @@ impl Collector {
             subscribers: Mutex::new(Vec::new()),
             next_subscriber: AtomicU64::new(0),
             seq: AtomicU64::new(0),
+            instance: history.instance().to_owned(),
             history,
             limits,
-            instance: session::random_hex(16)
-                .unwrap_or_else(|| format!("{:032x}", system_time_millis(SystemTime::now()))),
             started: SystemTime::now(),
             settings,
             export: Mutex::new(ExportHealth::default()),
@@ -2738,6 +2745,8 @@ mod tests {
             .history(history::Query::First {
                 partition: history::Partition::Workspace(key.to_owned()),
                 source: None,
+                agent: None,
+                controller: None,
                 from: None,
                 to: Some(to),
                 limit: None,
