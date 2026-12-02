@@ -1057,10 +1057,11 @@ impl Supervisor {
             bind_to: self.manager.daemon_unit().map(str::to_string),
             workspace: workspace.clone(),
             read_only: resolved.read_only.then(|| workspace.clone()),
-            inaccessible: resolved
-                .read_only
-                .then(|| vec![self.manager.user_runtime_dir()])
-                .unwrap_or_default(),
+            inaccessible: if resolved.read_only {
+                vec![self.manager.user_runtime_dir()]
+            } else {
+                Vec::new()
+            },
         };
         let worker = self.next_worker.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {

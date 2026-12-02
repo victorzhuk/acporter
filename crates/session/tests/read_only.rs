@@ -506,9 +506,11 @@ fn default_attach(
         bind_to: None,
         workspace: workspace.to_path_buf(),
         read_only: read_only.then(|| workspace.to_path_buf()),
-        inaccessible: read_only
-            .then(|| vec![manager.user_runtime_dir()])
-            .unwrap_or_default(),
+        inaccessible: if read_only {
+            vec![manager.user_runtime_dir()]
+        } else {
+            Vec::new()
+        },
     };
     let unit = unit();
     let mut child = manager
