@@ -79,6 +79,8 @@ pub struct UnitPlan {
     pub bind_to: Option<String>,
     pub workspace: PathBuf,
     pub read_only: Option<PathBuf>,
+    /// Paths the worker cannot reach, hidden by the unit.
+    pub inaccessible: Vec<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -265,6 +267,11 @@ impl Manager {
         self.uid
     }
 
+    /// Where the user manager bus and private socket live.
+    pub fn user_runtime_dir(&self) -> PathBuf {
+        PathBuf::from(format!("/run/user/{}", self.uid))
+    }
+
     pub fn daemon_unit(&self) -> Option<&str> {
         self.daemon_unit.as_deref()
     }
@@ -324,7 +331,11 @@ impl Manager {
         }
         if let Some(read_only) = &plan.read_only {
             args.push("-p".into());
-            args.push(format!("ReadOnlyPaths={}", read_only_paths_value(read_only)).into());
+            args.push(format!("ReadOnlyPaths={}", unit_path_value(read_only)).into());
+        }
+        for path in &plan.inaccessible {
+            args.push("-p".into());
+            args.push(format!("InaccessiblePath={}", unit_path_value(path)).into());
         }
         for (name, _) in env {
             args.push("-E".into());
@@ -595,10 +606,10 @@ impl Manager {
     }
 }
 
-/// Encodes one `ReadOnlyPaths` value in systemd's unit syntax: one double
-/// quoted literal path with backslashes and double quotes escaped, so a
-/// path with spaces stays one literal value.
-fn read_only_paths_value(path: &Path) -> String {
+/// Encodes one `ReadOnlyPaths` or `InaccessiblePath` value in systemd's
+/// unit syntax: one double quoted literal path with backslashes and double
+/// quotes escaped, so a path with spaces stays one literal value.
+fn unit_path_value(path: &Path) -> String {
     let mut value = String::from("\"");
     for character in path.to_string_lossy().chars() {
         match character {
@@ -616,10 +627,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_only_paths_value_quotes_and_escapes() {
-        assert_eq!(read_only_paths_value(Path::new("/tmp/a b")), "\"/tmp/a b\"");
+    fn unit_path_value_quotes_and_escapes() {
+        assert_eq!(unit_path_value(Path::new("/tmp/a b")), "\"/tmp/a b\"");
         assert_eq!(
-            read_only_paths_value(Path::new("/tmp/a\"b\\c")),
+            unit_path_value(Path::new("/tmp/a\"b\\c")),
             "\"/tmp/a\\\"b\\\\c\""
         );
     }

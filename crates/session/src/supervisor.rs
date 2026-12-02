@@ -716,6 +716,33 @@ fn verify_read_only(proc: &Path, cgroup_dir: &Path, workspace: &Path) -> Result<
     Ok(())
 }
 
+/// Every worker process must carry a mount over the user runtime directory
+/// in its own namespace; systemd mounts its inaccessible node there, and
+/// anything else means a worker command could reach the user manager.
+fn verify_inaccessible(proc: &Path, cgroup_dir: &Path, path: &Path) -> Result<(), String> {
+    let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs"))
+        .map_err(|_| "no worker process exposes its mount table".to_string())?;
+    let escaped = mountinfo_path(path);
+    const VISIBLE: &str = "the user runtime directory is visible in the worker namespace";
+    let mut tables = 0usize;
+    for pid in procs.split_whitespace() {
+        let Ok(table) = fs::read_to_string(proc.join(pid).join("mountinfo")) else {
+            continue;
+        };
+        tables += 1;
+        if !table
+            .lines()
+            .any(|line| line.split_whitespace().nth(4) == Some(escaped.as_str()))
+        {
+            return Err(VISIBLE.into());
+        }
+    }
+    if tables == 0 {
+        return Err("no worker process exposes its mount table".to_string());
+    }
+    Ok(())
+}
+
 /// A read-only workspace path travels into one systemd unit property and
 /// the mountinfo comparison, both text; a lossy conversion would mount a
 /// different path, so a path outside UTF-8 or carrying control characters
@@ -1030,6 +1057,10 @@ impl Supervisor {
             bind_to: self.manager.daemon_unit().map(str::to_string),
             workspace: workspace.clone(),
             read_only: resolved.read_only.then(|| workspace.clone()),
+            inaccessible: resolved
+                .read_only
+                .then(|| vec![self.manager.user_runtime_dir()])
+                .unwrap_or_default(),
         };
         let worker = self.next_worker.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
@@ -1150,6 +1181,17 @@ impl Supervisor {
         }
         if resolved.read_only
             && let Err(prerequisite) = verify_read_only(Path::new("/proc"), &cgroup_dir, &workspace)
+        {
+            self.release(&session, false);
+            reap_child(&mut child);
+            return Err(Fault::Isolation { prerequisite });
+        }
+        if resolved.read_only
+            && let Err(prerequisite) = verify_inaccessible(
+                Path::new("/proc"),
+                &cgroup_dir,
+                &self.manager.user_runtime_dir(),
+            )
         {
             self.release(&session, false);
             reap_child(&mut child);
@@ -1973,6 +2015,59 @@ mod tests {
         write(cgroup.path(), "cgroup.procs", "");
         assert_eq!(
             verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("no worker process exposes its mount table".into())
+        );
+    }
+
+    #[test]
+    fn verify_inaccessible_accepts_a_mount_over_the_path() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let hidden = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = format!(
+            "36 35 0:43 / {} ro,nosuid nodev shared:1 master:1 - tmpfs tmpfs rw\n",
+            mountinfo_path(hidden.path())
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), hidden.path()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_inaccessible_refuses_a_visible_path() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let hidden = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(
+            proc.path(),
+            "4711/mountinfo",
+            "36 35 0:43 / / rw nodev - tmpfs tmpfs rw\n",
+        );
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), hidden.path()),
+            Err("the user runtime directory is visible in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_inaccessible_refuses_a_missing_table() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let hidden = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4712\n");
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), hidden.path()),
+            Err("no worker process exposes its mount table".into())
+        );
+        write(cgroup.path(), "cgroup.procs", "");
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), hidden.path()),
             Err("no worker process exposes its mount table".into())
         );
     }

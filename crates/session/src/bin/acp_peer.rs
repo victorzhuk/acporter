@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, StdinLock, StdoutLock, Write},
+    os::unix::fs::MetadataExt,
     os::unix::net::UnixStream,
     path::Path,
     process::{self, Command, Stdio},
@@ -134,6 +135,21 @@ fn prompt_turn(
             child_probe(),
             alias_probe(),
         );
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}},
+                },
+            }),
+        )?;
+        return Ok(Some("end_turn"));
+    }
+    if text == "manager-probe" {
+        let answer = manager_probe();
         emit(
             out,
             &json!({
@@ -946,6 +962,27 @@ fn alias_probe() -> String {
         }
         Err(_) => "denied".to_owned(),
     }
+}
+
+/// Asks whether the user manager private socket and the session bus under
+/// this process's runtime directory accept a local connection, drops each
+/// successful connection without sending data, and reports the outcome.
+fn manager_probe() -> String {
+    let Ok(uid) = fs::metadata("/proc/self").map(|meta| meta.uid()) else {
+        return "manager-probe: error=unresolved-uid".to_owned();
+    };
+    let runtime = Path::new("/run/user").join(uid.to_string());
+    let private = if UnixStream::connect(runtime.join("systemd/private")).is_ok() {
+        "reachable"
+    } else {
+        "unreachable"
+    };
+    let bus = if UnixStream::connect(runtime.join("bus")).is_ok() {
+        "reachable"
+    } else {
+        "unreachable"
+    };
+    format!("manager-probe: private={private} bus={bus}")
 }
 
 /// Emits one chunk that reports the session's applied selections as

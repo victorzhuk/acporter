@@ -1603,6 +1603,34 @@ fn a_writable_agent_writes_the_workspace() {
     bench.supervisor.close(&handle, ws.path()).expect("close");
 }
 
+fn an_ordinary_worker_reaches_the_user_manager() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let turn = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+            },
+            ws.path(),
+            "manager-probe",
+            &|| false,
+            None,
+        )
+        .expect("spawn an ordinary worker");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(
+        turn.answer,
+        "manager-probe: private=reachable bus=reachable"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -1627,7 +1655,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 21] = [
+    let scenarios: [(&str, fn()); 22] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -1655,6 +1683,10 @@ fn main() {
         (
             "an_agent_starts_its_first_runnable_binding",
             an_agent_starts_its_first_runnable_binding,
+        ),
+        (
+            "an_ordinary_worker_reaches_the_user_manager",
+            an_ordinary_worker_reaches_the_user_manager,
         ),
         (
             "an_unconfirmed_bundle_reclaims_the_worker_without_a_prompt",
