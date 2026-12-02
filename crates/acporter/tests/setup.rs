@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 
 const EXE: &str = env!("CARGO_BIN_EXE_acporter");
 
+/// The three tools the telemetry probe lists exactly.
+const TELEMETRY_TOOLS: [&str; 3] = ["acp_telemetry", "acp_history", "acp_events"];
+
 /// Host-tier scenarios assert their prerequisites instead of skipping; the
 /// version line is also the `SETUP_RECORD` version column.
 fn require(program: &str) -> String {
@@ -201,6 +204,14 @@ fn codex_get_body(timeout: Option<&str>, disabled_reason: Option<&str>) -> Strin
     )
 }
 
+/// One `codex mcp get acporter-telemetry --json` body with the required
+/// timeout and the telemetry launch.
+fn codex_telemetry_get_body() -> String {
+    format!(
+        "#!/bin/sh\ncat <<'EOF'\n{{\"enabled\": true, \"tool_timeout_sec\": 1865, \"transport\": {{\"type\": \"stdio\", \"command\": \"{EXE}\", \"args\": [\"telemetry-bridge\"]}}}}\nEOF\n"
+    )
+}
+
 /// The test process `PATH` with `dir` prepended.
 fn path_with(dir: &Path) -> String {
     format!(
@@ -302,6 +313,11 @@ fn plain_row(command: &str) -> String {
 
 fn omp_registration() -> String {
     json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge"]}}}).to_string()
+}
+
+/// A JSON host table holding one matching telemetry entry for `name`.
+fn telemetry_table(name: &str) -> String {
+    json!({"mcpServers": {name: {"command": EXE, "args": ["telemetry-bridge"]}}}).to_string()
 }
 
 #[test]
@@ -722,6 +738,280 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
         );
         assert_eq!(tree(home.path()), before, "{host} verify wrote");
     }
+}
+
+#[test]
+fn telemetry_verify_reports_a_matching_registration_without_writing() {
+    // The four hosts whose readback shells out get a fake native reader
+    // naming the telemetry launch; omp reads the config file itself. The
+    // bridge probe is the real `telemetry-bridge` in every case.
+    let row = format!(
+        "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter-telemetry\n    command: {EXE}\n    args:\n      - telemetry-bridge\n"
+    );
+    let agy_body = format!(
+        "#!/bin/sh\ncat <<'EOF'\nacporter-telemetry  stdio  enabled  {EXE} telemetry-bridge\nEOF\n"
+    );
+    let dsh_body = format!("#!/bin/sh\ncat <<'EOF'\n{row}\nEOF\n");
+    let codex_body = codex_telemetry_get_body();
+    type Fake<'a> = &'a dyn Fn(&Path) -> (&'static str, String);
+    for (host, args, write, fake, evidence) in [
+        (
+            "pi",
+            vec!["setup", "pi", "--telemetry", "--verify"],
+            &(move |home: &Path| {
+                write_agent_fixture(home, ".pi/agent", &telemetry_table("acporter-telemetry"))
+            }) as &dyn Fn(&Path) -> PathBuf,
+            Some(&(move |home: &Path| {
+                let destination = home.join(".pi/agent/mcp.json");
+                let body = json!({
+                    "servers": [{
+                        "name": "acporter-telemetry",
+                        "enabled": true,
+                        "state": "connected",
+                        "source": destination.to_string_lossy(),
+                        "tools": TELEMETRY_TOOLS,
+                    }],
+                })
+                .to_string();
+                ("pi", format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"))
+            }) as Fake<'_>),
+            "pi mcp list",
+        ),
+        (
+            "omp",
+            vec!["setup", "omp", "--telemetry", "--verify"],
+            &(move |home: &Path| {
+                write_agent_fixture(home, ".omp/agent", &telemetry_table("acporter-telemetry"))
+            }) as &dyn Fn(&Path) -> PathBuf,
+            None,
+            "config readback, bridge tools/list",
+        ),
+        (
+            "agy",
+            vec!["setup", "agy", "--telemetry", "--verify"],
+            &(move |home: &Path| {
+                write_agy_fixture(home, &telemetry_table("acporter-telemetry"))
+            }) as &dyn Fn(&Path) -> PathBuf,
+            Some(&(move |_: &Path| ("agy", agy_body.clone())) as Fake),
+            "agy mcp list, bridge tools/list",
+        ),
+        (
+            "codex",
+            vec!["setup", "codex", "--telemetry", "--verify"],
+            &(move |home: &Path| {
+                write_codex_fixture(
+                    home,
+                    &format!(
+                        "[mcp_servers.acporter-telemetry]\ncommand = \"{EXE}\"\nargs = [\"telemetry-bridge\"]\ntool_timeout_sec = 1865\n"
+                    ),
+                )
+            }) as &dyn Fn(&Path) -> PathBuf,
+            Some(&(move |_: &Path| ("codex", codex_body.clone())) as Fake),
+            "codex mcp get",
+        ),
+        (
+            "dsh",
+            vec![
+                "setup",
+                "dsh",
+                "--profile",
+                "acp",
+                "--telemetry",
+                "--verify",
+            ],
+            &(move |home: &Path| {
+                let destination = prepare_dsh(home);
+                fs::write(&destination, &row).expect("fixture written");
+                destination
+            }) as &dyn Fn(&Path) -> PathBuf,
+            Some(&(move |_: &Path| ("dsh", dsh_body.clone())) as Fake),
+            "dsh --dump-config, bridge tools/list",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = write(home.path());
+        let mut owned_env: Vec<(String, String)> = Vec::new();
+        if let Some(fake) = fake {
+            let (program, body) = fake(home.path());
+            let bin = write_fake(home.path(), program, &body);
+            owned_env.push(("PATH".to_owned(), path_with(&bin)));
+        }
+        let env: Vec<(&str, &str)> = owned_env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &env);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{host}: {}",
+            stderr_of(&output)
+        );
+        let mut report = json!({
+            "host": host,
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": evidence,
+        });
+        if host == "dsh" {
+            report["profile"] = json!("acp");
+        }
+        assert_eq!(json(&output), report, "{host}");
+        assert_eq!(tree(home.path()), before, "{host} verify wrote");
+        let repeat = run(home.path(), &args, &env);
+        assert_eq!(
+            repeat.status.code(),
+            Some(0),
+            "{host} repeat: {}",
+            stderr_of(&repeat)
+        );
+        assert_eq!(repeat.stdout, output.stdout, "{host} verify differs");
+    }
+
+    // The droid readback runs from the safe directory; the connected user
+    // row names the telemetry launch.
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_droid_fixture(
+        home.path(),
+        &json!({"mcpServers": {"acporter-telemetry": {"type": "stdio", "command": EXE, "args": ["telemetry-bridge"], "disabled": false}}})
+            .to_string(),
+    );
+    let connected_row = "acporter-telemetry  connected  user    stdio          3  2025-11-25";
+    let bin = write_fake(home.path(), "droid", &droid_list_body(connected_row, false));
+    let path = path_with(&bin);
+    let env = [("PATH", path.as_str())];
+    let before = tree(home.path());
+    let output = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--telemetry", "--verify"],
+        &env,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "droid",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "droid mcp list, bridge tools/list",
+        })
+    );
+    assert_eq!(tree(home.path()), before, "droid verify wrote");
+    let repeat = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--telemetry", "--verify"],
+        &env,
+    );
+    assert_eq!(repeat.status.code(), Some(0), "{}", stderr_of(&repeat));
+    assert_eq!(repeat.stdout, output.stdout, "droid verify differs");
+
+    // The selected profile stays bound: a default entry cannot hijack it.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(home.path(), ".omp/agent", &telemetry_table("acporter-telemetry"));
+    let destination = write_agent_fixture(
+        home.path(),
+        ".omp/profiles/work/agent",
+        &telemetry_table("acporter-telemetry"),
+    );
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--profile", "work", "--telemetry", "--verify"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "omp",
+            "profile": "work",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "config readback, bridge tools/list",
+        })
+    );
+
+    // The codex profile file holds the timeout over a base telemetry entry.
+    let home = tempfile::tempdir().expect("temporary home");
+    let codex_home = home.path().join(".codex");
+    fs::create_dir_all(&codex_home).expect("codex home");
+    fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            "[mcp_servers.acporter-telemetry]\ncommand = \"{EXE}\"\nargs = [\"telemetry-bridge\"]\n"
+        ),
+    )
+    .expect("base written");
+    let destination = codex_home.join("work.config.toml");
+    fs::write(
+        &destination,
+        "[mcp_servers.acporter-telemetry]\ntool_timeout_sec = 1865\n",
+    )
+    .expect("profile written");
+    let bin = write_fake(home.path(), "codex", &codex_telemetry_get_body());
+    let path = path_with(&bin);
+    let output = run(
+        home.path(),
+        &["setup", "codex", "--profile", "work", "--telemetry", "--verify"],
+        &[
+            ("CODEX_HOME", codex_home.to_str().expect("utf-8 home")),
+            ("PATH", path.as_str()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "codex",
+            "profile": "work",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "codex mcp get",
+        })
+    );
+
+    // The acp profile stays bound while another profile holds the row too.
+    let home = tempfile::tempdir().expect("temporary home");
+    let row = format!(
+        "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter-telemetry\n    command: {EXE}\n    args:\n      - telemetry-bridge\n"
+    );
+    let destination = prepare_dsh(home.path());
+    fs::write(&destination, &row).expect("fixture written");
+    let work = home.path().join(".dsh/profiles/work");
+    fs::create_dir_all(&work).expect("work profile directory");
+    fs::write(work.join("package.json"), "{}").expect("work profile marker");
+    fs::write(work.join("cordis.patch.yml"), &row).expect("work patch written");
+    let bin = write_fake(
+        home.path(),
+        "dsh",
+        &format!("#!/bin/sh\ncat <<'EOF'\n{row}\nEOF\n"),
+    );
+    let path = path_with(&bin);
+    let output = run(
+        home.path(),
+        &[
+            "setup",
+            "dsh",
+            "--profile",
+            "acp",
+            "--telemetry",
+            "--verify",
+        ],
+        &[("PATH", path.as_str())],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "dsh",
+            "profile": "acp",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "dsh --dump-config, bridge tools/list",
+        })
+    );
 }
 
 #[test]
