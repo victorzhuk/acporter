@@ -118,8 +118,7 @@ fn lists_launch(text: &str, registration: &Registration) -> bool {
         registration.command.to_string_lossy(),
         registration.launch()
     );
-    let strict =
-        Probe::of(registration) == Probe::Telemetry || registration.fleet().is_some();
+    let strict = Probe::of(registration) == Probe::Telemetry || registration.fleet().is_some();
     let mut rows = 0usize;
     let mut listed = false;
     for line in text.lines() {
