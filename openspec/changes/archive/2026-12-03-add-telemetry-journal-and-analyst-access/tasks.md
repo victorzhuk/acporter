@@ -40,5 +40,6 @@
 - [x] 8.1 Update and run focused shape tests in `crates/acporter/tests/telemetry.rs` and `crates/acporter/tests/anomaly.rs`. Verify journal retention and truncation and CLI JSON output.
 - [ ] 8.2 Run three live turns across two agents and query snapshot, history and events. Verify attribution and record results.
 - [ ] 8.3 Probe prompt result keys once for each source and record whether usage appears. Verify the record does not include prompt or answer content.
+- Deferred 2026-12-03: 8.2 and 8.3 were not run. The operator daemon ran the installed binary without telemetry support and its agent catalog listed zero agents. The daemon was not redeployed or restarted, and no source was probed.
 - [x] 8.4 Run strict validation for this change and verify all scenarios pass their relevant fixture or live checks.
 - [x] 8.5 Run focused downstream board, swarm, daemon, anomaly, telemetry and CLI shape regressions. Verify current native board requirements remain intact.
