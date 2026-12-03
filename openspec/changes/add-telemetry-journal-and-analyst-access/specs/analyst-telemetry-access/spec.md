@@ -175,7 +175,9 @@ The setup command SHALL print instructions for a separate telemetry bridge regis
 #### Scenario: Verification
 
 - **WHEN** the telemetry registration matches and its bridge lists exactly the three read-only telemetry tools
-- **THEN** setup verification reports the registration as verified only after effective native readback and bridge probing confirm the same name and argv
+- **THEN** setup reports the registration as verified only after proving the effective name and exact argv and probing that launch for the expected bridge identity and tools
+- **AND** native readback confirms the expected registration and configuration layer where the host exposes them, and confirms exact argv where it reports the launch
+- **AND** when native readback omits the launch or is unavailable by design, setup proves the exact argv from the effective configuration and rechecks that evidence before reporting success
 
 #### Scenario: Invalid registration
 
@@ -190,7 +192,7 @@ The setup command SHALL print instructions for a separate telemetry bridge regis
 #### Scenario: Registration handoff
 
 - **WHEN** setup previews, classifies, reads back and verifies a telemetry registration on any of the six hosts
-- **THEN** every stage uses the same exact registration name and argv
+- **THEN** preview, classification and bridge probing use the same exact registration name and argv, and readback verifies that launch with the evidence the host exposes
 - **AND** the printed verification command repeats the selected profile and telemetry mode
 - **AND** profile overlays, timeouts, effective imports, inactive entries and sibling server entries remain intact
 - **AND** bare, matching and mismatched registrations are distinguished without modifying host settings

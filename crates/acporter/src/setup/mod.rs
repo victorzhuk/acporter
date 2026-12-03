@@ -498,6 +498,43 @@ fn verify_registration(
     let evidence = host
         .readback(registration, &source)
         .map_err(|error| fail(host_name, error))?;
+    if probe == Probe::Telemetry {
+        // A native telemetry readback can take minutes, so the file
+        // proof is taken again before success: the destination bytes and
+        // the effective source must still be the ones the classification
+        // proved. Session verification trusts its readback result alone.
+        let after = snapshot(&destination).map_err(|error| fail(host_name, error))?;
+        let same_bytes = match (&previous, &after) {
+            (None, None) => true,
+            (Some(previous), Some(after)) => previous.bytes == after.bytes,
+            _ => false,
+        };
+        if !same_bytes {
+            return Err(fail(host_name, SetupError::Concurrent { destination }));
+        }
+        match host
+            .classify(&after, registration)
+            .map_err(|error| fail(host_name, error))?
+        {
+            Classification::Present { source: effective } if effective == source => {}
+            Classification::Present { source: effective } => {
+                return Err(fail(
+                    host_name,
+                    SetupError::Shadowed {
+                        source: effective,
+                    },
+                ));
+            }
+            Classification::Absent => {
+                return Err(fail(
+                    host_name,
+                    SetupError::Missing {
+                        source: destination.clone(),
+                    },
+                ));
+            }
+        }
+    }
     let mut report = Map::new();
     report.insert("host".into(), json!(host_name));
     if let Some(profile) = host.profile() {

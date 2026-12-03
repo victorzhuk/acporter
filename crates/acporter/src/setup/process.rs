@@ -32,6 +32,10 @@ const LINE_CAP: usize = 4 * 1024 * 1024;
 /// then blocks on its stdout pipe.
 const QUEUE_CAP: usize = 64;
 
+/// The protocol version the probe requests; the telemetry reply must
+/// repeat it.
+const PROTOCOL: &str = "2025-11-25";
+
 const POLL: Duration = Duration::from_millis(20);
 
 /// Resolves `program` on `PATH`.
@@ -275,8 +279,10 @@ impl Drop for JsonlTalk {
 
 /// Proves the registered command serves the bridge protocol and lists
 /// the probe's tools, within a 10 second deadline. The telemetry probe
-/// requires exactly its three tools, each named once and read-only;
-/// the session probe requires all four names and tolerates a superset.
+/// requires exactly its three tools, each named once and read-only, and
+/// an initialize reply repeating the requested protocol under its own
+/// server identity; the session probe requires all four names, tolerates
+/// a superset, and accepts any initialize result.
 pub(super) fn bridge_lists_tools(
     registration: &Registration,
     probe: Probe,
@@ -295,14 +301,31 @@ pub(super) fn bridge_lists_tools(
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-11-25",
+                "protocolVersion": PROTOCOL,
                 "capabilities": {},
                 "clientInfo": {"name": "acporter-setup", "version": crate::ipc::BUILD},
             },
         }))
         .map_err(|_| failure())?;
         let initialize = talk.reply(1, deadline).map_err(|_| failure())?;
-        if initialize.get("result").is_none() {
+        let result = initialize.get("result");
+        // The telemetry probe must repeat the requested protocol and name
+        // its own registration; the session probe only needs a result.
+        let answered = match probe {
+            Probe::Telemetry => {
+                result
+                    .and_then(|result| result.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    == Some(PROTOCOL)
+                    && result
+                        .and_then(|result| result.get("serverInfo"))
+                        .and_then(|info| info.get("name"))
+                        .and_then(Value::as_str)
+                        == Some(registration.name)
+            }
+            Probe::Session => result.is_some(),
+        };
+        if !answered {
             return Err(failure());
         }
         talk.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
@@ -399,10 +422,29 @@ mod tests {
         fake_bridge_entries(name, subcommand, &names)
     }
 
-    /// A bridge whose `tools/list` reply carries `entries` verbatim.
+    /// A bridge whose `tools/list` reply carries `entries` verbatim and
+    /// whose `initialize` reply names the requested protocol and itself.
     fn fake_bridge_entries(
         name: &'static str,
         subcommand: &str,
+        entries: &str,
+    ) -> (Registration, tempfile::TempDir) {
+        fake_bridge_reply(name, subcommand, &handshake_reply(name), entries)
+    }
+
+    /// The `initialize` reply line of a conforming bridge for `name`.
+    fn handshake_reply(name: &str) -> String {
+        format!(
+            r#"{{"jsonrpc": "2.0", "id": 1, "result": {{"protocolVersion": "{PROTOCOL}", "serverInfo": {{"name": "{name}"}}}}}}"#
+        )
+    }
+
+    /// A bridge whose `initialize` reply line is `initialize` verbatim
+    /// and whose `tools/list` reply carries `entries`.
+    fn fake_bridge_reply(
+        name: &'static str,
+        subcommand: &str,
+        initialize: &str,
         entries: &str,
     ) -> (Registration, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -410,7 +452,7 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "#!/bin/sh\ncat <<'EOF'\n{{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {{}}}}\n{{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": {{\"tools\": [{entries}]}}}}\nEOF\n"
+                "#!/bin/sh\ncat <<'EOF'\n{initialize}\n{{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": {{\"tools\": [{entries}]}}}}\nEOF\n"
             ),
         )
         .unwrap();
@@ -503,6 +545,66 @@ mod tests {
                     ..
                 })
             ));
+        }
+    }
+
+    #[test]
+    fn the_probe_requires_the_requested_protocol_and_server_identity() {
+        let tools = r#"{"name": "acp_telemetry", "annotations": {"readOnlyHint": true}}, {"name": "acp_history", "annotations": {"readOnlyHint": true}}, {"name": "acp_events", "annotations": {"readOnlyHint": true}}"#;
+        let reply = |protocol: &str, server: &str| {
+            format!(
+                r#"{{"jsonrpc": "2.0", "id": 1, "result": {{"protocolVersion": "{protocol}", "serverInfo": {{"name": "{server}"}}}}}}"#
+            )
+        };
+        for initialize in [
+            reply("2025-03-26", "acporter-telemetry"),
+            reply("1", "acporter-telemetry"),
+            reply("2025-11-25", "acporter"),
+            reply("2025-11-25", "other-telemetry"),
+            r#"{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}"#.to_owned(),
+            r#"{"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "no"}}"#.to_owned(),
+        ] {
+            let (registration, _dir) =
+                fake_bridge_reply("acporter-telemetry", "telemetry-bridge", &initialize, tools);
+            assert!(
+                matches!(
+                    bridge_lists_tools(&registration, Probe::Telemetry),
+                    Err(SetupError::Bridge {
+                        probe: Probe::Telemetry,
+                        ..
+                    })
+                ),
+                "{initialize}"
+            );
+        }
+        let (registration, _dir) = fake_bridge_reply(
+            "acporter-telemetry",
+            "telemetry-bridge",
+            &handshake_reply("acporter-telemetry"),
+            tools,
+        );
+        assert!(bridge_lists_tools(&registration, Probe::Telemetry).is_ok());
+
+        // The session probe keeps its earlier check: an empty result is
+        // an answer, any protocol or identity is tolerated, and a reply
+        // without a result is not.
+        let session_tools = r#"{"name": "acp_spawn", "annotations": {"readOnlyHint": true}}, {"name": "acp_send", "annotations": {"readOnlyHint": true}}, {"name": "acp_close", "annotations": {"readOnlyHint": true}}, {"name": "acp_status", "annotations": {"readOnlyHint": true}}"#;
+        for (initialize, ok) in [
+            (r#"{"jsonrpc": "2.0", "id": 1, "result": {}}"#.to_owned(), true),
+            (reply("2025-03-26", "acporter"), true),
+            (
+                r#"{"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "no"}}"#
+                    .to_owned(),
+                false,
+            ),
+        ] {
+            let (registration, _dir) =
+                fake_bridge_reply("acporter", "stdio-bridge", &initialize, session_tools);
+            assert_eq!(
+                bridge_lists_tools(&registration, Probe::Session).is_ok(),
+                ok,
+                "{initialize}"
+            );
         }
     }
 }

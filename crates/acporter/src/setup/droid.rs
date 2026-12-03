@@ -14,8 +14,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    launch_of, omp, parse_mcp_json, process, reader,
+    Classification, ENTRY_SHAPE, Host, Launch, Probe, Registration, SetupError, Snapshot,
+    absolute_home, launch_of, omp, parse_mcp_json, process, reader,
 };
 
 #[derive(Debug)]
@@ -235,7 +235,7 @@ impl Host for Droid {
             };
             return Err(reader("droid mcp list", detail));
         }
-        listed_row(&output.stdout, registration.name)
+        listed_row(&output.stdout, registration)
     }
 }
 
@@ -322,15 +322,23 @@ fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, SetupError> {
     Ok(Some(bytes))
 }
 
-/// Reads the one `<name>` row of `droid mcp list`: the native columns
-/// must be exactly `<name> connected user stdio`, and the row carries
-/// no launch tail to compare against.
-fn listed_row(stdout: &[u8], name: &str) -> Result<String, SetupError> {
+/// Reads the `<name>` row of `droid mcp list`: the native columns must
+/// be exactly `<name> connected user stdio`, and the row carries no
+/// launch tail to compare against. Telemetry refuses a second row
+/// naming the registration; the session row keeps its first match.
+fn listed_row(stdout: &[u8], registration: &Registration) -> Result<String, SetupError> {
     const SHADOWED: &str = "the effective acporter registration comes from droid mcp list";
+    let name = registration.name;
     let text = String::from_utf8_lossy(stdout);
-    let Some(line) = text.lines().find(|line| is_named_row(line, name)) else {
+    let mut named = text.lines().filter(|line| is_named_row(line, name));
+    let Some(line) = named.next() else {
         return Err(reader("droid mcp list", SHADOWED.to_owned()));
     };
+    if Probe::of(registration) == Probe::Telemetry && named.next().is_some() {
+        // A second telemetry row means another layer claims it, and the
+        // native output cannot say which one droid applies.
+        return Err(reader("droid mcp list", SHADOWED.to_owned()));
+    }
     let cleaned = clean_line(line);
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     if tokens.get(1) != Some(&"connected") {
@@ -590,6 +598,15 @@ mod tests {
             droid.classify(&snapshot(&droid.destination, &conflicting), &registration),
             Err(SetupError::Conflict { .. })
         ));
+        // The most plausible operator mistake: the telemetry entry holds
+        // the session bridge argument.
+        let session_args = table(json!({
+            "acporter-telemetry": entry(&[("args", json!(["stdio-bridge"]))])
+        }));
+        assert!(matches!(
+            droid.classify(&snapshot(&droid.destination, &session_args), &registration),
+            Err(SetupError::Conflict { .. })
+        ));
     }
 
     #[test]
@@ -723,11 +740,13 @@ mod tests {
         let header = "Connecting to configured MCP servers to check status...\n\
                       SERVER    STATUS     SOURCE  TRANSPORT  TOOLS  PROTOCOL\n";
         let evidence = "droid mcp list, bridge tools/list";
+        let session = test_registration();
+        let telemetry = test_telemetry_registration();
         let listed = format!(
             "{header}other      failed    project  stdio          \u{2014}  \u{2014}\n\
              acporter  connected  user    stdio          4  2025-11-25\n"
         );
-        assert_eq!(listed_row(listed.as_bytes(), "acporter").unwrap(), evidence);
+        assert_eq!(listed_row(listed.as_bytes(), &session).unwrap(), evidence);
         let shadowed = "the effective acporter registration comes from droid mcp list";
         for (name, output) in [
             (
@@ -757,7 +776,7 @@ mod tests {
                 format!("{header}other  connected  user  stdio  acporter\n"),
             ),
         ] {
-            match listed_row(output.as_bytes(), "acporter") {
+            match listed_row(output.as_bytes(), &session) {
                 Err(SetupError::Reader { program, detail }) => {
                     assert_eq!(program, "droid mcp list", "{name}");
                     if name == "wrong state" || name == "state prefix" {
@@ -769,6 +788,41 @@ mod tests {
                 other => panic!("{name}: unexpected {other:?}"),
             }
         }
+        // Duplicate rows shadow telemetry only: the native output cannot
+        // say which layer droid applies, whatever their order. The
+        // session row keeps its first match.
+        let duplicates = |first: &str, second: &str| {
+            format!(
+                "{header}{first}  connected  user    stdio          4  2025-11-25\n\
+                 {second}  connected  project  stdio          4  2025-11-25\n"
+            )
+        };
+        for (name, rows) in [
+            (
+                "duplicate rows, user then project",
+                duplicates("acporter-telemetry", "acporter-telemetry"),
+            ),
+            (
+                "duplicate rows, project then user",
+                format!(
+                    "{header}acporter-telemetry  connected  project  stdio          4  2025-11-25\n\
+                     acporter-telemetry  connected  user    stdio          4  2025-11-25\n"
+                ),
+            ),
+        ] {
+            match listed_row(rows.as_bytes(), &telemetry) {
+                Err(SetupError::Reader { program, detail }) => {
+                    assert_eq!(program, "droid mcp list", "{name}");
+                    assert_eq!(detail, shadowed, "{name}");
+                }
+                other => panic!("{name}: unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            listed_row(duplicates("acporter", "acporter").as_bytes(), &session).unwrap(),
+            evidence,
+            "duplicate session rows keep the first match"
+        );
     }
 
     #[test]

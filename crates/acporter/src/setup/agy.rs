@@ -8,8 +8,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    launch_of, parse_mcp_json, reader, shadow,
+    Classification, ENTRY_SHAPE, Host, Launch, Probe, Registration, SetupError, Snapshot,
+    absolute_home, launch_of, parse_mcp_json, reader, shadow,
 };
 
 #[derive(Debug)]
@@ -99,23 +99,57 @@ impl Host for Agy {
             return Err(reader("agy mcp list", detail));
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        let launch = format!(
-            "{} {}",
-            registration.command.to_string_lossy(),
-            registration.subcommand()
-        );
-        let listed = text.lines().any(|line| {
-            let mut tokens = line.split_whitespace();
-            tokens.next() == Some(registration.name)
-                && tokens.next() == Some("stdio")
-                && tokens.next() == Some("enabled")
-                && line.trim_end().ends_with(&launch)
-        });
-        if !listed {
+        if !lists_launch(&text, registration) {
             return Err(shadow("agy mcp list"));
         }
         Ok("agy mcp list, bridge tools/list".to_owned())
     }
+}
+
+/// Whether `agy mcp list` output proves `registration`. The telemetry
+/// readback needs exactly one row naming it, then `stdio enabled` and
+/// the exact launch text after the three prefix columns, so a command
+/// path holding spaces or repeated whitespace compares whole. The
+/// session readback keeps its earlier match, a row ending with the
+/// launch, and tolerates repeated rows.
+fn lists_launch(text: &str, registration: &Registration) -> bool {
+    let launch = format!(
+        "{} {}",
+        registration.command.to_string_lossy(),
+        registration.subcommand()
+    );
+    let strict = Probe::of(registration) == Probe::Telemetry;
+    let mut rows = 0usize;
+    let mut listed = false;
+    for line in text.lines() {
+        let mut columns = line.split_whitespace();
+        if columns.next() != Some(registration.name) {
+            continue;
+        }
+        rows += 1;
+        let matched = columns.next() == Some("stdio")
+            && columns.next() == Some("enabled")
+            && if strict {
+                after_three_columns(line) == launch
+            } else {
+                line.trim_end().ends_with(&launch)
+            };
+        listed |= matched;
+    }
+    listed && (!strict || rows == 1)
+}
+
+/// The remainder after the first three whitespace columns, trimmed; the
+/// command itself is never split.
+fn after_three_columns(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    for _ in 0..3 {
+        match rest.find(char::is_whitespace) {
+            Some(space) => rest = rest[space..].trim_start(),
+            None => return "",
+        }
+    }
+    rest.trim_end()
 }
 
 #[cfg(test)]
@@ -227,5 +261,70 @@ mod tests {
             host(env(home.path())).unwrap().destination(),
             destination
         );
+    }
+
+    #[test]
+    fn the_telemetry_readback_compares_the_exact_command_text() {
+        // The command path holds spaces, so the launch columns are never
+        // split apart; its own whitespace, repeated runs included, stays
+        // part of the command text before the final separator.
+        let spaced = Registration {
+            name: "acporter-telemetry",
+            command: OsString::from("/opt/my  tools/ac porter"),
+            args: vec![OsString::from("telemetry-bridge")],
+        };
+        assert!(lists_launch(
+            "acporter-telemetry  stdio  enabled  /opt/my  tools/ac porter telemetry-bridge",
+            &spaced
+        ));
+        assert!(lists_launch(
+            "acporter-telemetry\tstdio\tenabled\t/opt/my  tools/ac porter telemetry-bridge",
+            &spaced
+        ));
+        assert!(lists_launch(
+            "acporter-telemetry stdio enabled /bin/acporter telemetry-bridge",
+            &test_telemetry_registration()
+        ));
+        // A replaced command, a collapsed internal run, a second
+        // separator space, a prefix ahead of the launch, an appended
+        // argument, a duplicate row under the same name, swapped prefix
+        // columns and a foreign name all shadow the registration.
+        for text in [
+            "acporter-telemetry  stdio  enabled  /bin/other telemetry-bridge",
+            "acporter-telemetry  stdio  enabled  /opt/my tools/ac porter telemetry-bridge",
+            "acporter-telemetry  stdio  enabled  /opt/my  tools/ac porter  telemetry-bridge",
+            "acporter-telemetry  stdio  enabled  env /opt/my  tools/ac porter telemetry-bridge",
+            "acporter-telemetry  stdio  enabled  /opt/my  tools/ac porter telemetry-bridge extra",
+            "acporter-telemetry stdio enabled /opt/my  tools/ac porter telemetry-bridge\nacporter-telemetry stdio enabled /opt/my  tools/ac porter telemetry-bridge",
+            "acporter-telemetry  enabled  stdio  /opt/my  tools/ac porter telemetry-bridge",
+            "acporter stdio enabled /bin/acporter stdio-bridge",
+        ] {
+            assert!(!lists_launch(text, &spaced), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_session_readback_keeps_its_suffix_match() {
+        let registration = test_registration();
+        assert!(lists_launch(
+            "acporter stdio enabled /bin/acporter stdio-bridge",
+            &registration
+        ));
+        // Columns between the prefix and the launch stay tolerated, and
+        // repeated rows under the name do not shadow it.
+        assert!(lists_launch(
+            "acporter stdio enabled wrapping /bin/acporter stdio-bridge",
+            &registration
+        ));
+        assert!(lists_launch(
+            "acporter stdio enabled /bin/acporter stdio-bridge\nacporter stdio enabled /bin/acporter stdio-bridge",
+            &registration
+        ));
+        for text in [
+            "acporter stdio enabled /bin/other stdio-bridge",
+            "acporter stdio enabled /bin/acporter stdio-bridge extra",
+        ] {
+            assert!(!lists_launch(text, &registration), "{text}");
+        }
     }
 }

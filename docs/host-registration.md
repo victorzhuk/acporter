@@ -36,7 +36,7 @@ Run the printed `codex mcp add` command. It contains the absolute path of the `a
 acporter setup codex --verify
 ```
 
-Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks used. Setup prints instructions and does not write the host registration. Verification checks the effective registration, the bridge tool list, and host-specific readback. It does not update the registration, though dsh readback has the side effect described below.
+Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks used. Setup prints instructions and does not write the host registration. Verification checks the effective registration, the bridge tool list, and host-specific readback. It does not update the registration, though dsh readback has the side effect described below. Telemetry verification reads the effective file again after the native readback: changed destination bytes or a moved effective source fail the verification.
 
 For the other parent hosts, use `acporter setup <HOST> [--profile <NAME>]`, apply the printed step, and run the same command with `--verify`. See `acporter help setup` and the host details below.
 
@@ -53,7 +53,7 @@ Inspect status and logs locally. Do not dump configuration, export the entire en
 
 The instruction is `agy mcp add acporter <acporter> stdio-bridge`, which writes `mcpServers.acporter` in `$HOME/.gemini/config/mcp_config.json`. agy takes no profile.
 
-`agy mcp list` must list `acporter` as an enabled stdio server with the registered command and `stdio-bridge`. Verify checks the bridge tool list independently.
+`agy mcp list` must list `acporter` as an enabled stdio server with the registered command and `stdio-bridge`. Verify checks the bridge tool list independently. Telemetry verification compares the command text exactly as the row prints it, up to the one separator before the subcommand: whitespace inside the command path is kept, and an altered launch or a second row naming the registration is refused. The session readback keeps the looser row-suffix match.
 
 With agy 1.5.20, registration verification passed. A print-mode run with `--output-format=stream-json` recorded successful `acp_spawn`, `acp_status`, and `acp_close` calls in that order. Status reported one worker with the confirmed model `Gemini 3.8 Flash`. No tool-call timeout occurred in that run. `acp_send` and timeout handling were not exercised.
 
@@ -106,10 +106,18 @@ In the droid 1.23.0 probe, nearer folder definitions took precedence over the Gi
 root and user definitions. Files above the Git root and `.mcp.json` imports
 were not applied.
 
-Native readback runs `droid mcp list` from `/` with the C locale. It connects to
-configured user servers and requires the `acporter connected user stdio` row.
-The row does not include the launch command, so verify checks the user file
-separately and checks the bridge tool list independently.
+Verify rests on three independent proofs. The native readback runs `droid mcp
+list` from `/` with the C locale and requires a row naming the registration
+`connected user stdio`; the native output names the server, its layer, and its
+transport, and never carries the launch command. Telemetry verification refuses
+a second row naming the registration, because the native output cannot say
+which layer droid applies; the session row keeps its first match. The launch is
+file-proven instead: the effective user file must hold the exact command and
+arguments, and telemetry verification re-reads that file and re-applies the
+project scan after the native readback, refusing a destination whose bytes
+changed or whose effective source moved while it ran. The bridge probe runs the
+registered command and argument itself and requires the tool list, independently
+of droid.
 
 Registration verification passed with droid 1.23.0 in a disposable home and on
 the operator installation. An operator `acporter spawn droid` returned an

@@ -29,7 +29,7 @@
 
 ## 6. Setup registration
 
-- [ ] 6.1 Verify the exact registration name and argv through preview, classification, effective native readback, verification command and bridge probe on all six hosts. Exercise bare, matching and mismatched registrations and preserve profile overlays, timeouts, imports, inactive entries and siblings. Verify fleet conflict and selected profile and telemetry mode in the printed command.
+- [ ] 6.1 Verify the exact registration name and argv through preview, classification, effective readback, verification command and bridge probe on all six hosts. Check native argv where reported. For Droid and omp, prove argv from the effective configuration and recheck it before success. Exercise bare, matching and mismatched registrations and preserve profile overlays, timeouts, imports, inactive entries and siblings. Verify fleet conflict and the selected profile and telemetry mode in the printed command.
 
 ## 7. Documentation
 

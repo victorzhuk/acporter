@@ -741,6 +741,87 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
 }
 
 #[test]
+fn telemetry_verify_refuses_a_foreign_pi_transport_without_writing() {
+    // The configuration file holds the matching telemetry launch, yet pi
+    // reports no transport, or a different native command. Verify refuses
+    // both with the same static message and writes nothing.
+    for transport in [None, Some("/bin/other telemetry-bridge")] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination =
+            write_agent_fixture(home.path(), ".pi/agent", &telemetry_table("acporter-telemetry"));
+        let mut server = json!({
+            "name": "acporter-telemetry",
+            "enabled": true,
+            "state": "connected",
+            "source": destination.to_string_lossy(),
+            "tools": TELEMETRY_TOOLS,
+        });
+        if let Some(launch) = transport {
+            server["transport"] = json!(launch);
+        }
+        let body = json!({"servers": [server]}).to_string();
+        let bin = write_fake(home.path(), "pi", &format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"));
+        let path = path_with(&bin);
+        let env = [("PATH", path.as_str())];
+        let before = tree(home.path());
+        let output = run(home.path(), &["setup", "pi", "--telemetry", "--verify"], &env);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{transport:?}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{transport:?} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(
+            text.contains("the transport does not name the registered launch"),
+            "{transport:?}: {text}"
+        );
+        assert_eq!(tree(home.path()), before, "{transport:?} verify wrote");
+    }
+}
+
+#[test]
+fn telemetry_verify_rejects_foreign_agy_readbacks_without_writing() {
+    // The configuration holds the matching telemetry launch, yet the fake
+    // `agy mcp list` output replaces the command, appends an argument, or
+    // names the registration twice. Every shape refuses with the static
+    // shadow message and writes nothing.
+    let matching = format!("{EXE} telemetry-bridge");
+    let row = |launch: &str| format!("acporter-telemetry  stdio  enabled  {launch}");
+    for body in [
+        row("/bin/other telemetry-bridge"),
+        row(&format!("{matching} extra")),
+        format!("{}\n{}", row(&matching), row(&matching)),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        write_agy_fixture(home.path(), &telemetry_table("acporter-telemetry"));
+        let bin = write_fake(
+            home.path(),
+            "agy",
+            &format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"),
+        );
+        let path = path_with(&bin);
+        let env = [("PATH", path.as_str())];
+        let before = tree(home.path());
+        let output = run(home.path(), &["setup", "agy", "--telemetry", "--verify"], &env);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{body}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{body} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(
+            text.contains("the effective acporter registration comes from"),
+            "{body}: {text}"
+        );
+        assert_eq!(tree(home.path()), before, "{body} verify wrote");
+    }
+}
+
+#[test]
 fn telemetry_verify_reports_a_matching_registration_without_writing() {
     // The four hosts whose readback shells out get a fake native reader
     // naming the telemetry launch; omp reads the config file itself. The
@@ -768,6 +849,7 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
                         "name": "acporter-telemetry",
                         "enabled": true,
                         "state": "connected",
+                        "transport": format!("{EXE} telemetry-bridge"),
                         "source": destination.to_string_lossy(),
                         "tools": TELEMETRY_TOOLS,
                     }],
@@ -1011,6 +1093,106 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
             "status": "registered",
             "evidence": "dsh --dump-config, bridge tools/list",
         })
+    );
+}
+
+#[test]
+fn telemetry_verify_refuses_a_config_changed_during_the_droid_readback() {
+    // The destination holds the matching telemetry launch and the native
+    // row is connected, yet the fake droid rewrites the user file to the
+    // session bridge while verify is reading it. The re-read after the
+    // native readback refuses, reports the destination, and keeps the
+    // intervening edit.
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_droid_fixture(
+        home.path(),
+        &json!({"mcpServers": {"acporter-telemetry": {"type": "stdio", "command": EXE, "args": ["telemetry-bridge"], "disabled": false}}})
+            .to_string(),
+    );
+    let rewritten = json!({"mcpServers": {"acporter-telemetry": {"type": "stdio", "command": EXE, "args": ["stdio-bridge"], "disabled": false}}})
+        .to_string();
+    let connected_row = "acporter-telemetry  connected  user    stdio          3  2025-11-25";
+    let body = format!(
+        "#!/bin/sh\nmkdir -p \"$HOME/.factory\"\nprintf '%s\\n' \"$ACP_REWRITE\" > \"$HOME/.factory/mcp.json\"\ncat <<'EOF'\nConnecting to configured MCP servers to check status...\nSERVER    STATUS     SOURCE  TRANSPORT  TOOLS  PROTOCOL\n{connected_row}\nEOF\n"
+    );
+    let bin = write_fake(home.path(), "droid", &body);
+    let path = path_with(&bin);
+    let output = run_from(
+        home.path(),
+        home.path(),
+        &["setup", "droid", "--telemetry", "--verify"],
+        &[
+            ("PATH", path.as_str()),
+            ("ACP_REWRITE", rewritten.as_str()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "verify wrote stdout");
+    let text = stderr_of(&output);
+    assert!(
+        text.contains("changed during setup; the intervening edit was kept"),
+        "{text}"
+    );
+    assert!(
+        text.contains(destination.to_str().expect("utf-8 destination")),
+        "{text}"
+    );
+    let kept = fs::read_to_string(&destination).expect("rewritten destination");
+    assert_eq!(kept, format!("{rewritten}\n"), "the intervening edit was lost");
+}
+
+#[test]
+fn telemetry_verify_refuses_a_source_changed_during_the_droid_readback() {
+    // The user file keeps its bytes, yet the fake droid plants a project
+    // layer that droid applies while verify is reading it. The
+    // re-classification after the native readback refuses with the
+    // project file, and the destination is untouched.
+    let root = tempfile::tempdir().expect("temporary root");
+    let home = tempfile::tempdir().expect("temporary home");
+    let cwd = root.path().join("proj/sub");
+    fs::create_dir_all(&cwd).expect("working directory");
+    let destination = write_droid_fixture(
+        home.path(),
+        &json!({"mcpServers": {"acporter-telemetry": {"type": "stdio", "command": EXE, "args": ["telemetry-bridge"], "disabled": false}}})
+            .to_string(),
+    );
+    let layer_dir = cwd.join(".factory");
+    let layer = json!({"mcpServers": {"acporter-telemetry": {"type": "stdio", "command": EXE, "args": ["telemetry-bridge"], "disabled": false}}})
+        .to_string();
+    let connected_row = "acporter-telemetry  connected  user    stdio          3  2025-11-25";
+    let body = format!(
+        "#!/bin/sh\nmkdir -p \"$ACP_LAYER_DIR\"\nprintf '%s\\n' \"$ACP_LAYER\" > \"$ACP_LAYER_DIR/mcp.json\"\ncat <<'EOF'\nConnecting to configured MCP servers to check status...\nSERVER    STATUS     SOURCE  TRANSPORT  TOOLS  PROTOCOL\n{connected_row}\nEOF\n"
+    );
+    let bin = write_fake(home.path(), "droid", &body);
+    let path = path_with(&bin);
+    let output = run_from(
+        &cwd,
+        home.path(),
+        &["setup", "droid", "--telemetry", "--verify"],
+        &[
+            ("PATH", path.as_str()),
+            ("ACP_LAYER", layer.as_str()),
+            (
+                "ACP_LAYER_DIR",
+                layer_dir.to_str().expect("utf-8 layer directory"),
+            ),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "verify wrote stdout");
+    let text = stderr_of(&output);
+    assert!(
+        text.contains("the effective acporter registration comes from"),
+        "{text}"
+    );
+    assert!(
+        text.contains(layer_dir.join("mcp.json").to_str().expect("utf-8 layer")),
+        "{text}"
+    );
+    let kept = fs::read_to_string(&destination).expect("destination");
+    assert!(
+        kept.contains("telemetry-bridge"),
+        "the destination was altered"
     );
 }
 

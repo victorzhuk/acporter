@@ -54,7 +54,7 @@ Add `acporter telemetry-bridge` with no arguments. Reuse the necessary MCP proto
 
 Expose exactly three typed read-only tools: `acp_telemetry`, `acp_history` and `acp_events`. Validate all fields before dispatch. An events worker filter also requires its instance. Omitted `cwd` selects all workspaces. Never fall back from a failed scoped request to all workspaces.
 
-Setup prints and verifies `acporter-telemetry` with `["telemetry-bridge"]` without changing host settings. Reject `--telemetry` with `--fleet`. Use the same exact registration name and argv for preview, classification, native readback, verification and bridge probe. The printed verification command repeats the selected profile and telemetry mode. Preserve profile overlays, timeout, imports, inactive entries and sibling server entries. A matching name without effective launch proof is not verification.
+Setup prints and verifies `acporter-telemetry` with `["telemetry-bridge"]` without changing host settings. Reject `--telemetry` with `--fleet`. Preview, classification and bridge probing use the same name and exact argv. Check the bridge identity and its three read-only tools. Native readback must confirm the effective name and layer where reported, and exact argv where it reports the launch. Droid reports the connected user registration without argv. omp has no separate native readback. For those hosts, prove exact argv from the effective configuration and recheck the evidence before reporting success. The printed verification command repeats the selected profile and telemetry mode. Preserve profile overlays, timeouts, imports, inactive entries and sibling server entries. A matching name without effective launch proof is not verification.
 
 ## Risks / Trade-offs
 

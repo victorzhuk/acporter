@@ -177,6 +177,22 @@ impl Host for Pi {
                 .collect::<String>();
             return Err(reader("pi mcp list", detail));
         }
+        if Probe::of(registration) == Probe::Telemetry {
+            // Pi reports the native transport as the joined command
+            // line; the telemetry registration must match it exactly.
+            let launch = format!(
+                "{} {}",
+                registration.command.to_string_lossy(),
+                registration.subcommand()
+            );
+            let transport = server.get("transport").and_then(Value::as_str);
+            if transport != Some(launch.as_str()) {
+                return Err(reader(
+                    "pi mcp list",
+                    "the transport does not name the registered launch".into(),
+                ));
+            }
+        }
         let tools = server.get("tools");
         let missing: Vec<&str> = Probe::of(registration)
             .tools()
