@@ -36,7 +36,7 @@ Run the printed `codex mcp add` command. It contains the absolute path of the `a
 acporter setup codex --verify
 ```
 
-Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks used. Setup prints instructions and does not write the host registration. Verification checks the effective registration, the bridge tool list, and host-specific readback. It does not update the registration, though dsh readback has the side effect described below. Telemetry verification reads the effective file again after the native readback: changed destination bytes or a moved effective source fail the verification.
+Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks used. Setup prints instructions and does not write the host registration. Verification checks the effective registration, the bridge tool list, and host-specific readback. It does not update the registration, though dsh readback has the side effect described below. Telemetry verification reads the effective file again after the native readback: changed destination bytes or a moved effective source fail the verification. Fleet verification classifies the effective registration again after the native readback: a registration that no longer holds the requested fleet fails the verification.
 
 For the other parent hosts, use `acporter setup <HOST> [--profile <NAME>]`, apply the printed step, and run the same command with `--verify`. See `acporter help setup` and the host details below.
 
