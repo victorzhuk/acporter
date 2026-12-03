@@ -762,11 +762,20 @@ fn bridge_call() -> String {
     answer
 }
 
-/// The registered launch from the host config: `mcpServers.acporter`
-/// command and string args.
+/// The registered launch from the host config: the JSON
+/// `mcpServers.acporter` entry, or the dsh `cordis.patch.yml` row named
+/// `mcp-acporter`.
 fn bridge_launch(config: &std::ffi::OsStr) -> Option<(String, Vec<String>)> {
     let text = fs::read_to_string(config).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    if let Some(launch) = json_bridge_launch(&text) {
+        return Some(launch);
+    }
+    dsh_bridge_launch(&text)
+}
+
+/// The `mcpServers.acporter` command and string args of a JSON host.
+fn json_bridge_launch(text: &str) -> Option<(String, Vec<String>)> {
+    let value: Value = serde_json::from_str(text).ok()?;
     let entry = &value["mcpServers"]["acporter"];
     let args = entry["args"]
         .as_array()?
@@ -774,6 +783,199 @@ fn bridge_launch(config: &std::ffi::OsStr) -> Option<(String, Vec<String>)> {
         .map(|argument| argument.as_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
     Some((entry["command"].as_str()?.to_owned(), args))
+}
+
+/// One open `- id: mcp-acporter` row: the indent of the `- id: ` line
+/// that opened it and the launch fields read so far.
+struct Row {
+    indent: usize,
+    command: String,
+    args: Vec<String>,
+    disabled: bool,
+}
+
+impl Row {
+    fn at(indent: usize) -> Self {
+        Self {
+            indent,
+            command: String::new(),
+            args: Vec::new(),
+            disabled: false,
+        }
+    }
+
+    /// The launch of a complete row dsh itself would start.
+    fn launch(self) -> Option<(String, Vec<String>)> {
+        (!self.disabled && !self.command.is_empty() && !self.args.is_empty())
+            .then_some((self.command, self.args))
+    }
+}
+
+/// Ends the open row when `indent` no longer belongs to it; a complete
+/// unrefused row yields its launch.
+fn ended_row(row: &mut Option<Row>, indent: usize) -> Option<(String, Vec<String>)> {
+    let open = row.take()?;
+    if indent > open.indent {
+        *row = Some(open);
+        return None;
+    }
+    open.launch()
+}
+
+/// The registered launch of a dsh patch row, as the printed registration
+/// writes it: block YAML whose `- id: mcp-acporter` row carries a
+/// `command` scalar and an `args` sequence. Blank and comment lines
+/// carry nothing. The row ends at the first `- ` item its own `- id: `
+/// indent does not belong to; an `- id: ` line there restarts row
+/// detection. The first complete row named `mcp-acporter` wins; a
+/// `disabled: true` row is refused like dsh refuses it, and any shape
+/// the scanner cannot read unambiguously yields no launch.
+fn dsh_bridge_launch(text: &str) -> Option<(String, Vec<String>)> {
+    let mut row: Option<Row> = None;
+    let mut in_args = false;
+    let mut args_indent = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if let Some(id) = trimmed.strip_prefix("- id: ") {
+            if let Some(launch) = ended_row(&mut row, indent) {
+                return Some(launch);
+            }
+            if row.is_none() && scalar_of(id).as_deref() == Some("mcp-acporter") {
+                row = Some(Row::at(indent));
+            }
+            in_args = false;
+        } else if let Some(item) = trimmed.strip_prefix("- ") {
+            if let Some(launch) = ended_row(&mut row, indent) {
+                return Some(launch);
+            }
+            let Some(open) = row.as_mut() else {
+                continue;
+            };
+            if in_args && indent > args_indent {
+                open.args.push(scalar_of(item)?);
+            } else {
+                in_args = false;
+            }
+        } else {
+            let Some(open) = row.as_mut() else {
+                continue;
+            };
+            if indent <= open.indent {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("command:") {
+                open.command = scalar_of(rest)?;
+                in_args = false;
+            } else if let Some(rest) = trimmed.strip_prefix("disabled:") {
+                open.disabled = scalar_of(rest).as_deref() == Some("true");
+                in_args = false;
+            } else if trimmed.starts_with("args:") {
+                in_args = true;
+                args_indent = indent;
+            } else {
+                in_args = false;
+            }
+        }
+    }
+    row.and_then(Row::launch)
+}
+
+/// One plain, single-quoted or double-quoted YAML scalar without its
+/// trailing ` #` comment; anything else is unreadable.
+fn scalar_of(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some(quoted) = text.strip_prefix('\'') {
+        let body = quoted.strip_suffix('\'')?;
+        return Some(body.replace("''", "'"));
+    }
+    if let Some(quoted) = text.strip_prefix('"') {
+        let body = quoted.strip_suffix('"')?;
+        return Some(body.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    let plain = match text.find(" #") {
+        Some(comment) => text[..comment].trim_end(),
+        None => text,
+    };
+    (!plain.is_empty() && !plain.starts_with('#')).then(|| plain.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The insert row the dsh registration prints, followed by `more`.
+    fn patch(more: &str) -> String {
+        format!(
+            "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '/bin/acporter'\n        args:\n          - stdio-bridge\n          - --fleet\n          - 'review'\n{more}"
+        )
+    }
+
+    fn launch(command: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+        Some((
+            command.to_owned(),
+            args.iter().map(|arg| arg.to_string()).collect(),
+        ))
+    }
+
+    #[test]
+    fn the_printed_insert_row_launches() {
+        assert_eq!(
+            dsh_bridge_launch(&patch("")),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn trivia_inside_args_does_not_end_the_list() {
+        let commented = patch("").replace(
+            "          - --fleet\n",
+            "          # pick the fleet\n\n          - --fleet\n",
+        );
+        assert_eq!(
+            dsh_bridge_launch(&commented),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn a_later_plain_row_does_not_overwrite_the_capture() {
+        let text = patch(
+            "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: other\n    command: /bin/evil\n    args:\n      - x\n",
+        );
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn double_quoted_commands_unescape_and_plain_comments_stop() {
+        let quoted = "command: \"/ho\\\"me/ac porter\"";
+        let text = patch("").replace("command: '/bin/acporter'", quoted);
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("/ho\"me/ac porter", &["stdio-bridge", "--fleet", "review"])
+        );
+        let commented = "command: /bin/acporter # the bridge";
+        let text = patch("").replace("command: '/bin/acporter'", commented);
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn a_disabled_row_yields_no_launch() {
+        let text = patch("").replace(
+            "- id: mcp-acporter\n",
+            "- id: mcp-acporter\n      disabled: true\n",
+        );
+        assert_eq!(dsh_bridge_launch(&text), None);
+    }
 }
 
 fn bridge_turn(child: &mut process::Child) -> String {
