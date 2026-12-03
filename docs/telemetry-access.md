@@ -37,7 +37,7 @@ acporter setup codex --telemetry
 acporter setup codex --telemetry --verify
 ```
 
-Setup prints instructions and does not write host settings. `--verify` checks the applied registration and telemetry tool list. Supported hosts are `agy`, `codex`, `droid`, `dsh`, `omp` and `pi`. `codex` and `omp` accept `--profile <NAME>`, while `dsh` requires an existing profile. `agy`, `droid` and `pi` do not accept profiles. `--fleet` is rejected, including with `--telemetry`.
+Setup prints instructions and does not write host settings. `--verify` checks the applied registration and telemetry tool list. Supported hosts are `agy`, `codex`, `droid`, `dsh`, `omp` and `pi`. `codex` and `omp` accept `--profile <NAME>`, while `dsh` requires an existing profile. `agy`, `droid` and `pi` do not accept profiles. `--telemetry` and `--fleet` cannot be combined. Fleets apply to the session bridge only.
 
 The registration launches `acporter telemetry-bridge` over stdio as `acporter-telemetry`. It exposes three read-only tools:
 

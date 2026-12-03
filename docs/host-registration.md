@@ -40,6 +40,30 @@ Success is exit 0 and one JSON line containing `"status":"registered"`. The `evi
 
 For the other parent hosts, use `acporter setup <HOST> [--profile <NAME>]`, apply the printed step, and run the same command with `--verify`. See `acporter help setup` and the host details below.
 
+## Register a fleet
+
+Define the [fleet](agents.md#fleets) and restart the daemon. Print the registration for the selected host and profile. For Codex:
+
+```sh
+acporter setup codex --fleet review
+# Apply the printed registration.
+acporter setup codex --fleet review --verify
+```
+
+The name stays `acporter`. The launch takes three separate arguments: `stdio-bridge`, `--fleet`, and `review`. Use the absolute executable path that setup prints (`<acporter>` in the examples below). Apply only the printed change to the selected registration. `--telemetry` and `--fleet` cannot be combined. Existing registrations without `--fleet` continue to use the built-in `default` fleet.
+
+Run the printed verify command with the same fleet and profile, if any. Verification checks the effective enabled entry and exact launch. A bare entry or an entry for a different fleet is a conflict (exit 1). After the host executable check where applicable, verification requests the scoped catalog, probes the bridge tool list, then checks the host readback. An unknown fleet, a daemon without fleet support, or an unreachable daemon exits 1 with the underlying error. Verification never retries unscoped.
+
+Success is exit 0 and one JSON line with `"status":"registered"` and `"fleet":"review"`. Verification does not rewrite the registration. The dsh readback still rewrites the composed `cordis.yml` as described below.
+
+### Downgrade to a version without fleets
+
+1. Stop passing `--fleet` in scripts and restore each affected host registration to the bare `stdio-bridge` launch. Remove only the `--fleet` and fleet name arguments. Preserve the executable, profile overlays, timeouts, disabled entries, sibling servers, and unrelated settings.
+2. Remove the fleet definitions from the trusted user registry. Leave the source, agent, and telemetry settings in place.
+3. Use the bare setup verification command for the same host and profile to check the restored registration. Switch versions only after restoring the registrations and removing the fleet definitions.
+
+Bare launches no longer enforce fleet membership.
+
 ## Troubleshooting
 
 - Missing, disabled, or conflicting registration: read stderr, repair only the acporter entry, and verify again. Keep other server settings.
@@ -53,7 +77,9 @@ Inspect status and logs locally. Do not dump configuration, export the entire en
 
 The instruction is `agy mcp add acporter <acporter> stdio-bridge`, which writes `mcpServers.acporter` in `$HOME/.gemini/config/mcp_config.json`. agy takes no profile.
 
-`agy mcp list` must list `acporter` as an enabled stdio server with the registered command and `stdio-bridge`. Verify checks the bridge tool list independently. Telemetry verification compares the command text exactly as the row prints it, up to the one separator before the subcommand: whitespace inside the command path is kept, and an altered launch or a second row naming the registration is refused. The session readback keeps the looser row-suffix match.
+For `review`, setup prints `agy mcp add acporter <acporter> stdio-bridge --fleet review`. Verify with `acporter setup agy --fleet review --verify`.
+
+`agy mcp list` must list `acporter` as an enabled stdio server with the registered launch. Verify checks the bridge tool list independently. Fleet and telemetry verification compare the exact launch text, preserving whitespace inside the executable path. Both refuse an altered launch or a second row naming the registration. Bare session readback keeps the looser row-suffix match.
 
 With agy 1.5.20, registration verification passed. A print-mode run with `--output-format=stream-json` recorded successful `acp_spawn`, `acp_status`, and `acp_close` calls in that order. Status reported one worker with the confirmed model `Gemini 3.8 Flash`. No tool-call timeout occurred in that run. `acp_send` and timeout handling were not exercised.
 
@@ -63,11 +89,15 @@ A live mirror watch recorded the Flash worker in `working` and `mentions` states
 
 The instruction is `pi mcp add acporter -- <acporter> stdio-bridge`, which writes `mcpServers.acporter` in `$PI_CODING_AGENT_DIR/mcp.json`, or `$HOME/.pi/agent/mcp.json` when the override is unset.
 
+For `review`, setup prints `pi mcp add acporter -- <acporter> stdio-bridge --fleet review`. Verify with `acporter setup pi --fleet review --verify`.
+
 `pi mcp list --json` starts every enabled Pi server. Only the `acporter` entry determines success: it must connect, list the four tools, and come from the expected user file without an override. Verify reads no project file. A project override reported by Pi blocks verification.
 
 ## Codex
 
 The instruction is `codex mcp add acporter -- <acporter> stdio-bridge`, which writes `[mcp_servers.acporter]` to `$CODEX_HOME/config.toml`. The default Codex home is `$HOME/.codex`. With `--profile <name>`, keys in `$CODEX_HOME/<name>.config.toml` overlay the base entry. Keys absent from the profile still come from the base entry.
+
+For `review`, setup prints `codex mcp add acporter -- <acporter> stdio-bridge --fleet review`. Verify with `acporter setup codex --fleet review --verify` and include the same `--profile <NAME>` if selected.
 
 Set `tool_timeout_sec = 1865` on `[mcp_servers.acporter]` in the destination printed by setup. This covers up to 60 seconds for startup, 1800 seconds for a turn, and five seconds for reply cleanup. `codex mcp get acporter --json` checks the effective command, arguments, enabled status, and minimum timeout with the same profile selection. It does not start the server.
 
@@ -83,11 +113,40 @@ A separate brokered run created a native subagent, confirmed by its parent-child
 
 omp has no `mcp` command. The instruction is the `mcpServers.acporter` member for `$HOME/.omp/profiles/<name>/agent/mcp.json`, or `$PI_CODING_AGENT_DIR/mcp.json` and `$HOME/.omp/agent/mcp.json` for the default profile. Verify selects the profile from `--profile`, then `OMP_PROFILE`, then `PI_PROFILE` only if `OMP_PROFILE` is unset. It does not support a nonempty `PI_CONFIG_DIR`.
 
+For `review`, merge the printed member into `mcpServers` in the printed destination. Create the file and object if absent. Keep the other servers:
+
+```json
+"acporter": {
+  "command": "<acporter>",
+  "args": ["stdio-bridge", "--fleet", "review"]
+}
+```
+
+Verify with `acporter setup omp --fleet review --verify`. If setup printed a profile, include it as `--profile <NAME>`.
+
 `disabledServers` in that file takes priority. Otherwise verify checks `mcp.json`, `.mcp.json` in the same agent directory, and `$HOME/.codex/config.toml` in that order. The first definition wins. omp cannot list MCP tools headless without a model, so verify reads the effective entry from these files and checks the bridge tool list independently. It does not inspect project files or imports other than Codex.
 
 ## dsh
 
 Select an existing profile with `--profile <name>`. The instruction is one `@deepseek-ai/dsh-mcp-client` row for `$DSH_HOME/profiles/<name>/cordis.patch.yml`, with `$HOME/.dsh` as the default home. The home-level `cordis.patch.yml` takes precedence over the profile patch. A file that holds only `[]` is replaced by the row.
+
+For `review` and an existing profile named `acp`, run `acporter setup dsh --profile acp --fleet review`. Add the printed row after the existing rows in the printed patch file. If the file contains only `[]`, replace that list with the row and keep any leading comments:
+
+```yaml
+- insert:
+    - id: mcp-acporter
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: acporter
+        transport: stdio
+        command: '<acporter>'
+        args:
+          - stdio-bridge
+          - --fleet
+          - 'review'
+```
+
+Verify with `acporter setup dsh --profile acp --fleet review --verify`.
 
 `dsh --profile <name> --dump-config` checks that the composed profile contains one matching enabled row. It rewrites `<profile dir>/cordis.yml`, as dsh does at boot. Verify checks the bridge tool list independently.
 
@@ -98,6 +157,19 @@ The instruction is `droid mcp add acporter <acporter> stdio-bridge`. It writes
 `$FACTORY_HOME_OVERRIDE/.factory/mcp.json` when the override is set. A relative
 override resolves against the caller's working directory. droid does not accept
 `--profile`.
+
+For `review`, merge the printed JSON member into `mcpServers` in that destination. Create the file and object if absent. Keep the other servers:
+
+```json
+"acporter": {
+  "type": "stdio",
+  "command": "<acporter>",
+  "args": ["stdio-bridge", "--fleet", "review"],
+  "disabled": false
+}
+```
+
+Use the JSON member rather than `droid mcp add` for a fleet. In a disposable home, droid 1.25.0 rejected `--fleet` as an unknown option and stored no entry. To check the fleet registration in a disposable home, merge the member into that home's `.factory/mcp.json` and run `acporter setup droid --fleet review --verify` there.
 
 Verify refuses any project or folder definition named `acporter`, even an exact
 match. With a Git root, it checks `.factory/mcp.json` from the working directory
@@ -116,7 +188,7 @@ file-proven instead: the effective user file must hold the exact command and
 arguments, and telemetry verification re-reads that file and re-applies the
 project scan after the native readback, refusing a destination whose bytes
 changed or whose effective source moved while it ran. The bridge probe runs the
-registered command and argument itself and requires the tool list, independently
+registered command and arguments and requires the tool list, independently
 of droid.
 
 Registration verification passed with droid 1.23.0 in a disposable home and on

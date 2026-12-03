@@ -94,6 +94,67 @@ Run `acporter agents` for the catalog and its bindings, or `acporter --json agen
 
 The table lists configured sources after the agent rows. Qualification does not check whether a source executable is available; spawn checks that separately. A daemon without catalog support reports `the connected daemon does not support the agent catalog; upgrade the daemon to use agents`.
 
+## Fleets
+
+Define fleets in the same trusted user registry as agents. Each fleet sets separate allow-lists for agent names and source names.
+
+| Table or key | Requirement |
+| --- | --- |
+| `[fleets.<name>]` | At most 32 configured fleets. Names match `[a-z][a-z0-9-]{0,63}`. Do not define `default`. |
+| `description` | Optional string of 1 to 1024 Unicode characters. |
+| `agents` | Optional array of at most 128 distinct agent names. Each must name a defined agent. |
+| `sources` | Optional array of at most 128 distinct source names. Each must name a packaged or user-defined source. |
+
+Omit a list to allow all registered names of that kind. Set it to `[]` to allow none. For example, `agents = []` permits raw source launches if the source list allows them. With `sources = []`, no raw source or agent binding can launch. The daemon rejects invalid definitions and unknown names at startup.
+
+Add this fleet to the `z-architect` example above, then restart the daemon to load the registry changes:
+
+```toml
+[fleets.review]
+description = "Architecture review on dsh."
+agents = ["z-architect"]
+sources = ["dsh"]
+```
+
+```sh
+systemctl --user restart acporter
+```
+
+List the fleet or start a session, assuming the source is ready:
+
+```sh
+acporter agents --fleet review
+acporter --json agents --fleet review
+acporter spawn --fleet review --agent z-architect "review this design"
+acporter spawn --fleet review --role z-architect dsh "review this design"
+```
+
+Put `--fleet` before the spawn operands. A repeated flag, a missing value, or a malformed name exits 2 before contacting the daemon.
+
+A scoped catalog lists permitted sources and enabled, permitted agents with at least one qualified binding to a permitted source. It keeps matching bindings in priority order. Qualification still does not check executable availability.
+
+The built-in `default` fleet permits all registered agents and sources. A spawn or bridge without a fleet flag adds no membership restriction. `acporter agents` without a flag is the full operator inventory, including disabled and unavailable rows. `acporter agents --fleet default` applies the scoped catalog rules instead. Explicit `--fleet` requires a fleet-capable daemon, even for `default`. The client never retries unscoped.
+
+An unpinned spawn skips excluded and non-runnable bindings before starting a worker. A pin never falls through to another binding. Once a worker starts, a failure does not trigger another launch. Fleet membership does not relax read-only requirements or let a nested worker spawn.
+
+| Error code | Meaning |
+| --- | --- |
+| `unknown_fleet` | A scoped catalog or spawn names a fleet the daemon does not define. |
+| `not_in_fleet` | The fleet excludes the requested enabled agent, registered raw source, or pinned binding's source. |
+| `agent_unavailable` | An allowed agent has no permitted runnable binding, or its pin is unbound or not runnable. |
+
+### MCP discovery and launch
+
+Register the host to launch `acporter stdio-bridge --fleet review`. See [Register a fleet](host-registration.md#register-a-fleet) for host-specific instructions. The bridge takes the fleet from its launch arguments, not from individual tool calls. For example, after `tools/list`, call `acp_spawn` with:
+
+```json
+{"agent": "z-architect", "source": "dsh", "prompt": "review this design"}
+```
+
+On each `tools/list` request, the bridge asks for that fleet's catalog. The `acp_spawn` description advertises only agents and sources from that catalog. An unknown fleet returns a discovery error with `error.data.code` set to `unknown_fleet`. If the daemon is unreachable or lacks fleet support, discovery lists only the four base tools without catalog entries. The bridge does not cache the fallback, retry unscoped, or let a spawn escape the fleet.
+
+Fleets limit the registration that selects them. They do not restrict other callers running as the same user.
+
 ## Acceptance record
 
 Qualified on 2026-12-02 against Codex CLI 0.173.0 through `@agentclientprotocol/codex-acp` 2.9.0.
@@ -111,4 +172,4 @@ The mount stage ran Codex with its own sandbox disabled, so only the mount refus
 
 ## Rollback
 
-After callers stop naming the agents, remove their `[[agent]]` tables from the registry. Raw sources are not affected.
+After callers stop naming the agents, remove their names from fleet lists before removing their `[[agent]]` tables. This does not delete raw source registrations.

@@ -58,6 +58,17 @@ acporter agents
 acporter spawn --agent z-review-general "review this change"
 ```
 
+Use a fleet to restrict discovery and new sessions to configured agents and sources:
+
+```text
+acporter agents [--fleet <NAME>]
+acporter spawn [--fleet <NAME>] [--role ROLE] <SOURCE> <PROMPT>
+acporter spawn [--fleet <NAME>] --agent <NAME> [--source <SOURCE>] <PROMPT>
+acporter stdio-bridge [--fleet <NAME>]
+```
+
+See [Fleets](docs/agents.md#fleets) for configuration and examples. To bind a parent host to a fleet, follow the [host registration runbook](docs/host-registration.md#register-a-fleet).
+
 For scripts, force JSON and capture the handle separately:
 
 ```sh
