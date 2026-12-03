@@ -56,7 +56,7 @@ struct Launch {
 fn launch_of(config: &Path, state: &Path) -> Vec<Launch> {
     let registry = Registry::load(config, uid()).expect("the fixture registry loads");
     let search = std::env::var_os("PATH").expect("PATH is set");
-    ["omp", "dsh", "droid"]
+    ["omp", "dsh", "droid", "agy"]
         .into_iter()
         .map(|name| {
             let command = launch::command(&registry, name, &search, state, |variable| {
@@ -169,6 +169,78 @@ fn droid_shaped_child_cannot_spawn_or_control_while_the_parent_can() {
     assert_eq!(
         fields[0], "controls:bridge:4:nested_spawn",
         "the bridge child keeps its spawn refusal: {answer}"
+    );
+    let worker: u64 = fields[1]
+        .parse()
+        .unwrap_or_else(|error| panic!("the snapshot carries the worker id: {answer} ({error})"));
+    assert_eq!(
+        &fields[2..],
+        ["nested_control", "nested_control", "nested_control"],
+        "the worker cannot control itself: {answer}"
+    );
+
+    let listed = ok_of(client.call(status(ws.path()), CALL));
+    let sessions = listed["sessions"]
+        .as_array()
+        .expect("the status lists sessions");
+    assert_eq!(
+        sessions.len(),
+        1,
+        "only the worker session remains: {sessions:?}"
+    );
+
+    ok_of(client.call(message(ws.path(), worker, "reply parent"), CALL));
+    ok_of(client.call(kill(ws.path(), worker), CALL));
+
+    let parent = ok_of(client.call(spawn(ws.path(), "peer", "echo"), CALL));
+    ok_of(client.call(close(ws.path(), &handle_of(parent)), CALL));
+}
+
+/// An agy-shaped registration loads the bridge through the host
+/// configuration the same way: the broker-owned child keeps its nested
+/// denial and the parent keeps spawning.
+#[test]
+#[ignore]
+fn agy_shaped_child_cannot_spawn_while_the_parent_can() {
+    let home = private_dir();
+    let config = home.path().join(".gemini/config/mcp_config.json");
+    let ws = private_dir();
+    let home_text = home.path().to_string_lossy().into_owned();
+    let config_text = config.to_string_lossy().into_owned();
+    let daemon = Daemon::start(
+        &["XDG_RUNTIME_DIR", "ACP_PEER_HOST_CONFIG"],
+        &[("HOME", &home_text), ("ACP_PEER_HOST_CONFIG", &config_text)],
+        &[],
+    );
+
+    fs::create_dir_all(config.parent().expect("gemini directory"))
+        .expect("gemini directory created");
+    fs::write(
+        &config,
+        serde_json::json!({"mcpServers": {"acporter": {
+            "command": env!("CARGO_BIN_EXE_acporter"),
+            "args": ["stdio-bridge"],
+        }}})
+        .to_string(),
+    )
+    .expect("host registration written");
+    assert!(
+        config.is_file(),
+        "the agy destination is missing: {}",
+        config.display()
+    );
+
+    let mut client = daemon.client();
+    let reply = ok_of(client.call(spawn(ws.path(), "peer", "controls"), CALL));
+    let answer = reply["answer"]
+        .as_str()
+        .expect("the controls turn answers")
+        .to_string();
+    let fields: Vec<&str> = answer.split('|').collect();
+    assert_eq!(fields.len(), 5, "the controls answer is complete: {answer}");
+    assert_eq!(
+        fields[0], "controls:bridge:4:nested_spawn",
+        "the agy-shaped bridge child keeps its spawn refusal: {answer}"
     );
     let worker: u64 = fields[1]
         .parse()
@@ -383,6 +455,92 @@ fn host_setup_keeps_source_launch_settings() {
         before_bytes, droid_bytes,
         "setup droid rewrote the registry"
     );
+    assert_eq!(
+        before,
+        launch_of(&config, &state),
+        "the launch commands changed"
+    );
+
+    // The dsh leg: a real dsh profile registers acporter, and the dsh
+    // source keeps its launch settings while the registry stays as is.
+    let dsh_home = private_dir();
+    let dsh_profile = dsh_home.path().join(".dsh/profiles/acp");
+    let dsh_dump = Command::new("dsh")
+        .args(["--profile", "acp", "--dump-config"])
+        .env("HOME", dsh_home.path())
+        .env("DSH_HOME", dsh_home.path().join(".dsh"))
+        .output()
+        .expect("dsh runs");
+    assert_eq!(
+        dsh_dump.status.code(),
+        Some(0),
+        "dsh profile bootstrap: {}",
+        String::from_utf8_lossy(&dsh_dump.stderr)
+    );
+    assert!(
+        dsh_profile.join("package.json").is_file(),
+        "dsh did not create the acp profile"
+    );
+    fs::write(
+        dsh_profile.join("cordis.patch.yml"),
+        format!(
+            "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '{}'\n        args:\n          - stdio-bridge\n",
+            env!("CARGO_BIN_EXE_acporter")
+        ),
+    )
+    .expect("the dsh registration is written");
+    let mut dsh_setup = daemon.command(&["setup", "dsh", "--profile", "acp", "--verify"]);
+    dsh_setup.env("HOME", dsh_home.path());
+    let dsh_output = dsh_setup.output().expect("setup dsh --verify runs");
+    assert!(
+        dsh_output.status.success(),
+        "setup dsh --verify failed: {}",
+        String::from_utf8_lossy(&dsh_output.stderr)
+    );
+    let dsh_bytes = fs::read(&config).expect("the registry reads");
+    assert_eq!(before_bytes, dsh_bytes, "setup dsh rewrote the registry");
+    assert_eq!(
+        before,
+        launch_of(&config, &state),
+        "the launch commands changed"
+    );
+
+    // The agy leg: the real agy registers acporter, and the built-in agy
+    // source keeps its launch settings while the registry stays as is.
+    let agy_home = private_dir();
+    let agy_added = Command::new("agy")
+        .args([
+            "mcp",
+            "add",
+            "acporter",
+            env!("CARGO_BIN_EXE_acporter"),
+            "stdio-bridge",
+        ])
+        .env("HOME", agy_home.path())
+        .output()
+        .expect("agy mcp add runs");
+    assert_eq!(
+        agy_added.status.code(),
+        Some(0),
+        "agy mcp add: {}",
+        String::from_utf8_lossy(&agy_added.stderr)
+    );
+    let agy_config = agy_home.path().join(".gemini/config/mcp_config.json");
+    assert!(
+        agy_config.is_file(),
+        "the agy destination is missing: {}",
+        agy_config.display()
+    );
+    let mut agy_setup = daemon.command(&["setup", "agy", "--verify"]);
+    agy_setup.env("HOME", agy_home.path());
+    let agy_output = agy_setup.output().expect("setup agy --verify runs");
+    assert!(
+        agy_output.status.success(),
+        "setup agy --verify failed: {}",
+        String::from_utf8_lossy(&agy_output.stderr)
+    );
+    let agy_bytes = fs::read(&config).expect("the registry reads");
+    assert_eq!(before_bytes, agy_bytes, "setup agy rewrote the registry");
     assert_eq!(
         before,
         launch_of(&config, &state),

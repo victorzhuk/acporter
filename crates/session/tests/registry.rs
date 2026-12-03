@@ -265,8 +265,10 @@ fn invalid_records_rejected() {
 
 #[test]
 fn registry_writable_by_another_user_rejected() {
-    let load_with = |dir: &Path, file_mode: u32, dir_mode: u32| {
-        let path = registry_path(dir, "[sources.dsh]\ncommand = \"dsh\"\n");
+    const PLAIN: &str = "[sources.dsh]\ncommand = \"dsh\"\n";
+    const SECRET: &str = "[sources.dsh]\ncommand = \"dsh\"\napi_key = \"sk-live-SECRETVALUE\"\n";
+    let load_with = |dir: &Path, text: &str, file_mode: u32, dir_mode: u32| {
+        let path = registry_path(dir, text);
         fs::set_permissions(&path, fs::Permissions::from_mode(file_mode)).unwrap();
         fs::set_permissions(dir, fs::Permissions::from_mode(dir_mode)).unwrap();
         load(&path, owner_of(&dir.join(".")))
@@ -283,7 +285,7 @@ fn registry_writable_by_another_user_rejected() {
 
     let file = tempfile::tempdir().unwrap();
     for mode in [0o664, 0o646] {
-        let error = load_with(file.path(), mode, 0o700).unwrap_err();
+        let error = load_with(file.path(), SECRET, mode, 0o700).unwrap_err();
         assert!(
             matches!(
                 &error,
@@ -293,13 +295,19 @@ fn registry_writable_by_another_user_rejected() {
             "{error}"
         );
         assert!(writable(&error));
+        let text = error.to_string();
+        assert!(text.contains("untrusted registry"), "{text}");
+        assert!(!text.contains("SECRETVALUE"), "{text}");
+        assert!(!text.contains("api_key"), "{text}");
     }
 
     let open = tempfile::tempdir().unwrap();
     let inner = open.path().join("inner");
     fs::create_dir(&inner).unwrap();
-    assert!(writable(&load_with(&inner, 0o600, 0o777).unwrap_err()));
-    assert!(load_with(&inner, 0o644, 0o755).is_ok());
+    let error = load_with(&inner, SECRET, 0o600, 0o777).unwrap_err();
+    assert!(writable(&error));
+    assert!(!error.to_string().contains("SECRETVALUE"));
+    assert!(load_with(&inner, PLAIN, 0o644, 0o755).is_ok());
 }
 
 #[test]
@@ -314,6 +322,27 @@ fn registry_owned_by_another_user_rejected() {
         Err(other) => panic!("{other}"),
         Ok(_) => println!("skip: needs an unprivileged uid"),
     }
+
+    let secret = tempfile::tempdir().unwrap();
+    let owned = registry_path(
+        secret.path(),
+        "[sources.dsh]\ncommand = \"dsh\"\napi_key = \"sk-live-SECRETVALUE\"\n",
+    );
+    let message = load(&owned, owner + 1).unwrap_err();
+    assert!(
+        matches!(
+            &message,
+            RegistryError::Untrusted {
+                reason: Untrusted::Owner,
+                ..
+            }
+        ),
+        "{message}"
+    );
+    let text = message.to_string();
+    assert!(text.contains("untrusted registry"), "{text}");
+    assert!(!text.contains("SECRETVALUE"), "{text}");
+    assert!(!text.contains("api_key"), "{text}");
 }
 
 #[test]

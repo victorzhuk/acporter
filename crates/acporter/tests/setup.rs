@@ -2698,6 +2698,193 @@ fn fleet_verify_refuses_without_writing() {
     assert_eq!(&tree(home.path()), &before, "offline verify wrote");
 }
 
+/// The documented downgrade procedure: the fleet registration loses only
+/// its fleet arguments, the fleet definitions leave the trusted registry,
+/// and the bare verification passes while every unrelated host setting
+/// stays byte-identical.
+#[test]
+#[ignore]
+fn fleet_downgrade_restores_the_bare_registration() {
+    let bare_dir = support::private_dir();
+    let mut bare_daemon =
+        support::Daemon::launch_with_config(&[], &[], &[], &[], Some(bare_dir.path()), "");
+    bare_daemon.await_ready();
+    let bare_runtime = bare_daemon
+        .runtime
+        .to_str()
+        .expect("utf-8 runtime")
+        .to_owned();
+    let fleet_dir = support::private_dir();
+    let mut fleet_daemon = support::Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(fleet_dir.path()),
+        "\n[fleets.review]\ndescription = \"Review fleet\"\n",
+    );
+    fleet_daemon.await_ready();
+    let fleet_runtime = fleet_daemon
+        .runtime
+        .to_str()
+        .expect("utf-8 runtime")
+        .to_owned();
+
+    for host in ["pi", "codex", "omp", "dsh", "agy", "droid"] {
+        let version = require(host);
+        let home = tempfile::tempdir().expect("temporary home");
+        if host == "dsh" {
+            bootstrap_dsh(home.path());
+        }
+        let profile: &[&str] = if host == "dsh" {
+            &["--profile", "acp"]
+        } else if host == "codex" {
+            &["--profile", "work"]
+        } else {
+            &[]
+        };
+        let sibling = json!({"command": "/bin/true", "args": []});
+        let (destination, fleet_text, bare_text, overlay) = match host {
+            "omp" => {
+                let fleet = json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge", "--fleet", "review"]}, "legacy": sibling}, "disabledServers": ["legacy"]});
+                let bare = json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge"]}, "legacy": sibling}, "disabledServers": ["legacy"]});
+                let agent = home.path().join(".omp/agent");
+                fs::create_dir_all(&agent).expect("agent directory");
+                (
+                    agent.join("mcp.json"),
+                    fleet.to_string(),
+                    bare.to_string(),
+                    None,
+                )
+            }
+            "droid" => {
+                let fleet = json!({"mcpServers": {"acporter": {"type": "stdio", "command": EXE, "args": ["stdio-bridge", "--fleet", "review"], "disabled": false}, "legacy": {"type": "stdio", "command": "/bin/true", "args": [], "disabled": true}}});
+                let bare = json!({"mcpServers": {"acporter": {"type": "stdio", "command": EXE, "args": ["stdio-bridge"], "disabled": false}, "legacy": {"type": "stdio", "command": "/bin/true", "args": [], "disabled": true}}});
+                let factory = home.path().join(".factory");
+                fs::create_dir_all(&factory).expect("factory directory");
+                (
+                    factory.join("mcp.json"),
+                    fleet.to_string(),
+                    bare.to_string(),
+                    None,
+                )
+            }
+            "agy" | "pi" => {
+                let fleet = json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge", "--fleet", "review"]}, "legacy": sibling}});
+                let bare = json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge"]}, "legacy": sibling}});
+                let dir = if host == "agy" {
+                    home.path().join(".gemini/config")
+                } else {
+                    home.path().join(".pi/agent")
+                };
+                fs::create_dir_all(&dir).expect("config directory");
+                (
+                    dir.join("mcp_config.json"),
+                    fleet.to_string(),
+                    bare.to_string(),
+                    None,
+                )
+            }
+            "codex" => {
+                let codex = home.path().join(".codex");
+                fs::create_dir_all(&codex).expect("codex home");
+                let legacy = "[mcp_servers.legacy]\ncommand = \"/bin/true\"\nargs = []\n[features]\nfoo = \"bar\"\n";
+                let fleet = format!(
+                    "[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\", \"--fleet\", \"review\"]\n{legacy}"
+                );
+                let bare = format!(
+                    "[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\"]\n{legacy}"
+                );
+                let overlay_text = "[mcp_servers.acporter]\ntool_timeout_sec = 1865\n";
+                let overlay_path = codex.join("work.config.toml");
+                fs::write(&overlay_path, overlay_text).expect("codex overlay written");
+                (
+                    codex.join("config.toml"),
+                    fleet,
+                    bare,
+                    Some((overlay_path, overlay_text.to_owned())),
+                )
+            }
+            "dsh" => {
+                let patch = home.path().join(".dsh/profiles/acp/cordis.patch.yml");
+                let acporter = |args: &str| {
+                    format!(
+                        "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '{EXE}'\n        args:\n{args}"
+                    )
+                };
+                let legacy = "- insert:\n    - id: mcp-legacy\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: legacy\n        transport: stdio\n        command: '/bin/true'\n        args: []\n";
+                let fleet_args =
+                    "          - stdio-bridge\n          - --fleet\n          - 'review'\n";
+                let bare_args = "          - stdio-bridge\n";
+                let fleet = format!("{}{legacy}", acporter(fleet_args));
+                let bare = format!("{}{legacy}", acporter(bare_args));
+                (patch, fleet, bare, None)
+            }
+            other => unreachable!("{other}"),
+        };
+        fs::write(&destination, &fleet_text).expect("fleet registration written");
+
+        let mut verify_args: Vec<&str> = vec!["setup", host, "--verify"];
+        verify_args.extend_from_slice(profile);
+        let fleet_env = [("XDG_RUNTIME_DIR", fleet_runtime.as_str())];
+        let before = stat(&destination);
+        let verified = run(home.path(), &verify_args, &fleet_env);
+        assert_eq!(
+            verified.status.code(),
+            Some(0),
+            "{host} fleet verify before the downgrade: {}",
+            stderr_of(&verified)
+        );
+        assert_eq!(json(&verified)["fleet"], "review", "{host}");
+        assert_eq!(stat(&destination), before, "{host} fleet verify wrote");
+
+        fs::write(&destination, &bare_text).expect("bare registration written");
+        assert_eq!(
+            fs::read_to_string(&destination).expect("the bare registration reads"),
+            bare_text,
+            "{host} downgrade wrote something else"
+        );
+        let restored = stat(&destination);
+        let bare_env = [("XDG_RUNTIME_DIR", bare_runtime.as_str())];
+        let bare = run(home.path(), &verify_args, &bare_env);
+        assert_eq!(
+            bare.status.code(),
+            Some(0),
+            "{host} bare verify: {}",
+            stderr_of(&bare)
+        );
+        let report = json(&bare);
+        assert_eq!(report["status"], "registered", "{host}");
+        assert!(
+            report.get("fleet").is_none(),
+            "{host} bare verify still reports a fleet: {report}"
+        );
+        assert_eq!(stat(&destination), restored, "{host} bare verify wrote");
+        if let Some((overlay_path, overlay_text)) = &overlay {
+            assert_eq!(
+                fs::read_to_string(overlay_path).expect("the overlay reads"),
+                *overlay_text,
+                "{host} overlay changed"
+            );
+        }
+
+        let mut refused_args: Vec<&str> = vec!["setup", host, "--verify"];
+        refused_args.extend_from_slice(profile);
+        refused_args.extend(["--fleet", "review"]);
+        let refused = run(home.path(), &refused_args, &bare_env);
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{host} fleet verify after the downgrade: {}",
+            stderr_of(&refused)
+        );
+        let text = stderr_of(&refused);
+        assert!(text.contains("unknown_fleet"), "{host}: {text}");
+        assert_eq!(stat(&destination), restored, "{host} fleet refuse wrote");
+        println!("SETUP_RECORD | {host} downgrade | {version} | bare registered");
+    }
+}
+
 /// One omp fixture table with the given launch arguments.
 fn json_fixture_args(args: &[&str]) -> String {
     json!({"mcpServers": {"acporter": {"command": EXE, "args": args}}}).to_string()

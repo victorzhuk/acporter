@@ -1554,6 +1554,63 @@ id = \"mode\"
 name = \"plan\"
 ";
 
+/// An agent admitted to the fleet whose every binding points at a source
+/// the fleet excludes.
+const EXCLUDED_FLEET_TOML: &str = "
+[fleets.review]
+description = \"Narrow scope\"
+agents = [\"excluded\"]
+sources = [\"peer\"]
+
+[[agent]]
+name = \"excluded\"
+description = \"No allowed binding\"
+
+[[agent.bind]]
+source = \"agy\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent.bind]]
+source = \"droid\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+
+/// The `ACP_PEER_CONTROLS` value advertising the Read-only mode option.
+const READ_ONLY_MODE_CONTROL: &str =
+    r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}]"#;
+
+/// The `peer` fixture binary, for extra sources a scenario defines.
+fn peer_command() -> String {
+    Path::new(env!("CARGO_BIN_EXE_acporter"))
+        .with_file_name("acp_peer")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A qualified read-only agent admitted by the fleet: its only binding is
+/// the qualified `codex` bundle over a peer-shaped source.
+fn qualified_fleet_toml() -> String {
+    let peer = peer_command();
+    format!(
+        "[sources.codex]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_CONTROLS\"]\n\n[fleets.review]\ndescription = \"Qualified scope\"\nagents = [\"reviewer\"]\nsources = [\"codex\"]\n\n[[agent]]\nname = \"reviewer\"\ndescription = \"Qualified read-only\"\nread_only = true\n\n[[agent.bind]]\nsource = \"codex\"\n\n[[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n"
+    )
+}
+
+/// One agent with two fleet-admitted bindings over `peer` and a
+/// `second` source that reports its startup through `ACP_PEER_REPORT`.
+fn twin_fleet_toml() -> String {
+    let peer = peer_command();
+    format!(
+        "[sources.second]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_ROLES\", \"ACP_PEER_REPORT\"]\n\n[fleets.review]\ndescription = \"Twin scope\"\nagents = [\"twin\"]\nsources = [\"peer\", \"second\"]\n\n[[agent]]\nname = \"twin\"\ndescription = \"Two bindings\"\n\n[[agent.bind]]\nsource = \"peer\"\n\n[[agent.bind.set]]\nid = \"role\"\nname = \"plan\"\n\n[[agent.bind]]\nsource = \"second\"\n\n[[agent.bind.set]]\nid = \"role\"\nname = \"plan\"\n"
+    )
+}
+
 #[ignore]
 #[test]
 fn a_fleet_catalog_lists_only_its_agents_and_bindings() {
@@ -1770,6 +1827,147 @@ fn an_unqualified_read_only_binding_is_omitted_from_a_fleet_catalog() {
     ));
     assert_eq!(code, "agent_unavailable");
     assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
+/// An agent admitted to the fleet whose every binding points at an
+/// excluded source keeps no scoped row and starts no worker: one binding
+/// to an allowed source is required.
+#[ignore]
+#[test]
+fn an_agent_without_an_allowed_binding_is_omitted_from_a_fleet_catalog() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let mut daemon =
+        Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), EXCLUDED_FLEET_TOML);
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    assert_eq!(
+        scoped["agents"].as_array().expect("agent rows").len(),
+        0,
+        "the agent without an allowed binding keeps no row: {scoped}"
+    );
+    assert_eq!(scoped["sources"], json!(["peer"]));
+
+    let unscoped = ok_of(client.call(agents(), CALL));
+    let names: Vec<&str> = unscoped["agents"]
+        .as_array()
+        .expect("agent rows")
+        .iter()
+        .map(|row| row["name"].as_str().expect("the name"))
+        .collect();
+    assert!(
+        names.contains(&"excluded"),
+        "the unscoped catalog still lists the agent: {unscoped}"
+    );
+
+    let (code, _) = err_of(client.call(
+        spawn_agent_in(ws.path(), "excluded", None, Some("review"), "p"),
+        CALL,
+    ));
+    assert_eq!(code, "agent_unavailable");
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
+/// A qualified read-only agent whose fleet allows its source stays in the
+/// scoped catalog and runs: a fleet excludes read-only agents only when
+/// no binding is qualified.
+#[ignore]
+#[test]
+fn a_qualified_read_only_agent_is_admitted_to_a_fleet_catalog() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[("ACP_PEER_CONTROLS", READ_ONLY_MODE_CONTROL)],
+        &[],
+        &[],
+        Some(dir.path()),
+        &qualified_fleet_toml(),
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    let rows = scoped["agents"].as_array().expect("agent rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["name"].as_str().expect("the name"))
+            .collect::<Vec<_>>(),
+        ["reviewer"],
+        "the qualified read-only agent keeps its row: {scoped}"
+    );
+    assert_eq!(rows[0]["eligible"], json!(true));
+    assert_eq!(scoped["sources"], json!(["codex"]));
+
+    let spawned = ok_of(client.call(
+        spawn_agent_in(ws.path(), "reviewer", None, Some("review"), "notify"),
+        CALL,
+    ));
+    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
+    ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the read-only fleet worker left state: {:?}",
+        daemon.state_dirs()
+    );
+}
+
+/// A fleet spawn whose selected binding starts and then fails is
+/// reported once and never retried over the agent's other binding.
+#[ignore]
+#[test]
+fn a_failed_first_turn_never_retries_the_next_fleet_binding() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let report = private_dir();
+    let report_path = report.path().join("second-report.json");
+    let report_text = report_path.to_string_lossy().into_owned();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[
+            ("ACP_PEER_ROLES", "plan"),
+            ("ACP_PEER_REPORT", &report_text),
+        ],
+        &[],
+        &[],
+        Some(dir.path()),
+        &twin_fleet_toml(),
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let (code, message) = err_of(client.call(
+        spawn_agent_in(ws.path(), "twin", None, Some("review"), "exit 7"),
+        CALL,
+    ));
+    assert_eq!(code, "worker_failed", "{message}");
+    assert!(
+        !report_path.exists(),
+        "the second binding started although the first failed"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the failed worker left state: {:?}",
+        daemon.state_dirs()
+    );
+
+    let pinned = ok_of(client.call(
+        spawn_agent_in(ws.path(), "twin", Some("second"), Some("review"), "notify"),
+        CALL,
+    ));
+    assert_eq!(pinned["stopReason"], "end_turn", "{pinned}");
+    ok_of(client.call(close(ws.path(), &handle_of(pinned)), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || report_path.exists()),
+        "the pinned second binding never started: the probe cannot fire"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the pinned worker left state: {:?}",
+        daemon.state_dirs()
+    );
 }
 
 #[ignore]

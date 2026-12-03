@@ -348,6 +348,13 @@ fn root_help_is_the_only_stdout_of_the_entry_points() {
         ] {
             assert!(stdout.contains(section), "args {args:?} misses {section}");
         }
+        assert!(stdout.contains("Analyst:"), "args {args:?} misses Analyst:");
+        for command in ["telemetry", "history", "events", "telemetry-bridge"] {
+            assert!(
+                stdout.contains(&format!("\n  {command} ")),
+                "args {args:?} misses the analyst command {command}"
+            );
+        }
         assert!(stdout.contains("acporter setup codex"), "{stdout}");
         assert!(stdout.contains("acporter help spawn"), "{stdout}");
         assert!(stdout.ends_with('\n'), "args {args:?}");
@@ -391,6 +398,12 @@ fn every_command_has_a_help_page() {
                 assert!(
                     stdout.contains("--fleet <NAME>"),
                     "{name} misses --fleet <NAME>"
+                );
+            }
+            if name == "agents" {
+                assert!(
+                    stdout.contains("acporter --json agents [--fleet <NAME>]"),
+                    "{name} misses the global --json prefixed synopsis"
                 );
             }
             assert!(stdout.contains("Example:"), "{name} misses an example");

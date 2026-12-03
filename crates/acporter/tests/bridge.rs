@@ -2155,6 +2155,103 @@ fn a_fleet_bridge_offline_or_legacy_lists_base_tools_only() {
     server.join().expect("the legacy server stops");
 }
 
+/// Serves one recording connection: the hello is answered, every later
+/// frame is recorded and left unanswered.
+fn serve_recording(stream: UnixStream, frames: &Mutex<Vec<Value>>, hello: &str) {
+    let mut writer = stream
+        .try_clone()
+        .expect("the recording connection is duplicated");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let frame: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        if frame.get("op").and_then(Value::as_str) == Some("hello") {
+            writeln!(writer, "{hello}").expect("the hello reply is written");
+        } else if let Ok(mut log) = frames.lock() {
+            log.push(frame);
+        }
+        line.clear();
+    }
+}
+
+/// A private runtime directory whose socket answers one hello with
+/// `hello` and records every later frame without replying, so a
+/// discovery waits out its budget. The caller stops the loop before the
+/// directory drops.
+fn recording_runtime(
+    hello: String,
+    frames: Arc<Mutex<Vec<Value>>>,
+) -> (tempfile::TempDir, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let dir = private_dir();
+    let listener =
+        UnixListener::bind(dir.path().join("acporter.sock")).expect("the recording socket binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the socket turns nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let frames = Arc::clone(&frames);
+                    let hello = hello.clone();
+                    thread::spawn(move || serve_recording(stream, &frames, &hello));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (dir, stop, server)
+}
+
+/// A fleet-scoped bridge whose daemon accepts the handshake but never
+/// answers the scoped catalog asks once per listing, always scoped, and
+/// falls back to the base tools without caching the fallback.
+#[ignore]
+#[test]
+fn a_fleet_bridge_without_a_catalog_answer_never_retries_unscoped() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let (runtime, stop, server) = recording_runtime(
+        "{\"ok\":{\"revision\":1,\"build\":\"fixture\",\"spawnAgent\":true,\"fleets\":true}}\n"
+            .to_owned(),
+        Arc::clone(&frames),
+    );
+    let bridge = Bridge::start_on_in(&daemon, runtime.path(), ws.path(), &["--fleet", "review"]);
+
+    for id in ["l1", "l2"] {
+        let listed = bridge.request(id, "tools/list", json!({"_meta": modern_meta(false)}));
+        assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
+        assert_eq!(spawn_description(&listed), SPAWN_BASE);
+    }
+
+    let catalog: Vec<Value> = frames
+        .lock()
+        .expect("the frame log locks")
+        .iter()
+        .filter(|frame| frame["op"] == "agents")
+        .cloned()
+        .collect();
+    assert_eq!(
+        catalog.len(),
+        2,
+        "one catalog request per listing: {catalog:?}"
+    );
+    assert!(
+        catalog.iter().all(|frame| frame["fleet"] == "review"),
+        "every catalog request stays scoped: {catalog:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the recording server stops");
+}
+
 /// The fleet listing follows the live daemon like the base one: base
 /// while the socket is gone, the scoped catalog once the daemon runs,
 /// base again after it stops.

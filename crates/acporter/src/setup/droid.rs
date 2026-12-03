@@ -413,10 +413,11 @@ mod tests {
                 .contains("droid mcp add acporter /bin/acporter stdio-bridge"),
         );
         let text = droid.register(&test_fleet_registration());
-        assert!(
-            text.contains("1. Register: merge this member into \"mcpServers\" of"),
-            "{text}"
+        let expected = format!(
+            "1. Register: merge this member into \"mcpServers\" of {}.",
+            droid.destination().display()
         );
+        assert!(text.contains(&expected), "{text}");
         assert!(text.contains("\"acporter\": {"), "{text}");
         assert!(text.contains("\"type\": \"stdio\","), "{text}");
         assert!(text.contains("\"command\": \"/bin/acporter\","), "{text}");

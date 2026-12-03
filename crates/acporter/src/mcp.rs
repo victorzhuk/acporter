@@ -2185,7 +2185,7 @@ fn spawn_sweeper(server: &Arc<Server>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead as _, BufReader, Cursor, Read as _};
+    use std::io::{BufReader, Cursor, Read as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::net::UnixListener;
 
