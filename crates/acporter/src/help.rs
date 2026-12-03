@@ -118,6 +118,10 @@ AGENT exclude each other.
   SOURCE          Without AGENT: source name to start.
   PROMPT          First prompt, one argument.
 
+Machine output:
+'acporter --json spawn [--fleet <NAME>] <SOURCE> <PROMPT>' prints
+one compact JSON line.
+
 Example:
   acporter spawn omp \"describe this crate\"
   acporter spawn --agent z-review-general \"review this change\"",
