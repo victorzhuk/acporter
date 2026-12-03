@@ -87,7 +87,7 @@ Example:
     },
     Command {
         name: "spawn",
-        synopsis: "acporter spawn [--role ROLE] <SOURCE> <PROMPT> | acporter spawn --agent <NAME> [--source <SOURCE>] <PROMPT>",
+        synopsis: "acporter spawn [--fleet <NAME>] [--role ROLE] <SOURCE> <PROMPT> | acporter spawn [--fleet <NAME>] --agent <NAME> [--source <SOURCE>] <PROMPT>",
         body: "Start a session in this directory and run PROMPT as its
 first turn.
 
@@ -111,10 +111,12 @@ option. The daemon and the source must support selection; a
 refused role fails the spawn before the first prompt. ROLE and
 AGENT exclude each other.
 
-  AGENT          Catalog agent to start; see 'acporter agents'.
-  --source       With AGENT: pin the binding of this source.
-  SOURCE         Without AGENT: source name to start.
-  PROMPT         First prompt, one argument.
+  --fleet <NAME>  Restrict the agents and sources to the named
+                  fleet.
+  AGENT           Catalog agent to start; see 'acporter agents'.
+  --source        With AGENT: pin the binding of this source.
+  SOURCE          Without AGENT: source name to start.
+  PROMPT          First prompt, one argument.
 
 Example:
   acporter spawn omp \"describe this crate\"
@@ -151,22 +153,27 @@ Example:
     },
     Command {
         name: "agents",
-        synopsis: "acporter agents",
+        synopsis: "acporter agents [--fleet <NAME>]",
         body: "List the agent catalog and its bindings.
 
-  AGENT         The name for 'acporter spawn --agent'.
-  STATE         disabled is turned off in the registry,
-                unavailable has no qualified binding, read-only
-                runs on a qualified read-only mount, enabled is
-                eligible in the catalog.
-  BINDINGS      The source names of the bindings, in priority
-                order.
-  DESCRIPTION   The purpose recorded in the registry.
+  --fleet <NAME>  Restrict the advertised agents and sources to
+                  the named fleet.
+  AGENT           The name for 'acporter spawn --agent'.
+  STATE           disabled is turned off in the registry,
+                  unavailable has no qualified binding, read-only
+                  runs on a qualified read-only mount, enabled is
+                  eligible in the catalog.
+  BINDINGS        The source names of the bindings, in priority
+                  order.
+  DESCRIPTION     The purpose recorded in the registry.
 
-The last line lists the configured sources.
+The last line lists the configured sources. Machine output:
+'acporter --json agents [--fleet <NAME>]' prints one compact
+JSON line.
 
 Example:
-  acporter agents",
+  acporter agents
+  acporter agents --fleet review",
     },
     Command {
         name: "board",
@@ -241,19 +248,22 @@ Example:
     },
     Command {
         name: "stdio-bridge",
-        synopsis: "acporter stdio-bridge",
+        synopsis: "acporter stdio-bridge [--fleet <NAME>]",
         body: "Serve the MCP tools over stdio for an MCP client.
 
 Started by the MCP client configuration that 'setup' prints, not
 by hand. It reads JSON-RPC lines on stdin and answers on stdout in
 the working directory it was started in.
 
+  --fleet <NAME>  Restrict the advertised agents and sources to
+                  the named fleet.
+
 Example:
   acporter stdio-bridge",
     },
     Command {
         name: "setup",
-        synopsis: "acporter setup <HOST> [--profile <NAME>] [--telemetry] [--verify]",
+        synopsis: "acporter setup <HOST> [--profile <NAME>] [--telemetry | --fleet <NAME>] [--verify]",
         body: "Print how to register a parent host, or verify an applied
 one.
 
@@ -266,6 +276,8 @@ result.
 
   HOST              Host to register or verify.
   --profile <NAME>  Existing profile of the host to register.
+  --fleet <NAME>    Register the bridge restricted to the named
+                    fleet.
   --verify          Check an applied registration.
 
 Example:

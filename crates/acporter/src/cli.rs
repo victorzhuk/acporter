@@ -43,17 +43,26 @@ const COLUMNS: [&str; 6] = [
 ];
 
 pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)> {
-    // Only the exact leading `--role`, `--agent` and `--source` pairs
-    // of `spawn` are selections; a flag-looking word in the prompt
+    // Only the exact leading `--fleet`, `--role`, `--agent` and
+    // `--source` pairs of `spawn` and the leading `--fleet` pair of
+    // `agents` are selections; a flag-looking word in the prompt
     // position stays data.
-    let (role, agent, pin, args) = match command {
+    let (fleet, role, agent, pin, args) = match command {
         "spawn" => {
+            let mut fleet = None;
             let mut role = None;
             let mut agent = None;
             let mut pin = None;
             let mut rest = args;
             loop {
                 match rest {
+                    ["--fleet", value, tail @ ..] => {
+                        if fleet.is_some() || !session::registry::valid_fleet_name(value) {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        fleet = Some((*value).to_owned());
+                        rest = tail;
+                    }
                     ["--role", value, tail @ ..] => {
                         if role.is_some() || value.is_empty() {
                             return Err((2, help::usage_error(command)));
@@ -81,9 +90,21 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             if agent.is_some() && role.is_some() {
                 return Err((2, help::usage_error(command)));
             }
-            (role, agent, pin, rest)
+            (fleet, role, agent, pin, rest)
         }
-        _ => (None, None, None, args),
+        "agents" => {
+            let mut fleet = None;
+            let mut rest = args;
+            while let ["--fleet", value, tail @ ..] = rest {
+                if fleet.is_some() || !session::registry::valid_fleet_name(value) {
+                    return Err((2, help::usage_error(command)));
+                }
+                fleet = Some((*value).to_owned());
+                rest = tail;
+            }
+            (fleet, None, None, None, rest)
+        }
+        _ => (None, None, None, None, args),
     };
     match (command, args, agent.is_some()) {
         // An empty source names no profile; the grammar refuses it
@@ -116,7 +137,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 source: Some(source.to_string()),
                 role,
                 agent: None,
-                fleet: None,
+                fleet,
                 prompt: prompt.to_string(),
             },
             true,
@@ -130,19 +151,14 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 source: pin,
                 role: None,
                 agent,
-                fleet: None,
+                fleet,
                 prompt: prompt.to_string(),
             },
             true,
             &workspace,
             output,
         ),
-        ("agents", []) => simple(
-            &client,
-            Request::Agents { fleet: None },
-            agents_table,
-            output,
-        ),
+        ("agents", []) => simple(&client, Request::Agents { fleet }, agents_table, output),
         ("send", [handle, prompt]) => turn(
             &client,
             Request::Send {

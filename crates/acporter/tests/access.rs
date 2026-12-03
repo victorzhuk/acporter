@@ -942,6 +942,18 @@ id = \"role\"
 name = \"plan\"
 ";
 
+/// The agent fixture plus one fleet that keeps the enabled probe on
+/// the peer source.
+fn fleet_toml() -> String {
+    format!(
+        "{AGENT_TOML}\n\
+         [fleets.review]\n\
+         description = \"Review fleet\"\n\
+         agents = [\"probe\"]\n\
+         sources = [\"peer\"]\n"
+    )
+}
+
 #[ignore]
 #[test]
 fn cli_agent_spawn_selects_a_binding_and_reports_identity() {
@@ -1182,6 +1194,152 @@ fn cli_agents_prints_json_when_redirected_or_with_the_prefix() {
         expected,
         "the prefix forces machine output on a terminal: {pty_out}"
     );
+}
+
+/// A leading `--fleet` pair restricts the catalog on a terminal and
+/// in the redirected and prefixed JSON reads.
+#[ignore]
+#[test]
+fn cli_agents_select_a_fleet() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon =
+        Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), &fleet_toml());
+    daemon.await_ready();
+    let ws = private_dir();
+
+    let expected = json!({
+        "agents": [
+            {
+                "name": "probe",
+                "description": "Probes bundles",
+                "disabled": false,
+                "readOnly": false,
+                "eligible": true,
+                "binds": [{"source": "peer", "set": [{"id": "role", "name": "plan"}]}],
+            },
+        ],
+        "sources": ["peer"],
+    });
+
+    let pty_out = pty(&daemon, ws.path(), &["agents", "--fleet", "review"]);
+    let lines: Vec<&str> = pty_out.lines().collect();
+    assert_eq!(
+        table_cells(lines[0]),
+        ["AGENT", "STATE", "BINDINGS", "DESCRIPTION"],
+        "{pty_out}"
+    );
+    assert_eq!(lines.len(), 3, "the fleet table keeps one row: {pty_out}");
+    assert!(
+        !pty_out.contains("frozen"),
+        "outside agents stay hidden: {pty_out}"
+    );
+    assert_eq!(
+        table_cells(lines[1]),
+        ["probe", "enabled", "peer", "Probes bundles"],
+        "{pty_out}"
+    );
+    assert!(
+        pty_out.lines().any(|line| line == "Sources: peer"),
+        "{pty_out}"
+    );
+
+    let output = cli(&daemon, ws.path(), &["agents", "--fleet", "review"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        result(&output),
+        expected,
+        "redirected stdout is one JSON line"
+    );
+
+    let pty_out = pty(
+        &daemon,
+        ws.path(),
+        &["--json", "agents", "--fleet", "review"],
+    );
+    assert_eq!(
+        json_result(&pty_out),
+        expected,
+        "the prefix forces machine output on a terminal: {pty_out}"
+    );
+}
+
+/// Leading `--fleet` pairs select the fleet for raw and agent spawns
+/// on the real daemon.
+#[ignore]
+#[test]
+fn cli_spawn_passes_a_leading_fleet() {
+    require_prerequisites();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        &fleet_toml(),
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+
+    let output = cli(
+        &daemon,
+        ws.path(),
+        &["spawn", "--fleet", "review", "peer", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spawned = result(&output);
+    assert!(is_handle(&spawned["handle"]), "stdout: {spawned}");
+    assert_eq!(spawned["answer"], json!("hello world"), "{spawned}");
+
+    let output = cli(
+        &daemon,
+        ws.path(),
+        &["spawn", "--fleet", "review", "--agent", "probe", "notify"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spawned = result(&output);
+    assert!(is_handle(&spawned["handle"]), "stdout: {spawned}");
+    assert_eq!(spawned["stopReason"], json!("end_turn"), "{spawned}");
+}
+
+/// Fleet commands against no daemon exit 1 once, printing nothing.
+#[ignore]
+#[test]
+fn cli_fleet_commands_report_an_unavailable_daemon() {
+    require_prerequisites();
+    let runtime = private_dir();
+    let ws = private_dir();
+
+    for args in [
+        vec!["agents", "--fleet", "review"],
+        vec!["spawn", "--fleet", "review", "peer", "hi"],
+    ] {
+        let output = legacy_cli(runtime.path(), ws.path(), &args);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("acporter: cannot connect to the daemon: "),
+            "args {args:?}: stderr: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
+    }
 }
 
 #[ignore]

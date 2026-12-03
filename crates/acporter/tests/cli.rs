@@ -6,16 +6,17 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Command, Output};
 
 const DAEMON: &str = "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]";
-const SPAWN: &str = "acporter spawn [--role ROLE] <SOURCE> <PROMPT> | acporter spawn --agent <NAME> [--source <SOURCE>] <PROMPT>";
-const AGENTS: &str = "acporter agents";
+const SPAWN: &str = "acporter spawn [--fleet <NAME>] [--role ROLE] <SOURCE> <PROMPT> | acporter spawn [--fleet <NAME>] --agent <NAME> [--source <SOURCE>] <PROMPT>";
+const AGENTS: &str = "acporter agents [--fleet <NAME>]";
 const SEND: &str = "acporter send <HANDLE> <PROMPT>";
 const CLOSE: &str = "acporter close <HANDLE>";
 const STATUS: &str = "acporter status [HANDLE]";
 const BOARD: &str = "acporter board [--all]";
 const SWARM: &str = "acporter swarm [--watch | --roster-only] [--db <PATH>] <ID>...";
 const SWARM_SETUP: &str = "acporter swarm-setup --conversation <ID> [--app-data-dir <PATH>]";
-const BRIDGE: &str = "acporter stdio-bridge";
-const SETUP: &str = "acporter setup <HOST> [--profile <NAME>] [--telemetry] [--verify]";
+const BRIDGE: &str = "acporter stdio-bridge [--fleet <NAME>]";
+const SETUP: &str =
+    "acporter setup <HOST> [--profile <NAME>] [--telemetry | --fleet <NAME>] [--verify]";
 const TELEMETRY: &str = "acporter telemetry [--all | --workspace <PATH>]";
 const HISTORY: &str = "acporter history [--all | --workspace <PATH>] [--source <S>] [--agent <A>] [--controller <C>] [--from <MIN>] [--to <MIN>] [--limit <N>] [--cursor <T>]";
 const EVENTS: &str = "acporter events [--all | --workspace <PATH>] [--from <MS>] [--to <MS>] [--source <S>] [--agent <A>] [--controller <C>] [--instance <I>] [--worker <N>] [--kind <K>] [--limit <N>] [--cursor <T>]";
@@ -386,6 +387,12 @@ fn every_command_has_a_help_page() {
             let heading = format!("Usage: {synopsis}\n\n");
             assert!(stdout.starts_with(&heading), "{name} {args:?}: {stdout}");
             assert!(stdout.contains(marker), "{name} misses {marker}");
+            if matches!(name, "spawn" | "agents" | "stdio-bridge" | "setup") {
+                assert!(
+                    stdout.contains("--fleet <NAME>"),
+                    "{name} misses --fleet <NAME>"
+                );
+            }
             assert!(stdout.contains("Example:"), "{name} misses an example");
             assert!(stdout.ends_with('\n'), "{name} {args:?}");
             assert!(!stdout.ends_with("\n\n"), "{name} ends in a blank line");
@@ -652,7 +659,24 @@ impl Fixture {
     }
 }
 
+/// The hello reply of a daemon that serves the agent catalog and the
+/// fleet-scoped frames.
+const FLEET_HELLO: &str =
+    r#"{"ok":{"revision":1,"build":"fixture","spawnAgent":true,"fleets":true}}"#;
+
+/// The hello reply of a daemon that serves the agent catalog but
+/// announces no `fleets` capability.
+const CATALOG_HELLO: &str = r#"{"ok":{"revision":1,"build":"fixture","spawnAgent":true}}"#;
+
 fn fixture_daemon(script: Vec<(&'static str, Scripted)>) -> Fixture {
+    fixture_daemon_with_hello(r#"{"ok":{"revision":1,"build":"fixture"}}"#, script)
+}
+
+/// `fixture_daemon` answering an explicit hello reply.
+fn fixture_daemon_with_hello(
+    hello: &'static str,
+    script: Vec<(&'static str, Scripted)>,
+) -> Fixture {
     let dir = private_dir();
     let listener =
         UnixListener::bind(dir.path().join("acporter.sock")).expect("the fixture socket binds");
@@ -675,7 +699,12 @@ fn fixture_daemon(script: Vec<(&'static str, Scripted)>) -> Fixture {
             match listener.accept() {
                 Ok((stream, _)) => {
                     *server_connections.lock().unwrap() += 1;
-                    serve(stream, Arc::clone(&queue), Arc::clone(&server_requests));
+                    serve(
+                        stream,
+                        hello,
+                        Arc::clone(&queue),
+                        Arc::clone(&server_requests),
+                    );
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -693,8 +722,14 @@ fn fixture_daemon(script: Vec<(&'static str, Scripted)>) -> Fixture {
     }
 }
 
+/// A fixture whose daemon announces the fleet capability.
+fn fleet_fixture_daemon(script: Vec<(&'static str, Scripted)>) -> Fixture {
+    fixture_daemon_with_hello(FLEET_HELLO, script)
+}
+
 fn serve(
     stream: UnixStream,
+    hello: &'static str,
     queue: Arc<Mutex<HashMap<String, VecDeque<Scripted>>>>,
     requests: Arc<Mutex<Vec<Value>>>,
 ) {
@@ -706,8 +741,7 @@ fn serve(
             break;
         };
         if frame.get("op").and_then(Value::as_str) == Some("hello") {
-            writeln!(writer, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#)
-                .expect("the hello reply is written");
+            writeln!(writer, "{hello}").expect("the hello reply is written");
             writer.flush().expect("the hello reply is flushed");
         } else {
             requests.lock().unwrap().push(frame.clone());
@@ -1245,4 +1279,237 @@ Engine: burst ready findings=2 dropped=0 gaps=0
     assert_eq!(requests[1]["op"], json!("analyst-snapshot"));
     assert_eq!(requests[1]["cwd"], json!(ws.to_str().unwrap()));
     assert_eq!(fixture.connections(), 2, "one connection per read");
+}
+
+/// A leading `--fleet` pair reaches the daemon as the scoped catalog
+/// request, and the scoped reply prints like any catalog.
+#[test]
+fn agents_selects_a_fleet() {
+    let catalog = json!({
+        "agents": [{"name": "probe", "description": "D", "binds": []}],
+        "sources": ["peer"],
+    });
+    let fixture = fleet_fixture_daemon(vec![("agents", Scripted::Ok(catalog.clone()))]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "agents", "--fleet", "review"], dir, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{catalog}\n"),
+        "--json prints the scoped catalog as one compact line"
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1, "one scoped catalog frame");
+    assert_eq!(requests[0]["op"], json!("agents"));
+    assert_eq!(requests[0]["fleet"], json!("review"));
+    assert!(
+        requests[0].get("cwd").is_none(),
+        "the catalog frame carries no cwd"
+    );
+    assert_eq!(fixture.connections(), 1, "one connection per read");
+}
+
+/// Leading `--fleet` pairs travel in the spawn frame for the raw and
+/// the agent shape.
+#[test]
+fn spawn_passes_a_leading_fleet() {
+    let fixture = fleet_fixture_daemon(vec![
+        (
+            "spawn",
+            Scripted::Ok(json!({"stopReason": "end_turn", "answer": "hi"})),
+        ),
+        (
+            "spawn",
+            Scripted::Ok(json!({"stopReason": "end_turn", "answer": "hi"})),
+        ),
+    ]);
+    let dir = fixture._dir.path();
+
+    for args in [
+        vec!["spawn", "--fleet", "review", "peer", "hi"],
+        vec!["spawn", "--fleet", "review", "--agent", "probe", "hi"],
+    ] {
+        let output = run_in(&args, dir, None);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "one spawn frame per command");
+    assert_eq!(requests[0]["op"], json!("spawn"));
+    assert_eq!(requests[0]["fleet"], json!("review"));
+    assert_eq!(requests[0]["source"], json!("peer"));
+    assert_eq!(requests[0]["prompt"], json!("hi"));
+    assert!(
+        requests[0].get("agent").is_none() && requests[0].get("role").is_none(),
+        "the raw shape names no agent or role"
+    );
+    assert_eq!(requests[1]["fleet"], json!("review"));
+    assert_eq!(requests[1]["agent"], json!("probe"));
+    assert_eq!(requests[1]["prompt"], json!("hi"));
+    assert!(
+        requests[1].get("source").is_none(),
+        "the unpinned agent shape names no source"
+    );
+}
+
+/// Malformed leading `--fleet` pairs are usage errors that never
+/// touch the runtime directory.
+#[test]
+fn invalid_fleet_flags_are_usage_errors_before_contact() {
+    let runtime = private_dir();
+    let dir = runtime.path();
+    for (args, expected) in [
+        (vec!["agents", "--fleet"], usage_line(AGENTS, "agents")),
+        (
+            vec!["agents", "--fleet", "a", "--fleet", "b"],
+            usage_line(AGENTS, "agents"),
+        ),
+        (
+            vec!["agents", "--fleet", "Bad_Name"],
+            usage_line(AGENTS, "agents"),
+        ),
+        (
+            vec!["agents", "--fleet", "a", "extra"],
+            usage_line(AGENTS, "agents"),
+        ),
+        (vec!["spawn", "--fleet"], usage_line(SPAWN, "spawn")),
+        (
+            vec!["spawn", "--fleet", "review"],
+            usage_line(SPAWN, "spawn"),
+        ),
+        (
+            vec!["spawn", "--fleet", "a", "--fleet", "b", "peer", "hi"],
+            usage_line(SPAWN, "spawn"),
+        ),
+    ] {
+        let output = run_in(&args, dir, None);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
+            "args {args:?}"
+        );
+        assert!(output.stdout.is_empty(), "args {args:?} wrote stdout");
+    }
+    assert!(
+        !dir.join("acporter.sock").exists(),
+        "the usage errors never create a daemon socket"
+    );
+}
+
+/// A flag-looking word in the prompt position stays prompt data,
+/// whether it is one bare word or one quoted argument.
+#[test]
+fn flag_looking_prompts_stay_data_with_a_fleet() {
+    let fixture = fixture_daemon(vec![
+        (
+            "spawn",
+            Scripted::Ok(json!({"stopReason": "end_turn", "answer": "hi"})),
+        ),
+        (
+            "spawn",
+            Scripted::Ok(json!({"stopReason": "end_turn", "answer": "hi"})),
+        ),
+    ]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["spawn", "peer", "--fleet"], dir, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_in(&["spawn", "peer", "--fleet review"], dir, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "one spawn frame per command");
+    assert_eq!(requests[0]["prompt"], json!("--fleet"));
+    assert!(
+        requests[0].get("fleet").is_none(),
+        "a trailing bare word is the prompt, not a selection"
+    );
+    assert_eq!(
+        requests[1]["prompt"],
+        json!("--fleet review"),
+        "one quoted argument stays the prompt"
+    );
+    assert!(
+        requests[1].get("fleet").is_none(),
+        "a quoted argument after the source is never a selection"
+    );
+}
+
+/// A daemon that announces no `fleets` capability takes unscoped
+/// reads; every scoped command is refused before a frame is written.
+#[test]
+fn a_daemon_without_fleets_refuses_before_writing() {
+    let fixture = fixture_daemon_with_hello(
+        CATALOG_HELLO,
+        vec![("agents", Scripted::Ok(json!({"agents": [], "sources": []})))],
+    );
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "agents"], dir, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"agents\":[],\"sources\":[]}\n",
+        "the unscoped catalog still works"
+    );
+
+    let refusal = "acporter: the connected daemon does not support fleets; upgrade the daemon to use --fleet\n";
+    for args in [
+        vec!["--json", "agents", "--fleet", "review"],
+        vec!["spawn", "--fleet", "review", "peer", "hi"],
+    ] {
+        let output = run_in(&args, dir, None);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?} wrote stdout");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            refusal,
+            "args {args:?}"
+        );
+    }
+
+    let requests = fixture.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the unscoped catalog reached the daemon"
+    );
+    assert_eq!(requests[0]["op"], json!("agents"));
+    assert!(
+        requests[0].get("fleet").is_none(),
+        "no scoped frame was written"
+    );
 }
