@@ -172,12 +172,16 @@ impl Host for Omp {
 
     fn register(&self, registration: &Registration) -> String {
         let command = registration.command.to_string_lossy();
+        let args = registration
+            .args
+            .iter()
+            .map(|arg| format!("\"{}\"", arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"{name}\": {{\n  \"command\": \"{command}\",\n  \"args\": [\"{subcommand}\"]\n}}\n```",
+            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"{name}\": {{\n  \"command\": \"{command}\",\n  \"args\": [{args}]\n}}\n```",
             self.destination.display(),
             name = registration.name,
-            command = command,
-            subcommand = registration.subcommand(),
         )
     }
 
@@ -209,7 +213,20 @@ impl Host for Omp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::{test_registration, test_telemetry_registration};
+    use crate::setup::tests::{
+        test_fleet_registration, test_registration, test_telemetry_registration,
+    };
+
+    #[test]
+    fn the_instruction_lists_the_whole_fleet_argv() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host(None, home_env(home.path(), &[])).unwrap();
+        let text = host.register(&test_fleet_registration());
+        assert!(
+            text.contains("\"args\": [\"stdio-bridge\", \"--fleet\", \"review\"]"),
+            "{text}"
+        );
+    }
     use serde_json::json;
     use std::{collections::HashMap, fs};
 

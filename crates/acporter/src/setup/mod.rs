@@ -19,11 +19,18 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde_json::{Map, Value, json};
 
-use crate::{board::clean, cli, endpoint, help};
+use crate::{
+    board::clean,
+    cli,
+    client::{CallError, Client},
+    endpoint, help,
+    ipc::Request,
+};
 use process::bridge_lists_tools;
 pub(super) use process::{run_host, run_program};
 pub(super) use update::{Backup, Installed, install, rollback};
@@ -57,6 +64,10 @@ pub enum SetupError {
     Bridge {
         command: String,
         probe: Probe,
+    },
+    Catalog {
+        fleet: String,
+        reason: String,
     },
     Reader {
         program: String,
@@ -115,6 +126,9 @@ impl std::fmt::Display for SetupError {
                 probe.subcommand(),
                 probe.tools_word()
             ),
+            Self::Catalog { fleet, reason } => {
+                write!(formatter, "the daemon cannot list fleet {fleet}: {reason}")
+            }
             Self::Reader { program, detail } => write!(
                 formatter,
                 "{program} did not report a working acporter registration{}",
@@ -181,6 +195,25 @@ impl Registration {
     /// The single bridge argument: `stdio-bridge` or `telemetry-bridge`.
     fn subcommand(&self) -> std::borrow::Cow<'_, str> {
         self.args[0].to_string_lossy()
+    }
+
+    /// The launch arguments, joined by single spaces: the exact text a
+    /// native transport prints or reports for the registration.
+    fn launch(&self) -> String {
+        self.args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The selected fleet, `Some` only when the launch carries
+    /// `--fleet <NAME>`.
+    fn fleet(&self) -> Option<&str> {
+        match self.args.as_slice() {
+            [_subcommand, flag, name] if flag == "--fleet" => name.to_str(),
+            _ => None,
+        }
     }
 
     /// Whether `args` is exactly this registration's argument list.
@@ -309,6 +342,16 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let mut profile: Option<String> = None;
     let mut verify = false;
     let mut telemetry = false;
+    let mut fleet: Option<String> = None;
+    let exclusive = || -> (i32, String) {
+        (
+            2,
+            format!(
+                "setup accepts --telemetry or --fleet, not both. {}",
+                help::usage("setup")
+            ),
+        )
+    };
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         let Some(flag) = flag.to_str() else {
@@ -328,12 +371,24 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             "--verify" if verify => return Err((2, help::usage_error("setup"))),
             "--verify" => verify = true,
             "--telemetry" if telemetry => return Err((2, help::usage_error("setup"))),
-            "--telemetry" => telemetry = true,
+            "--telemetry" => {
+                if fleet.is_some() {
+                    return Err(exclusive());
+                }
+                telemetry = true;
+            }
             "--fleet" => {
-                return Err((
-                    2,
-                    format!("setup does not accept --fleet. {}", help::usage("setup")),
-                ))
+                if telemetry {
+                    return Err(exclusive());
+                }
+                if fleet.is_some() {
+                    return Err((2, help::usage_error("setup")));
+                }
+                let value = flags.next().and_then(|value| value.to_str());
+                match value.filter(|value| session::registry::valid_fleet_name(value)) {
+                    Some(value) => fleet = Some(value.to_owned()),
+                    None => return Err((2, help::usage_error("setup"))),
+                }
             }
             _ => return Err((2, help::usage_error("setup"))),
         }
@@ -411,7 +466,8 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 .map_err(|error| fail(host_name, error))?,
         ),
     };
-    let registration = build_registration(telemetry).map_err(|error| fail(host_name, error))?;
+    let registration =
+        build_registration(telemetry, fleet.as_deref()).map_err(|error| fail(host_name, error))?;
     let probe = Probe::of(&registration);
     if verify {
         verify_registration(host_name, host.as_ref(), &registration, probe)
@@ -443,16 +499,19 @@ fn instructions(
         .profile()
         .map(|profile| format!(" --profile {profile}"))
         .unwrap_or_default();
-    let telemetry_flag = match probe {
-        Probe::Session => "",
-        Probe::Telemetry => " --telemetry",
+    let mode_flag = match registration.fleet() {
+        Some(fleet) => format!(" --fleet {fleet}"),
+        None => match probe {
+            Probe::Session => String::new(),
+            Probe::Telemetry => " --telemetry".to_owned(),
+        },
     };
     let read_only = match probe {
         Probe::Session => "",
         Probe::Telemetry => "read-only ",
     };
     format!(
-        "Register {name} in {target} as a {read_only}stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag}{telemetry_flag} --verify\n```\n\n{PASS}",
+        "Register {name} in {target} as a {read_only}stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag}{mode_flag} --verify\n```\n\n{PASS}",
         host.register(registration),
         name = registration.name
     )
@@ -493,6 +552,9 @@ fn verify_registration(
                 program: host_name.to_owned(),
             },
         ));
+    }
+    if let Some(fleet) = registration.fleet() {
+        list_fleet(fleet).map_err(|error| fail(host_name, error))?;
     }
     bridge_lists_tools(registration, probe).map_err(|error| fail(host_name, error))?;
     let evidence = host
@@ -540,6 +602,9 @@ fn verify_registration(
     if let Some(profile) = host.profile() {
         report.insert("profile".into(), json!(profile));
     }
+    if let Some(fleet) = registration.fleet() {
+        report.insert("fleet".into(), json!(fleet));
+    }
     report.insert(
         "destination".into(),
         json!(destination.to_string_lossy().into_owned()),
@@ -547,6 +612,34 @@ fn verify_registration(
     report.insert("status".into(), json!("registered"));
     report.insert("evidence".into(), json!(evidence));
     cli::print_result(&Value::Object(report).to_string())
+}
+
+/// Proves the daemon serves the selected fleet: one catalog call before
+/// the bridge probe, so an unknown fleet, a fleet-less daemon and an
+/// offline daemon each report their actual error.
+fn list_fleet(fleet: &str) -> Result<(), SetupError> {
+    let refused = |reason: String| SetupError::Catalog {
+        fleet: fleet.to_owned(),
+        reason,
+    };
+    let socket = endpoint::socket_path(|name: &str| env::var_os(name))
+        .map_err(|error| refused(error.to_string()))?;
+    let client = Client::connect(&socket, Duration::from_secs(10))
+        .map_err(|error| refused(error.to_string()))?;
+    client
+        .call(
+            Request::Agents {
+                fleet: Some(fleet.to_owned()),
+            },
+            Duration::from_secs(10),
+        )
+        .map_err(|error| {
+            refused(match error {
+                CallError::Fault { code, message } => format!("{code}: {message}"),
+                error => error.to_string(),
+            })
+        })?;
+    Ok(())
 }
 
 fn is_generic_profile(name: &str) -> bool {
@@ -573,7 +666,7 @@ fn is_omp_profile(name: &str) -> bool {
     })
 }
 
-fn build_registration(telemetry: bool) -> Result<Registration, SetupError> {
+fn build_registration(telemetry: bool, fleet: Option<&str>) -> Result<Registration, SetupError> {
     let refused = |reason: String| SetupError::Unrecognized {
         source: PathBuf::from("the running binary"),
         reason,
@@ -590,10 +683,15 @@ fn build_registration(telemetry: bool) -> Result<Registration, SetupError> {
     } else {
         ("acporter", "stdio-bridge")
     };
+    let mut args = vec![OsString::from(subcommand)];
+    if let Some(fleet) = fleet {
+        args.push(OsString::from("--fleet"));
+        args.push(OsString::from(fleet));
+    }
     Ok(Registration {
         name,
         command: OsString::from(command),
-        args: vec![OsString::from(subcommand)],
+        args,
     })
 }
 
@@ -861,6 +959,18 @@ mod tests {
             name: "acporter-telemetry",
             command: OsString::from("/bin/acporter"),
             args: vec![OsString::from("telemetry-bridge")],
+        }
+    }
+
+    pub fn test_fleet_registration() -> Registration {
+        Registration {
+            name: "acporter",
+            command: OsString::from("/bin/acporter"),
+            args: vec![
+                OsString::from("stdio-bridge"),
+                OsString::from("--fleet"),
+                OsString::from("review"),
+            ],
         }
     }
 

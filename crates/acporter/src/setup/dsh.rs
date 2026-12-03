@@ -122,14 +122,29 @@ fn outcome(
 }
 
 impl Dsh {
-    /// The patch row the instruction prints, as block YAML.
+    /// The patch row the instruction prints, as block YAML. The fleet
+    /// name is quoted, so any legal fleet name stays a string scalar.
     fn entry_text(&self, registration: &Registration) -> String {
         let command = yaml::quoted(&registration.command.to_string_lossy());
+        let id = format!("mcp-{}", registration.name);
+        let args = registration
+            .args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                let text = arg.to_string_lossy();
+                let text = if index == 2 {
+                    yaml::quoted(&text)
+                } else {
+                    text.into_owned()
+                };
+                format!("          - {text}\n")
+            })
+            .collect::<String>();
         format!(
-            "- insert:\n    - id: {id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {name}\n        transport: stdio\n        command: {command}\n        args:\n          - {subcommand}\n",
-            id = format!("mcp-{}", registration.name),
+            "- insert:\n    - id: {id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {name}\n        transport: stdio\n        command: {command}\n        args:\n{args}",
+            id = id,
             name = registration.name,
-            subcommand = registration.subcommand(),
         )
     }
 
@@ -233,7 +248,47 @@ impl Host for Dsh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::{test_registration, test_telemetry_registration};
+    use crate::setup::tests::{
+        test_fleet_registration, test_registration, test_telemetry_registration,
+    };
+
+    #[test]
+    fn the_entry_lists_every_launch_argument() {
+        let home = tempfile::tempdir().unwrap();
+        prepare(home.path());
+        let host = host_for(home.path());
+        let text = host.entry_text(&test_fleet_registration());
+        assert!(
+            text.contains(
+                "        args:\n          - stdio-bridge\n          - --fleet\n          - 'review'\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_fleet_name_is_a_quoted_string() {
+        let home = tempfile::tempdir().unwrap();
+        prepare(home.path());
+        let host = host_for(home.path());
+        let registration = Registration {
+            name: "acporter",
+            command: OsString::from("/bin/acporter"),
+            args: vec![
+                OsString::from("stdio-bridge"),
+                OsString::from("--fleet"),
+                OsString::from("true"),
+            ],
+        };
+        let text = host.entry_text(&registration);
+        assert!(text.contains("          - 'true'\n"), "{text}");
+        // The quoted name parses back as the string the launch compares.
+        let docs = yaml::load(&text, Path::new("patch")).expect("the entry parses");
+        let rows = yaml::definitions(&docs[0], "acporter");
+        assert_eq!(rows.len(), 1, "{text}");
+        assert!(matches_launch(&rows[0], &registration));
+    }
+
     use std::{collections::HashMap, fs};
 
     const PROFILE: &str = "acp";

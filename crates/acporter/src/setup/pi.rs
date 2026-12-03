@@ -108,11 +108,11 @@ impl Host for Pi {
 
     fn register(&self, registration: &Registration) -> String {
         format!(
-            "1. Register, in a shell:\n\n```sh\npi mcp add {name} -- {command} {subcommand}\n```\n\nThis writes {}.",
+            "1. Register, in a shell:\n\n```sh\npi mcp add {name} -- {command} {launch}\n```\n\nThis writes {}.",
             self.destination.display(),
             name = registration.name,
             command = registration.command.to_string_lossy(),
-            subcommand = registration.subcommand(),
+            launch = registration.launch(),
         )
     }
 
@@ -177,13 +177,14 @@ impl Host for Pi {
                 .collect::<String>();
             return Err(reader("pi mcp list", detail));
         }
-        if Probe::of(registration) == Probe::Telemetry {
+        if Probe::of(registration) == Probe::Telemetry || registration.fleet().is_some() {
             // Pi reports the native transport as the joined command
-            // line; the telemetry registration must match it exactly.
+            // line; the telemetry and fleet registrations must match
+            // it exactly.
             let launch = format!(
                 "{} {}",
                 registration.command.to_string_lossy(),
-                registration.subcommand()
+                registration.launch()
             );
             let transport = server.get("transport").and_then(Value::as_str);
             if transport != Some(launch.as_str()) {
@@ -227,7 +228,24 @@ impl Host for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::{test_registration, test_telemetry_registration};
+    use crate::setup::tests::{
+        test_fleet_registration, test_registration, test_telemetry_registration,
+    };
+
+    #[test]
+    fn the_instruction_prints_the_exact_fleet_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host(env(&[(
+            "PI_CODING_AGENT_DIR",
+            home.path().to_str().unwrap(),
+        )]))
+        .unwrap();
+        let text = host.register(&test_fleet_registration());
+        assert!(
+            text.contains("pi mcp add acporter -- /bin/acporter stdio-bridge --fleet review"),
+            "{text}"
+        );
+    }
     use serde_json::json;
     use std::collections::HashMap;
 

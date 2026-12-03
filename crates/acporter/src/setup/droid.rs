@@ -175,12 +175,32 @@ impl Host for Droid {
     }
 
     fn register(&self, registration: &Registration) -> String {
+        let destination = self.destination.display();
+        // A bare launch goes through droid's native command; droid parses
+        // the arguments itself and rejects extra flags, so a fleet launch
+        // is merged by hand as the JSON member droid stores verbatim.
+        if registration.args.len() == 1 {
+            return format!(
+                "1. Register, in a shell:\n\n```sh\ndroid mcp add {name} {command} {subcommand}\n```\n\nThis writes {destination}.",
+                name = registration.name,
+                command = shell_word(&registration.command.to_string_lossy()),
+                subcommand = registration.subcommand(),
+            );
+        }
+        // Values are serialized, never interpolated: droid stores the
+        // member verbatim, so a command path with a quote or a
+        // backslash must reach the file as valid JSON.
+        let command =
+            Value::String(registration.command.to_string_lossy().into_owned()).to_string();
+        let args = registration
+            .args
+            .iter()
+            .map(|arg| Value::String(arg.to_string_lossy().into_owned()).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "1. Register, in a shell:\n\n```sh\ndroid mcp add {name} {command} {subcommand}\n```\n\nThis writes {}.",
-            self.destination.display(),
+            "1. Register: merge this member into \"mcpServers\" of {destination}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"{name}\": {{\n  \"type\": \"stdio\",\n  \"command\": {command},\n  \"args\": [{args}],\n  \"disabled\": false\n}}\n```",
             name = registration.name,
-            command = shell_word(&registration.command.to_string_lossy()),
-            subcommand = registration.subcommand(),
         )
     }
 
@@ -377,7 +397,66 @@ fn is_named_row(line: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::{test_registration, test_telemetry_registration};
+    use crate::setup::tests::{
+        test_fleet_registration, test_registration, test_telemetry_registration,
+    };
+
+    #[test]
+    fn the_fleet_instruction_is_a_manual_json_member() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let droid = droid_in(cwd.path(), home.path());
+        // The bare preview keeps droid's native command.
+        assert!(
+            droid
+                .register(&test_registration())
+                .contains("droid mcp add acporter /bin/acporter stdio-bridge"),
+        );
+        let text = droid.register(&test_fleet_registration());
+        assert!(
+            text.contains("1. Register: merge this member into \"mcpServers\" of"),
+            "{text}"
+        );
+        assert!(text.contains("\"acporter\": {"), "{text}");
+        assert!(text.contains("\"type\": \"stdio\","), "{text}");
+        assert!(text.contains("\"command\": \"/bin/acporter\","), "{text}");
+        assert!(
+            text.contains("\"args\": [\"stdio-bridge\", \"--fleet\", \"review\"],"),
+            "{text}"
+        );
+        assert!(text.contains("\"disabled\": false"), "{text}");
+        assert!(!text.contains("droid mcp add"), "{text}");
+    }
+
+    /// The printed member must parse, quote for quote, into the member
+    /// shape the P2 probe saw droid store verbatim, with a command path
+    /// that would break naive interpolation.
+    #[test]
+    fn the_fleet_member_parses_around_a_quoted_command_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let droid = droid_in(cwd.path(), home.path());
+        let mut registration = test_fleet_registration();
+        registration.command = OsString::from("/ho\"me/ac\\porter");
+        let text = droid.register(&registration);
+        let member = text
+            .split("```json\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n```").next())
+            .expect("the manual json member");
+        let merged = format!("{{\"mcpServers\": {{\n{member}\n}}}}");
+        let parsed: Value = serde_json::from_str(&merged).expect("the member parses");
+        assert_eq!(
+            parsed,
+            json!({"mcpServers": {"acporter": {
+                "type": "stdio",
+                "command": "/ho\"me/ac\\porter",
+                "args": ["stdio-bridge", "--fleet", "review"],
+                "disabled": false,
+            }}}),
+            "{merged}"
+        );
+    }
     use serde_json::json;
     use std::{collections::HashMap, fs};
 

@@ -34,11 +34,11 @@ impl Host for Agy {
 
     fn register(&self, registration: &Registration) -> String {
         format!(
-            "1. Register, in a shell:\n\n```sh\nagy mcp add {name} {command} {subcommand}\n```\n\nThis writes {}.",
+            "1. Register, in a shell:\n\n```sh\nagy mcp add {name} {command} {launch}\n```\n\nThis writes {}.",
             self.destination.display(),
             name = registration.name,
             command = registration.command.to_string_lossy(),
-            subcommand = registration.subcommand(),
+            launch = registration.launch(),
         )
     }
 
@@ -107,18 +107,19 @@ impl Host for Agy {
 }
 
 /// Whether `agy mcp list` output proves `registration`. The telemetry
-/// readback needs exactly one row naming it, then `stdio enabled` and
-/// the exact launch text after the three prefix columns, so a command
-/// path holding spaces or repeated whitespace compares whole. The
-/// session readback keeps its earlier match, a row ending with the
-/// launch, and tolerates repeated rows.
+/// and fleet readbacks need exactly one row naming it, then `stdio
+/// enabled` and the exact launch text after the three prefix columns,
+/// so a command path holding spaces or repeated whitespace compares
+/// whole. The bare session readback keeps its earlier match, a row
+/// ending with the launch, and tolerates repeated rows.
 fn lists_launch(text: &str, registration: &Registration) -> bool {
     let launch = format!(
         "{} {}",
         registration.command.to_string_lossy(),
-        registration.subcommand()
+        registration.launch()
     );
-    let strict = Probe::of(registration) == Probe::Telemetry;
+    let strict =
+        Probe::of(registration) == Probe::Telemetry || registration.fleet().is_some();
     let mut rows = 0usize;
     let mut listed = false;
     for line in text.lines() {
@@ -155,7 +156,53 @@ fn after_three_columns(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::tests::{test_registration, test_telemetry_registration};
+    use crate::setup::tests::{
+        test_fleet_registration, test_registration, test_telemetry_registration,
+    };
+
+    #[test]
+    fn the_instruction_prints_the_exact_fleet_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host(env(home.path())).unwrap();
+        let text = host.register(&test_fleet_registration());
+        assert!(
+            text.contains("agy mcp add acporter /bin/acporter stdio-bridge --fleet review"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_readback_compares_the_exact_fleet_launch() {
+        let fleet = test_fleet_registration();
+        assert!(lists_launch(
+            "acporter stdio enabled /bin/acporter stdio-bridge --fleet review",
+            &fleet
+        ));
+        // A bare row, a drifted fleet name and an appended argument all
+        // shadow the registration.
+        for text in [
+            "acporter stdio enabled /bin/acporter stdio-bridge",
+            "acporter stdio enabled /bin/acporter stdio-bridge --fleet audit",
+            "acporter stdio enabled /bin/acporter stdio-bridge --fleet review extra",
+        ] {
+            assert!(!lists_launch(text, &fleet), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_fleet_readback_needs_exactly_one_matching_row() {
+        let row = "acporter stdio enabled /bin/acporter stdio-bridge --fleet review";
+        let fleet = test_fleet_registration();
+        assert!(lists_launch(row, &fleet));
+        // A duplicated fleet row shadows the registration; a duplicated
+        // bare row still matches the loose session readback.
+        let duplicated = format!("{row}\n{row}");
+        assert!(!lists_launch(&duplicated, &fleet));
+        let bare_row = "acporter stdio enabled /bin/acporter stdio-bridge";
+        let duplicated_bare = format!("{bare_row}\n{bare_row}");
+        assert!(lists_launch(&duplicated_bare, &test_registration()));
+    }
+
     use serde_json::json;
     use std::{collections::HashMap, fs};
 

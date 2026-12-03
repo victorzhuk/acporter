@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 const EXE: &str = env!("CARGO_BIN_EXE_acporter");
 
+mod support;
+
 /// The three tools the telemetry probe lists exactly.
 const TELEMETRY_TOOLS: [&str; 3] = ["acp_telemetry", "acp_history", "acp_events"];
 
@@ -532,16 +534,29 @@ fn telemetry_flags_reject_fleet_and_repeats_without_writing() {
             vec!["setup", "omp", "--telemetry", "--telemetry"],
             "invalid arguments",
         ),
-        (vec!["setup", "omp", "--fleet"], "does not accept --fleet"),
+        (vec!["setup", "omp", "--fleet"], "invalid arguments"),
+        (
+            vec!["setup", "omp", "--fleet", "x", "--fleet", "y"],
+            "invalid arguments",
+        ),
+        (
+            vec!["setup", "omp", "--fleet", "Bad_Name"],
+            "invalid arguments",
+        ),
+        (vec!["setup", "omp", "--fleet", ""], "invalid arguments"),
         (
             vec!["setup", "omp", "--telemetry", "--fleet"],
-            "does not accept --fleet",
+            "accepts --telemetry or --fleet, not both",
         ),
         (
             vec!["setup", "omp", "--telemetry", "--fleet", "x"],
-            "does not accept --fleet",
+            "accepts --telemetry or --fleet, not both",
         ),
-        (vec!["setup", "dsh", "--fleet"], "does not accept --fleet"),
+        (
+            vec!["setup", "omp", "--fleet", "x", "--telemetry"],
+            "accepts --telemetry or --fleet, not both",
+        ),
+        (vec!["setup", "dsh", "--fleet"], "invalid arguments"),
     ] {
         let home = tempfile::tempdir().expect("temporary home");
         let before = tree(home.path());
@@ -584,6 +599,196 @@ fn telemetry_flags_reject_fleet_and_repeats_without_writing() {
                 .display()
         ),
     );
+}
+
+#[test]
+fn fleet_instructions_name_the_registration_and_write_nothing() {
+    for host in ["agy", "codex", "pi", "omp", "dsh", "droid"] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let mut args: Vec<&str> = vec!["setup", host, "--fleet", "review"];
+        let flag = if host == "dsh" {
+            prepare_dsh(home.path());
+            args.extend(["--profile", "acp"]);
+            " --profile acp"
+        } else {
+            ""
+        };
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{host}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{host}");
+        assert_eq!(tree(home.path()), before, "{host} wrote files");
+        let target = if host == "dsh" {
+            "dsh profile acp"
+        } else {
+            host
+        };
+        assert_line(
+            &output,
+            &format!("Register acporter in {target} as a stdio MCP server."),
+        );
+        assert_line(
+            &output,
+            &format!("acporter setup {host}{flag} --fleet review --verify"),
+        );
+        match host {
+            "agy" => assert_line(
+                &output,
+                &format!("agy mcp add acporter {EXE} stdio-bridge --fleet review"),
+            ),
+            "codex" => assert_line(
+                &output,
+                &format!("codex mcp add acporter -- {EXE} stdio-bridge --fleet review"),
+            ),
+            "pi" => assert_line(
+                &output,
+                &format!("pi mcp add acporter -- {EXE} stdio-bridge --fleet review"),
+            ),
+            "omp" | "droid" => {
+                assert_trimmed_line(&output, &format!("\"command\": \"{EXE}\","));
+                if host == "droid" {
+                    assert_trimmed_line(&output, "\"acporter\": {");
+                    assert_trimmed_line(&output, "\"type\": \"stdio\",");
+                    assert_trimmed_line(
+                        &output,
+                        "\"args\": [\"stdio-bridge\", \"--fleet\", \"review\"],",
+                    );
+                    assert_trimmed_line(&output, "\"disabled\": false");
+                } else {
+                    assert_trimmed_line(
+                        &output,
+                        "\"args\": [\"stdio-bridge\", \"--fleet\", \"review\"]",
+                    );
+                }
+            }
+            "dsh" => {
+                assert_trimmed_line(&output, "- stdio-bridge");
+                assert_trimmed_line(&output, "- --fleet");
+                assert_trimmed_line(&output, "- 'review'");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn fleet_flags_conflict_with_a_registered_fleet() {
+    fn json_fixture(args: &[&str]) -> String {
+        json!({"mcpServers": {"acporter": {"command": EXE, "args": args}}}).to_string()
+    }
+    fn toml_fixture(args: &[&str]) -> String {
+        let list = args
+            .iter()
+            .map(|arg| format!("\"{arg}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [{list}]\n")
+    }
+    fn droid_fixture(args: &[&str]) -> String {
+        json!({"mcpServers": {"acporter": {"type": "stdio", "command": EXE, "args": args, "disabled": false}}})
+            .to_string()
+    }
+    fn dsh_row(args: &[&str]) -> String {
+        let items = args
+            .iter()
+            .map(|arg| format!("      - {arg}\n"))
+            .collect::<String>();
+        format!(
+            "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter\n    command: '{EXE}'\n    args:\n{items}"
+        )
+    }
+    type Writer = fn(&Path, &str) -> PathBuf;
+    let hosts: &[(&str, &[&str], Writer)] = &[
+        (
+            "pi",
+            &["setup", "pi", "--verify"],
+            |home: &Path, text: &str| write_agent_fixture(home, ".pi/agent", text),
+        ),
+        (
+            "omp",
+            &["setup", "omp", "--verify"],
+            |home: &Path, text: &str| write_agent_fixture(home, ".omp/agent", text),
+        ),
+        ("agy", &["setup", "agy", "--verify"], write_agy_fixture),
+        (
+            "codex",
+            &["setup", "codex", "--verify"],
+            write_codex_fixture,
+        ),
+        (
+            "droid",
+            &["setup", "droid", "--verify"],
+            write_droid_fixture,
+        ),
+    ];
+    for (host, base_args, write) in hosts {
+        let mut args: Vec<&str> = base_args.to_vec();
+        args.extend(["--fleet", "review"]);
+        for stored in [&["stdio-bridge"][..], &["stdio-bridge", "--fleet", "audit"]] {
+            let fixture = match *host {
+                "codex" => toml_fixture(stored),
+                "droid" => droid_fixture(stored),
+                _ => json_fixture(stored),
+            };
+            let home = tempfile::tempdir().expect("temporary home");
+            write(home.path(), &fixture);
+            let before = tree(home.path());
+            let output = run_from(home.path(), home.path(), &args, &[]);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{host} over {stored:?}: {}",
+                stderr_of(&output)
+            );
+            assert_eq!(output.stdout, b"", "{host} wrote stdout");
+            let text = stderr_of(&output);
+            assert!(
+                text.starts_with(&format!("acporter: setup {host}: ")),
+                "{host}: {text}"
+            );
+            assert!(
+                text.contains("already registers acporter with a different command"),
+                "{host}: {text}"
+            );
+            assert_eq!(&tree(home.path()), &before, "{host} verify wrote");
+        }
+    }
+    for stored in [&["stdio-bridge"][..], &["stdio-bridge", "--fleet", "audit"]] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = prepare_dsh(home.path());
+        fs::write(&destination, dsh_row(stored)).expect("dsh patch written");
+        let before = tree(home.path());
+        let output = run_from(
+            home.path(),
+            home.path(),
+            &[
+                "setup",
+                "dsh",
+                "--profile",
+                "acp",
+                "--verify",
+                "--fleet",
+                "review",
+            ],
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "dsh over {stored:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains("already registers acporter with a different command"),
+            "dsh over {stored:?}"
+        );
+        assert_eq!(&tree(home.path()), &before, "dsh verify wrote");
+    }
 }
 
 #[test]
@@ -2232,6 +2437,272 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
     assert_eq!(tree(home.path()), before, "verify wrote");
 }
 
+/// Bootstraps the dsh `acp` profile with the real dsh, the way the
+/// matrix does before any registration.
+fn bootstrap_dsh(home: &Path) {
+    let dsh_home = home.join(".dsh");
+    let dump = Command::new("dsh")
+        .args(["--profile", "acp", "--dump-config"])
+        .env("HOME", home)
+        .env("DSH_HOME", &dsh_home)
+        .output()
+        .expect("dsh runs");
+    assert_eq!(
+        dump.status.code(),
+        Some(0),
+        "dsh profile bootstrap: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    assert!(
+        dsh_home.join("profiles/acp/package.json").is_file(),
+        "dsh did not create the acp profile"
+    );
+}
+
+/// Applies the printed fleet registration of `host` in `home` and returns
+/// the destination. omp and droid merge the printed JSON member; dsh
+/// writes the printed patch row; the rest run the printed native command.
+fn apply_fleet_instruction(host: &str, home: &Path, instruction: &Output) -> PathBuf {
+    let stdout = String::from_utf8_lossy(&instruction.stdout).into_owned();
+    match host {
+        "omp" | "droid" => {
+            let member = block(&stdout, "json");
+            let dir = if host == "omp" {
+                home.join(".omp/agent")
+            } else {
+                home.join(".factory")
+            };
+            fs::create_dir_all(&dir).expect("agent directory");
+            let path = dir.join("mcp.json");
+            fs::write(&path, format!("{{\"mcpServers\": {{\n{member}\n}}}}\n"))
+                .expect("member written");
+            path
+        }
+        "dsh" => {
+            let row = block(&stdout, "yaml");
+            let path = home.join(".dsh/profiles/acp/cordis.patch.yml");
+            fs::write(&path, row).expect("dsh patch written");
+            path
+        }
+        _ => {
+            let line = block(&stdout, "sh");
+            let mut parts = line.split_whitespace();
+            let program = parts.next().expect("the register program");
+            let mut command = Command::new(program);
+            command.args(parts);
+            base_env(&mut command, home);
+            let applied = command.output().expect("the native mcp add runs");
+            assert_eq!(
+                applied.status.code(),
+                Some(0),
+                "{host} mcp add: {}",
+                String::from_utf8_lossy(&applied.stderr)
+            );
+            match host {
+                "agy" => home.join(".gemini/config/mcp_config.json"),
+                "codex" => home.join(".codex/config.toml"),
+                "pi" => home.join(".pi/agent/mcp.json"),
+                other => unreachable!("{other}"),
+            }
+        }
+    }
+}
+
+/// The Codex timeout the printed instruction demands, applied to the
+/// entry `codex mcp add` just wrote.
+fn patch_codex_timeout(destination: &Path) {
+    let text = fs::read_to_string(destination).expect("codex config written");
+    let updated = text.replacen(
+        "[mcp_servers.acporter]",
+        "[mcp_servers.acporter]\ntool_timeout_sec = 1865",
+        1,
+    );
+    assert_ne!(text, updated, "codex mcp add wrote no acporter entry");
+    fs::write(destination, updated).expect("codex timeout written");
+}
+
+#[test]
+#[ignore]
+fn fleet_verify_reports_the_registration_without_writing() {
+    for host in ["pi", "codex", "omp", "dsh", "agy", "droid"] {
+        let version = require(host);
+        let home = tempfile::tempdir().expect("temporary home");
+        if host == "dsh" {
+            bootstrap_dsh(home.path());
+        }
+        let runtime_dir = support::private_dir();
+        let mut daemon = support::Daemon::launch_with_config(
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(runtime_dir.path()),
+            "\n[fleets.review]\ndescription = \"Review fleet\"\n",
+        );
+        daemon.await_ready();
+        let runtime = daemon.runtime.to_str().expect("utf-8 runtime").to_owned();
+        let profile: &[&str] = if host == "dsh" {
+            &["--profile", "acp"]
+        } else {
+            &[]
+        };
+        let mut args: Vec<&str> = vec!["setup", host];
+        args.extend_from_slice(profile);
+        args.extend(["--fleet", "review"]);
+        let instruction = run(home.path(), &args, &[]);
+        assert_eq!(
+            instruction.status.code(),
+            Some(0),
+            "{host}: {}",
+            stderr_of(&instruction)
+        );
+        let destination = apply_fleet_instruction(host, home.path(), &instruction);
+        if host == "codex" {
+            patch_codex_timeout(&destination);
+        }
+        let before = stat(&destination);
+        let mut verify_args: Vec<&str> = vec!["setup", host, "--verify"];
+        verify_args.extend_from_slice(profile);
+        verify_args.extend(["--fleet", "review"]);
+        let env = [("XDG_RUNTIME_DIR", runtime.as_str())];
+        let verified = run(home.path(), &verify_args, &env);
+        assert_eq!(
+            verified.status.code(),
+            Some(0),
+            "{host} verify: {}",
+            stderr_of(&verified)
+        );
+        let report = json(&verified);
+        assert_eq!(report["status"], "registered", "{host}");
+        assert_eq!(report["host"], json!(host), "{host}");
+        assert_eq!(report["fleet"], "review", "{host}");
+        if host == "dsh" {
+            assert_eq!(report["profile"], "acp", "{host}");
+        }
+        assert_eq!(
+            report["destination"],
+            json!(destination.to_string_lossy()),
+            "{host}"
+        );
+        let evidence = report["evidence"].as_str().expect("evidence").to_owned();
+        assert_eq!(
+            evidence,
+            match host {
+                "pi" => "pi mcp list",
+                "codex" => "codex mcp get",
+                "omp" => "config readback, bridge tools/list",
+                "dsh" => "dsh --dump-config, bridge tools/list",
+                "agy" => "agy mcp list, bridge tools/list",
+                "droid" => "droid mcp list, bridge tools/list",
+                _ => unreachable!(),
+            },
+            "{host}"
+        );
+        assert_eq!(stat(&destination), before, "{host} verify wrote");
+        let repeat = run(home.path(), &verify_args, &env);
+        assert_eq!(
+            repeat.status.code(),
+            Some(0),
+            "{host} repeat: {}",
+            stderr_of(&repeat)
+        );
+        assert_eq!(repeat.stdout, verified.stdout, "{host} verify differs");
+        println!(
+            "SETUP_RECORD | {host} fleet review | {version} | {} | registered | {evidence}",
+            destination.display()
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn fleet_verify_refuses_without_writing() {
+    // An unknown fleet against a live fleet-capable daemon.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(
+        home.path(),
+        ".omp/agent",
+        &json_fixture_args(&["stdio-bridge", "--fleet", "nope"]),
+    );
+    let runtime_dir = support::private_dir();
+    let mut daemon =
+        support::Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime_dir.path()), "");
+    daemon.await_ready();
+    let runtime = daemon.runtime.to_str().expect("utf-8 runtime").to_owned();
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--verify", "--fleet", "nope"],
+        &[("XDG_RUNTIME_DIR", runtime.as_str())],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    let text = stderr_of(&output);
+    assert!(text.contains("unknown_fleet"), "{text}");
+    assert!(
+        text.contains("no configured fleet matches this name"),
+        "{text}"
+    );
+    assert_eq!(&tree(home.path()), &before, "unknown fleet verify wrote");
+
+    // A daemon whose hello announces no `fleets` capability.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(
+        home.path(),
+        ".omp/agent",
+        &json_fixture_args(&["stdio-bridge", "--fleet", "review"]),
+    );
+    let runtime = home.path().join("run");
+    fs::create_dir_all(&runtime).expect("runtime directory");
+    set_mode(&runtime, 0o700);
+    let listener =
+        std::os::unix::net::UnixListener::bind(runtime.join("acporter.sock")).expect("listener");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("a hello client");
+        let mut writer = stream.try_clone().expect("a cloned hello stream");
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = Vec::new();
+        let _ = std::io::BufRead::read_until(&mut reader, b'\n', &mut line);
+        let _ = std::io::Write::write_all(
+            &mut writer,
+            b"{\"ok\":{\"revision\":1,\"build\":\"fixture\",\"spawnAgent\":true}}\n",
+        );
+    });
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--verify", "--fleet", "review"],
+        &[("XDG_RUNTIME_DIR", runtime.to_str().expect("utf-8 runtime"))],
+    );
+    server.join().expect("the scripted daemon serves one hello");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    let text = stderr_of(&output);
+    assert!(text.contains("does not support fleets"), "{text}");
+    assert_eq!(&tree(home.path()), &before, "fleet-less verify wrote");
+
+    // No daemon at all: the socket is missing.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(
+        home.path(),
+        ".omp/agent",
+        &json_fixture_args(&["stdio-bridge", "--fleet", "review"]),
+    );
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--verify", "--fleet", "review"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    let text = stderr_of(&output);
+    assert!(text.contains("cannot connect to the daemon"), "{text}");
+    assert_eq!(&tree(home.path()), &before, "offline verify wrote");
+}
+
+/// One omp fixture table with the given launch arguments.
+fn json_fixture_args(args: &[&str]) -> String {
+    json!({"mcpServers": {"acporter": {"command": EXE, "args": args}}}).to_string()
+}
+
 #[test]
 #[ignore]
 fn host_acceptance_matrix() {
@@ -2374,6 +2845,125 @@ fn host_acceptance_matrix() {
         assert_eq!(stat(&destination), before, "{host} verify wrote");
         println!(
             "SETUP_RECORD | {host} | {version} | {} | registered | {evidence}",
+            destination.display()
+        );
+    }
+
+    // The fleet pass: the printed fleet registration applies, verifies
+    // against a live fleet daemon, and repeats byte-identically.
+    let fleet_dir = support::private_dir();
+    let mut fleet_daemon = support::Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(fleet_dir.path()),
+        "\n[fleets.review]\ndescription = \"Review fleet\"\n",
+    );
+    fleet_daemon.await_ready();
+    let fleet_runtime = fleet_daemon
+        .runtime
+        .to_str()
+        .expect("utf-8 runtime")
+        .to_owned();
+    let fleet_env = [("XDG_RUNTIME_DIR", fleet_runtime.as_str())];
+    for host in ["pi", "codex", "omp", "dsh", "agy", "droid"] {
+        let version = require(host);
+        let home = tempfile::tempdir().expect("temporary home");
+        if host == "dsh" {
+            bootstrap_dsh(home.path());
+        }
+        let profile: &[&str] = if host == "dsh" {
+            &["--profile", "acp"]
+        } else {
+            &[]
+        };
+        let mut args: Vec<&str> = vec!["setup", host];
+        args.extend_from_slice(profile);
+        args.extend(["--fleet", "review"]);
+        let instruction = run(home.path(), &args, &[]);
+        assert_eq!(
+            instruction.status.code(),
+            Some(0),
+            "{host} fleet instruction: {}",
+            stderr_of(&instruction)
+        );
+        let destination = apply_fleet_instruction(host, home.path(), &instruction);
+        if host == "codex" {
+            patch_codex_timeout(&destination);
+        }
+        let before = stat(&destination);
+        let mut verify_args: Vec<&str> = vec!["setup", host, "--verify"];
+        verify_args.extend_from_slice(profile);
+        verify_args.extend(["--fleet", "review"]);
+        let verified = run(home.path(), &verify_args, &fleet_env);
+        assert_eq!(
+            verified.status.code(),
+            Some(0),
+            "{host} fleet verify: {}",
+            stderr_of(&verified)
+        );
+        let report = json(&verified);
+        assert_eq!(report["status"], "registered", "{host}");
+        assert_eq!(report["fleet"], "review", "{host}");
+        let evidence = report["evidence"].as_str().expect("evidence").to_owned();
+        assert_eq!(
+            evidence,
+            match host {
+                "pi" => "pi mcp list",
+                "codex" => "codex mcp get",
+                "omp" => "config readback, bridge tools/list",
+                "dsh" => "dsh --dump-config, bridge tools/list",
+                "agy" => "agy mcp list, bridge tools/list",
+                "droid" => "droid mcp list, bridge tools/list",
+                _ => unreachable!(),
+            },
+            "{host}"
+        );
+        let repeat = run(home.path(), &verify_args, &fleet_env);
+        assert_eq!(
+            repeat.status.code(),
+            Some(0),
+            "{host} fleet repeat: {}",
+            stderr_of(&repeat)
+        );
+        assert_eq!(
+            repeat.stdout, verified.stdout,
+            "{host} fleet verify differs"
+        );
+        assert_eq!(stat(&destination), before, "{host} fleet verify wrote");
+        // Pi proves the scoped argv is required: downgrading to the bare
+        // registration must fail the fleet verify as a classification
+        // conflict and change nothing.
+        if host == "pi" {
+            let bare = run(home.path(), &["setup", "pi"], &[]);
+            assert_eq!(
+                bare.status.code(),
+                Some(0),
+                "pi bare instruction: {}",
+                stderr_of(&bare)
+            );
+            apply_fleet_instruction(host, home.path(), &bare);
+            let bare_before = stat(&destination);
+            let refused = run(home.path(), &verify_args, &fleet_env);
+            assert_ne!(
+                refused.status.code(),
+                Some(0),
+                "pi fleet verify accepted a bare transport"
+            );
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&refused.stdout),
+                String::from_utf8_lossy(&refused.stderr)
+            );
+            assert!(
+                combined.contains("already registers acporter with a different command"),
+                "pi bare transport refusal: {combined}"
+            );
+            assert_eq!(stat(&destination), bare_before, "pi fleet refuse wrote");
+        }
+        println!(
+            "SETUP_RECORD | {host} fleet review | {version} | {} | registered | {evidence}",
             destination.display()
         );
     }

@@ -237,13 +237,13 @@ impl Host for Codex {
     fn register(&self, registration: &Registration) -> String {
         let command = registration.command.to_string_lossy();
         let mut text = format!(
-            "1. Register, in a shell:\n\n```sh\ncodex mcp add {name} -- {command} {subcommand}\n```\n\nThis writes {}.\nSet tool_timeout_sec = {} on [mcp_servers.{name}] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
+            "1. Register, in a shell:\n\n```sh\ncodex mcp add {name} -- {command} {launch}\n```\n\nThis writes {}.\nSet tool_timeout_sec = {} on [mcp_servers.{name}] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
             self.base.display(),
             TOOL_TIMEOUT_MIN_SECS,
             self.destination.display(),
             name = registration.name,
             command = command,
-            subcommand = registration.subcommand(),
+            launch = registration.launch(),
         );
         if let Some(profile) = &self.profile {
             text.push_str(&format!(
@@ -320,20 +320,7 @@ impl Host for Codex {
                 "the output has no transport".into(),
             ));
         };
-        let registered = registration.command.to_string_lossy().into_owned();
-        let subcommand = registration.subcommand();
-        let launch_matches = transport.get("type").and_then(Value::as_str) == Some("stdio")
-            && transport
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|command| command == registered)
-            && transport
-                .get("args")
-                .and_then(Value::as_array)
-                .is_some_and(|args| {
-                    args.len() == 1 && args[0].as_str() == Some(subcommand.as_ref())
-                });
-        if !launch_matches {
+        if !transport_matches(transport, registration) {
             return Err(shadow("codex mcp get"));
         }
         if !timeout_is_sufficient(&value) {
@@ -346,6 +333,22 @@ impl Host for Codex {
         }
         Ok("codex mcp get".to_owned())
     }
+}
+
+/// Whether the readback's transport names `registration`'s exact launch:
+/// a stdio transport running the resolved command with the whole
+/// argument list.
+fn transport_matches(transport: &Value, registration: &Registration) -> bool {
+    transport.get("type").and_then(Value::as_str) == Some("stdio")
+        && transport
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| command == registration.command.to_string_lossy())
+        && transport
+            .get("args")
+            .and_then(Value::as_array)
+            .and_then(|args| args.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+            .is_some_and(|args| registration.has_args(&args))
 }
 
 /// Whether the readback reports a `tool_timeout_sec` that covers one full
@@ -363,7 +366,37 @@ fn timeout_is_sufficient(value: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::setup::snapshot;
-    use crate::setup::tests::{test_registration, test_telemetry_registration};
+    use crate::setup::tests::{
+        test_fleet_registration, test_registration, test_telemetry_registration,
+    };
+
+    #[test]
+    fn the_readback_requires_the_exact_fleet_argv() {
+        let bare = test_registration();
+        let fleet = test_fleet_registration();
+        let transport =
+            |args: &[&str]| json!({"type": "stdio", "command": "/bin/acporter", "args": args});
+        assert!(transport_matches(&transport(&["stdio-bridge"]), &bare));
+        assert!(transport_matches(
+            &transport(&["stdio-bridge", "--fleet", "review"]),
+            &fleet
+        ));
+        // A bare readback against a fleet registration, a drifted flag and
+        // a wrong transport never prove the launch.
+        assert!(!transport_matches(&transport(&["stdio-bridge"]), &fleet));
+        assert!(!transport_matches(
+            &transport(&["stdio-bridge", "--fleet", "audit"]),
+            &fleet
+        ));
+        assert!(!transport_matches(
+            &json!({"type": "sse", "command": "/bin/acporter", "args": ["stdio-bridge"]}),
+            &bare
+        ));
+        assert!(!transport_matches(
+            &json!({"type": "stdio", "command": "/bin/acporter"}),
+            &bare
+        ));
+    }
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
