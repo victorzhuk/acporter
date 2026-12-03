@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, BufRead, Write},
     path::PathBuf,
     process,
@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use session::{
     acp::{Decision, Permission, PermissionOption},
     random_hex,
+    registry::valid_fleet_name,
 };
 
 use crate::{
@@ -648,6 +649,10 @@ struct Site {
 struct Server {
     workspace: Result<PathBuf, String>,
     socket: PathBuf,
+    /// The launch `--fleet` scope of this bridge, if any. The name is
+    /// not checked against the daemon at startup; every scoped request
+    /// carries it and reports its own refusal.
+    fleet: Option<String>,
     identity: Identity,
     client: Mutex<Option<Arc<Client>>>,
     out: io::Stdout,
@@ -666,10 +671,28 @@ struct Server {
     disconnected: AtomicBool,
 }
 
-pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
-    if !args.is_empty() {
-        return Err((2, help::usage_error("stdio-bridge")));
+/// The launch flags of the bridge: only `--fleet NAME` is known, one
+/// flag with exactly one value; anything else is a usage error before
+/// any connection. The name is not checked against the daemon here, so
+/// an unknown fleet surfaces on the calls that carry it.
+fn fleet_arg(args: &[OsString]) -> Result<Option<String>, (i32, String)> {
+    let usage = || (2, help::usage_error("stdio-bridge"));
+    match args {
+        [] => Ok(None),
+        [flag, value] if flag.as_os_str() == OsStr::new("--fleet") => {
+            let name = value.to_str().ok_or_else(usage)?;
+            if valid_fleet_name(name) {
+                Ok(Some(name.to_owned()))
+            } else {
+                Err(usage())
+            }
+        }
+        _ => Err(usage()),
     }
+}
+
+pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
+    let fleet = fleet_arg(args)?;
     let workspace = match env::current_dir() {
         Ok(dir) => Ok(dir),
         Err(error) => Err(format!("cannot read the working directory: {error}")),
@@ -679,6 +702,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let server = Arc::new(Server {
         workspace,
         socket,
+        fleet,
         identity: IDENTITY,
         client: Mutex::new(None),
         out: io::stdout(),
@@ -1036,11 +1060,14 @@ fn start_discovery(server: &Arc<Server>, id: Value, modern: bool) -> Outcome {
     server.inflight.fetch_add(1, Ordering::AcqRel);
     let server = Arc::clone(server);
     thread::spawn(move || {
-        let result = tools_list_result(modern, &discovered_tools(&server));
-        reply(
-            &server,
-            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        );
+        let message = match discovered_tools(&server) {
+            Ok(tools) => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": tools_list_result(modern, &tools),
+            }),
+            Err(error) => error.reply(&id),
+        };
+        reply(&server, &message);
         server.inflight.fetch_sub(1, Ordering::AcqRel);
     });
     Outcome::Deferred
@@ -1062,19 +1089,33 @@ pub(crate) fn tools_list_result(modern: bool, tools: &Value) -> Value {
     }
 }
 
-/// One bounded catalog round trip for the spawn description. The
-/// connection gets the discovery budget; the request write and the
-/// reply share one absolute cutoff, so the whole attempt ends there.
-/// Any error, including a daemon without catalog support, keeps the
-/// static description.
-fn discovered_tools(server: &Arc<Server>) -> Value {
+/// One bounded catalog round trip for the spawn description, scoped to
+/// the launch fleet when one was given. The connection gets the
+/// discovery budget; the request write and the reply share one absolute
+/// cutoff, so the whole attempt ends there. On a scoped bridge a daemon
+/// fault answers this one discovery as a JSON-RPC error; a bare bridge
+/// keeps the static base description on every failure, faults included,
+/// like a daemon without catalog or fleet support. A scoped bridge
+/// never falls back to an unscoped request.
+fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
     let deadline = Instant::now() + DISCOVERY;
-    let catalog = connected_within(server, DISCOVERY).ok().and_then(|client| {
-        client
-            .call_bounded(Request::Agents { fleet: None }, deadline)
-            .ok()
+    let listing = connected_within(server, DISCOVERY).ok().map(|client| {
+        client.call_bounded(
+            Request::Agents {
+                fleet: server.fleet.clone(),
+            },
+            deadline,
+        )
     });
-    tools_with_spawn(&spawn_description(catalog.as_ref()))
+    match listing {
+        Some(Ok(catalog)) => Ok(tools_with_spawn(&spawn_description(Some(&catalog)))),
+        Some(Err(CallError::Fault { code, message })) if server.fleet.is_some() => Err(McpError {
+            code: -32603,
+            message: format!("{code}: {message}"),
+            data: Some(json!({"code": code})),
+        }),
+        _ => Ok(tools_with_spawn(&spawn_description(None))),
+    }
 }
 
 fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
@@ -1171,7 +1212,7 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
                     .get("agent")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                fleet: None,
+                fleet: server.fleet.clone(),
                 prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
             },
         ),
@@ -2144,7 +2185,8 @@ fn spawn_sweeper(server: &Arc<Server>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Read as _};
+    use std::io::{BufRead as _, BufReader, Cursor, Read as _};
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::net::UnixListener;
 
     fn request(method: &str, params: Value) -> Value {
@@ -2275,7 +2317,7 @@ mod tests {
         );
         assert_eq!(discover["instructions"], INSTRUCTIONS);
 
-        let tools = tools_list_result(true, &discovered_tools(&server));
+        let tools = tools_list_result(true, &discovered_tools(&server).expect("the listing"));
         assert_eq!(tools["resultType"], "complete");
         assert_eq!(tools["ttlMs"], 3_600_000i64);
         let entries = tools["tools"].as_array().expect("the tools array");
@@ -2417,7 +2459,7 @@ mod tests {
         assert_eq!(error.code, -32000);
 
         handle_notification(&server, "notifications/initialized", &json!({}));
-        let listed = tools_list_result(false, &discovered_tools(&server));
+        let listed = tools_list_result(false, &discovered_tools(&server).expect("the listing"));
         assert_eq!(
             listed["tools"].as_array().expect("tools").len(),
             TOOLS.len()
@@ -2658,15 +2700,60 @@ mod tests {
     }
 
     #[test]
+    fn fleet_flag_parses_the_launch_name() {
+        let usage = || (2, help::usage_error("stdio-bridge"));
+        assert_eq!(fleet_arg(&[]), Ok(None));
+        assert_eq!(
+            fleet_arg(&["--fleet".into(), "review".into()]),
+            Ok(Some("review".to_owned()))
+        );
+
+        assert_eq!(fleet_arg(&["--fleet".into()]), Err(usage()));
+        assert_eq!(
+            fleet_arg(&["--fleet".into(), "Bad_Name".into()]),
+            Err(usage())
+        );
+        assert_eq!(
+            fleet_arg(&["--fleet".into(), "review".into(), "extra".into()]),
+            Err(usage())
+        );
+        assert_eq!(fleet_arg(&["--fleet=review".into()]), Err(usage()));
+        assert_eq!(fleet_arg(&["host".into()]), Err(usage()));
+
+        let raw = OsStr::from_bytes(b"\xff").to_owned();
+        assert_eq!(fleet_arg(&["--fleet".into(), raw]), Err(usage()));
+    }
+
+    #[test]
     fn tools_list_is_never_publicly_cacheable() {
         let server = test_server();
-        let tools = discovered_tools(&server);
+        let tools = discovered_tools(&server).expect("the listing falls back");
         let modern = tools_list_result(true, &tools);
         assert_eq!(modern["resultType"], "complete");
         assert_eq!(modern["cacheScope"], "private");
         assert_eq!(modern["ttlMs"], 3_600_000i64);
         assert_eq!(modern["tools"], tools);
         assert_eq!(tools_list_result(false, &tools), json!({"tools": tools}));
+    }
+
+    #[test]
+    fn a_catalog_fault_keeps_the_bare_bridge_base_tools() {
+        let (socket, dir, peer) = faulting_peer();
+        let server = test_server_at(socket, None);
+        let tools = discovered_tools(&server).expect("the fault keeps the base listing");
+        let entries = tools.as_array().expect("the tools array");
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+        let spawn = entries
+            .iter()
+            .find(|tool| tool["name"] == "acp_spawn")
+            .expect("the spawn tool");
+        assert_eq!(spawn["description"], json!(SPAWN_BASE));
+        drop((server, dir));
+        peer.join().expect("the peer thread");
     }
 
     #[test]
@@ -3190,12 +3277,87 @@ mod tests {
         (client, Arc::new(op))
     }
 
+    /// A daemon peer over a throwaway socket that reads the client hello,
+    /// advertises catalog support, refuses the unscoped agents request
+    /// with a fault frame and keeps the connection open until the caller
+    /// drops the client. Returns the socket path, the retained directory
+    /// and the peer thread so the test can join it.
+    fn faulting_peer() -> (PathBuf, tempfile::TempDir, thread::JoinHandle<()>) {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let dir = tempfile::tempdir().expect("the temp directory");
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).expect("the listener binds");
+        let peer = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(TIMEOUT))
+                .expect("the read timeout");
+            let mut line = Vec::new();
+            BufReader::new(&stream)
+                .read_until(b'\n', &mut line)
+                .expect("the client hello arrives");
+            let hello: Value = serde_json::from_slice(&line).expect("the client hello parses");
+            assert_eq!(hello["op"], "hello", "the peer reads the hello first");
+            let versions = hello["versions"].as_array().expect("the hello versions");
+            assert!(
+                versions.contains(&json!(crate::ipc::REVISION)),
+                "the hello shares the IPC revision"
+            );
+            stream
+                .set_write_timeout(Some(TIMEOUT))
+                .expect("the write timeout");
+            stream
+                .write_all(
+                    format!(
+                        "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true}}}}\n",
+                        crate::ipc::REVISION
+                    )
+                    .as_bytes(),
+                )
+                .expect("the hello reply");
+            let mut line = Vec::new();
+            BufReader::new(&stream)
+                .read_until(b'\n', &mut line)
+                .expect("the catalog request arrives");
+            let frame: Value = serde_json::from_slice(&line).expect("the request frame parses");
+            assert_eq!(frame["op"], "agents", "the bridge lists the catalog");
+            assert!(
+                frame.get("fleet").is_none(),
+                "the bare bridge sends no fleet"
+            );
+            let id = frame["id"].as_u64().expect("the operation id");
+            stream
+                .write_all(
+                    crate::ipc::error(Some(id), "busy", "too many operations on this connection")
+                        .as_bytes(),
+                )
+                .expect("the fault reply");
+            let mut junk = [0u8; 1024];
+            loop {
+                match (&stream).read(&mut junk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        (path, dir, peer)
+    }
+
     /// A server for the pure request tables; nothing here touches the
     /// socket and the tests never write to its stdout.
     fn test_server() -> Arc<Server> {
+        test_server_at(PathBuf::from("/tmp/acporter-test.sock"), None)
+    }
+
+    /// A server aimed at an arbitrary socket with an arbitrary launch
+    /// fleet; the caller scripts the peer.
+    fn test_server_at(socket: PathBuf, fleet: Option<String>) -> Arc<Server> {
         Arc::new(Server {
             workspace: Ok(PathBuf::from("/tmp")),
-            socket: PathBuf::from("/tmp/acporter-test.sock"),
+            socket,
+            fleet,
             identity: IDENTITY,
             client: Mutex::new(None),
             out: io::stdout(),

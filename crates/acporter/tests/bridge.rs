@@ -47,16 +47,30 @@ struct Bridge {
 
 impl Bridge {
     fn start(daemon: &Daemon, workspace: &Path) -> Bridge {
-        let mut command = daemon.command(&["stdio-bridge"]);
-        command.current_dir(workspace);
-        Bridge::spawn_process(command)
+        Bridge::start_in(daemon, workspace, &[])
+    }
+
+    /// A bridge with launch arguments, such as `--fleet review`, beside
+    /// its daemon.
+    fn start_in(daemon: &Daemon, workspace: &Path, args: &[&str]) -> Bridge {
+        Bridge::start_flags(daemon.command(&["stdio-bridge"]), workspace, args)
     }
 
     /// A bridge whose daemon socket lives in `runtime`: the legacy-shape
     /// scenarios point `XDG_RUNTIME_DIR` at their own listener.
     fn start_on(daemon: &Daemon, runtime: &Path, workspace: &Path) -> Bridge {
+        Bridge::start_on_in(daemon, runtime, workspace, &[])
+    }
+
+    /// A runtime-pinned bridge with launch arguments.
+    fn start_on_in(daemon: &Daemon, runtime: &Path, workspace: &Path, args: &[&str]) -> Bridge {
         let mut command = daemon.command(&["stdio-bridge"]);
         command.env("XDG_RUNTIME_DIR", runtime);
+        Bridge::start_flags(command, workspace, args)
+    }
+
+    fn start_flags(mut command: Command, workspace: &Path, args: &[&str]) -> Bridge {
+        command.args(args);
         command.current_dir(workspace);
         Bridge::spawn_process(command)
     }
@@ -1925,6 +1939,319 @@ fn discovery_deadline_does_not_block_other_requests() {
 
     stop.store(true, Ordering::Relaxed);
     server.join().expect("the silent accept loop stops");
+}
+
+/// A `--fleet` bridge lists only the agents and sources of its fleet,
+/// and every spawn carries the scope: outside sources are refused as
+/// `not_in_fleet`, inside agents run.
+#[ignore]
+#[test]
+fn a_fleet_bridge_lists_only_its_fleet() {
+    require_prerequisites();
+    let extra = concat!(
+        "\n[[agent]]\n",
+        "name = \"probe\"\n",
+        "description = \"Probes bundles\"\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", name = \"z-review\" }]\n",
+        "\n[[agent]]\n",
+        "name = \"sleeper\"\n",
+        "description = \"Disabled example.\"\n",
+        "disabled = true\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-sleep\" }]\n",
+        "\n[fleets.review]\n",
+        "description = \"Review fleet\"\n",
+        "agents = [\"probe\"]\n",
+        "sources = [\"peer\"]\n",
+    );
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "z-review")],
+        &[],
+        &[],
+        Some(runtime.path()),
+        extra,
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+    let bridge = Bridge::start_in(&daemon, ws.path(), &["--fleet", "review"]);
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    let description = spawn_description(&listed);
+    assert!(
+        description.contains("Agents:\n  probe: Probes bundles\n"),
+        "{description}"
+    );
+    assert!(description.ends_with("\nSources: peer"), "{description}");
+    assert!(!description.contains("sleeper"), "{description}");
+
+    let outside = bridge.request(
+        "p1",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "dsh", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(outside["result"]["isError"], true, "{outside}");
+    assert_eq!(
+        outside["result"]["structuredContent"]["code"], "not_in_fleet",
+        "{outside}"
+    );
+
+    let inside = bridge.request(
+        "p2",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"agent": "probe", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(inside["result"]["isError"], false, "{inside}");
+    let spawned = &inside["result"]["structuredContent"];
+    assert_eq!(spawned["answer"], "hello worldconfig:role=z-review;");
+    assert_eq!(spawned["stopReason"], "end_turn");
+    let handle = spawned["handle"].as_str().expect("the handle").to_owned();
+
+    let closed = bridge.request(
+        "c",
+        "tools/call",
+        call("acp_close", json!({"handle": handle}), modern_meta(false)),
+    );
+    assert_eq!(closed["result"]["isError"], false, "{closed}");
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+}
+
+/// An unknown fleet is never silently widened: the discovery answers
+/// the daemon's `unknown_fleet` fault as a JSON-RPC error with the
+/// fault code in its data, and a scoped spawn reports the same fault as
+/// a tool failure.
+#[ignore]
+#[test]
+fn a_fleet_bridge_forwards_unknown_fleet() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start_in(&daemon, ws.path(), &["--fleet", "nope"]);
+
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "l", "method": "tools/list",
+        "params": {"_meta": modern_meta(false)},
+    }));
+    let listed = bridge.wait_response("l", AWAIT);
+    assert!(listed.get("result").is_none(), "{listed}");
+    assert_eq!(listed["error"]["code"], -32603);
+    assert_eq!(listed["error"]["data"]["code"], "unknown_fleet");
+    assert_eq!(
+        listed["error"]["message"],
+        "unknown_fleet: no configured fleet matches this name"
+    );
+
+    let spawned = bridge.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(spawned["result"]["isError"], true, "{spawned}");
+    assert_eq!(
+        spawned["result"]["structuredContent"]["code"], "unknown_fleet",
+        "{spawned}"
+    );
+    assert!(wait_until(Duration::from_secs(10), || daemon
+        .state_dirs()
+        .is_empty()));
+}
+
+/// Transport and capability failures keep the base tools under
+/// `--fleet`: a silent socket answers the fallback listing, a missing
+/// socket reports `daemon_unavailable`, and a legacy daemon refuses the
+/// scoped spawn before any frame is written. None of them retries
+/// unscoped.
+#[ignore]
+#[test]
+fn a_fleet_bridge_offline_or_legacy_lists_base_tools_only() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+
+    let (silent, stop, server) = silent_runtime();
+    let offline = Bridge::start_on_in(&daemon, silent.path(), ws.path(), &["--fleet", "review"]);
+    let listed = offline.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(listed["result"]["cacheScope"], "private");
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the silent accept loop stops");
+
+    let nowhere = private_dir();
+    let unreachable =
+        Bridge::start_on_in(&daemon, nowhere.path(), ws.path(), &["--fleet", "review"]);
+    let spawned = unreachable.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(spawned["result"]["isError"], true, "{spawned}");
+    assert_eq!(
+        spawned["result"]["structuredContent"]["code"], "daemon_unavailable",
+        "{spawned}"
+    );
+    let listed = unreachable.request("l2", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+
+    let entry = json!({
+        "source": "peer",
+        "state": "idle",
+        "memoryBytes": 4096,
+        "cpuUsec": 1500,
+    });
+    let (legacy, stop, server) = legacy_runtime(entry);
+    let old = Bridge::start_on_in(&daemon, legacy.path(), ws.path(), &["--fleet", "review"]);
+    let listed = old.request("l3", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("the tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("the name"))
+        .collect();
+    assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+    let spawned = old.request(
+        "p2",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "notify"}),
+            modern_meta(false),
+        ),
+    );
+    assert_eq!(spawned["result"]["isError"], true, "{spawned}");
+    let refused = &spawned["result"]["structuredContent"];
+    assert_eq!(refused["code"], "role_unsupported", "{spawned}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .expect("the refusal message")
+            .contains("does not support fleets"),
+        "{spawned}"
+    );
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the legacy server stops");
+}
+
+/// The fleet listing follows the live daemon like the base one: base
+/// while the socket is gone, the scoped catalog once the daemon runs,
+/// base again after it stops.
+#[ignore]
+#[test]
+fn fleet_discovery_uses_fresh_data_after_recovery() {
+    require_prerequisites();
+    let seed = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let runtime = private_dir();
+    let bridge = Bridge::start_on_in(&seed, runtime.path(), ws.path(), &["--fleet", "review"]);
+
+    let listed = bridge.request("d1", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+
+    let extra = concat!(
+        "\n[[agent]]\n",
+        "name = \"probe\"\n",
+        "description = \"Probes bundles\"\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-review\" }]\n",
+        "\n[fleets.review]\n",
+        "description = \"Review fleet\"\n",
+        "agents = [\"probe\"]\n",
+        "sources = [\"peer\"]\n",
+    );
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), extra);
+    daemon.await_ready();
+    let listed = bridge.request("d2", "tools/list", json!({"_meta": modern_meta(false)}));
+    let description = spawn_description(&listed);
+    assert!(
+        description.contains("Agents:\n  probe: Probes bundles\n"),
+        "{description}"
+    );
+    assert!(description.ends_with("\nSources: peer"), "{description}");
+
+    daemon.stop();
+    let listed = bridge.request("d3", "tools/list", json!({"_meta": modern_meta(false)}));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+}
+
+/// Two fleet bridges on one daemon never see each other's listing:
+/// interleaved `tools/list` calls answer their own scope only, because
+/// each call recomputes from its own fleet.
+#[ignore]
+#[test]
+fn fleet_discovery_never_shares_another_fleets_list() {
+    require_prerequisites();
+    let extra = concat!(
+        "\n[[agent]]\n",
+        "name = \"probe\"\n",
+        "description = \"Probes bundles\"\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-review\" }]\n",
+        "\n[[agent]]\n",
+        "name = \"audit\"\n",
+        "description = \"Audits bundles\"\n",
+        "\n[[agent.bind]]\n",
+        "source = \"peer\"\n",
+        "set = [{ id = \"role\", value = \"z-audit\" }]\n",
+        "\n[fleets.review]\n",
+        "description = \"Review fleet\"\n",
+        "agents = [\"probe\"]\n",
+        "sources = [\"peer\"]\n",
+        "\n[fleets.audit]\n",
+        "description = \"Audit fleet\"\n",
+        "agents = [\"audit\"]\n",
+        "sources = [\"peer\"]\n",
+    );
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), extra);
+    daemon.await_ready();
+    let ws = private_dir();
+    let review = Bridge::start_in(&daemon, ws.path(), &["--fleet", "review"]);
+    let audit = Bridge::start_in(&daemon, ws.path(), &["--fleet", "audit"]);
+
+    // Interleaved across the two bridges, serialized within one: a
+    // bridge answers one discovery at a time, and each recomputes from
+    // its own fleet.
+    for (id, bridge, own, foreign) in [
+        ("r1", &review, "  probe: Probes bundles\n", "audit"),
+        ("a1", &audit, "  audit: Audits bundles\n", "probe"),
+        ("r2", &review, "  probe: Probes bundles\n", "audit"),
+        ("a2", &audit, "  audit: Audits bundles\n", "probe"),
+    ] {
+        bridge.send(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/list",
+            "params": {"_meta": modern_meta(false)},
+        }));
+        let listed = bridge.wait_response(id, AWAIT);
+        let description = spawn_description(&listed);
+        assert!(description.contains(own), "{description}");
+        assert!(!description.contains(foreign), "{description}");
+        assert!(description.ends_with("\nSources: peer"), "{description}");
+    }
 }
 
 /// An `agent` argument spawns the first runnable binding, an explicit
