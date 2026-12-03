@@ -4,7 +4,7 @@
 
 ### Requirement: Offline CLI help
 
-The CLI SHALL offer root and command help on stdout without access to the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known. Command help SHALL include `board`, `swarm`, and `swarm-setup`. The mirror's existing command-specific `--json` form SHALL NOT introduce a global alias. Help SHALL include agent catalog and agent spawn syntax. Help SHALL include fleet selection syntax.
+The CLI SHALL offer root and command help on stdout without the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known. Help SHALL cover board and mirror commands, agent catalog and spawn, fleet selection, analyst commands, and telemetry registration. The mirror's existing command-specific `--json` form SHALL NOT introduce a global alias.
 
 #### Scenario: Root and command help
 
@@ -36,6 +36,12 @@ The CLI SHALL offer root and command help on stdout without access to the daemon
 
 - **WHEN** the operator requests help for fleet selection on `agents`, `spawn`, `stdio-bridge`, or setup
 - **THEN** the CLI prints the applicable offline synopsis including the single global `--json` prefix where supported
+
+#### Scenario: Analyst command help
+
+- **WHEN** the operator requests root help or help for `telemetry`, `history`, `events`, `telemetry-bridge`, or telemetry setup
+- **THEN** offline help lists the applicable command and its options
+- **AND** existing help topics and flag-looking prompt data remain unchanged
 
 ### Requirement: CLI result destinations
 
@@ -74,34 +80,11 @@ The four one-shot session commands SHALL print readable results on terminal stdo
 - **WHEN** the operator invokes `acporter --json agents --fleet NAME`
 - **THEN** stdout contains the scoped catalog as one compact JSON value and a terminating newline
 
-### Requirement: Advertised agents in the tool list
+## ADDED Requirements
 
-The bridge SHALL list eligible enabled agents and safe source names. It SHALL omit unqualified read-only bindings, model values, paths, and internal policy. Discovery SHALL have a deadline and not block other requests. It SHALL return the static base list if the catalog is unavailable. Neither dynamic nor fallback lists SHALL be publicly cached. Descriptions SHALL fit 6,000 Unicode characters in complete lines and give the exact omitted count. The catalog SHALL be scoped to the bridge fleet.
+### Requirement: Fleet-scoped bridge discovery
 
-#### Scenario: Catalog listed
-
-- **WHEN** the daemon returns a catalog to the session bridge
-- **THEN** the spawn tool description lists eligible agent names and descriptions and the safe source names
-
-#### Scenario: Empty catalog
-
-- **WHEN** no eligible agents exist but raw sources are available
-- **THEN** discovery advertises the available raw source names
-
-#### Scenario: Daemon unreachable
-
-- **WHEN** the daemon cannot answer the catalog request
-- **THEN** the bridge lists the base session tools without a catalog
-
-#### Scenario: Discovery recovery
-
-- **WHEN** the daemon recovers after a discovery timeout
-- **THEN** fresh discovery returns current eligible entries instead of a cached fallback
-
-#### Scenario: Unicode listing limit
-
-- **WHEN** the eligible listing exceeds 6,000 characters
-- **THEN** the bridge keeps complete Unicode lines and reports the exact number of omitted entries
+The bridge SHALL scope catalog discovery to its configured fleet. It SHALL distinguish an unknown fleet from an unavailable catalog and SHALL NOT retry unscoped or cache discovery results.
 
 #### Scenario: Fleet narrows advertisement
 
