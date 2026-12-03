@@ -42,11 +42,24 @@ Accept one leading `--fleet NAME` pair in `acporter spawn`. Accept `acporter --j
 
 Accept `acporter setup <host> [--profile P] [--fleet NAME] [--verify]`. Reuse one exact registration name and argv in preview, classification, native readback, verification invocation and bridge probe. `Registration.args` is `[stdio-bridge]` without a fleet or `[stdio-bridge, --fleet, NAME]` with one. A requested fleet conflicts with a different registered fleet. The printed verify command repeats the selected profile and fleet or telemetry mode. Preserve effective imports, inactive entries, sibling servers, Codex profile overlays and timeout, and dsh profile rules.
 
-Probe P2 in a disposable home with the exact delimiter established by droid P1. Verify that the effective registration stores all three bridge arguments. Record the effective entry and command result. If proof fails, print a manual JSON entry instead. Verification requires the matching native registration and successful scoped catalog. Report the actual daemon or negotiation failure rather than calling every failure an unknown fleet.
+Probe P2 in a disposable home with the bare registration form selected by droid P1. Verify that the effective registration stores all three bridge arguments. Record the effective entry and command result. If the P1 preview form fails, print a manual JSON entry instead. Verification requires the matching native registration and successful scoped catalog. Report the actual daemon or negotiation failure rather than calling every failure an unknown fleet.
 
 ## Probe record
 
-P2 is an implementation task. No result is claimed here.
+P2 ran against droid 1.25.0 in disposable homes. The P1 preview form, `droid mcp add acporter <command> stdio-bridge --fleet review`, exited 1 with `error: unknown option '--fleet'`. It stored no entry, with or without `FACTORY_HOME_OVERRIDE`. Fleet preview uses the manual JSON fallback. Bare preview stays unchanged.
+
+A separate probe with `droid mcp add acporter -- <command> stdio-bridge --fleet review` exited 0. It stored the following entry in the effective `.factory/mcp.json`:
+
+```json
+{
+  "type": "stdio",
+  "command": "<acporter executable>",
+  "args": ["stdio-bridge", "--fleet", "review"],
+  "disabled": false
+}
+```
+
+A recording executable observed those three distinct arguments. When both home files defined `acporter`, the override supplied the launch. The bare registration connected in the same fixture. The probe binary did not yet accept the fleet flag, so the probe establishes argument fidelity, not fleet discovery. The operator registration remained unchanged. The probe did not use authentication.
 
 ## Risks / Trade-offs
 
