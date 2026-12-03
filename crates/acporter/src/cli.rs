@@ -116,6 +116,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 source: Some(source.to_string()),
                 role,
                 agent: None,
+                fleet: None,
                 prompt: prompt.to_string(),
             },
             true,
@@ -129,13 +130,19 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 source: pin,
                 role: None,
                 agent,
+                fleet: None,
                 prompt: prompt.to_string(),
             },
             true,
             &workspace,
             output,
         ),
-        ("agents", []) => simple(&client, Request::Agents, agents_table, output),
+        ("agents", []) => simple(
+            &client,
+            Request::Agents { fleet: None },
+            agents_table,
+            output,
+        ),
         ("send", [handle, prompt]) => turn(
             &client,
             Request::Send {

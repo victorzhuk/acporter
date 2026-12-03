@@ -17,8 +17,8 @@ use session::launch;
 use session::registry::Registry;
 
 use support::{
-    Client, Daemon, Reply, agents, cgroup_dir, close, hello, kill, message, private_dir, spawn,
-    status, unit_name, wait_until,
+    Client, Daemon, Reply, agents, agents_in, cgroup_dir, close, hello, kill, message, private_dir,
+    spawn, status, unit_name, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -456,4 +456,166 @@ fn a_nested_worker_may_list_the_catalog() {
     assert_eq!(reply, listed, "the nested worker sees the same catalog");
 
     ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
+}
+
+/// The nested speaker of `a_nested_worker_keeps_its_denial_for_fleet_spawns`:
+/// re-executed with this exact filter, it joins the worker control group,
+/// sends a fleet-scoped spawn and a fleet-scoped catalog listing from
+/// inside the worker, and prints both answers.
+#[test]
+#[ignore]
+fn nested_fleet_helper() {
+    let Ok(socket) = std::env::var("ACP_TEST_NESTED_SOCKET") else {
+        return;
+    };
+    let unit = std::env::var("ACP_TEST_NESTED_UNIT").expect("the worker unit name is known");
+    let cwd = std::env::var("ACP_TEST_NESTED_CWD").expect("the workspace is known");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let group = fs::read_to_string("/proc/self/cgroup").expect("/proc/self/cgroup");
+        if group.contains(&unit) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the helper never joined a worker control group: {group}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut client = Client::raw(Path::new(&socket)).expect("the socket accepts the helper");
+    client.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = client
+        .read_line(Duration::from_secs(5))
+        .expect("the hello reply arrives");
+    assert!(reply.contains("\"ok\""), "the hello failed: {reply}");
+
+    // A fleet-scoped spawn from inside the worker is still refused as a
+    // nested spawn: the nested gate answers before any fleet is read. The
+    // source is fleet-admitted, so the nested gate is the only denial.
+    let probe = serde_json::json!({
+        "id": 1,
+        "op": "spawn",
+        "cwd": cwd,
+        "source": "peer",
+        "fleet": "review",
+        "prompt": "reply ok",
+    });
+    client.send_raw(format!("{probe}\n").as_bytes());
+    let reply = client
+        .read_line(Duration::from_secs(5))
+        .expect("the spawn refusal arrives");
+    let frame: Value = serde_json::from_str(reply.trim()).expect("the refusal is JSON");
+    let code = frame["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        code, "nested_spawn",
+        "the refusal is not the nested one: {reply}"
+    );
+    println!("NESTED_FLEET_SPAWN {code}");
+
+    // A fleet-scoped catalog listing stays allowed for nested callers.
+    client.send_raw(format!("{}\n", agents_in("review")).as_bytes());
+    let reply = client
+        .read_line(Duration::from_secs(5))
+        .expect("the catalog reply arrives");
+    let frame: Value = serde_json::from_str(reply.trim()).expect("the catalog reply is JSON");
+    assert!(
+        frame.get("ok").is_some(),
+        "the fleet catalog request was refused: {reply}"
+    );
+    println!("NESTED_FLEET_AGENTS {}", frame["ok"]);
+}
+
+/// A fleet-scoped spawn from inside a broker-owned worker keeps its
+/// `nested_spawn` denial without changing state, while the parent spawns
+/// under the same fleet.
+#[test]
+#[ignore]
+fn a_nested_worker_keeps_its_denial_for_fleet_spawns() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let nested_toml = "
+[fleets.review]
+description = \"Nested fleet\"
+sources = [\"peer\"]
+";
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), nested_toml);
+    daemon.await_ready();
+    let mut client = daemon.client();
+    let spawned = ok_of(client.call(spawn(ws.path(), "peer", "reply ok"), CALL));
+    let mut worker = String::new();
+    assert!(
+        wait_until(CALL, || {
+            if let Some(dir) = daemon.state_dirs().first() {
+                worker.clone_from(dir);
+                true
+            } else {
+                false
+            }
+        }),
+        "the worker state directory never appeared"
+    );
+    let unit = unit_name(&worker);
+    let cgroup = cgroup_dir(&unit).expect("the worker cgroup is known");
+    let parent_catalog = ok_of(client.call(agents_in("review"), CALL));
+
+    let exe = std::env::current_exe().expect("the test binary is known");
+    let mut command = Command::new(exe);
+    command
+        .args([
+            "nested_fleet_helper",
+            "--exact",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("ACP_TEST_NESTED_SOCKET", &daemon.socket)
+        .env("ACP_TEST_NESTED_UNIT", &unit)
+        .env("ACP_TEST_NESTED_CWD", ws.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().expect("the nested helper starts");
+    let procs = cgroup.join("cgroup.procs");
+    fs::write(&procs, format!("{}\n", child.id()))
+        .expect("the helper joins the worker control group");
+    let output = child
+        .wait_with_output()
+        .expect("the nested helper finishes");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the nested helper failed ({}): {stdout}\n{stderr}",
+        output.status
+    );
+    assert_eq!(
+        after_tag(&stdout, "NESTED_FLEET_SPAWN "),
+        "nested_spawn",
+        "the daemon did not read the connection as nested: {stdout}\n{stderr}"
+    );
+    let reply: Value = serde_json::from_str(&after_tag(&stdout, "NESTED_FLEET_AGENTS "))
+        .expect("the reply is JSON");
+    assert_eq!(
+        reply, parent_catalog,
+        "the nested worker sees the same fleet catalog"
+    );
+    assert_eq!(
+        daemon.state_dirs(),
+        vec![worker.clone()],
+        "the denied fleet spawn left no extra state"
+    );
+
+    let mut parent = spawn(ws.path(), "peer", "echo");
+    parent["fleet"] = serde_json::json!("review");
+    let fleet_spawn = ok_of(client.call(parent, CALL));
+    assert_eq!(fleet_spawn["stopReason"], "end_turn", "{fleet_spawn}");
+    ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
+    ok_of(client.call(close(ws.path(), &handle_of(fleet_spawn)), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the fleet spawns left state: {:?}",
+        daemon.state_dirs()
+    );
 }

@@ -125,9 +125,12 @@ pub enum Request {
         source: Option<String>,
         role: Option<String>,
         agent: Option<String>,
+        fleet: Option<String>,
         prompt: String,
     },
-    Agents,
+    Agents {
+        fleet: Option<String>,
+    },
     Send {
         cwd: String,
         handle: String,
@@ -209,7 +212,12 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             let id = id_of(object)?;
             Ok(Input::Request(id, request_of(op, object)?))
         }
-        "agents" => Ok(Input::Request(id_of(object)?, Request::Agents)),
+        "agents" => Ok(Input::Request(
+            id_of(object)?,
+            Request::Agents {
+                fleet: fleet_of(object)?,
+            },
+        )),
         "snapshot" | "analyst-snapshot" | "observe" => {
             let id = id_of(object)?;
             let cwd = optional_cwd(object)?;
@@ -259,6 +267,22 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
     }
 }
 
+/// The refusal message for a `fleet` field that names no valid fleet.
+const FLEET_MESSAGE: &str = "fleet must be 1 to 64 characters of lowercase letters, digits or '-' that starts with a letter";
+
+/// The optional `fleet` field of `spawn` and `agents` frames; any other
+/// value is an `invalid_request`.
+fn fleet_of(object: &Map<String, Value>) -> Result<Option<String>, &'static str> {
+    match object.get("fleet") {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|name| session::registry::valid_fleet_name(name))
+            .map(|name| Some(name.to_owned()))
+            .ok_or(FLEET_MESSAGE),
+    }
+}
+
 fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static str> {
     match op {
         "status" => Ok(Request::Status {
@@ -268,6 +292,7 @@ fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static
         "spawn" => {
             let role = optional_string(object, "role", "role must be a non-empty string")?;
             let agent = optional_string(object, "agent", "agent must be a non-empty string")?;
+            let fleet = fleet_of(object)?;
             let source = match object.get("source") {
                 None | Some(Value::Null) => None,
                 Some(value) => match value.as_str() {
@@ -288,6 +313,7 @@ fn request_of(op: &str, object: &Map<String, Value>) -> Result<Request, &'static
                 source,
                 role,
                 agent,
+                fleet,
                 prompt: string_of(object, "prompt", "prompt must be a string")?,
             })
         }
@@ -551,16 +577,18 @@ pub fn hello(versions: &[u64]) -> String {
     line(&json!({ "op": "hello", "versions": versions }))
 }
 
-/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…,"spawnAgent":…}}`
+/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…,"spawnAgent":…,"fleets":…}}`
 /// for a shared IPC revision; `spawnRole` is present only when the daemon
 /// selects roles, `workerControl` only when the daemon resolves
-/// worker-addressed control operations, and `spawnAgent` only when the
-/// daemon serves the agent catalog and agent spawns.
+/// worker-addressed control operations, `spawnAgent` only when the daemon
+/// serves the agent catalog and agent spawns, and `fleets` only when the
+/// daemon answers fleet-scoped catalog and spawn requests.
 pub fn hello_reply(
     revision: u64,
     spawn_role: bool,
     worker_control: bool,
     spawn_agent: bool,
+    fleets: bool,
 ) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
@@ -571,6 +599,9 @@ pub fn hello_reply(
     }
     if spawn_agent {
         ok["spawnAgent"] = json!(true);
+    }
+    if fleets {
+        ok["fleets"] = json!(true);
     }
     line(&json!({ "ok": ok }))
 }
@@ -756,6 +787,7 @@ impl Request {
                 source,
                 role,
                 agent,
+                fleet,
                 prompt,
             } => {
                 let mut frame = json!({ "id": id, "op": "spawn", "cwd": cwd, "prompt": prompt });
@@ -768,9 +800,15 @@ impl Request {
                 if let Some(agent) = agent {
                     frame["agent"] = json!(agent);
                 }
+                if let Some(fleet) = fleet {
+                    frame["fleet"] = json!(fleet);
+                }
                 line(&frame)
             }
-            Request::Agents => line(&json!({ "id": id, "op": "agents" })),
+            Request::Agents { fleet } => match fleet {
+                Some(name) => line(&json!({ "id": id, "op": "agents", "fleet": name })),
+                None => line(&json!({ "id": id, "op": "agents" })),
+            },
             Request::Send {
                 cwd,
                 handle,
@@ -1878,6 +1916,7 @@ mod tests {
                     source: Some("peer".into()),
                     role: None,
                     agent: None,
+                    fleet: None,
                     prompt: "echo".into(),
                 }
             ))
@@ -2017,16 +2056,20 @@ mod tests {
         assert_eq!(parsed(&hello(&[1])), json!({"op":"hello","versions":[1]}));
         assert!(hello(&[1]).ends_with('\n'));
         assert_eq!(
-            parsed(&hello_reply(REVISION, true, true, true)),
-            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true,"spawnAgent":true}})
+            parsed(&hello_reply(REVISION, true, true, true, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true,"spawnAgent":true,"fleets":true}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, false, false, false)),
+            parsed(&hello_reply(REVISION, false, false, false, false)),
             json!({"ok":{"revision":1,"build":BUILD}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, true, true, false)),
+            parsed(&hello_reply(REVISION, true, true, false, false)),
             json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true}})
+        );
+        assert_eq!(
+            parsed(&hello_reply(REVISION, false, false, false, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"fleets":true}})
         );
     }
 
@@ -2034,11 +2077,29 @@ mod tests {
     fn agent_requests_round_trip_the_wire() {
         assert_eq!(
             parse(&json!({"id":7,"op":"agents"})),
-            Ok(Input::Request(7, Request::Agents))
+            Ok(Input::Request(7, Request::Agents { fleet: None }))
         );
         assert_eq!(
-            parsed(&Request::Agents.frame(7)),
+            parsed(&Request::Agents { fleet: None }.frame(7)),
             json!({"id":7,"op":"agents"})
+        );
+        assert_eq!(
+            parse(&json!({"id":7,"op":"agents","fleet":"review"})),
+            Ok(Input::Request(
+                7,
+                Request::Agents {
+                    fleet: Some("review".into())
+                }
+            ))
+        );
+        assert_eq!(
+            parsed(
+                &Request::Agents {
+                    fleet: Some("review".into())
+                }
+                .frame(7)
+            ),
+            json!({"id":7,"op":"agents","fleet":"review"})
         );
         assert_eq!(
             parse(&json!({"id":8,"op":"spawn","cwd":"/ws","agent":"probe","prompt":"echo"})),
@@ -2049,6 +2110,7 @@ mod tests {
                     source: None,
                     role: None,
                     agent: Some("probe".into()),
+                    fleet: None,
                     prompt: "echo".into(),
                 }
             ))
@@ -2064,6 +2126,7 @@ mod tests {
                     source: Some("peer".into()),
                     role: None,
                     agent: Some("probe".into()),
+                    fleet: None,
                     prompt: "echo".into(),
                 }
             ))
@@ -2073,6 +2136,7 @@ mod tests {
             source: None,
             role: None,
             agent: Some("probe".into()),
+            fleet: None,
             prompt: "echo".into(),
         };
         assert_eq!(
@@ -2084,11 +2148,40 @@ mod tests {
             source: Some("peer".into()),
             role: None,
             agent: Some("probe".into()),
+            fleet: None,
             prompt: "echo".into(),
         };
         assert_eq!(
             parsed(&pinned.frame(8)),
             json!({"id":8,"op":"spawn","cwd":"/ws","source":"peer","agent":"probe","prompt":"echo"})
+        );
+        let scoped = Request::Spawn {
+            cwd: "/ws".into(),
+            source: Some("peer".into()),
+            role: None,
+            agent: Some("probe".into()),
+            fleet: Some("review".into()),
+            prompt: "echo".into(),
+        };
+        assert_eq!(
+            parsed(&scoped.frame(8)),
+            json!({"id":8,"op":"spawn","cwd":"/ws","source":"peer","agent":"probe","fleet":"review","prompt":"echo"})
+        );
+        assert_eq!(
+            parse(
+                &json!({"id":8,"op":"spawn","cwd":"/ws","agent":"probe","fleet":"review","prompt":"echo"})
+            ),
+            Ok(Input::Request(
+                8,
+                Request::Spawn {
+                    cwd: "/ws".into(),
+                    source: None,
+                    role: None,
+                    agent: Some("probe".into()),
+                    fleet: Some("review".into()),
+                    prompt: "echo".into(),
+                }
+            ))
         );
     }
 
@@ -2123,6 +2216,24 @@ mod tests {
                 json!({"id":1,"op":"spawn","cwd":"/ws","agent":"probe","role":"z-architect","prompt":"echo"}),
                 "role and agent exclude each other",
             ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo","fleet":7}),
+                FLEET_MESSAGE,
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo","fleet":""}),
+                FLEET_MESSAGE,
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo","fleet":"Bad_Name"}),
+                FLEET_MESSAGE,
+            ),
+            (json!({"id":1,"op":"agents","fleet":"nope!"}), FLEET_MESSAGE),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo","fleet":null}),
+                FLEET_MESSAGE,
+            ),
+            (json!({"id":1,"op":"agents","fleet":null}), FLEET_MESSAGE),
         ];
         for (frame, message) in cases {
             assert_eq!(parse(&frame), Err(message), "frame {frame}");
@@ -2271,17 +2382,20 @@ mod tests {
             source: Some("peer".into()),
             role: None,
             agent: None,
+            fleet: None,
             prompt: "echo".into(),
         };
         assert_eq!(
             parsed(&spawn.frame(4)),
             json!({"id":4,"op":"spawn","cwd":"/ws","source":"peer","prompt":"echo"})
         );
+        assert!(!spawn.frame(4).contains("fleet"));
         let role = Request::Spawn {
             cwd: "/ws".into(),
             source: Some("peer".into()),
             role: Some("z-architect".into()),
             agent: None,
+            fleet: None,
             prompt: "echo".into(),
         };
         assert_eq!(

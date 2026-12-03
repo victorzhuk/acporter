@@ -1069,9 +1069,11 @@ pub(crate) fn tools_list_result(modern: bool, tools: &Value) -> Value {
 /// static description.
 fn discovered_tools(server: &Arc<Server>) -> Value {
     let deadline = Instant::now() + DISCOVERY;
-    let catalog = connected_within(server, DISCOVERY)
-        .ok()
-        .and_then(|client| client.call_bounded(Request::Agents, deadline).ok());
+    let catalog = connected_within(server, DISCOVERY).ok().and_then(|client| {
+        client
+            .call_bounded(Request::Agents { fleet: None }, deadline)
+            .ok()
+    });
     tools_with_spawn(&spawn_description(catalog.as_ref()))
 }
 
@@ -1169,6 +1171,7 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
                     .get("agent")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                fleet: None,
                 prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
             },
         ),

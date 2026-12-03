@@ -13,10 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, agents, cancel_op, cgroup_dir, claim,
-    close, decision, hello, interrupt, kill, message, parked_bare_unit, parked_worker_unit,
-    private_dir, send, session_bus, spawn, spawn_agent, status, status_of, stop_unit, unit,
-    unit_name, wait_until,
+    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, agents, agents_in, cancel_op, cgroup_dir,
+    claim, close, decision, hello, interrupt, kill, message, parked_bare_unit, parked_worker_unit,
+    private_dir, send, session_bus, spawn, spawn_agent, spawn_agent_in, status, status_of,
+    stop_unit, unit, unit_name, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -1439,6 +1439,387 @@ name = \"plan\"
         err_of(client.call(spawn_agent(ws.path(), "sealed", Some("peer"), "p"), CALL));
     assert_eq!(got_code, "agent_unavailable");
     assert_eq!(got_message, "the agent has no runnable binding");
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
+/// The wire message of a malformed `fleet` field.
+const FLEET_WIRE_MESSAGE: &str = "fleet must be 1 to 64 characters of lowercase letters, digits or '-' that starts with a letter";
+
+/// Two enabled agents, one disabled, a three-binding agent, and a fleet
+/// that admits `alpha` and `multi` over `peer` and `dsh`.
+const FLEET_TOML: &str = "
+[fleets.review]
+description = \"Review scope\"
+agents = [\"alpha\", \"multi\"]
+sources = [\"peer\", \"dsh\"]
+
+[[agent]]
+name = \"alpha\"
+description = \"First\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent]]
+name = \"multi\"
+description = \"Everywhere\"
+
+[[agent.bind]]
+source = \"agy\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent.bind]]
+source = \"dsh\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent]]
+name = \"zeta\"
+description = \"Off\"
+disabled = true
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+
+/// One agent inside the fleet and one outside it; the fleet admits only
+/// the peer source.
+const SPAWN_FLEET_TOML: &str = "
+[fleets.review]
+description = \"Spawn scope\"
+agents = [\"probe\"]
+sources = [\"peer\"]
+
+[[agent]]
+name = \"probe\"
+description = \"Inside\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+
+[[agent]]
+name = \"other\"
+description = \"Outside\"
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"role\"
+name = \"plan\"
+";
+
+/// A read-only agent whose only binding is not a qualified read-only
+/// bundle, admitted to a fleet that allows its source.
+const SEALED_FLEET_TOML: &str = "
+[fleets.review]
+description = \"Sealed scope\"
+agents = [\"sealed\"]
+sources = [\"peer\"]
+
+[[agent]]
+name = \"sealed\"
+description = \"Unqualified read-only\"
+read_only = true
+
+[[agent.bind]]
+source = \"peer\"
+
+[[agent.bind.set]]
+id = \"mode\"
+name = \"plan\"
+";
+
+#[ignore]
+#[test]
+fn a_fleet_catalog_lists_only_its_agents_and_bindings() {
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), FLEET_TOML);
+    daemon.await_ready();
+
+    let mut probe = Client::raw(&daemon.socket).expect("the socket accepts a probe");
+    probe.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = probe
+        .read_line(Duration::from_secs(5))
+        .expect("the hello reply arrives");
+    assert!(
+        reply.contains("\"fleets\":true"),
+        "the hello advertises fleets: {reply}"
+    );
+
+    let mut client = daemon.client();
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    let rows = scoped["agents"].as_array().expect("agent rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["name"].as_str().expect("the name"))
+            .collect::<Vec<_>>(),
+        ["alpha", "multi"],
+        "the fleet keeps its enabled admitted agents in name order: {scoped}"
+    );
+    assert_eq!(rows[0]["disabled"], json!(false));
+    assert_eq!(rows[0]["eligible"], json!(true));
+    assert_eq!(scoped["sources"], json!(["dsh", "peer"]));
+
+    let unscoped = ok_of(client.call(agents(), CALL));
+    assert_eq!(
+        unscoped["agents"]
+            .as_array()
+            .expect("agent rows")
+            .iter()
+            .map(|row| row["name"].as_str().expect("the name"))
+            .collect::<Vec<_>>(),
+        ["alpha", "multi", "zeta"],
+        "the unscoped inventory keeps the disabled row"
+    );
+    assert_eq!(
+        unscoped["sources"],
+        json!(["agy", "droid", "dsh", "omp", "peer"])
+    );
+}
+
+#[ignore]
+#[test]
+fn fleet_binding_order_is_preserved() {
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), FLEET_TOML);
+    daemon.await_ready();
+    let scoped = ok_of(daemon.client().call(agents_in("review"), CALL));
+    let multi = scoped["agents"]
+        .as_array()
+        .expect("agent rows")
+        .iter()
+        .find(|row| row["name"] == "multi")
+        .expect("the multi row");
+    assert_eq!(
+        multi["binds"]
+            .as_array()
+            .expect("binding rows")
+            .iter()
+            .map(|bind| bind["source"].as_str().expect("the source"))
+            .collect::<Vec<_>>(),
+        ["peer", "dsh"],
+        "the excluded middle binding is dropped without reordering: {multi}"
+    );
+}
+
+#[ignore]
+#[test]
+fn an_explicit_default_catalog_excludes_disabled_rows() {
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), FLEET_TOML);
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let default = ok_of(client.call(agents_in("default"), CALL));
+    assert_eq!(
+        default["agents"]
+            .as_array()
+            .expect("agent rows")
+            .iter()
+            .map(|row| row["name"].as_str().expect("the name"))
+            .collect::<Vec<_>>(),
+        ["alpha", "multi"],
+        "the explicit default fleet drops disabled agents: {default}"
+    );
+    assert_eq!(
+        default["sources"],
+        json!(["agy", "droid", "dsh", "omp", "peer"])
+    );
+}
+
+#[ignore]
+#[test]
+fn an_unknown_fleet_catalog_is_refused() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let (code, message) = err_of(daemon.client().call(agents_in("nope"), CALL));
+    assert_eq!(code, "unknown_fleet");
+    assert_eq!(message, "no configured fleet matches this name");
+    assert!(
+        matches!(
+            daemon.client().call(status(Path::new("/tmp")), CALL),
+            Reply::Ok(_)
+        ),
+        "the refusal answers without breaking the daemon"
+    );
+}
+
+#[ignore]
+#[test]
+fn fleet_spawns_report_their_faults_and_start_no_worker() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_ROLES"],
+        &[("ACP_PEER_ROLES", "plan")],
+        &[],
+        &[],
+        Some(dir.path()),
+        SPAWN_FLEET_TOML,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let mut raw_outside = spawn(ws.path(), "agy", "p");
+    raw_outside["fleet"] = json!("review");
+    let mut raw_unknown = spawn(ws.path(), "ghost-source", "p");
+    raw_unknown["fleet"] = json!("review");
+
+    for (frame, want_code, want_message, label) in [
+        (
+            spawn_agent_in(ws.path(), "probe", None, Some("nope"), "p"),
+            "unknown_fleet",
+            Some("no configured fleet matches this name"),
+            "unknown fleet",
+        ),
+        (
+            spawn_agent_in(ws.path(), "ghost", None, Some("review"), "p"),
+            "unknown_agent",
+            Some("no enabled agent matches this name"),
+            "unknown agent before the fleet",
+        ),
+        (
+            spawn_agent_in(ws.path(), "other", None, Some("review"), "p"),
+            "not_in_fleet",
+            Some("the requested agent or source is outside the selected fleet"),
+            "agent outside the fleet",
+        ),
+        (
+            raw_outside,
+            "not_in_fleet",
+            Some("the requested agent or source is outside the selected fleet"),
+            "raw source outside the fleet",
+        ),
+        (
+            raw_unknown,
+            "unknown_source",
+            None,
+            "unregistered raw source",
+        ),
+    ] {
+        let (code, message) = err_of(client.call(frame, CALL));
+        assert_eq!(code, want_code, "{label}");
+        match want_message {
+            Some(want) => assert_eq!(message, want, "{label}"),
+            None => assert!(message.contains("unknown source"), "{label}: {message}"),
+        }
+    }
+    assert_eq!(
+        daemon.state_dirs(),
+        Vec::<String>::new(),
+        "no denial started a worker"
+    );
+
+    let spawned = ok_of(client.call(
+        spawn_agent_in(ws.path(), "probe", None, Some("review"), "notify"),
+        CALL,
+    ));
+    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
+    ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the closed fleet worker left state: {:?}",
+        daemon.state_dirs()
+    );
+}
+
+#[ignore]
+#[test]
+fn an_unqualified_read_only_binding_is_omitted_from_a_fleet_catalog() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let mut daemon =
+        Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), SEALED_FLEET_TOML);
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    assert_eq!(
+        scoped["agents"].as_array().expect("agent rows").len(),
+        0,
+        "the unqualified binding leaves no row: {scoped}"
+    );
+
+    let (code, _) = err_of(client.call(
+        spawn_agent_in(ws.path(), "sealed", None, Some("review"), "p"),
+        CALL,
+    ));
+    assert_eq!(code, "agent_unavailable");
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
+#[ignore]
+#[test]
+fn a_malformed_fleet_frame_is_an_invalid_request() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let cwd = ws.path().to_string_lossy().into_owned();
+    let cases = [
+        (
+            json!({"id":1,"op":"agents","fleet":"Bad_Name"}).to_string(),
+            "an agents frame with a malformed fleet",
+        ),
+        (
+            json!({"id":1,"op":"spawn","cwd":cwd,"source":"peer","prompt":"p","fleet":7})
+                .to_string(),
+            "a spawn frame with a non-string fleet",
+        ),
+        (
+            json!({"id":1,"op":"agents","fleet":null}).to_string(),
+            "an agents frame with an explicit null fleet",
+        ),
+        (
+            json!({"id":1,"op":"spawn","cwd":cwd,"source":"peer","prompt":"p","fleet":null})
+                .to_string(),
+            "a spawn frame with an explicit null fleet",
+        ),
+    ];
+    for (frame, label) in cases {
+        let mut client = Client::raw(&daemon.socket).expect("the socket accepts a probe");
+        client.send_raw(format!("{}\n", hello()).as_bytes());
+        let reply = client
+            .read_line(Duration::from_secs(5))
+            .expect("the hello reply arrives");
+        assert!(reply.contains("\"ok\""), "the hello failed: {reply}");
+        client.send_raw(format!("{frame}\n").as_bytes());
+        let reply = client
+            .read_line(Duration::from_secs(5))
+            .expect("the refusal arrives");
+        let refusal: Value = serde_json::from_str(reply.trim()).expect("the refusal is JSON");
+        assert_eq!(
+            refusal["error"]["code"], "invalid_request",
+            "{label}: {refusal}"
+        );
+        assert_eq!(
+            refusal["error"]["message"], FLEET_WIRE_MESSAGE,
+            "{label}: {refusal}"
+        );
+        assert_connection_closed(&mut client, &frame);
+    }
     assert_eq!(daemon.state_dirs(), Vec::<String>::new());
 }
 

@@ -209,6 +209,8 @@ pub struct Client {
     worker_control: bool,
     // True only when the daemon's hello announced `spawnAgent: true`.
     spawn_agent: bool,
+    // True only when the daemon's hello announced `fleets: true`.
+    fleets: bool,
 }
 
 /// The parsed hello reply.
@@ -217,6 +219,7 @@ struct Hello {
     spawn_role: bool,
     worker_control: bool,
     spawn_agent: bool,
+    fleets: bool,
 }
 
 /// The refusal text for an agent spawn or catalog listing against a daemon
@@ -225,11 +228,19 @@ const AGENT_CATALOG_UNSUPPORTED: &str =
     "the connected daemon does not support the agent catalog; upgrade the daemon to use agents";
 
 /// The shared refusal every agent operation returns on such a daemon.
-fn unsupported_catalog() -> Failure {
-    Failure::Io(io::Error::new(
-        io::ErrorKind::Unsupported,
-        AGENT_CATALOG_UNSUPPORTED,
-    ))
+fn unsupported_catalog() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, AGENT_CATALOG_UNSUPPORTED)
+}
+
+/// The refusal text for a fleet-scoped operation against a daemon whose
+/// hello announced no `fleets` capability.
+const FLEET_UNSUPPORTED: &str =
+    "the connected daemon does not support fleets; upgrade the daemon to use --fleet";
+
+/// The shared refusal every fleet-scoped operation returns on such a
+/// daemon.
+fn unsupported_fleet() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, FLEET_UNSUPPORTED)
 }
 
 impl Client {
@@ -334,12 +345,15 @@ impl Client {
         let worker_control = ok.get("workerControl") == Some(&Value::Bool(true));
         // The agent catalog follows the same capability pattern.
         let spawn_agent = ok.get("spawnAgent") == Some(&Value::Bool(true));
+        // Fleet-scoped catalog and spawn requests follow the same pattern.
+        let fleets = ok.get("fleets") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
             Some(build) if !build.is_empty() => Ok(Hello {
                 build: build.to_owned(),
                 spawn_role,
                 worker_control,
                 spawn_agent,
+                fleets,
             }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -372,6 +386,7 @@ impl Client {
             spawn_role: hello.spawn_role,
             worker_control: hello.worker_control,
             spawn_agent: hello.spawn_agent,
+            fleets: hello.fleets,
         })
     }
 
@@ -391,35 +406,53 @@ impl Client {
         !self.inner.dead.load(Ordering::Acquire)
     }
 
-    /// Registers a new operation and writes its request frame. A
-    /// role-bearing spawn is refused here, before any frame is written,
-    /// when the daemon's hello did not announce role support, and an
-    /// agent-bearing spawn when it announced no catalog support.
+    /// Registers a new operation and writes its request frame. The
+    /// capability gate runs first: a role-bearing spawn, an agent spawn
+    /// or catalog listing, and a fleet-scoped operation are refused here,
+    /// before any frame is written, when the daemon's hello did not
+    /// announce the matching capability.
     pub fn request(&self, request: Request) -> Result<Op, Failure> {
-        if let Request::Spawn { role: Some(_), .. } = &request
-            && !self.spawn_role
-        {
-            return Err(Failure::Io(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the connected daemon does not support role selection; upgrade the daemon to spawn with a role",
-            )));
-        }
-        if let Request::Spawn { agent: Some(_), .. } = &request
-            && !self.spawn_agent
-        {
-            return Err(unsupported_catalog());
-        }
+        self.require(&request).map_err(Failure::Io)?;
         self.submit(|id| request.frame(id))
     }
 
     /// One `status` or `close` round trip. The catalog listing shares the
     /// bounded path, so its write and wait spend one deadline.
     pub fn call(&self, request: Request, timeout: Duration) -> Result<Value, CallError> {
-        if let Request::Agents = request {
+        self.require(&request).map_err(CallError::Io)?;
+        if let Request::Agents { .. } = request {
             let deadline = Instant::now() + timeout;
             return self.call_bounded(request, deadline);
         }
         self.roundtrip(|id| request.frame(id), timeout)
+    }
+
+    /// The capability gate every submission runs first, in this order: a
+    /// role-bearing spawn needs `spawnRole`, an agent spawn or the
+    /// catalog listing needs `spawnAgent`, and a fleet-scoped request
+    /// needs `fleets`. A refusal never writes a frame, and no caller
+    /// retries a scoped request unscoped.
+    fn require(&self, request: &Request) -> io::Result<()> {
+        if let Request::Spawn { role: Some(_), .. } = request
+            && !self.spawn_role
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the connected daemon does not support role selection; upgrade the daemon to spawn with a role",
+            ));
+        }
+        match request {
+            Request::Spawn { agent: Some(_), .. } | Request::Agents { .. } if !self.spawn_agent => {
+                return Err(unsupported_catalog());
+            }
+            Request::Spawn { fleet: Some(_), .. } | Request::Agents { fleet: Some(_) }
+                if !self.fleets =>
+            {
+                return Err(unsupported_fleet());
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Takes ownership of a spawned session in the workspace.
@@ -496,19 +529,15 @@ impl Client {
 
     /// One `status` round trip bounded by an absolute cutoff: the request
     /// write and the reply wait share `deadline`, and the write recomputes
-    /// the stream timeout from the remaining time on every syscall. A
-    /// catalog listing on a daemon without the capability is refused
-    /// before any write.
+    /// the stream timeout from the remaining time on every syscall. The
+    /// capability gate refuses an unsupported catalog listing or fleet
+    /// scope before any write.
     pub(crate) fn call_bounded(
         &self,
         request: Request,
         deadline: Instant,
     ) -> Result<Value, CallError> {
-        if let Request::Agents = request
-            && !self.spawn_agent
-        {
-            return Err(unsupported_catalog().into());
-        }
+        self.require(&request).map_err(CallError::Io)?;
         let op = self
             .submit_bounded(|id| request.frame(id), deadline)
             .map_err(CallError::from)?;
@@ -920,6 +949,7 @@ mod tests {
             source: Some("peer".to_owned()),
             role: Some("z-architect".to_owned()),
             agent: None,
+            fleet: None,
             prompt: "echo".to_owned(),
         }
     }
@@ -987,6 +1017,7 @@ mod tests {
             source: None,
             role: None,
             agent: Some("z-review-general".to_owned()),
+            fleet: None,
             prompt: "echo".to_owned(),
         }) {
             Ok(_) => panic!("the agent spawn is refused"),
@@ -999,7 +1030,7 @@ mod tests {
             "{refusal}"
         );
         let refusal = client
-            .call(Request::Agents, TIMEOUT)
+            .call(Request::Agents { fleet: None }, TIMEOUT)
             .expect_err("the catalog listing is refused");
         assert!(
             refusal
@@ -1013,6 +1044,7 @@ mod tests {
                 source: Some("peer".to_owned()),
                 role: None,
                 agent: None,
+                fleet: None,
                 prompt: "echo".to_owned(),
             })
             .expect("an ordinary request still goes through");
@@ -1039,7 +1071,7 @@ mod tests {
         });
         let client = Client::from_stream(mine, TIMEOUT).unwrap();
         let refusal = client
-            .call_bounded(Request::Agents, Instant::now() + TIMEOUT)
+            .call_bounded(Request::Agents { fleet: None }, Instant::now() + TIMEOUT)
             .expect_err("the bounded catalog listing is refused");
         assert!(
             refusal
@@ -1072,11 +1104,269 @@ mod tests {
         );
         let client = Client::from_stream(mine, TIMEOUT).unwrap();
         let reply = client
-            .call(Request::Agents, TIMEOUT)
+            .call(Request::Agents { fleet: None }, TIMEOUT)
             .expect("the reply arrives");
         assert_eq!(reply, serde_json::json!({ "agents": [] }));
         drop(client);
         handle.join().unwrap();
+    }
+
+    /// The hello of a daemon that serves the agent catalog but not fleets.
+    fn catalog_hello() -> String {
+        format!(
+            "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true}}}}\n",
+            ipc::REVISION
+        )
+    }
+
+    /// The hello of a daemon that serves the agent catalog and fleets.
+    fn fleet_hello() -> String {
+        format!(
+            "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true,\"fleets\":true}}}}\n",
+            ipc::REVISION
+        )
+    }
+
+    fn plain_hello() -> String {
+        format!(
+            "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+            ipc::REVISION
+        )
+    }
+
+    /// The hello replies a scoped request must be refused on: the fleets
+    /// capability is absent, or not a true boolean.
+    fn fleetless_hellos() -> Vec<String> {
+        vec![
+            catalog_hello(),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true,\"fleets\":1}}}}\n",
+                ipc::REVISION
+            ),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true,\"fleets\":\"true\"}}}}\n",
+                ipc::REVISION
+            ),
+        ]
+    }
+
+    /// An agent spawn scoped to `fleet`.
+    fn agent_spawn_with_fleet(fleet: Option<&str>) -> Request {
+        Request::Spawn {
+            cwd: "/ws".to_owned(),
+            source: None,
+            role: None,
+            agent: Some("z-review-general".to_owned()),
+            fleet: fleet.map(str::to_owned),
+            prompt: "echo".to_owned(),
+        }
+    }
+
+    /// A raw spawn scoped to `fleet`.
+    fn raw_spawn_with_fleet(fleet: Option<&str>) -> Request {
+        Request::Spawn {
+            cwd: "/ws".to_owned(),
+            source: Some("peer".to_owned()),
+            role: None,
+            agent: None,
+            fleet: fleet.map(str::to_owned),
+            prompt: "echo".to_owned(),
+        }
+    }
+
+    /// Every scoped request shape with the fleet it must put on the wire.
+    fn scoped_requests() -> Vec<(Request, &'static str)> {
+        vec![
+            (
+                Request::Agents {
+                    fleet: Some("default".to_owned()),
+                },
+                "default",
+            ),
+            (
+                Request::Agents {
+                    fleet: Some("review".to_owned()),
+                },
+                "review",
+            ),
+            (agent_spawn_with_fleet(Some("review")), "review"),
+            (raw_spawn_with_fleet(Some("review")), "review"),
+        ]
+    }
+
+    /// A peer that answers the hello, then reads to EOF and fails if any
+    /// request frame reached it: a refused write never left the client.
+    fn silent_peer(hello: String) -> (UnixStream, thread::JoinHandle<()>) {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(theirs, hello, |reader| {
+            let mut rest = String::new();
+            reader
+                .read_to_string(&mut rest)
+                .expect("the socket ends when the client drops");
+            assert!(
+                rest.is_empty(),
+                "a refused frame reached the daemon: {rest}"
+            );
+        });
+        (mine, handle)
+    }
+
+    /// The peer of a scoped success: it asserts the fleet on the wire
+    /// and, when `replies`, answers one ok frame.
+    fn fleet_peer(fleet: &'static str, replies: bool) -> (UnixStream, thread::JoinHandle<()>) {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(theirs, fleet_hello(), move |reader| {
+            let request = next_request(reader);
+            assert_eq!(request["fleet"], fleet, "{request}");
+            let id = request["id"].as_u64().expect("the request carries an id");
+            if replies {
+                reader
+                    .get_mut()
+                    .write_all(format!("{{\"id\":{id},\"ok\":{{\"agents\":[]}}}}\n").as_bytes())
+                    .unwrap();
+            }
+        });
+        (mine, handle)
+    }
+
+    #[test]
+    fn fleets_capability_follows_the_hello() {
+        for (hello, expected) in [
+            (fleet_hello(), true),
+            (
+                format!(
+                    "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true,\"fleets\":\"true\"}}}}\n",
+                    ipc::REVISION
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnAgent\":true,\"fleets\":1}}}}\n",
+                    ipc::REVISION
+                ),
+                false,
+            ),
+            (catalog_hello(), false),
+        ] {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let handle = peer_hello(theirs, hello, |_| {});
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            assert_eq!(client.fleets, expected);
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_scoped_request_on_a_daemon_without_fleets_writes_no_frame() {
+        for hello in fleetless_hellos() {
+            for (request, _) in scoped_requests() {
+                let (mine, handle) = silent_peer(hello.clone());
+                let client = Client::from_stream(mine, TIMEOUT).unwrap();
+                let Err(error) = client.request(request) else {
+                    panic!("the scoped request is refused")
+                };
+                assert!(
+                    error.to_string().contains("does not support fleets"),
+                    "{error}"
+                );
+                drop(client);
+                handle.join().unwrap();
+            }
+        }
+        // The agent gate keeps its precedence over the fleet gate.
+        let (mine, handle) = silent_peer(plain_hello());
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let Err(error) = client.request(agent_spawn_with_fleet(Some("review"))) else {
+            panic!("the agent spawn is refused")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("does not support the agent catalog"),
+            "{error}"
+        );
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_scoped_call_on_a_daemon_without_fleets_writes_no_frame() {
+        for hello in fleetless_hellos() {
+            for (request, _) in scoped_requests() {
+                let (mine, handle) = silent_peer(hello.clone());
+                let client = Client::from_stream(mine, TIMEOUT).unwrap();
+                let Err(error) = client.call(request, TIMEOUT) else {
+                    panic!("the scoped call is refused")
+                };
+                assert!(
+                    error.to_string().contains("does not support fleets"),
+                    "{error}"
+                );
+                drop(client);
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_scoped_bounded_call_on_a_daemon_without_fleets_writes_no_frame() {
+        for hello in fleetless_hellos() {
+            for (request, _) in scoped_requests() {
+                let (mine, handle) = silent_peer(hello.clone());
+                let client = Client::from_stream(mine, TIMEOUT).unwrap();
+                let Err(error) = client.call_bounded(request, Instant::now() + TIMEOUT) else {
+                    panic!("the scoped bounded call is refused")
+                };
+                assert!(
+                    error.to_string().contains("does not support fleets"),
+                    "{error}"
+                );
+                drop(client);
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_scoped_request_on_a_fleet_daemon_carries_the_fleet() {
+        for (request, fleet) in scoped_requests() {
+            let (mine, handle) = fleet_peer(fleet, false);
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            let op = client
+                .request(request)
+                .expect("the scoped request goes out");
+            drop(op);
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_scoped_call_on_a_fleet_daemon_carries_the_fleet() {
+        for (request, fleet) in scoped_requests() {
+            let (mine, handle) = fleet_peer(fleet, true);
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            let reply = client.call(request, TIMEOUT).expect("the reply arrives");
+            assert_eq!(reply, serde_json::json!({ "agents": [] }));
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_scoped_bounded_call_on_a_fleet_daemon_carries_the_fleet() {
+        for (request, fleet) in scoped_requests() {
+            let (mine, handle) = fleet_peer(fleet, true);
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            let reply = client
+                .call_bounded(request, Instant::now() + TIMEOUT)
+                .expect("the reply arrives");
+            assert_eq!(reply, serde_json::json!({ "agents": [] }));
+            drop(client);
+            handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -1142,6 +1432,7 @@ mod tests {
                 cwd: "/ws".to_owned(),
                 source: Some("peer".to_owned()),
                 agent: None,
+                fleet: None,
                 prompt: "echo".to_owned(),
             })
             .expect("an ordinary request still goes through");

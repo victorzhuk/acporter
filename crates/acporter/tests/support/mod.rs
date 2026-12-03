@@ -207,6 +207,25 @@ impl Daemon {
         Client::connect(&self.socket).expect("the daemon socket accepts a client")
     }
 
+    /// The catalog listing reply scoped to `fleet`.
+    pub fn agents_in(&self, fleet: &str) -> Reply {
+        self.client().call(agents_in(fleet), AWAIT)
+    }
+
+    /// The reply of one fleet-scoped agent spawn with an optional source
+    /// pin; a successful spawn is claimed by `call`.
+    pub fn spawn_agent_in(
+        &self,
+        cwd: &Path,
+        agent: &str,
+        pin: Option<&str>,
+        fleet: Option<&str>,
+        prompt: &str,
+    ) -> Reply {
+        self.client()
+            .call(spawn_agent_in(cwd, agent, pin, fleet, prompt), AWAIT)
+    }
+
     /// SIGKILL, then wait.
     pub fn stop(&mut self) -> Option<ExitStatus> {
         match self.child.take() {
@@ -573,6 +592,26 @@ pub fn spawn_agent(cwd: &Path, agent: &str, source: Option<&str>, prompt: &str) 
     });
     if let Some(source) = source {
         frame["source"] = json!(source);
+    }
+    frame
+}
+
+/// The catalog listing request scoped to one fleet.
+pub fn agents_in(fleet: &str) -> Value {
+    json!({"id": 0, "op": "agents", "fleet": fleet})
+}
+
+/// An agent spawn scoped to one fleet, with an optional source pin.
+pub fn spawn_agent_in(
+    cwd: &Path,
+    agent: &str,
+    pin: Option<&str>,
+    fleet: Option<&str>,
+    prompt: &str,
+) -> Value {
+    let mut frame = spawn_agent(cwd, agent, pin, prompt);
+    if let Some(fleet) = fleet {
+        frame["fleet"] = json!(fleet);
     }
     frame
 }

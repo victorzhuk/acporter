@@ -3,7 +3,7 @@
 //! with per-operation threads, so a blocked reader never blocks a turn and
 //! progress frames always reach their caller.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use session::acp::{Decision, Permission, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
-use session::registry::{Pick, Registry};
+use session::registry::{Binding, Fleet, Pick, Registry};
 use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, TurnToken};
 
 use crate::endpoint::{Endpoint, current_uid};
@@ -40,9 +40,20 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         current_uid().map_err(|error| (1, format!("cannot read the user identity: {error}")))?;
     let registry = Registry::load_user(|name| std::env::var_os(name), uid)
         .map_err(|error| (1, error.to_string()))?;
-    let catalog = catalog(&registry);
-    if let Some(message) = catalog_overflow(&catalog) {
+    let unscoped = catalog(&registry, None);
+    if let Some(message) = catalog_overflow(&unscoped) {
         return Err((1, message));
+    }
+    // Fleet-scoped catalogs are precomputed once: a scope only removes
+    // rows, bindings and sources from the unscoped catalog, so every
+    // scoped reply stays inside the frame budget the guard checked above.
+    let mut fleets = BTreeMap::new();
+    fleets.insert(
+        "default".to_owned(),
+        catalog(&registry, Some(&Fleet::DEFAULT)),
+    );
+    for (name, fleet) in registry.fleets() {
+        fleets.insert(name.to_owned(), catalog(&registry, Some(fleet)));
     }
     let telemetry_settings = registry.telemetry().clone();
     let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
@@ -93,7 +104,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let shared = Arc::new(Shared {
         supervisor,
         limits,
-        catalog,
+        catalog: unscoped,
+        fleets,
         collector,
         known_sources,
         unclaimed: Mutex::new(Unclaimed {
@@ -268,6 +280,11 @@ struct Shared {
     /// The trusted registry's agent catalog, computed once at startup; the
     /// `agents` reply serves it verbatim.
     catalog: Value,
+    /// The same catalog scoped to every configured fleet plus `default`,
+    /// keyed by fleet name. A scope only removes rows, bindings and
+    /// sources from the unscoped catalog, so each reply stays inside the
+    /// frame budget the unscoped guard enforces; no per-fleet guard.
+    fleets: BTreeMap<String, Value>,
     collector: Arc<Collector>,
     known_sources: BTreeSet<String>,
     /// Spawn results written but not claimed yet, keyed by handle. The
@@ -579,7 +596,7 @@ impl Connection {
                 Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
                     if self
                         .write(
-                            &ipc::hello_reply(ipc::REVISION, true, true, true),
+                            &ipc::hello_reply(ipc::REVISION, true, true, true, true),
                             Class::Handshake,
                         )
                         .is_err()
@@ -731,7 +748,7 @@ impl Connection {
             | Request::AnalystHistory { .. }
             | Request::Events { .. }
             | Request::Observe { .. }
-            | Request::Agents => {}
+            | Request::Agents { .. } => {}
             Request::Status { cwd, .. } => {
                 let class = Class::Workload {
                     op: Operation::Status,
@@ -1141,7 +1158,7 @@ impl Connection {
             | Request::AnalystHistory { .. }
             | Request::Events { .. }
             | Request::Observe { .. }
-            | Request::Agents => None,
+            | Request::Agents { .. } => None,
         }
     }
 
@@ -1151,11 +1168,25 @@ impl Connection {
             return;
         }
         let (kind, workspace, handle, key, source) = match request {
-            Request::Agents => {
-                let _ = self.write(
-                    &ipc::ok(id, self.shared.catalog.clone()),
-                    Class::Observation,
-                );
+            Request::Agents { fleet } => {
+                let reply = match fleet.as_deref() {
+                    None => self.shared.catalog.clone(),
+                    Some(name) => match self.shared.fleets.get(name) {
+                        Some(catalog) => catalog.clone(),
+                        None => {
+                            let _ = self.write(
+                                &ipc::error(
+                                    Some(id),
+                                    "unknown_fleet",
+                                    "no configured fleet matches this name",
+                                ),
+                                Class::Observation,
+                            );
+                            return;
+                        }
+                    },
+                };
+                let _ = self.write(&ipc::ok(id, reply), Class::Observation);
                 return;
             }
             Request::Snapshot { cwd } => {
@@ -1388,6 +1419,7 @@ impl Connection {
                 source,
                 role,
                 agent,
+                fleet,
                 prompt,
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
@@ -1395,12 +1427,12 @@ impl Connection {
                     Some(name) => Spawn::Agent {
                         name,
                         source,
-                        fleet: None,
+                        fleet,
                     },
                     None => Spawn::Source {
                         source: source.expect("the frame parse requires a source without an agent"),
                         role,
-                        fleet: None,
+                        fleet,
                     },
                 };
                 let known = spawn.source().and_then(|source| self.known_source(source));
@@ -1913,38 +1945,64 @@ fn fault_frame(id: u64, fault: &Fault) -> String {
 
 /// The trusted registry's agent catalog with its source names, all in name
 /// order. `eligible` repeats the supervisor's own runnable rule so the MCP
-/// bridge never repeats the qualification logic.
-fn catalog(registry: &Registry) -> Value {
+/// bridge never repeats the qualification logic. With a fleet scope, only
+/// enabled agents the fleet admits survive, and only bindings to sources
+/// the fleet admits that pass the same qualified rule; a row without a
+/// surviving binding is dropped, and its `eligible` is exactly `true`.
+fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
     let agents = registry
         .agents()
-        .map(|agent| {
+        .filter(|agent| match fleet {
+            None => true,
+            Some(fleet) => !agent.disabled && fleet.allows_agent(&agent.name),
+        })
+        .filter_map(|agent| {
             let binds = agent
                 .binds
                 .iter()
-                .map(|binding| {
-                    let set = binding
-                        .set
-                        .iter()
-                        .map(|selection| match &selection.pick {
-                            Pick::Name(name) => json!({ "id": selection.id, "name": name }),
-                            Pick::Value(value) => json!({ "id": selection.id, "value": value }),
-                        })
-                        .collect::<Vec<_>>();
-                    json!({ "source": binding.source, "set": set })
+                .filter(|binding| match fleet {
+                    None => true,
+                    Some(fleet) => {
+                        fleet.allows_source(&binding.source) && agent.binding_is_qualified(binding)
+                    }
                 })
+                .map(binding_row)
                 .collect::<Vec<_>>();
-            json!({
+            if fleet.is_some() && binds.is_empty() {
+                return None;
+            }
+            let eligible = match fleet {
+                Some(_) => true,
+                None => !agent.disabled && agent.eligible(),
+            };
+            Some(json!({
                 "name": agent.name,
                 "description": agent.description,
                 "disabled": agent.disabled,
                 "readOnly": agent.read_only,
-                "eligible": !agent.disabled && agent.eligible(),
+                "eligible": eligible,
                 "binds": binds,
-            })
+            }))
         })
         .collect::<Vec<_>>();
-    let sources = registry.names().collect::<Vec<_>>();
+    let sources = registry
+        .names()
+        .filter(|name| fleet.is_none_or(|fleet| fleet.allows_source(name)))
+        .collect::<Vec<_>>();
     json!({ "agents": agents, "sources": sources })
+}
+
+/// One `binds` entry of a catalog row.
+fn binding_row(binding: &Binding) -> Value {
+    let set = binding
+        .set
+        .iter()
+        .map(|selection| match &selection.pick {
+            Pick::Name(name) => json!({ "id": selection.id, "name": name }),
+            Pick::Value(value) => json!({ "id": selection.id, "value": value }),
+        })
+        .collect::<Vec<_>>();
+    json!({ "source": binding.source, "set": set })
 }
 
 /// The startup frame-budget guard: the whole catalog reply must fit the
@@ -2244,6 +2302,7 @@ mod tests {
             source: Some("codex".into()),
             role: None,
             agent: None,
+            fleet: None,
             prompt: "reply ok".into(),
         };
         assert_eq!(
@@ -2292,9 +2351,10 @@ mod tests {
                 source: Some("codex".into()),
                 role: None,
                 agent: None,
+                fleet: None,
                 prompt: "reply ok".into(),
             },
-            Request::Agents,
+            Request::Agents { fleet: None },
             Request::Interrupt {
                 cwd: None,
                 worker: 3,
@@ -2334,7 +2394,7 @@ mod tests {
                 cwd: ".".into(),
                 handle: None,
             },
-            Request::Agents,
+            Request::Agents { fleet: None },
             Request::Send {
                 cwd: ".".into(),
                 handle: "h".into(),
@@ -2374,7 +2434,7 @@ mod tests {
              [[agent.bind]]\nsource = \"zed\"\n\
              [[agent.bind.set]]\nid = \"mode\"\nvalue = \"read-only\"\n",
         );
-        let catalog = catalog(&registry);
+        let catalog = catalog(&registry, None);
         let agents = catalog["agents"].as_array().expect("agent rows");
         assert_eq!(
             agents
@@ -2443,7 +2503,7 @@ mod tests {
              [[agent.bind]]\nsource = \"codex\"\n\
              [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n",
         );
-        let catalog = catalog(&registry);
+        let catalog = catalog(&registry, None);
         assert_eq!(catalog["agents"][0]["readOnly"], json!(true));
         assert_eq!(catalog["agents"][0]["eligible"], json!(true));
     }
