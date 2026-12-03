@@ -1392,10 +1392,15 @@ impl Connection {
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
                 let spawn = match agent {
-                    Some(name) => Spawn::Agent { name, source },
+                    Some(name) => Spawn::Agent {
+                        name,
+                        source,
+                        fleet: None,
+                    },
                     None => Spawn::Source {
                         source: source.expect("the frame parse requires a source without an agent"),
                         role,
+                        fleet: None,
                     },
                 };
                 let known = spawn.source().and_then(|source| self.known_source(source));

@@ -383,6 +383,7 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
                 &Spawn::Agent {
                     name: String::from("codex-readonly-probe"),
                     source: Some(String::from("codex")),
+                    fleet: None,
                 },
                 ws.path(),
                 &prompt,

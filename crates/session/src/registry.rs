@@ -37,6 +37,15 @@ const SELECTION_ID_SHAPE: &str = "1 to 64 characters of letters, digits, `_` or 
 const SELECTION_ENTRY_SHAPE: &str =
     "exactly one of `name` or `value`, 1 to 256 characters without control characters";
 
+pub const FLEET_CAP: usize = 32;
+pub const FLEET_LIST_CAP: usize = 128;
+const FLEET_DESCRIPTION_CAP: usize = 1024;
+const FLEET_TABLE_SHAPE: &str = "a table of at most 32 fleets";
+const FLEET_NAME_SHAPE: &str =
+    "1 to 64 characters of lowercase letters, digits or `-` that starts with a letter";
+const FLEET_DESCRIPTION_SHAPE: &str = "1 to 1024 characters";
+const FLEET_LIST_SHAPE: &str = "an array of at most 128 unique names";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     pub command: String,
@@ -95,6 +104,38 @@ impl Agent {
     }
 }
 
+/// One `[fleets.<name>]` scope over the catalog: an absent list admits
+/// every member, an empty list none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fleet {
+    pub description: Option<String>,
+    pub agents: Option<Vec<String>>,
+    pub sources: Option<Vec<String>>,
+}
+
+impl Fleet {
+    /// The built-in fleet every registration lands in.
+    pub const DEFAULT: Fleet = Fleet {
+        description: None,
+        agents: None,
+        sources: None,
+    };
+
+    /// Whether the fleet admits this agent.
+    pub fn allows_agent(&self, name: &str) -> bool {
+        self.agents
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|agent| agent.as_str() == name))
+    }
+
+    /// Whether the fleet admits this source.
+    pub fn allows_source(&self, name: &str) -> bool {
+        self.sources
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|source| source.as_str() == name))
+    }
+}
+
 /// Read-only bundles proven to enforce a read-only workspace mount.
 pub const QUALIFIED_READ_ONLY: &[(&str, &[(&str, &str)])] = &[("codex", &[("mode", "Read-only")])];
 
@@ -149,6 +190,7 @@ pub struct Registry {
     sources: BTreeMap<String, Source>,
     telemetry: Telemetry,
     agents: BTreeMap<String, Agent>,
+    fleets: BTreeMap<String, Fleet>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -194,6 +236,11 @@ pub enum Invalid {
         agent: String,
         source: String,
     },
+    Member {
+        fleet: String,
+        kind: &'static str,
+        name: String,
+    },
 }
 
 impl std::fmt::Display for Invalid {
@@ -211,6 +258,13 @@ impl std::fmt::Display for Invalid {
                 "agent `{}` binds source `{}` that no profile defines",
                 agent.escape_debug(),
                 source.escape_debug()
+            ),
+            Self::Member { fleet, kind, name } => write!(
+                f,
+                "fleet `{}` lists {} `{}` that the registry does not define",
+                fleet.escape_debug(),
+                kind,
+                name.escape_debug()
             ),
         }
     }
@@ -235,12 +289,13 @@ impl Registry {
         let mut sources = packaged()?;
         let mut telemetry = Telemetry::default();
         let mut agents = BTreeMap::new();
+        let mut fleets = BTreeMap::new();
         if let Some(real) = trust(path, owner)? {
             let text = fs::read_to_string(&real).map_err(|source| RegistryError::Io {
                 path: real.clone(),
                 source,
             })?;
-            let (parsed, parsed_telemetry, parsed_agents) = parse(&text, &real)?;
+            let (parsed, parsed_telemetry, parsed_agents, parsed_fleets) = parse(&text, &real)?;
             sources.extend(parsed);
             if let Some(parsed_telemetry) = parsed_telemetry {
                 telemetry = parsed_telemetry;
@@ -259,11 +314,39 @@ impl Registry {
                 }
                 agents.insert(agent.name.clone(), agent);
             }
+            for (name, fleet) in parsed_fleets {
+                for agent_name in fleet.agents.iter().flatten() {
+                    if !agents.contains_key(agent_name) {
+                        return Err(RegistryError::Invalid {
+                            path: real.clone(),
+                            reason: Invalid::Member {
+                                fleet: name.clone(),
+                                kind: "agent",
+                                name: agent_name.clone(),
+                            },
+                        });
+                    }
+                }
+                for source_name in fleet.sources.iter().flatten() {
+                    if !sources.contains_key(source_name) {
+                        return Err(RegistryError::Invalid {
+                            path: real.clone(),
+                            reason: Invalid::Member {
+                                fleet: name.clone(),
+                                kind: "source",
+                                name: source_name.clone(),
+                            },
+                        });
+                    }
+                }
+                fleets.insert(name, fleet);
+            }
         }
         Ok(Registry {
             sources,
             telemetry,
             agents,
+            fleets,
         })
     }
 
@@ -317,6 +400,22 @@ impl Registry {
     pub fn agents(&self) -> impl Iterator<Item = &Agent> {
         self.agents.values()
     }
+
+    /// The fleet named `name`; `default` resolves to the built-in fleet.
+    pub fn fleet(&self, name: &str) -> Option<&Fleet> {
+        if name == "default" {
+            Some(&Fleet::DEFAULT)
+        } else {
+            self.fleets.get(name)
+        }
+    }
+
+    /// The configured fleets in name order, without the built-in default.
+    pub fn fleets(&self) -> impl Iterator<Item = (&str, &Fleet)> {
+        self.fleets
+            .iter()
+            .map(|(name, fleet)| (name.as_str(), fleet))
+    }
 }
 
 fn shorten(name: &str) -> String {
@@ -337,8 +436,17 @@ fn packaged() -> Result<BTreeMap<String, Source>, RegistryError> {
 
 fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, RegistryError> {
     let path = PathBuf::from(format!("crates/session/profiles/{name}.toml"));
-    let (parsed, telemetry, agents) = parse(text, &path)?;
+    let (parsed, telemetry, agents, fleets) = parse(text, &path)?;
     debug_assert!(telemetry.is_none(), "a packaged profile sets telemetry");
+    if !fleets.is_empty() {
+        return Err(RegistryError::Invalid {
+            path: path.clone(),
+            reason: Invalid::Shape {
+                subject: "`fleets`".to_owned(),
+                expected: "absent, because packaged profiles do not define fleets",
+            },
+        });
+    }
     if !agents.is_empty() {
         return Err(RegistryError::Invalid {
             path,
@@ -351,7 +459,12 @@ fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, 
     Ok(parsed)
 }
 
-type Parsed = (BTreeMap<String, Source>, Option<Telemetry>, Vec<Agent>);
+type Parsed = (
+    BTreeMap<String, Source>,
+    Option<Telemetry>,
+    Vec<Agent>,
+    BTreeMap<String, Fleet>,
+);
 
 fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
     let invalid = |reason| RegistryError::Invalid {
@@ -370,7 +483,7 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         }
     };
     for key in table.keys() {
-        if key != "sources" && key != "telemetry" && key != "agent" {
+        if key != "sources" && key != "telemetry" && key != "agent" && key != "fleets" {
             return Err(invalid(Invalid::Setting { key: key.clone() }));
         }
     }
@@ -388,8 +501,18 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         None => Vec::new(),
         Some(value) => agents(value).map_err(invalid)?,
     };
+    let fleets = match table.get("fleets") {
+        None => BTreeMap::new(),
+        Some(toml::Value::Table(entries)) => fleets_table(entries).map_err(invalid)?,
+        Some(_) => {
+            return Err(invalid(Invalid::Shape {
+                subject: "`fleets`".to_owned(),
+                expected: FLEET_TABLE_SHAPE,
+            }));
+        }
+    };
     let sources = match table.get("sources") {
-        None => return Ok((BTreeMap::new(), telemetry, agents)),
+        None => return Ok((BTreeMap::new(), telemetry, agents, fleets)),
         Some(toml::Value::Table(sources)) => sources,
         Some(_) => {
             return Err(invalid(Invalid::Shape {
@@ -415,7 +538,92 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         let source = record(name, record_table).map_err(invalid)?;
         records.insert(name.clone(), source);
     }
-    Ok((records, telemetry, agents))
+    Ok((records, telemetry, agents, fleets))
+}
+
+fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, Fleet>, Invalid> {
+    if entries.len() > FLEET_CAP {
+        return Err(invalid_shape("`fleets`", FLEET_TABLE_SHAPE));
+    }
+    let mut fleets = BTreeMap::new();
+    for (name, value) in entries {
+        let Some(table) = value.as_table() else {
+            return Err(invalid_shape(&format!("fleet `{name}`"), "a table"));
+        };
+        if !valid_fleet_name(name) {
+            return Err(invalid_shape(&format!("fleet `{name}`"), FLEET_NAME_SHAPE));
+        }
+        if name == "default" {
+            return Err(invalid_shape(
+                "fleet `default`",
+                "absent, because `default` is the built-in fleet",
+            ));
+        }
+        let mut description = None;
+        let mut agents = None;
+        let mut sources = None;
+        for (key, value) in table {
+            match key.as_str() {
+                "description" => match value.as_str() {
+                    Some(text)
+                        if !text.is_empty() && text.chars().count() <= FLEET_DESCRIPTION_CAP =>
+                    {
+                        description = Some(text.to_owned());
+                    }
+                    _ => {
+                        return Err(invalid_shape(
+                            &format!("`fleets.{name}.description`"),
+                            FLEET_DESCRIPTION_SHAPE,
+                        ));
+                    }
+                },
+                "agents" | "sources" => {
+                    let list = match value {
+                        toml::Value::Array(items) if items.len() <= FLEET_LIST_CAP => {
+                            let mut names = Vec::with_capacity(items.len());
+                            for item in items {
+                                let Some(member) = item.as_str() else {
+                                    return Err(fleet_list_shape(name, key));
+                                };
+                                if names
+                                    .iter()
+                                    .any(|listed: &String| listed.as_str() == member)
+                                {
+                                    return Err(fleet_list_shape(name, key));
+                                }
+                                names.push(member.to_owned());
+                            }
+                            names
+                        }
+                        _ => return Err(fleet_list_shape(name, key)),
+                    };
+                    if key == "agents" {
+                        agents = Some(list);
+                    } else {
+                        sources = Some(list);
+                    }
+                }
+                _ => {
+                    return Err(Invalid::Setting {
+                        key: format!("fleets.{name}.{key}"),
+                    });
+                }
+            }
+        }
+        fleets.insert(
+            name.clone(),
+            Fleet {
+                description,
+                agents,
+                sources,
+            },
+        );
+    }
+    Ok(fleets)
+}
+
+fn fleet_list_shape(name: &str, key: &str) -> Invalid {
+    invalid_shape(&format!("`fleets.{name}.{key}`"), FLEET_LIST_SHAPE)
 }
 
 fn line_column(text: &str, offset: usize) -> (usize, usize) {
@@ -888,6 +1096,11 @@ fn valid_agent_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Fleet names use the agent-name pattern.
+pub fn valid_fleet_name(name: &str) -> bool {
+    valid_agent_name(name)
+}
+
 fn valid_selection_id(id: &str) -> bool {
     let mut chars = id.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
@@ -936,7 +1149,12 @@ fn trust(path: &Path, owner: u32) -> Result<Option<PathBuf>, RegistryError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Invalid, RegistryError, line_column, packaged, packaged_profile};
+    use std::path::Path;
+
+    use super::{
+        FLEET_DESCRIPTION_SHAPE, FLEET_LIST_SHAPE, FLEET_NAME_SHAPE, FLEET_TABLE_SHAPE, Fleet,
+        Invalid, RegistryError, line_column, packaged, packaged_profile, parse, valid_fleet_name,
+    };
 
     #[test]
     fn line_column_is_one_based() {
@@ -964,6 +1182,165 @@ mod tests {
                     ..
                 } if subject == "`agent`"
                     && *expected == "absent, because packaged profiles do not define agents"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fleet_tables_parse() {
+        let path = Path::new("synthetic");
+        let (_, _, _, fleets) = parse(
+            "[fleets.review]\ndescription = \"Reviews\"\nagents = [\"a\"]\nsources = [\"dsh\"]\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            fleets.get("review"),
+            Some(&Fleet {
+                description: Some("Reviews".to_owned()),
+                agents: Some(vec!["a".to_owned()]),
+                sources: Some(vec!["dsh".to_owned()]),
+            })
+        );
+        let (_, _, _, fleets) = parse("[fleets.review]\n", path).unwrap();
+        assert_eq!(fleets.get("review"), Some(&Fleet::DEFAULT));
+        let (_, _, _, fleets) = parse(
+            "[fleets.review]\ndescription = \"alpha\\nbeta gamma\"\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            fleets
+                .get("review")
+                .and_then(|fleet| fleet.description.as_deref()),
+            Some("alpha\nbeta gamma"),
+            "a multiline description stays valid"
+        );
+    }
+
+    #[test]
+    fn fleet_tables_reject_bad_shapes() {
+        let path = Path::new("synthetic");
+        let shape = |text: String, subject: &str, expected: &'static str| {
+            let error = parse(&text, path).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    RegistryError::Invalid {
+                        reason: Invalid::Shape {
+                            subject: found,
+                            expected: found_expected
+                        },
+                        ..
+                    } if found.as_str() == subject && *found_expected == expected
+                ),
+                "{text}: {error}"
+            );
+        };
+        shape(
+            "[fleets.default]\n".to_owned(),
+            "fleet `default`",
+            "absent, because `default` is the built-in fleet",
+        );
+        shape(
+            "[fleets.Bad_Name]\n".to_owned(),
+            "fleet `Bad_Name`",
+            FLEET_NAME_SHAPE,
+        );
+        shape(
+            "[fleets.review]\ndescription = \"\"\n".to_owned(),
+            "`fleets.review.description`",
+            FLEET_DESCRIPTION_SHAPE,
+        );
+        shape(
+            format!("[fleets.review]\ndescription = \"{}\"\n", "x".repeat(1025)),
+            "`fleets.review.description`",
+            FLEET_DESCRIPTION_SHAPE,
+        );
+        shape(
+            "[fleets.review]\nagents = [\"a\", \"a\"]\n".to_owned(),
+            "`fleets.review.agents`",
+            FLEET_LIST_SHAPE,
+        );
+        shape(
+            format!(
+                "[fleets.review]\nagents = [{}]\n",
+                (0..129)
+                    .map(|index| format!("\"a{index}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "`fleets.review.agents`",
+            FLEET_LIST_SHAPE,
+        );
+        shape(
+            "[fleets.review]\nagents = \"a\"\n".to_owned(),
+            "`fleets.review.agents`",
+            FLEET_LIST_SHAPE,
+        );
+        let long_table: String = (0..33)
+            .map(|index| format!("[fleets.f{index}]\n"))
+            .collect();
+        shape(long_table, "`fleets`", FLEET_TABLE_SHAPE);
+        let text = "[fleets.review]\nbogus = \"SECRETVALUE\"\n";
+        let error = parse(text, path).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Invalid {
+                    reason: Invalid::Setting { key },
+                    ..
+                } if key == "fleets.review.bogus"
+            ),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("SECRETVALUE"), "{error}");
+    }
+
+    #[test]
+    fn fleet_predicates_classify_membership() {
+        assert!(Fleet::DEFAULT.allows_agent("a"));
+        assert!(Fleet::DEFAULT.allows_source("dsh"));
+        let none = Fleet {
+            description: None,
+            agents: Some(Vec::new()),
+            sources: Some(Vec::new()),
+        };
+        assert!(!none.allows_agent("a"));
+        assert!(!none.allows_source("dsh"));
+        let some = Fleet {
+            description: None,
+            agents: Some(vec!["a".to_owned()]),
+            sources: Some(vec!["dsh".to_owned()]),
+        };
+        assert!(some.allows_agent("a"));
+        assert!(!some.allows_agent("b"));
+        assert!(some.allows_source("dsh"));
+        assert!(!some.allows_source("omp"));
+    }
+
+    #[test]
+    fn fleet_names_use_the_agent_pattern() {
+        assert!(valid_fleet_name("review"));
+        assert!(valid_fleet_name(&"a".repeat(64)));
+        assert!(!valid_fleet_name(&"a".repeat(65)));
+        assert!(!valid_fleet_name(""));
+        assert!(!valid_fleet_name("9fleet"));
+        assert!(!valid_fleet_name("Bad"));
+    }
+
+    #[test]
+    fn packaged_profiles_refuse_fleets() {
+        let error = packaged_profile("synthetic", "[fleets.review]\n").unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Invalid {
+                    reason: Invalid::Shape { subject, expected },
+                    ..
+                } if subject == "`fleets`"
+                    && *expected == "absent, because packaged profiles do not define fleets"
             ),
             "{error}"
         );

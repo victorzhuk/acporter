@@ -23,7 +23,7 @@ use crate::observe::{
     ToolStatus, WorkerId,
 };
 use crate::random_hex;
-use crate::registry::{Binding, Registry, RegistryError, Selection};
+use crate::registry::{Binding, Fleet, Registry, RegistryError, Selection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -110,10 +110,12 @@ pub enum Spawn {
     Source {
         source: String,
         role: Option<String>,
+        fleet: Option<String>,
     },
     Agent {
         name: String,
         source: Option<String>,
+        fleet: Option<String>,
     },
 }
 
@@ -192,6 +194,10 @@ pub enum Fault {
     UnknownAgent,
     #[error("the agent has no runnable binding")]
     AgentUnavailable,
+    #[error("no configured fleet matches this name")]
+    UnknownFleet,
+    #[error("the requested agent or source is outside the selected fleet")]
+    NotInFleet,
     #[error("the user manager cannot enforce the session limit: {prerequisite}")]
     Isolation { prerequisite: String },
     #[error("the worker failed before it was ready: {reason}")]
@@ -214,7 +220,7 @@ pub enum Fault {
 
 impl Fault {
     /// `invalid_workspace`, `launch_failed`, `unknown_source`, `unknown_agent`, `agent_unavailable`,
-    /// `capacity`, `busy`, `unknown_handle`, `unknown_worker`,
+    /// `unknown_fleet`, `not_in_fleet`, `capacity`, `busy`, `unknown_handle`, `unknown_worker`,
     /// `isolation_unavailable`, `start_failed`, `worker_failed`, `worker_error`, `worker_protocol`,
     /// `timeout`, `cancelled`, `output_limit`, `manager_unavailable`.
     pub fn code(&self) -> &'static str {
@@ -230,6 +236,8 @@ impl Fault {
             Fault::UnknownWorker => "unknown_worker",
             Fault::UnknownAgent => "unknown_agent",
             Fault::AgentUnavailable => "agent_unavailable",
+            Fault::UnknownFleet => "unknown_fleet",
+            Fault::NotInFleet => "not_in_fleet",
             Fault::Isolation { .. } => "isolation_unavailable",
             Fault::StartFailed { .. } => "start_failed",
             Fault::WorkerFailed { .. } => "worker_failed",
@@ -961,36 +969,56 @@ impl Supervisor {
 
     /// Resolves one spawn to the binding that runs it. A pin must name one
     /// of the agent's bindings; without a pin the first runnable binding
-    /// wins.
+    /// wins. An omitted fleet is `default`; a selected fleet restricts the
+    /// agent, its pinned binding and every candidate.
     fn plan(&self, spawn: &Spawn) -> Result<Plan, Fault> {
+        let fleet = match spawn {
+            Spawn::Source { fleet, .. } | Spawn::Agent { fleet, .. } => match fleet {
+                None => &Fleet::DEFAULT,
+                Some(name) => self.registry.fleet(name).ok_or(Fault::UnknownFleet)?,
+            },
+        };
         match spawn {
-            Spawn::Source { source, role } => Ok(Plan {
-                source: source.clone(),
-                role: role.clone(),
-                bundle: Vec::new(),
-                agent: None,
-                read_only: false,
-            }),
-            Spawn::Agent { name, source } => {
+            Spawn::Source { source, role, .. } => {
+                if !fleet.allows_source(source) && self.registry.source(source).is_ok() {
+                    return Err(Fault::NotInFleet);
+                }
+                Ok(Plan {
+                    source: source.clone(),
+                    role: role.clone(),
+                    bundle: Vec::new(),
+                    agent: None,
+                    read_only: false,
+                })
+            }
+            Spawn::Agent { name, source, .. } => {
                 let agent = self
                     .registry
                     .agent(name)
                     .filter(|agent| !agent.disabled)
                     .ok_or(Fault::UnknownAgent)?;
+                if !fleet.allows_agent(name) {
+                    return Err(Fault::NotInFleet);
+                }
                 let candidates: &[Binding] = match source {
-                    Some(pin) => std::slice::from_ref(
-                        agent
+                    Some(pin) => {
+                        let binding = agent
                             .binds
                             .iter()
                             .find(|binding| binding.source == *pin)
-                            .ok_or(Fault::AgentUnavailable)?,
-                    ),
+                            .ok_or(Fault::AgentUnavailable)?;
+                        if !fleet.allows_source(&binding.source) {
+                            return Err(Fault::NotInFleet);
+                        }
+                        std::slice::from_ref(binding)
+                    }
                     None => &agent.binds,
                 };
                 let binding = candidates
                     .iter()
                     .find(|binding| {
-                        agent.binding_is_qualified(binding)
+                        fleet.allows_source(&binding.source)
+                            && agent.binding_is_qualified(binding)
                             && launch::resolvable(
                                 &self.registry,
                                 &binding.source,
@@ -2183,6 +2211,16 @@ mod tests {
         assert_eq!(missing.code(), "launch_failed");
         assert_eq!(Fault::UnknownAgent.code(), "unknown_agent");
         assert_eq!(Fault::AgentUnavailable.code(), "agent_unavailable");
+        assert_eq!(Fault::UnknownFleet.code(), "unknown_fleet");
+        assert_eq!(Fault::NotInFleet.code(), "not_in_fleet");
+        assert_eq!(
+            Fault::UnknownFleet.to_string(),
+            "no configured fleet matches this name"
+        );
+        assert_eq!(
+            Fault::NotInFleet.to_string(),
+            "the requested agent or source is outside the selected fleet"
+        );
     }
 
     #[test]

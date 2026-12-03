@@ -9,8 +9,8 @@ use std::{
 };
 
 use session::registry::{
-    Agent, Binding, Detector, Export, Invalid, Pick, QUALIFIED_READ_ONLY, Registry, RegistryError,
-    Selection, Source, Telemetry, Untrusted, qualified_read_only,
+    Agent, Binding, Detector, Export, Fleet, Invalid, Pick, QUALIFIED_READ_ONLY, Registry,
+    RegistryError, Selection, Source, Telemetry, Untrusted, qualified_read_only,
 };
 use support::{owner_of, registry_path};
 
@@ -948,7 +948,7 @@ fn unknown_agent_keys_are_named_without_values() {
             bound("source = \"dsh\"\nset = [{ id = \"role\", value = \"x\", bogus = 1 }]"),
             "agent.bind.set.bogus",
         ),
-        ("fleets = \"SECRETVALUE\"\n".to_owned(), "fleets"),
+        ("squads = \"SECRETVALUE\"\n".to_owned(), "squads"),
     ];
     for (text, key) in cases {
         let reason = invalid(&text);
@@ -996,6 +996,120 @@ fn unknown_binding_source_is_named() {
             .contains("agent `reviewer` binds source `ghost` that no profile defines"),
         "{error}"
     );
+}
+
+#[test]
+fn fleets_define_scopes_and_resolve_default() {
+    let (_, registry) = user(
+        "[fleets.review]\ndescription = \"Review set\"\nagents = [\"reviewer\"]\nsources = [\"dsh\"]\n\n[[agent]]\nname = \"reviewer\"\ndescription = \"Reviews.\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n",
+    );
+    let review = registry.fleet("review").expect("the fleet is defined");
+    assert_eq!(review.description.as_deref(), Some("Review set"));
+    assert_eq!(review.agents, Some(vec!["reviewer".to_owned()]));
+    assert_eq!(review.sources, Some(vec!["dsh".to_owned()]));
+    let names: Vec<&str> = registry.fleets().map(|(name, _)| name).collect();
+    assert_eq!(names, ["review"]);
+    assert_eq!(registry.fleet("default"), Some(&Fleet::DEFAULT));
+    assert!(registry.fleet("missing").is_none());
+    let packaged_registry = packaged();
+    assert!(packaged_registry.fleet("default").is_some());
+    assert!(packaged_registry.fleets().next().is_none());
+}
+
+#[test]
+fn a_default_fleet_definition_is_rejected() {
+    let reason = invalid("[fleets.default]\n");
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "fleet `default`");
+    assert_eq!(expected, "absent, because `default` is the built-in fleet");
+}
+
+#[test]
+fn fleet_members_are_resolved_after_the_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[fleets.review]\nagents = [\"ghost\"]\nsources = [\"ghost\"]\n";
+    let path = registry_path(dir.path(), text);
+    let error = load(&path, owner_of(dir.path())).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RegistryError::Invalid {
+                reason: Invalid::Member { fleet, kind, name },
+                ..
+            } if fleet == "review" && *kind == "agent" && name == "ghost"
+        ),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("fleet `review` lists agent `ghost` that the registry does not define"),
+        "{error}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path(), "[fleets.review]\nsources = [\"ghost\"]\n");
+    let error = load(&path, owner_of(dir.path())).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RegistryError::Invalid {
+                reason: Invalid::Member { fleet, kind, name },
+                ..
+            } if fleet == "review" && *kind == "source" && name == "ghost"
+        ),
+        "{error}"
+    );
+
+    let (_, registry) = user("[fleets.review]\nsources = [\"dsh\"]\n");
+    assert!(
+        registry.fleet("review").is_some(),
+        "a packaged-only source is a valid fleet member"
+    );
+}
+
+#[test]
+fn fleet_lists_are_optional_and_restrictive() {
+    let (_, registry) = user("[fleets.all]\n\n[fleets.none]\nagents = []\nsources = []\n");
+    let all = registry.fleet("all").unwrap();
+    assert!(all.description.is_none());
+    assert!(all.agents.is_none());
+    assert!(all.sources.is_none());
+    assert!(all.allows_agent("anything"));
+    assert!(all.allows_source("dsh"));
+    let none = registry.fleet("none").unwrap();
+    assert!(!none.allows_agent("reviewer"));
+    assert!(!none.allows_source("dsh"));
+
+    let (_, registry) = user(
+        "[fleets.review]\nagents = [\"a\"]\nsources = [\"dsh\"]\n\n[[agent]]\nname = \"a\"\ndescription = \"A\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n",
+    );
+    let review = registry.fleet("review").unwrap();
+    assert!(review.allows_agent("a"));
+    assert!(!review.allows_agent("b"));
+    assert!(review.allows_source("dsh"));
+    assert!(!review.allows_source("omp"));
+}
+
+#[test]
+fn scalar_and_oversized_fleets_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = registry_path(dir.path(), "fleets = \"review\"\n");
+    assert!(matches!(
+        load(&path, owner_of(dir.path())),
+        Err(RegistryError::Invalid {
+            reason: Invalid::Shape { subject, expected },
+            ..
+        }) if subject == "`fleets`" && expected == "a table of at most 32 fleets"
+    ));
+
+    let many: String = (0..33)
+        .map(|index| format!("[fleets.f{index}]\n"))
+        .collect();
+    let reason = invalid(&many);
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "`fleets`");
+    assert_eq!(expected, "a table of at most 32 fleets");
 }
 
 #[test]

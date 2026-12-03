@@ -206,6 +206,7 @@ fn idle_session_closes_after_its_ttl() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -249,6 +250,7 @@ fn a_confirmed_but_unapproved_model_stays_unpublished() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: Some("fast".into()),
+                fleet: None,
             },
             ws.path(),
             "notify",
@@ -283,6 +285,7 @@ fn the_approved_multiword_model_publishes() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: Some("Gemini 3.8 Flash".into()),
+                fleet: None,
             },
             ws.path(),
             "notify",
@@ -320,6 +323,7 @@ fn start_deadline_fails_and_reclaims() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -370,6 +374,7 @@ fn busy_and_capacity_with_small_limits() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -409,7 +414,8 @@ fn busy_and_capacity_with_small_limits() {
                 &mut Quiet,
                 &Spawn::Source {
                     source: "peer".into(),
-                    role: None
+                    role: None,
+                    fleet: None,
                 },
                 ws.path(),
                 "echo",
@@ -464,6 +470,7 @@ fn cancel_races_and_reclaims() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -540,6 +547,7 @@ fn cancel_races_and_reclaims() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -608,6 +616,7 @@ fn cancel_binds_to_the_admitted_token() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -698,6 +707,7 @@ fn answer_budget_terminates_the_turn() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "answer 131072",
@@ -719,6 +729,7 @@ fn answer_budget_terminates_the_turn() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "answer 1048576",
@@ -881,6 +892,7 @@ fn facts_follow_one_turn() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "notify",
@@ -1125,6 +1137,7 @@ fn deadlines_report_their_phase() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "notify",
@@ -1178,6 +1191,7 @@ fn deadlines_report_their_phase() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -1251,6 +1265,7 @@ fn deadlines_report_their_phase() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -1521,6 +1536,7 @@ fn spawn_agent<'a>(
     let spawn = Spawn::Agent {
         name: name.to_string(),
         source: source.map(str::to_string),
+        fleet: None,
     };
     move || supervisor.spawn(&mut Quiet, &spawn, workspace, prompt, &|| false, None)
 }
@@ -1602,6 +1618,363 @@ fn an_unknown_or_disabled_agent_starts_no_worker() {
             "expected UnknownAgent for {name}, got {error}"
         );
     }
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+const FLEET_PROBE: &str = r#"
+[[agent]]
+name = "probe"
+description = "Probes bundles"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent]]
+name = "wide"
+description = "Outside the fleet"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[fleets.review]
+description = "Review only"
+agents = ["probe"]
+sources = ["peer"]
+"#;
+
+const FLEET_SEALED: &str = r#"
+[fleets.sealed]
+description = "Excludes peer"
+sources = ["dsh"]
+"#;
+
+const FLEET_NO_BINDING: &str = r#"
+[[agent]]
+name = "probe"
+description = "Only peer"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[fleets.sealed]
+description = "Excludes peer"
+sources = ["dsh"]
+"#;
+
+const FLEET_PIN: &str = r#"
+[sources.ghost]
+command = "acporter-no-such-binary-7f3a"
+args = []
+
+[[agent]]
+name = "pinned"
+description = "Two bindings"
+
+[[agent.bind]]
+source = "ghost"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[fleets.review]
+description = "Ghost only"
+sources = ["ghost"]
+"#;
+
+fn fleet_two_source_registry() -> String {
+    let mut text = source_table("second");
+    text.push_str(
+        r#"
+[[agent]]
+name = "probe"
+description = "Skips the excluded binding"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent.bind]]
+source = "second"
+set = [{ id = "mode", name = "Read-only" }]
+
+[fleets.review]
+description = "Second only"
+agents = ["probe"]
+sources = ["second"]
+"#,
+    );
+    text
+}
+
+fn spawn_agent_fleet<'a>(
+    supervisor: &'a Supervisor,
+    name: &str,
+    source: Option<&str>,
+    fleet: Option<&str>,
+    workspace: &'a Path,
+    prompt: &'a str,
+) -> impl Fn() -> Result<Turn, Fault> + 'a {
+    let spawn = Spawn::Agent {
+        name: name.to_string(),
+        source: source.map(str::to_string),
+        fleet: fleet.map(str::to_string),
+    };
+    move || supervisor.spawn(&mut Quiet, &spawn, workspace, prompt, &|| false, None)
+}
+
+fn an_unknown_fleet_starts_no_worker() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        FLEET_PROBE,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let raw = Spawn::Source {
+        source: "peer".into(),
+        role: None,
+        fleet: Some("nope".into()),
+    };
+    let error = bench
+        .supervisor
+        .spawn(&mut Quiet, &raw, ws.path(), "notify", &|| false, None)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::UnknownFleet),
+        "expected UnknownFleet for the raw spawn, got {error}"
+    );
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "probe",
+        None,
+        Some("nope"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::UnknownFleet),
+        "expected UnknownFleet for the agent spawn, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_raw_source_outside_the_fleet_starts_no_worker() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        FLEET_SEALED,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let raw = Spawn::Source {
+        source: "peer".into(),
+        role: None,
+        fleet: Some("sealed".into()),
+    };
+    let error = bench
+        .supervisor
+        .spawn(&mut Quiet, &raw, ws.path(), "notify", &|| false, None)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::NotInFleet),
+        "expected NotInFleet, got {error}"
+    );
+    let ghost = Spawn::Source {
+        source: "ghost".into(),
+        role: None,
+        fleet: Some("sealed".into()),
+    };
+    let error = bench
+        .supervisor
+        .spawn(&mut Quiet, &ghost, ws.path(), "notify", &|| false, None)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        "unknown_source",
+        "an unregistered source stays on the launcher path, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn an_agent_outside_the_fleet_starts_no_worker() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        FLEET_PROBE,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "wide",
+        None,
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::NotInFleet),
+        "expected NotInFleet, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn fleet_checks_follow_agent_checks() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &format!(
+            "{PROBE_AND_DISABLED}\n[fleets.review]\nagents = [\"probe\"]\nsources = [\"peer\"]\n"
+        ),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "missing",
+        None,
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::UnknownAgent),
+        "expected UnknownAgent before the fleet check, got {error}"
+    );
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "off",
+        None,
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::UnknownAgent),
+        "expected UnknownAgent for the disabled agent, got {error}"
+    );
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "missing",
+        None,
+        Some("nope"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::UnknownFleet),
+        "expected UnknownFleet first, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn an_unpinned_agent_skips_bindings_outside_the_fleet() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &fleet_two_source_registry(),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_agent_fleet(
+        &bench.supervisor,
+        "probe",
+        None,
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .expect("spawn over the allowed binding");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, "hello worldconfig:mode=read-only;");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].source, "second");
+    assert_eq!(status[0].agent.as_deref(), Some("probe"));
+    let handle = turn.handle.expect("handle");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+}
+
+fn no_permitted_binding_is_unavailable() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        FLEET_NO_BINDING,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "probe",
+        None,
+        Some("sealed"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::AgentUnavailable),
+        "expected AgentUnavailable, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_pinned_binding_never_escapes_the_fleet() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        FLEET_PIN,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "pinned",
+        Some("peer"),
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::NotInFleet),
+        "expected NotInFleet for the excluded pin, got {error}"
+    );
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "pinned",
+        Some("ghost"),
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::AgentUnavailable),
+        "expected AgentUnavailable for the ghost pin, got {error}"
+    );
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "pinned",
+        None,
+        Some("review"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(
+        matches!(error, Fault::AgentUnavailable),
+        "expected AgentUnavailable without a pin, got {error}"
+    );
     assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
@@ -1708,6 +2081,7 @@ fn a_cancelled_partial_bundle_reclaims_the_worker_without_a_prompt() {
     let spawn = Spawn::Agent {
         name: "probe".to_string(),
         source: None,
+        fleet: None,
     };
     let error = bench
         .supervisor
@@ -1844,6 +2218,7 @@ fn an_ordinary_worker_reaches_the_user_manager() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "manager-probe",
@@ -1983,6 +2358,7 @@ fn answer_bytes_survive_rejected_chunks_and_failures() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "answer 131072",
@@ -2008,6 +2384,7 @@ fn answer_bytes_survive_rejected_chunks_and_failures() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             over.path(),
             "answer 300000",
@@ -2041,6 +2418,7 @@ fn answer_bytes_survive_rejected_chunks_and_failures() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "saturate-permission",
@@ -2080,6 +2458,7 @@ fn answer_bytes_survive_rejected_chunks_and_failures() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "late 5000",
@@ -2108,6 +2487,7 @@ fn closed_emits_once_per_worker() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "notify",
@@ -2147,6 +2527,7 @@ fn closed_emits_once_per_worker() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "notify",
@@ -2177,6 +2558,7 @@ fn permission_outcomes_classify_every_path() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             ws.path(),
             "echo",
@@ -2234,6 +2616,7 @@ fn turn_counters_start_at_one_per_worker() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             first.path(),
             "notify",
@@ -2250,6 +2633,7 @@ fn turn_counters_start_at_one_per_worker() {
             &Spawn::Source {
                 source: "peer".into(),
                 role: None,
+                fleet: None,
             },
             second.path(),
             "notify",
@@ -2321,7 +2705,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 28] = [
+    let scenarios: [(&str, fn()); 35] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -2339,6 +2723,10 @@ fn main() {
             a_confirmed_but_unapproved_model_stays_unpublished,
         ),
         (
+            "a_pinned_binding_never_escapes_the_fleet",
+            a_pinned_binding_never_escapes_the_fleet,
+        ),
+        (
             "a_pinned_binding_never_falls_through",
             a_pinned_binding_never_falls_through,
         ),
@@ -2347,12 +2735,20 @@ fn main() {
             a_qualified_read_only_agent_never_writes_or_gets_approval,
         ),
         (
+            "a_raw_source_outside_the_fleet_starts_no_worker",
+            a_raw_source_outside_the_fleet_starts_no_worker,
+        ),
+        (
             "a_read_only_decline_reports_other",
             a_read_only_decline_reports_other,
         ),
         (
             "a_writable_agent_writes_the_workspace",
             a_writable_agent_writes_the_workspace,
+        ),
+        (
+            "an_agent_outside_the_fleet_starts_no_worker",
+            an_agent_outside_the_fleet_starts_no_worker,
         ),
         (
             "an_agent_starts_its_first_runnable_binding",
@@ -2371,8 +2767,16 @@ fn main() {
             an_unknown_or_disabled_agent_starts_no_worker,
         ),
         (
+            "an_unpinned_agent_skips_bindings_outside_the_fleet",
+            an_unpinned_agent_skips_bindings_outside_the_fleet,
+        ),
+        (
             "an_unqualified_read_only_binding_is_unavailable",
             an_unqualified_read_only_binding_is_unavailable,
+        ),
+        (
+            "an_unknown_fleet_starts_no_worker",
+            an_unknown_fleet_starts_no_worker,
         ),
         (
             "answer_budget_terminates_the_turn",
@@ -2394,6 +2798,14 @@ fn main() {
         ("closed_emits_once_per_worker", closed_emits_once_per_worker),
         ("deadlines_report_their_phase", deadlines_report_their_phase),
         ("facts_follow_one_turn", facts_follow_one_turn),
+        (
+            "fleet_checks_follow_agent_checks",
+            fleet_checks_follow_agent_checks,
+        ),
+        (
+            "no_permitted_binding_is_unavailable",
+            no_permitted_binding_is_unavailable,
+        ),
         (
             "permission_outcomes_classify_every_path",
             permission_outcomes_classify_every_path,
