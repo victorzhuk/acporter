@@ -268,6 +268,77 @@ fn agy_shaped_child_cannot_spawn_while_the_parent_can() {
     ok_of(client.call(close(ws.path(), &handle_of(parent)), CALL));
 }
 
+/// A dsh-shaped registration loads the bridge through the patch row the
+/// same way: the broker-owned child keeps its nested denial and the
+/// parent keeps spawning.
+#[test]
+#[ignore]
+fn dsh_shaped_child_cannot_spawn_while_the_parent_can() {
+    let home = private_dir();
+    let config = home.path().join(".dsh/profiles/acp/cordis.patch.yml");
+    let ws = private_dir();
+    let home_text = home.path().to_string_lossy().into_owned();
+    let config_text = config.to_string_lossy().into_owned();
+    let daemon = Daemon::start(
+        &["XDG_RUNTIME_DIR", "ACP_PEER_HOST_CONFIG"],
+        &[("HOME", &home_text), ("ACP_PEER_HOST_CONFIG", &config_text)],
+        &[],
+    );
+
+    fs::create_dir_all(config.parent().expect("dsh profile directory"))
+        .expect("dsh profile directory created");
+    fs::write(
+        &config,
+        format!(
+            "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '{}'\n        args:\n          - stdio-bridge\n",
+            env!("CARGO_BIN_EXE_acporter")
+        ),
+    )
+    .expect("host registration written");
+    assert!(
+        config.is_file(),
+        "the dsh destination is missing: {}",
+        config.display()
+    );
+
+    let mut client = daemon.client();
+    let reply = ok_of(client.call(spawn(ws.path(), "peer", "controls"), CALL));
+    let answer = reply["answer"]
+        .as_str()
+        .expect("the controls turn answers")
+        .to_string();
+    let fields: Vec<&str> = answer.split('|').collect();
+    assert_eq!(fields.len(), 5, "the controls answer is complete: {answer}");
+    assert_eq!(
+        fields[0], "controls:bridge:4:nested_spawn",
+        "the dsh-shaped bridge child keeps its spawn refusal: {answer}"
+    );
+    let worker: u64 = fields[1]
+        .parse()
+        .unwrap_or_else(|error| panic!("the snapshot carries the worker id: {answer} ({error})"));
+    assert_eq!(
+        &fields[2..],
+        ["nested_control", "nested_control", "nested_control"],
+        "the worker cannot control itself: {answer}"
+    );
+
+    let listed = ok_of(client.call(status(ws.path()), CALL));
+    let sessions = listed["sessions"]
+        .as_array()
+        .expect("the status lists sessions");
+    assert_eq!(
+        sessions.len(),
+        1,
+        "only the worker session remains: {sessions:?}"
+    );
+
+    ok_of(client.call(message(ws.path(), worker, "reply parent"), CALL));
+    ok_of(client.call(kill(ws.path(), worker), CALL));
+
+    let parent = ok_of(client.call(spawn(ws.path(), "peer", "echo"), CALL));
+    ok_of(client.call(close(ws.path(), &handle_of(parent)), CALL));
+}
+
 /// A droid-shaped registration with exact fleet arguments sends a
 /// fleet-scoped spawn from inside a broker-owned worker. The nested gate
 /// answers first (`nested_spawn`, not `not_in_fleet`) even though the

@@ -2777,18 +2777,20 @@ fn fleet_downgrade_restores_the_bare_registration() {
                 } else {
                     home.path().join(".pi/agent")
                 };
+                let file = if host == "agy" {
+                    "mcp_config.json"
+                } else {
+                    "mcp.json"
+                };
                 fs::create_dir_all(&dir).expect("config directory");
-                (
-                    dir.join("mcp_config.json"),
-                    fleet.to_string(),
-                    bare.to_string(),
-                    None,
-                )
+                (dir.join(file), fleet.to_string(), bare.to_string(), None)
             }
             "codex" => {
                 let codex = home.path().join(".codex");
                 fs::create_dir_all(&codex).expect("codex home");
-                let legacy = "[mcp_servers.legacy]\ncommand = \"/bin/true\"\nargs = []\n[features]\nfoo = \"bar\"\n";
+                // Codex rejects a non-boolean `features` value when it
+                // loads the bootstrap configuration.
+                let legacy = "[mcp_servers.legacy]\ncommand = \"/bin/true\"\nargs = []\n[features]\nfoo = true\n";
                 let fleet = format!(
                     "[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\", \"--fleet\", \"review\"]\n{legacy}"
                 );
@@ -2824,11 +2826,14 @@ fn fleet_downgrade_restores_the_bare_registration() {
         };
         fs::write(&destination, &fleet_text).expect("fleet registration written");
 
+        let mut fleet_verify_args: Vec<&str> = vec!["setup", host, "--verify"];
+        fleet_verify_args.extend_from_slice(profile);
+        fleet_verify_args.extend(["--fleet", "review"]);
         let mut verify_args: Vec<&str> = vec!["setup", host, "--verify"];
         verify_args.extend_from_slice(profile);
         let fleet_env = [("XDG_RUNTIME_DIR", fleet_runtime.as_str())];
         let before = stat(&destination);
-        let verified = run(home.path(), &verify_args, &fleet_env);
+        let verified = run(home.path(), &fleet_verify_args, &fleet_env);
         assert_eq!(
             verified.status.code(),
             Some(0),
@@ -2839,11 +2844,6 @@ fn fleet_downgrade_restores_the_bare_registration() {
         assert_eq!(stat(&destination), before, "{host} fleet verify wrote");
 
         fs::write(&destination, &bare_text).expect("bare registration written");
-        assert_eq!(
-            fs::read_to_string(&destination).expect("the bare registration reads"),
-            bare_text,
-            "{host} downgrade wrote something else"
-        );
         let restored = stat(&destination);
         let bare_env = [("XDG_RUNTIME_DIR", bare_runtime.as_str())];
         let bare = run(home.path(), &verify_args, &bare_env);
@@ -2878,11 +2878,90 @@ fn fleet_downgrade_restores_the_bare_registration() {
             "{host} fleet verify after the downgrade: {}",
             stderr_of(&refused)
         );
+        // The downgraded registration is bare, so the requested fleet
+        // launch conflicts with the stored argv and setup refuses before
+        // it consults the daemon: `unknown_fleet` is a daemon fault and
+        // this state never reaches one.
         let text = stderr_of(&refused);
-        assert!(text.contains("unknown_fleet"), "{host}: {text}");
+        assert!(
+            text.contains("already registers acporter with a different command"),
+            "{host}: {text}"
+        );
         assert_eq!(stat(&destination), restored, "{host} fleet refuse wrote");
         println!("SETUP_RECORD | {host} downgrade | {version} | bare registered");
     }
+}
+
+/// A fleet registration that turns bare during the native readback still
+/// verifies without the re-check after it: the fake reader names the
+/// fleet launch, so only the re-classification catches the lost fleet.
+/// The refusal names the destination and keeps the intervening bare edit.
+#[test]
+#[ignore]
+fn fleet_verify_refuses_a_registration_changed_during_the_readback() {
+    let fleet_dir = support::private_dir();
+    let mut fleet_daemon = support::Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(fleet_dir.path()),
+        "\n[fleets.review]\ndescription = \"Review fleet\"\n",
+    );
+    fleet_daemon.await_ready();
+    let runtime = fleet_daemon
+        .runtime
+        .to_str()
+        .expect("utf-8 runtime")
+        .to_owned();
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_agent_fixture(
+        home.path(),
+        ".pi/agent",
+        &json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge", "--fleet", "review"]}}})
+            .to_string(),
+    );
+    let bare =
+        json!({"mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge"]}}}).to_string();
+    let listed = json!({
+        "servers": [{
+            "name": "acporter",
+            "enabled": true,
+            "state": "connected",
+            "transport": format!("{EXE} stdio-bridge --fleet review"),
+            "source": destination.to_string_lossy(),
+            "tools": ["acp_spawn", "acp_send", "acp_close", "acp_status"],
+        }],
+    })
+    .to_string();
+    let body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$ACP_REWRITE\" > \"$HOME/.pi/agent/mcp.json\"\ncat <<'EOF'\n{listed}\nEOF\n"
+    );
+    let bin = write_fake(home.path(), "pi", &body);
+    let path = path_with(&bin);
+    let output = run(
+        home.path(),
+        &["setup", "pi", "--verify", "--fleet", "review"],
+        &[
+            ("PATH", path.as_str()),
+            ("ACP_REWRITE", bare.as_str()),
+            ("XDG_RUNTIME_DIR", runtime.as_str()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "verify wrote stdout");
+    let text = stderr_of(&output);
+    assert!(
+        text.contains("already registers acporter with a different command"),
+        "{text}"
+    );
+    assert!(
+        text.contains(destination.to_str().expect("utf-8 destination")),
+        "{text}"
+    );
+    let kept = fs::read_to_string(&destination).expect("rewritten destination");
+    assert_eq!(kept, format!("{bare}\n"), "the intervening edit was lost");
 }
 
 /// One omp fixture table with the given launch arguments.

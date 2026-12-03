@@ -415,7 +415,7 @@ mod tests {
         let text = droid.register(&test_fleet_registration());
         let expected = format!(
             "1. Register: merge this member into \"mcpServers\" of {}.",
-            droid.destination().display()
+            home.path().join(".factory/mcp.json").display()
         );
         assert!(text.contains(&expected), "{text}");
         assert!(text.contains("\"acporter\": {"), "{text}");

@@ -2219,9 +2219,14 @@ fn a_fleet_bridge_without_a_catalog_answer_never_retries_unscoped() {
     let ws = private_dir();
     let frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let (runtime, stop, server) = recording_runtime(
-        "{\"ok\":{\"revision\":1,\"build\":\"fixture\",\"spawnAgent\":true,\"fleets\":true}}\n"
+        "{\"ok\":{\"revision\":1,\"build\":\"fixture\",\"spawnAgent\":true,\"fleets\":true}}"
             .to_owned(),
         Arc::clone(&frames),
+    );
+    let socket = runtime.path().join("acporter.sock");
+    assert!(
+        wait_until(AWAIT, || UnixStream::connect(&socket).is_ok()),
+        "the recording socket accepts connections"
     );
     let bridge = Bridge::start_on_in(&daemon, runtime.path(), ws.path(), &["--fleet", "review"]);
 
@@ -2230,6 +2235,9 @@ fn a_fleet_bridge_without_a_catalog_answer_never_retries_unscoped() {
         assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
         assert_eq!(spawn_description(&listed), SPAWN_BASE);
     }
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the recording server stops");
 
     let catalog: Vec<Value> = frames
         .lock()
@@ -2247,9 +2255,6 @@ fn a_fleet_bridge_without_a_catalog_answer_never_retries_unscoped() {
         catalog.iter().all(|frame| frame["fleet"] == "review"),
         "every catalog request stays scoped: {catalog:?}"
     );
-
-    stop.store(true, Ordering::Relaxed);
-    server.join().expect("the recording server stops");
 }
 
 /// The fleet listing follows the live daemon like the base one: base

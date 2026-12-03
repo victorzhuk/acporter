@@ -400,9 +400,10 @@ fn every_command_has_a_help_page() {
                     "{name} misses --fleet <NAME>"
                 );
             }
-            if name == "agents" {
+            if matches!(name, "agents" | "spawn") {
+                let prefixed = format!("acporter --json {name} [--fleet <NAME>]");
                 assert!(
-                    stdout.contains("acporter --json agents [--fleet <NAME>]"),
+                    stdout.contains(&prefixed),
                     "{name} misses the global --json prefixed synopsis"
                 );
             }
