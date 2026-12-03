@@ -437,7 +437,7 @@ fn modern_request(
             Ok(mcp::tools_list_result(true, &tools_value()))
         }
         "tools/call" => call(server, params),
-        other => Err(McpError::method_not_found("Method not found")),
+        _ => Err(McpError::method_not_found("Method not found")),
     }
 }
 
@@ -469,7 +469,7 @@ fn legacy_request(
                 call(server, params)
             }
         }
-        other => Err(McpError::method_not_found("Method not found")),
+        _ => Err(McpError::method_not_found("Method not found")),
     }
 }
 

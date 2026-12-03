@@ -1023,7 +1023,15 @@ mod tests {
     }
 
     fn observation(seq: u64, key: Option<&str>) -> Value {
-        let mut value = observation_base("tool_call", key, Some("peer"), Some(1), None, None, 0);
+        let mut value = observation_base(
+            "tool_call",
+            key,
+            Some("peer"),
+            Some(1),
+            Some("reviewer"),
+            Some("omp"),
+            1,
+        );
         value["seq"] = json!(seq);
         value
     }
@@ -1103,6 +1111,14 @@ mod tests {
                 "invalid finding",
             ),
             (
+                r#"{"type":"finding","seq":1,"rule":"x","severity":"info","evidence":{},"agent":"other"}"#,
+                "invalid finding",
+            ),
+            (
+                r#"{"type":"finding","seq":1,"rule":"x","severity":"info","evidence":{},"controller":"droid"}"#,
+                "invalid finding",
+            ),
+            (
                 r#"{"type":"finding","seq":1,"rule":"Bad Rule","severity":"info","evidence":{}}"#,
                 "invalid rule",
             ),
@@ -1146,6 +1162,8 @@ mod tests {
         assert_eq!(finding.severity, "info");
         assert_eq!(finding.key.as_deref(), Some("ws"));
         assert_eq!(finding.source.as_deref(), Some("peer"));
+        assert_eq!(finding.agent.as_deref(), Some("reviewer"));
+        assert_eq!(finding.controller.as_deref(), Some("omp"));
         assert_eq!(finding.evidence["a"], 1);
     }
 

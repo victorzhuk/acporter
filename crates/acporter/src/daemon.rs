@@ -814,7 +814,12 @@ impl Connection {
     /// One snapshot reply shared by both audiences: the operator shape,
     /// or the analyst's fail-closed projection of it.
     fn reply_snapshot(self: &Arc<Self>, id: u64, cwd: Option<&str>, analyst: bool) {
-        let scope = match self.shared.collector.scope(cwd) {
+        let resolved = if analyst {
+            self.shared.collector.resolve(cwd)
+        } else {
+            self.shared.collector.scope(cwd)
+        };
+        let scope = match resolved {
             Ok(scope) => scope,
             Err(()) => {
                 let _ = self.write(&invalid_workspace(id), Class::Observation);
@@ -852,14 +857,21 @@ impl Connection {
                 }
                 Some(key.to_owned())
             }
-            None => match self.shared.collector.scope(cwd.as_deref()) {
-                Ok(Scope::Workspace { key, .. }) => Some(key),
-                Ok(Scope::Daemon) => None,
-                Err(()) => {
-                    let _ = self.write(&invalid_workspace(id), Class::Observation);
-                    return;
+            None => {
+                let resolved = if analyst {
+                    self.shared.collector.resolve(cwd.as_deref())
+                } else {
+                    self.shared.collector.scope(cwd.as_deref())
+                };
+                match resolved {
+                    Ok(Scope::Workspace { key, .. }) => Some(key),
+                    Ok(Scope::Daemon) => None,
+                    Err(()) => {
+                        let _ = self.write(&invalid_workspace(id), Class::Observation);
+                        return;
+                    }
                 }
-            },
+            }
         };
         let query = match cursor {
             Some(cursor) => history::Query::Next {
@@ -951,7 +963,9 @@ impl Connection {
                     let _ = self.write(&invalid_workspace(id), Class::Observation);
                     return;
                 }
-                match self.shared.collector.scope(cwd_text) {
+                // Events are an analyst surface: resolution never
+                // registers the workspace.
+                match self.shared.collector.resolve(cwd_text) {
                     Ok(Scope::Workspace { key, .. }) => Some(key),
                     Ok(Scope::Daemon) => None,
                     Err(()) => {
@@ -1045,14 +1059,17 @@ impl Connection {
                 return;
             }
             Err(journal::ReplayError::ExpiredCursor) => {
-                let _ = self.write(
-                    &ipc::error(
-                        Some(id),
+                // Without a cursor an expired view can only mean storage
+                // failed behind the scan; a continuation keeps its code.
+                let (code, message) = if cursor.is_none() {
+                    ("journal_unavailable", "the event journal is unavailable")
+                } else {
+                    (
                         "expired_cursor",
                         "retention removed the page this cursor points to; start a fresh query",
-                    ),
-                    Class::Observation,
-                );
+                    )
+                };
+                let _ = self.write(&ipc::error(Some(id), code, message), Class::Observation);
                 return;
             }
         };

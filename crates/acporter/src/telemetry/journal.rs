@@ -6,7 +6,10 @@
 //! writer in sequence order. A full queue counts drops, and one gap
 //! envelope for the lost run is enqueued before any later line; the idle
 //! tick and the clean stop flush producer loss even without later traffic,
-//! so stranded loss is never silent. The writer thread owns the segment
+//! so stranded loss is never silent. Shutdown closes the intake and queues
+//! the writer's stop under the producer lock, so a publish that obtains
+//! that lock after shutdown started turns into counted loss instead of a
+//! line behind the stop command. The writer thread owns the segment
 //! files: every name is checked for symlinks, non-regular types, foreign
 //! ownership and group-readable modes before it is opened, fresh segments
 //! are created exclusively, and the open descriptor is verified after the
@@ -20,7 +23,9 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -129,11 +134,13 @@ pub(crate) enum Command {
 
 /// Producer-side bookkeeping under the collector's order lock: the queue
 /// sender, the last enqueued sequence and the drops waiting for their gap
-/// envelope.
+/// envelope. `closed` is set under this same lock before the writer's Stop
+/// is queued, so no publish can enqueue behind it.
 struct Producer {
     commands: SyncSender<Command>,
     last_seq: Option<u64>,
     pending_lost: u64,
+    closed: bool,
 }
 
 impl Producer {
@@ -198,6 +205,9 @@ pub(crate) struct Journal {
     /// The serialized-line cap, enforced before a line enters the queue.
     max_line: usize,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
+    /// The writer's completion signal, so the stop wait shares the stop
+    /// deadline instead of an unbounded join.
+    done: Mutex<Option<Receiver<()>>>,
 }
 
 impl Journal {
@@ -239,7 +249,9 @@ impl Journal {
             commands,
             last_seq: None,
             pending_lost: 0,
+            closed: false,
         }));
+        let (done, writer_done) = channel();
         let max_line = caps.max_line;
         let mut writer = Writer {
             instance,
@@ -250,6 +262,7 @@ impl Journal {
             status: Arc::clone(&status),
             dropped: Arc::clone(&dropped),
             producer: Arc::clone(&producer),
+            done,
             unavailable: false,
             active: None,
             reopen: None,
@@ -277,6 +290,7 @@ impl Journal {
             scan,
             max_line,
             handle: Mutex::new(handle),
+            done: Mutex::new(Some(writer_done)),
         });
         (journal, pending_incoming)
     }
@@ -291,15 +305,24 @@ impl Journal {
         }
         let seq = observation.get("seq").and_then(Value::as_u64);
         let line = observation.to_string();
+        let mut producer = self.producer.lock().expect("journal producer");
+        if producer.closed {
+            // Shutdown holds this same lock and has already queued the
+            // writer's Stop, so no line may follow it. The late loss joins
+            // the pending gap, which the writer still drains when it sits
+            // behind a Stop it is yet to process.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            producer.pending_lost = producer.pending_lost.saturating_add(1);
+            producer.flush();
+            return;
+        }
         if line.len() + 1 > self.max_line {
             // The oversized line never enters the queue, so the ordered
             // loss keeps naming the last line that did.
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            let mut producer = self.producer.lock().expect("journal producer");
             producer.pending_lost = producer.pending_lost.saturating_add(1);
             return;
         }
-        let mut producer = self.producer.lock().expect("journal producer");
         if !producer.flush() {
             // The gap for the older loss is still stuck in a full queue, so
             // this line must not overtake it: record the line as lost too.
@@ -341,31 +364,54 @@ impl Journal {
     }
 
     /// Stops publishing, flushes the ordered producer loss, lets the writer
-    /// drain the queue and the pending gap, and joins the writer thread.
-    /// Later calls do nothing.
+    /// drain the queue and the pending gap, and joins the writer thread
+    /// within the same deadline. Later calls do nothing.
     pub(crate) fn stop(&self) {
         self.available.store(false, Ordering::Relaxed);
         let handle = self.handle.lock().expect("journal handle").take();
-        let Some(handle) = handle else {
-            return;
-        };
         let deadline = Instant::now() + Duration::from_secs(5);
-        {
+        let delivered = {
             let mut producer = self.producer.lock().expect("journal producer");
+            // Intake closes under the same lock that enqueues Stop, so a
+            // publish that obtains this lock after shutdown started can
+            // never enqueue behind the writer's stop command.
+            producer.closed = true;
             while !producer.flush() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
-            let delivered = loop {
-                match producer.commands.try_send(Command::Stop) {
-                    Ok(()) => break true,
-                    Err(TrySendError::Full(_)) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(10));
+            let mut delivered = false;
+            if handle.is_some() {
+                delivered = loop {
+                    match producer.commands.try_send(Command::Stop) {
+                        Ok(()) => break true,
+                        Err(TrySendError::Full(_)) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break false,
                     }
-                    Err(_) => break false,
+                };
+            }
+            delivered
+        };
+        if let Some(handle) = handle
+            && delivered
+        {
+            // The writer signals its own completion, so this wait shares
+            // the stop deadline instead of parking in an unbounded join
+            // behind a stalled segment write.
+            let finished = match self.done.lock().expect("journal done").take() {
+                Some(done) => {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or_default();
+                    match done.recv_timeout(remaining) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
+                        Err(RecvTimeoutError::Timeout) => false,
+                    }
                 }
+                None => false,
             };
-            drop(producer);
-            if delivered {
+            if finished {
                 let _ = handle.join();
             }
         }
@@ -429,8 +475,7 @@ impl Journal {
             // needs the storage it points into, and anything else unsafe
             // stays unavailable.
             Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && request.prefix.is_none() =>
+                if error.kind() == std::io::ErrorKind::NotFound && request.prefix.is_none() =>
             {
                 return Ok(ReplayPage {
                     prefix: self.scan.sample(),
@@ -445,18 +490,23 @@ impl Journal {
             _ => return Err(ReplayError::Unavailable),
         }
         let mut segments: Vec<(u64, PathBuf)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let Some(ms) = parse_segment_name(&entry.file_name().to_string_lossy()) else {
-                    continue;
-                };
-                let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                    continue;
-                };
-                if !segment_accepted(&metadata, self.scan.uid) {
-                    continue;
+        // A failing listing or entry read is reported rather than mistaken
+        // for an empty journal. A foreign or otherwise unsafe entry stays
+        // excluded exactly as before, and one pruned after the listing is
+        // simply gone.
+        let entries = fs::read_dir(&root).map_err(|_| ReplayError::Unavailable)?;
+        for entry in entries {
+            let entry = entry.map_err(|_| ReplayError::Unavailable)?;
+            let Some(ms) = parse_segment_name(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) if segment_accepted(&metadata, self.scan.uid) => {
+                    segments.push((ms, entry.path()));
                 }
-                segments.push((ms, entry.path()));
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(ReplayError::Unavailable),
             }
         }
         segments.sort_unstable_by_key(|(ms, _)| *ms);
@@ -549,6 +599,9 @@ struct Writer {
     status: Arc<Mutex<Status>>,
     dropped: Arc<AtomicU64>,
     producer: Arc<Mutex<Producer>>,
+    /// Signals writer completion so the stop path waits with a deadline
+    /// instead of parking in an unbounded join behind a stalled write.
+    done: Sender<()>,
     unavailable: bool,
     active: Option<Active>,
     /// The recovered segment the first append reopens instead of rolling a
@@ -585,6 +638,9 @@ impl Writer {
             }
         }
         self.prune((self.clock)(), 0);
+        // The stop path waits on this signal with a deadline instead of an
+        // unbounded join.
+        let _ = self.done.send(());
     }
 
     fn recover(&mut self) {
@@ -1217,8 +1273,7 @@ fn key_newer(
     (a_at, a_instance, a_seq, a_segment, a_offset): (u64, &str, Option<u64>, u64, u64),
     (b_at, b_instance, b_seq, b_segment, b_offset): (u64, &str, Option<u64>, u64, u64),
 ) -> Cmp {
-    b_at
-        .cmp(&a_at)
+    b_at.cmp(&a_at)
         .then_with(|| b_instance.cmp(a_instance))
         .then_with(|| match (a_seq, b_seq) {
             (Some(a), Some(b)) => b.cmp(&a),
@@ -1343,24 +1398,32 @@ impl Accum {
 /// handing each line's true start offset and bytes to `line`. `cap`
 /// bounds the read at a frozen prefix length; a partial write inside the
 /// cap has its newline outside it and is never reported. The path and
-/// the open descriptor are vetted like every other open, so a non-regular
-/// or foreign entry is neither read nor waited on.
+/// the open descriptor are vetted like every other open, and a segment
+/// the listing already accepted that fails a check here is an error, so
+/// a replaced or loosened entry fails the page instead of hiding its
+/// rows behind a clean partial result.
 fn scan_segment(
     path: &Path,
     uid: u32,
     cap: Option<u64>,
     max_line: usize,
-    mut line: impl FnMut(u64, &[u8]),
+    line: impl FnMut(u64, &[u8]),
 ) -> std::io::Result<()> {
     if !segment_accepted(&fs::symlink_metadata(path)?, uid) {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe segment",
+        ));
     }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     if !segment_accepted(&file.metadata()?, uid) {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe segment",
+        ));
     }
     let mut reader = BufReader::with_capacity(READ_BUF, file.take(cap.unwrap_or(u64::MAX)));
     scan_lines(&mut reader, max_line, line)?;
@@ -1467,24 +1530,25 @@ fn producer_measure(name: &str, value: &Value) -> Option<Value> {
     }
 }
 
+/// The label text a projection keeps: non-empty, control-free and inside
+/// the field's safe shape.
+fn kept_label(text: &str, safe: impl Fn(&str) -> bool) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_control) && safe(text)
+}
+
 /// The `string | null` projection of one label. A non-string fails the
 /// row; a string outside the `safe` shape nulls out, so a stored path,
 /// control sequence or unknown name cannot ride into an analyst field.
 fn label_or_null(value: Option<&Value>, safe: impl Fn(&str) -> bool) -> Option<Value> {
     match value {
         None | Some(Value::Null) => Some(Value::Null),
-        Some(Value::String(text)) => {
-            let keep = !text.is_empty() && !text.chars().any(char::is_control) && safe(text);
-            Some(if keep { json!(text) } else { Value::Null })
-        }
+        Some(Value::String(text)) => Some(if kept_label(text, safe) {
+            json!(text)
+        } else {
+            Value::Null
+        }),
         Some(_) => None,
     }
-}
-
-/// The source registry permits multiword, unbounded names, so only
-/// structural hygiene applies: no path separators, no controls.
-fn safe_source(text: &str) -> bool {
-    !text.contains('/') && !text.contains('\\')
 }
 
 /// The agent name shape of `session::registry`: lower-case words with
@@ -1502,7 +1566,9 @@ fn safe_controller(text: &str) -> bool {
 }
 
 /// Whether one stored or projected row satisfies the request's scope and
-/// filters.
+/// filters. An exact label filter compares the label the projection would
+/// emit, so a stored label that nulls out never matches and no page can
+/// carry a nulled label behind its own filter.
 fn row_matches(value: &Value, request: &ReplayRequest) -> bool {
     let present = |name: &str, want: &Option<String>| -> bool {
         match want {
@@ -1510,10 +1576,19 @@ fn row_matches(value: &Value, request: &ReplayRequest) -> bool {
             Some(want) => value.get(name).and_then(Value::as_str) == Some(want.as_str()),
         }
     };
+    let label = |name: &str, safe: &dyn Fn(&str) -> bool, want: &Option<String>| -> bool {
+        match want {
+            None => true,
+            Some(want) => match value.get(name).and_then(Value::as_str) {
+                Some(text) if kept_label(text, safe) => text == want.as_str(),
+                _ => false,
+            },
+        }
+    };
     if !present("workspace", &request.key)
-        || !present("source", &request.source)
-        || !present("agent", &request.agent)
-        || !present("controller", &request.controller)
+        || !label("source", &super::safe_source, &request.source)
+        || !label("agent", &safe_agent, &request.agent)
+        || !label("controller", &safe_controller, &request.controller)
         || !present("instance", &request.instance)
         || !present("kind", &request.kind)
     {
@@ -1578,7 +1653,10 @@ fn project_event(value: Value, request: &ReplayRequest) -> Option<Value> {
         }
     }
     if let Some(value) = stored.get("source") {
-        row.insert("source".into(), label_or_null(Some(value), safe_source)?);
+        row.insert(
+            "source".into(),
+            label_or_null(Some(value), super::safe_source)?,
+        );
     }
     if let Some(value) = stored.get("agent") {
         row.insert("agent".into(), label_or_null(Some(value), safe_agent)?);
@@ -1675,8 +1753,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        Caps, Clock, Command, Journal, ReplayError, ReplayPage, ReplayRequest, Writer, project_event,
-        real_clock, segment_name,
+        Caps, Clock, Command, Journal, MAX_LINE, ReplayError, ReplayPage, ReplayRequest, Writer,
+        project_event, real_clock, scan_segment, segment_name,
     };
     use crate::endpoint::current_uid;
 
@@ -1870,7 +1948,10 @@ mod tests {
         let projected = project_event(stored, &replay_request(10)).expect("the row");
         assert_eq!(projected["workspace"], json!("abc123"));
         assert_eq!(projected["at"], json!("1970-01-01T00:00:01.005Z"));
-        assert_eq!(projected["measure"], json!({ "warm": true, "elapsedMs": 12 }));
+        assert_eq!(
+            projected["measure"],
+            json!({ "warm": true, "elapsedMs": 12 })
+        );
         assert_eq!(projected.get("path"), None);
 
         let masked = project_event(
@@ -2014,14 +2095,8 @@ mod tests {
     fn a_missing_lazy_directory_is_an_empty_first_page() {
         let dir = tempfile::tempdir().expect("the temp dir");
         let root = dir.path().join("journal");
-        let journal = Journal::producer_only(
-            INSTANCE,
-            Some(root),
-            uid(),
-            stable_caps(),
-            real_clock(),
-        )
-        .0;
+        let journal =
+            Journal::producer_only(INSTANCE, Some(root), uid(), stable_caps(), real_clock()).0;
         let page = journal.replay(&replay_request(10)).expect("the page");
         assert!(page.rows.is_empty());
         assert_eq!(page.retained_from, None);
@@ -2037,12 +2112,15 @@ mod tests {
     }
 
     #[test]
-    fn replay_skips_an_unsafe_segment_without_failing() {
+    fn replay_excludes_a_known_unsafe_segment() {
         let (dir, root) = private_root();
         seed_segment(&root, 1000, &[row(1, 1005, "turn_started", Value::Null)]);
         let foreign = root.join(segment_name(500));
-        fs::write(&foreign, row(0, 500, "turn_started", Value::Null).to_string())
-            .expect("the segment");
+        fs::write(
+            &foreign,
+            row(0, 500, "turn_started", Value::Null).to_string(),
+        )
+        .expect("the segment");
         fs::set_permissions(&foreign, fs::Permissions::from_mode(0o644)).expect("the mode");
         let journal = Journal::producer_only(
             INSTANCE,
@@ -2061,15 +2139,82 @@ mod tests {
     }
 
     #[test]
-    fn the_committed_prefix_publishes_and_samples_as_one_pair() {
+    fn a_listed_segment_turned_unsafe_fails_the_scan() {
+        let (dir, root) = private_root();
+        let path = root.join(segment_name(1000));
+        let body = format!("{}\n", row(1, 1005, "turn_started", Value::Null));
+        fs::write(&path, body).expect("the segment");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("the mode");
+        let mut lines = 0;
+        scan_segment(&path, uid(), None, MAX_LINE, |_offset, _bytes| lines += 1)
+            .expect("the accepted segment");
+        assert_eq!(lines, 1);
+        let err = scan_segment(&path, uid() ^ 1, None, MAX_LINE, |_, _| {
+            panic!("a segment with a mismatched owner must not be read");
+        })
+        .expect_err("the segment owner differs from the journal owner");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // The listing accepted this segment; once a safety check fails, the
+        // scan fails with it instead of returning a clean partial page.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("the mode");
+        assert!(
+            scan_segment(&path, uid(), None, MAX_LINE, |_offset, _bytes| panic!(
+                "no line may be read behind a failed check"
+            ))
+            .is_err()
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn an_exact_label_filter_matches_only_projected_labels() {
+        let (dir, root) = private_root();
+        let mut escaped = row(1, 1005, "turn_started", Value::Null);
+        escaped["source"] = json!("../escape");
+        let mut named = row(2, 1005, "turn_started", Value::Null);
+        named["source"] = json!("codex");
+        let mut slashed = row(3, 1005, "turn_started", Value::Null);
+        slashed["source"] = json!("a/b");
+        seed_segment(&root, 1000, &[escaped, named, slashed]);
         let journal = Journal::producer_only(
             INSTANCE,
-            None,
+            Some(root.clone()),
             uid(),
             stable_caps(),
             real_clock(),
         )
         .0;
+        journal.seed_prefix(1000, 1 << 20);
+
+        // The filter naming a stored label the projection nulls matches
+        // nothing: no row may surface carrying `source: null` behind its
+        // own filter.
+        let mut request = replay_request(10);
+        request.source = Some("a/b".to_owned());
+        let page = journal.replay(&request).expect("the page");
+        assert!(page.rows.is_empty());
+        assert_eq!(page.floor, 0);
+
+        // The safe label keeps its row and its value.
+        let mut request = replay_request(10);
+        request.source = Some("codex".to_owned());
+        let page = journal.replay(&request).expect("the page");
+        assert_eq!(seqs(&page), [2]);
+        assert_eq!(page.rows[0]["source"], json!("codex"));
+
+        // Without a filter the unsafe stored labels emit nulled.
+        let page = journal.replay(&replay_request(10)).expect("the page");
+        assert_eq!(seqs(&page), [3, 2, 1]);
+        assert_eq!(page.rows[0]["source"], Value::Null);
+        assert_eq!(page.rows[1]["source"], json!("codex"));
+        assert_eq!(page.rows[2]["source"], Value::Null);
+        drop(journal);
+        drop(dir);
+    }
+
+    #[test]
+    fn the_committed_prefix_publishes_and_samples_as_one_pair() {
+        let journal = Journal::producer_only(INSTANCE, None, uid(), stable_caps(), real_clock()).0;
         journal.seed_prefix(1000, 100);
         assert_eq!(journal.prefix_sample(), (1000, 100));
         journal.add_prefix_bytes(50);
@@ -2227,6 +2372,7 @@ mod tests {
             status: Arc::clone(&journal.status),
             dropped: Arc::clone(&journal.dropped),
             producer: Arc::clone(&journal.producer),
+            done: std::sync::mpsc::channel().0,
             unavailable: false,
             active: None,
             reopen: None,
@@ -2817,6 +2963,51 @@ mod tests {
     }
 
     #[test]
+    fn stop_closes_intake_and_a_late_publish_becomes_an_ordered_gap() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let caps = Caps {
+            queue: 4,
+            max_line: 4096,
+            journal_bytes: u64::MAX / 2,
+            retention_ms: u64::MAX / 2,
+        };
+        let (journal, incoming) = Journal::producer_only(
+            INSTANCE,
+            Some(scratch.path().to_path_buf()),
+            uid(),
+            caps,
+            real_clock(),
+        );
+        for seq in 1..=3 {
+            journal.publish(&observation(seq, now_ms()));
+        }
+        journal.stop();
+        // Simulate the publish whose availability check preceded the stop:
+        // it obtains the producer lock after shutdown started, so the
+        // closed flag decides, not the queue.
+        journal
+            .available
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        journal.publish(&observation(9, now_ms()));
+        assert_eq!(journal.health().dropped, 1);
+        let mut seen: Vec<u64> = Vec::new();
+        let mut gap: Option<(Option<u64>, Option<u64>)> = None;
+        while let Ok(command) = incoming.recv_timeout(Duration::from_millis(200)) {
+            match command {
+                Command::Line { line, .. } => seen.push(
+                    serde_json::from_str::<Value>(&line).expect("the line")["seq"]
+                        .as_u64()
+                        .expect("the seq"),
+                ),
+                Command::Gap { after_seq, lost } => gap = Some((after_seq, lost)),
+                Command::Stop => panic!("no stop command is queued without a writer"),
+            }
+        }
+        assert_eq!(seen, vec![1, 2, 3]);
+        assert_eq!(gap, Some((Some(3), Some(1))));
+    }
+
+    #[test]
     fn idle_tick_flushes_producer_loss_without_later_traffic() {
         let dir = tempfile::tempdir().expect("scratch");
         let root = dir.path().join("journal");
@@ -2945,6 +3136,37 @@ mod tests {
         assert_eq!(gap["kind"], "gap");
         assert_eq!(gap["measure"]["afterSeq"], 7);
         assert_eq!(journal.health().gaps, 1);
+    }
+
+    #[test]
+    fn a_publish_after_stop_counts_as_dropped_without_a_line() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let root = dir.path().join("journal");
+        let journal = Journal::start_for_test(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            Caps::PRODUCTION,
+            real_clock(),
+        );
+        for seq in 1..=10 {
+            journal.publish(&observation(seq, now_ms()));
+        }
+        journal.stop();
+        // The availability check of this publish preceded the stop, so it
+        // reaches the producer lock afterwards: counted loss, never a
+        // queued line behind the drained writer.
+        journal
+            .available
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        journal.publish(&observation(11, now_ms()));
+        assert_eq!(journal.health().dropped, 1);
+        let lines: Vec<u64> = journal_lines(&root)
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|value| value["seq"].as_u64())
+            .collect();
+        assert_eq!(lines, (1..=10).collect::<Vec<_>>());
     }
 
     #[test]

@@ -557,7 +557,7 @@ impl Collector {
         settings: Telemetry,
         limits: Limits,
         history: Arc<history::History>,
-        known_sources: BTreeSet<String>,
+        mut known_sources: BTreeSet<String>,
         journal_dir: Option<PathBuf>,
         uid: u32,
     ) -> Result<Arc<Collector>, String> {
@@ -574,6 +574,7 @@ impl Collector {
         let (findings, engine_findings) = sync_channel(engine::FINDING_QUEUE);
         let engines = engine::Engines::start(&settings.detectors, findings);
         let journal = journal::Journal::start(history.instance(), journal_dir, uid);
+        known_sources.retain(|source| safe_source(source));
         let collector = Arc::new(Self {
             state: Mutex::new(State::default()),
             publish: Mutex::new(()),
@@ -600,11 +601,36 @@ impl Collector {
         Ok(collector)
     }
 
-    /// Resolves a read scope. `None` is the daemon scope; a workspace must
-    /// be an existing directory named by an absolute path.
+    /// Resolves a read scope without registering it. Analyst reads use
+    /// this half only: an unknown directory resolves but never enters the
+    /// workspace index. `None` is the daemon scope; a workspace must be an
+    /// existing directory named by an absolute path.
+    pub(crate) fn resolve(&self, cwd: Option<&str>) -> Result<Scope, ()> {
+        Ok(Self::canonical_scope(cwd)?.0)
+    }
+
+    /// Resolves a scope and registers an unknown workspace, so workload
+    /// telemetry attributes it later. Native callers only.
     pub(crate) fn scope(&self, cwd: Option<&str>) -> Result<Scope, ()> {
+        let (scope, canonical) = Self::canonical_scope(cwd)?;
+        if let (Scope::Workspace { key, label }, Some(path)) = (&scope, canonical) {
+            let workspaces = self.history.workspaces();
+            let known = {
+                let table = lock(&workspaces);
+                table.contains_key(key)
+            };
+            if !known {
+                self.history.register(key, &path, label);
+            }
+        }
+        Ok(scope)
+    }
+
+    /// The pure half of scope resolution, carrying the canonical path so
+    /// the registering caller can index it.
+    fn canonical_scope(cwd: Option<&str>) -> Result<(Scope, Option<PathBuf>), ()> {
         let Some(cwd) = cwd else {
-            return Ok(Scope::Daemon);
+            return Ok((Scope::Daemon, None));
         };
         let path = Path::new(cwd);
         if !path.is_absolute() {
@@ -614,17 +640,13 @@ impl Collector {
         if !canonical.is_dir() {
             return Err(());
         }
-        let key = workspace_key(&canonical);
-        let label = workspace_label(&canonical);
-        let workspaces = self.history.workspaces();
-        let known = {
-            let table = lock(&workspaces);
-            table.contains_key(&key)
-        };
-        if !known {
-            self.history.register(&key, &canonical, &label);
-        }
-        Ok(Scope::Workspace { key, label })
+        Ok((
+            Scope::Workspace {
+                key: workspace_key(&canonical),
+                label: workspace_label(&canonical),
+            },
+            Some(canonical),
+        ))
     }
 
     /// True when the history workspace table knows the key.
@@ -671,6 +693,9 @@ impl Collector {
         source: Option<&str>,
         amount: Traffic,
     ) {
+        // A path-shaped source label is not a registry name; the sample
+        // stays and counts as unattributed.
+        let source = source.filter(|source| safe_source(source));
         let mut state = lock(&self.state);
         let key = attribute(&mut state, key.map(str::to_owned));
         let traffic_key = TrafficKey {
@@ -1727,8 +1752,8 @@ fn minute_body_is_zero(body: &history::MinuteBody) -> bool {
 }
 
 /// Drains the minute buckets of the minute that ended into one heartbeat
-/// record, the only record of the daemon partition, and one workspace
-/// record per attributed bucket with any non-zero counter.
+/// record, one daemon record per labeled unattributed bucket, and one
+/// workspace record per attributed bucket with any non-zero counter.
 fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
     let mut heartbeat = history::MinuteBody::default();
     let mut records = Vec::new();
@@ -1790,6 +1815,14 @@ fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
                 partition: partition_of(key),
                 body: Box::new(body),
             });
+        } else if key.is_none() && source.is_some() && !minute_body_is_zero(&body) {
+            // Exact filters never read the heartbeat, so the labels it
+            // sums persist beside it as their own daemon records.
+            records.push(history::Record::Minute {
+                minute,
+                partition: history::Partition::Daemon,
+                body: Box::new(body),
+            });
         }
     }
     for pair in &plain_pairs {
@@ -1808,6 +1841,12 @@ fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
             records.push(history::Record::Minute {
                 minute,
                 partition: partition_of(&pair.0),
+                body: Box::new(body),
+            });
+        } else if pair.0.is_none() && pair.1.is_some() && !minute_body_is_zero(&body) {
+            records.push(history::Record::Minute {
+                minute,
+                partition: history::Partition::Daemon,
                 body: Box::new(body),
             });
         }
@@ -1864,7 +1903,9 @@ fn mask_snapshot_for_analyst(mut snapshot: Value) -> Value {
 
 /// The analyst projection of one history page: the page workspace and
 /// finding labels collapse to opaque stand-ins; rows keep their
-/// registered source, agent and controller labels.
+/// registered source, agent and controller labels. A retained row or
+/// finding whose source label is path-shaped reports it as null; the
+/// stored record stays untouched.
 fn mask_history_for_analyst(mut page: Value) -> Value {
     let Some(object) = page.as_object_mut() else {
         return page;
@@ -1872,10 +1913,24 @@ fn mask_history_for_analyst(mut page: Value) -> Value {
     if let Some(workspace) = object.get_mut("workspace").and_then(Value::as_object_mut) {
         mask_key(workspace, "key");
     }
+    for row in members_mut(object, "rows") {
+        mask_source(row);
+    }
     for finding in members_mut(object, "findings") {
         mask_key(finding, "workspace");
+        mask_source(finding);
     }
     page
+}
+
+/// Nulls one path-shaped source label retained before the shared
+/// source-shape rule; safe labels and absent labels stay.
+fn mask_source(object: &mut Map<String, Value>) {
+    if let Some(value) = object.get_mut("source")
+        && value.as_str().is_some_and(|source| !safe_source(source))
+    {
+        *value = Value::Null;
+    }
 }
 
 /// The mutable objects of one array member.
@@ -1896,6 +1951,17 @@ fn members_mut<'a>(
 /// content into an analyst field.
 pub(crate) fn analyst_key(key: &str) -> bool {
     !key.is_empty() && key.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The source label shape telemetry admits and analyst projections keep:
+/// the source registry permits multiword, unbounded names, so only
+/// structural hygiene applies — non-empty, control-free, no path
+/// separators. The journal replay projection shares this rule.
+pub(crate) fn safe_source(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| !ch.is_control() && ch != '/' && ch != '\\')
 }
 
 /// Masks one keyed row for the analyst: the label becomes a short
@@ -3091,6 +3157,122 @@ mod tests {
     }
 
     #[test]
+    fn source_admission_keeps_multiword_labels_and_drops_path_shapes() {
+        let history = history::History::spawn(None, 0);
+        let collector = Collector::start(
+            Telemetry::default(),
+            Limits::default(),
+            history,
+            BTreeSet::from(["edge agent".to_owned(), "bin/acp".to_owned()]),
+            None,
+            0,
+        )
+        .expect("the collector starts");
+        let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "edge agent".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: None,
+        });
+        collector.fact(Fact::Starting {
+            worker: 2,
+            source: "bin/acp".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: None,
+        });
+        collector.traffic(
+            Link::Acp,
+            Way::In,
+            Operation::Spawn,
+            Some(&key),
+            Some("bin/acp"),
+            Traffic {
+                bytes: 90,
+                frames: 3,
+            },
+        );
+        let first = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker one arrives");
+        assert_eq!(first["source"], json!("edge agent"));
+        let second = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker two arrives");
+        assert_eq!(second["source"], Value::Null);
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        let snapshot = collector.snapshot(&scope);
+        assert_eq!(
+            snapshot["sources"],
+            json!(["edge agent"]),
+            "the source list keeps the multiword label only: {snapshot}"
+        );
+        let workers = snapshot["workers"].as_array().expect("the worker list");
+        assert_eq!(workers.len(), 2, "the redirected worker still counts");
+        assert!(
+            workers
+                .iter()
+                .any(|worker| worker["source"] == json!("edge agent")),
+            "the multiword label survives: {snapshot}"
+        );
+        assert!(
+            workers
+                .iter()
+                .all(|worker| worker["source"] != json!("bin/acp")),
+            "the path-shaped label never appears: {snapshot}"
+        );
+        assert!(
+            workers.iter().any(|worker| worker["source"] == Value::Null),
+            "the redirected worker stays counted as unattributed: {snapshot}"
+        );
+        assert_eq!(
+            snapshot["traffic"]["acp"]["in"]["bytes"],
+            json!(90),
+            "the redirected sample keeps its totals"
+        );
+    }
+
+    #[test]
+    fn analyst_history_masks_retained_path_shaped_source_labels() {
+        let page = json!({
+            "v": 1,
+            "workspace": {"key": "00000000000000000000000000000000", "label": "old"},
+            "from": 0,
+            "to": 60,
+            "rows": [
+                {"at": 0, "state": "ok", "source": "edge agent", "turns": 1},
+                {"at": 60, "state": "ok", "source": "retained/bin", "turns": 2}
+            ],
+            "findings": [
+                {"at": 0, "detector": "collector", "rule": "rule", "severity": "info",
+                 "source": "retained/bin",
+                 "workspace": "00000000000000000000000000000000", "label": "old",
+                 "evidence": {}}
+            ],
+            "cursor": null
+        });
+        let masked = mask_history_for_analyst(page);
+        assert_eq!(masked["rows"][0]["source"], json!("edge agent"));
+        assert_eq!(
+            masked["rows"][1]["source"],
+            Value::Null,
+            "a retained path-shaped source label masks out"
+        );
+        assert_eq!(masked["findings"][0]["source"], Value::Null);
+        assert_eq!(
+            masked["workspace"]["label"],
+            json!("ws-00000000"),
+            "the workspace stand-in keeps its shape"
+        );
+    }
+
+    #[test]
     fn export_batch_has_enumerated_attributes_only() {
         let collector = noop_collector();
         let (dir, key) = workspace_dir();
@@ -3193,7 +3375,7 @@ mod tests {
     }
 
     #[test]
-    fn close_minute_stores_only_the_daemon_heartbeat() {
+    fn close_minute_keeps_the_heartbeat_and_labeled_unattributed_rows() {
         let mut state = State::default();
         let attributed = Aggregate {
             turns: 2,
@@ -3215,7 +3397,16 @@ mod tests {
                 ),
                 attributed,
             );
-        state.minute_groups.insert((None, None, None, None, false), unattributed);
+        state.minute_groups.insert(
+            (
+                None,
+                Some("peer".to_owned()),
+                None,
+                None,
+                false,
+            ),
+            unattributed,
+        );
         state.minute_traffic.insert(
             TrafficKey {
                 key: None,
@@ -3231,6 +3422,7 @@ mod tests {
         );
         let records = close_minute(&mut state, 60);
         let mut heartbeats = 0;
+        let mut labeled = 0;
         let mut workspace_records = 0;
         let mut heartbeat_turns = None;
         for record in &records {
@@ -3240,8 +3432,12 @@ mod tests {
             {
                 match partition {
                     history::Partition::Daemon => {
-                        heartbeats += 1;
-                        heartbeat_turns = Some(body.turns);
+                        if body.source.is_none() {
+                            heartbeats += 1;
+                            heartbeat_turns = Some(body.turns);
+                        } else {
+                            labeled += 1;
+                        }
                     }
                     history::Partition::Workspace(_) => workspace_records += 1,
                 }
@@ -3249,7 +3445,11 @@ mod tests {
         }
         assert_eq!(
             heartbeats, 1,
-            "the daemon partition keeps only the heartbeat"
+            "the minute keeps exactly one heartbeat"
+        );
+        assert_eq!(
+            labeled, 1,
+            "the labeled unattributed bucket keeps its own daemon record"
         );
         assert_eq!(
             workspace_records, 1,
@@ -3287,6 +3487,48 @@ mod tests {
 
     fn history_collector() -> (tempfile::TempDir, Arc<Collector>) {
         history_collector_with(Telemetry::default())
+    }
+
+    #[test]
+    fn resolve_never_registers_an_unknown_workspace() {
+        let (dir, collector) = history_collector();
+        let ws = dir.path().join("fresh");
+        std::fs::create_dir_all(&ws).expect("the workspace directory is created");
+        let named = ws.to_str().expect("the path is utf-8");
+        let scope = collector.resolve(Some(named)).expect("the read resolves");
+        let Scope::Workspace { key, .. } = &scope else {
+            panic!("an existing directory resolves to a workspace");
+        };
+        assert!(
+            !collector.history.workspaces().lock().unwrap().contains_key(key),
+            "a pure read must not register the workspace"
+        );
+        assert!(
+            !dir.path().join("telemetry/workspaces.json").exists(),
+            "the index file stays unwritten"
+        );
+        collector
+            .scope(Some(named))
+            .expect("the native scope answers");
+        // The registration lands on the writer thread; one query is the
+        // barrier proving it landed.
+        let _ = collector.history.query(history::Query::First {
+            partition: history::Partition::Daemon,
+            source: None,
+            agent: None,
+            controller: None,
+            from: Some(1),
+            to: Some(1),
+            limit: None,
+        });
+        assert!(
+            collector.history.workspaces().lock().unwrap().contains_key(key),
+            "the native scope still registers the unknown workspace"
+        );
+        assert!(
+            dir.path().join("telemetry/workspaces.json").exists(),
+            "the native scope wrote the index"
+        );
     }
 
     fn findings_of(collector: &Collector, key: &str) -> Vec<Value> {

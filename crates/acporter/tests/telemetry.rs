@@ -2061,6 +2061,23 @@ fn history_cursor_is_bound_to_scope_filter_and_instance() {
     .expect_err("a foreign workspace must not continue the cursor");
     assert_eq!(code, "foreign_cursor", "foreign cursor: {message}");
 
+    // A foreign key must not continue the cursor. The binding is checked
+    // while the token is live, so this runs before any page consumes it.
+    let (code, _) = history_of(
+        &mut client,
+        keyed_history(Some(&key_b), None, None, None, Some(&cursor), None),
+    )
+    .expect_err("a foreign key must not continue the cursor");
+    assert_eq!(code, "foreign_cursor");
+
+    // The daemon scope must not continue a workspace cursor either.
+    let (code, _) = history_of(
+        &mut client,
+        keyed_history(None, None, None, None, Some(&cursor), None),
+    )
+    .expect_err("the daemon scope must not continue the cursor");
+    assert_eq!(code, "foreign_cursor");
+
     // The workspace key names the same partition without a path.
     let keyed = history_of(
         &mut client,
@@ -2185,22 +2202,6 @@ fn history_cursor_is_bound_to_scope_filter_and_instance() {
         page_rows(&second),
         "keyed continuation rows: {keyed_second}"
     );
-
-    // A foreign key must not continue the cursor.
-    let (code, _) = history_of(
-        &mut client,
-        keyed_history(Some(&key_b), None, None, None, Some(&cursor), None),
-    )
-    .expect_err("a foreign key must not continue the cursor");
-    assert_eq!(code, "foreign_cursor");
-
-    // The daemon scope must not continue a workspace cursor either.
-    let (code, _) = history_of(
-        &mut client,
-        keyed_history(None, None, None, None, Some(&cursor), None),
-    )
-    .expect_err("the daemon scope must not continue the cursor");
-    assert_eq!(code, "foreign_cursor");
 
     // The cursor is bound to its source filter.
     let filtered = history_of(
@@ -2487,25 +2488,26 @@ fn restart_prunes_recovers_and_keeps_history_readable() {
     daemon_a.stop();
     drop(daemon_a);
 
-    // Cut ten bytes off the tail of the peer record of the workload
-    // minute: the only record of the queried minute and source.
+    // Cut ten bytes off the tail of the first record of the workload
+    // minute. The minute keeps one record per label tuple, so it holds
+    // several peer records; the cut drops the whole minute and leaves a
+    // partial line for the recovery to mark.
     let pre_cut = segment_records(&segment_m);
-    let workload_records: Vec<usize> = pre_cut
+    let minute_records: Vec<usize> = pre_cut
         .iter()
         .enumerate()
-        .filter(|(_, record)| {
-            record.kind == 'm'
-                && record.minute == Some(minute_m)
-                && record.source.as_deref() == Some("peer")
-        })
+        .filter(|(_, record)| record.kind == 'm' && record.minute == Some(minute_m))
         .map(|(index, _)| index)
         .collect();
-    let cut_index = match workload_records.as_slice() {
-        [index] => *index,
-        other => panic!(
-            "the queried minute {minute_m} holds one peer record, got {}: {segment_m:?}",
-            other.len()
-        ),
+    assert!(
+        minute_records
+            .iter()
+            .any(|index| pre_cut[*index].source.as_deref() == Some("peer")),
+        "the queried minute {minute_m} holds no peer record: {segment_m:?}"
+    );
+    let cut_index = match minute_records.first() {
+        Some(index) => *index,
+        None => panic!("the queried minute {minute_m} holds no record: {segment_m:?}"),
     };
     let cut = pre_cut[cut_index].end - 11;
     let earlier_end = cut_index
@@ -2714,17 +2716,22 @@ fn restart_prunes_recovers_and_keeps_history_readable() {
     let _ = ok_of(client.call(spawn(ws.path(), "peer", "notify"), Duration::from_secs(30)));
 }
 
-/// Mount a 96k tmpfs on the history root and fill it to the last page.
-/// Every step must succeed, and a final probe write must fail: a sandbox
-/// that is not provably full exits nonzero before the daemon starts.
+/// Mount a 96k tmpfs on the history root, create the journal directory,
+/// and fill the volume to the last page. Every step must succeed, and the
+/// final probe write must fail with the ENOSPC diagnostic specifically: a
+/// sandbox that is not provably full exits nonzero before the daemon
+/// starts. The journal directory is created before the fill, so the
+/// writer's segment creation fails, not the directory setup.
 fn full_volume_fill_script() -> String {
     "mount -t tmpfs -o size=96k,mode=0700 tmpfs \"$ACP_TEST_HIST\" || exit 3; \
+     mkdir -m 700 \"$ACP_TEST_HIST/journal\" || exit 7; \
      n=0; \
      while dd if=/dev/zero of=\"$ACP_TEST_HIST/f$n\" bs=4096 count=1 status=none 2>/dev/null; \
      do n=$((n + 1)); done; \
      [ \"$n\" -gt 0 ] || exit 4; \
-     if dd if=/dev/zero of=\"$ACP_TEST_HIST/probe\" bs=512 count=1 status=none 2>/dev/null; \
-     then exit 5; fi"
+     if probe=$(dd if=/dev/zero of=\"$ACP_TEST_HIST/probe\" bs=512 count=1 status=none 2>&1); \
+     then exit 5; fi; \
+     case \"$probe\" in *\"No space left on device\"*) ;; *) exit 6;; esac"
         .to_string()
 }
 
@@ -2799,10 +2806,31 @@ fn full_state_volume_keeps_turns_alive() {
         }),
         "the history never degraded on the full volume: {snap}"
     );
-    let _ = ok_of(client.call(
+    let mut journal = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            let snap = snapshot_of(&mut client, Some(ws.path()));
+            journal = snap["history"]["journal"].clone();
+            journal["state"] == "degraded"
+                && journal["lastError"] == "write_failed"
+                && journal["dropped"].as_u64().is_some_and(|count| count >= 1)
+        }),
+        "the journal never degraded with counted drops on the full volume: {journal}"
+    );
+    // The static code hides the OS path, and not a single byte reached a
+    // segment: the full volume refuses every write, so the loss stays a
+    // pending gap and no gap envelope was written either. An empty failed
+    // segment may still report its stamp as the retention origin.
+    assert_eq!(journal["lastError"], json!("write_failed"), "{journal}");
+    assert_eq!(journal["retainedBytes"], json!(0), "{journal}");
+    assert_eq!(journal["gaps"], json!(0), "{journal}");
+    // A volume without one writable byte never touches the turn path: the
+    // follow-up turn still reaches its terminal success.
+    let follow_up = ok_of(client.call(
         send(ws.path(), &handle, "reply again"),
         Duration::from_secs(30),
     ));
+    assert_eq!(follow_up["stopReason"], json!("end_turn"), "{follow_up}");
 }
 
 #[ignore]
@@ -3753,6 +3781,62 @@ fn payload_markers_never_reach_telemetry() {
 
 #[ignore]
 #[test]
+fn analyst_reads_never_register_unknown_workspaces() {
+    require_prerequisites();
+    let ws = private_dir();
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch(&[], &[], &[], &[], Some(runtime.path()));
+    daemon.await_ready();
+    let mut client = daemon.client();
+    let cwd = ws.path().to_str().expect("the workspace path is utf-8");
+    let from_minute = now_minute().saturating_sub(5);
+    let from_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is set")
+        .as_millis() as u64;
+    let root = daemon.telemetry_dir();
+    // The readiness probe registers the runtime directory through its
+    // native status request, so the fixture pins exact table equality
+    // across the analyst reads instead of file absence.
+    let index = || fs::read_to_string(root.join("workspaces.json")).unwrap_or_default();
+    let before = index();
+
+    let _ = ok_of(client.call(json!({ "id": 1, "op": "analyst-snapshot", "cwd": cwd }), CALL));
+    let _ = ok_of(client.call(
+        json!({
+            "id": 2,
+            "op": "analyst-history",
+            "cwd": cwd,
+            "from": from_minute,
+            "to": from_minute + 2,
+            "limit": 10
+        }),
+        CALL,
+    ));
+    let _ = ok_of(client.call(
+        json!({ "id": 3, "op": "events", "cwd": cwd, "from": from_ms - 60_000 }),
+        CALL,
+    ));
+    assert_eq!(
+        index(),
+        before,
+        "an analyst read changed the workspace index"
+    );
+    assert!(
+        !before.contains(cwd),
+        "the unknown workspace is indexed before the native scope"
+    );
+
+    // The native scope keeps its registration side effect.
+    let _ = ok_of(client.call(json!({ "id": 4, "op": "snapshot", "cwd": cwd }), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || index().contains(cwd)),
+        "the native snapshot never registered the workspace"
+    );
+}
+
+#[ignore]
+#[test]
 fn warm_status_p95_and_limits_are_recorded() {
     require_prerequisites();
     let ws = private_dir();
@@ -4366,6 +4450,100 @@ fn the_journal_persists_a_fixture_event_and_drains_at_the_signal() {
     let persisted = persisted.expect("the fixture event is persisted in the journal");
     assert_eq!(persisted["instance"], instance);
     assert_eq!(persisted["seq"], seq);
+}
+
+/// A regular file squatting on the journal path keeps the journal
+/// unavailable without touching the foreign file: two sibling fixture
+/// workers turn successfully, and live counters, scoped snapshots and
+/// minute history keep counting while the history storage stays healthy.
+#[ignore]
+#[test]
+fn a_blocked_journal_keeps_sibling_workers_and_telemetry_healthy() {
+    require_prerequisites();
+    let runtime = private_dir();
+    let ws_a = private_dir();
+    let ws_b = private_dir();
+    let root = ensure_telemetry_root(runtime.path());
+    let blocked = root.join("journal");
+    const SENTINEL: &str = "foreign regular file the journal must never touch";
+    fs::write(&blocked, SENTINEL).expect("the blocking file is written");
+
+    let mut daemon = Daemon::launch(&[], &[], &[], &[], Some(runtime.path()));
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let first = ok_of(client.call(spawn(ws_a.path(), "peer", "notify"), CALL));
+    let second = ok_of(client.call(spawn(ws_b.path(), "peer", "notify"), CALL));
+    assert_eq!(first["stopReason"], json!("end_turn"), "{first}");
+    assert_eq!(second["stopReason"], json!("end_turn"), "{second}");
+
+    let mut snap_all = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            snap_all = snapshot_of(&mut client, None);
+            snap_all["history"]["journal"]["state"] == "unavailable"
+        }),
+        "the journal never reported the blocked path: {snap_all}"
+    );
+    let journal = snap_all["history"]["journal"].clone();
+    assert_eq!(journal["lastError"], json!("unsafe_directory"), "{journal}");
+    assert_eq!(journal["dropped"], json!(0), "{journal}");
+    assert_eq!(journal["gaps"], json!(0), "{journal}");
+    assert_eq!(journal["retainedBytes"], json!(0), "{journal}");
+    assert_eq!(journal["retainedFrom"], Value::Null, "{journal}");
+    assert_eq!(snap_all["history"]["state"], json!("ok"), "{snap_all}");
+
+    let workers = snap_all["workers"].as_array().expect("snapshot workers");
+    assert_eq!(workers.len(), 2, "both workers stay visible: {snap_all}");
+    assert_ne!(
+        workers[0]["id"], workers[1]["id"],
+        "the sibling workers hold distinct identities: {snap_all}"
+    );
+    assert_eq!(snap_all["turns"]["completed"], json!(2), "{snap_all}");
+    assert_eq!(
+        snap_all["turns"]["outcomes"]["end_turn"],
+        json!(2),
+        "{snap_all}"
+    );
+    let turns_a = snapshot_of(&mut client, Some(ws_a.path()))["turns"].clone();
+    let turns_b = snapshot_of(&mut client, Some(ws_b.path()))["turns"].clone();
+    assert_eq!(turns_a["completed"], json!(1), "{turns_a}");
+    assert_eq!(turns_b["completed"], json!(1), "{turns_b}");
+    assert_eq!(turns_a["outcomes"]["end_turn"], json!(1), "{turns_a}");
+    assert_eq!(turns_b["outcomes"]["end_turn"], json!(1), "{turns_b}");
+
+    // The minute history keeps recording while the journal stays blocked.
+    // The history window counts minutes, and the default limit of 60 rows
+    // reaches back past any turn in this fixture.
+    let from = now_minute().saturating_sub(3);
+    for (name, ws) in [("first", ws_a.path()), ("second", ws_b.path())] {
+        let mut observed = 0u64;
+        assert!(
+            wait_until(Duration::from_secs(80), || {
+                let page = history_of(
+                    &mut client,
+                    history(Some(ws), None, Some(from), None, None, None),
+                )
+                .expect("the history answers while the journal is blocked");
+                observed = page["rows"]
+                    .as_array()
+                    .expect("the history page carries rows")
+                    .iter()
+                    .filter(|row| row["state"] == json!("data"))
+                    .filter_map(|row| row["turns"].as_u64())
+                    .sum();
+                observed >= 1
+            }),
+            "the {name} workspace lost its minute rows behind the blocked journal"
+        );
+    }
+
+    let status = daemon.terminate().expect("the daemon process is running");
+    assert!(status.success(), "the signal stop exits cleanly: {status}");
+    let metadata = fs::symlink_metadata(&blocked).expect("the blocking file survives");
+    assert!(metadata.is_file(), "the blocking path stays a regular file");
+    let text = fs::read_to_string(&blocked).expect("the blocking file still reads");
+    assert_eq!(text, SENTINEL, "the foreign file was modified or truncated");
 }
 
 // ---------------------------------------------------------------------------

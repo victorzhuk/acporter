@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use session::random_hex;
 
+use super::safe_source;
+
 pub(crate) const RETENTION_DAYS: u64 = 14;
 pub(crate) const RETENTION_BYTES: u64 = 64 << 20;
 pub(crate) const BOUNDS: [f64; 15] = [
@@ -825,7 +827,13 @@ impl Cursors {
     /// Stores one continuation and returns its token. A failure to gather
     /// entropy yields no token, so the page ends without a cursor.
     pub(crate) fn insert(&mut self, cursor: Cursor) -> Option<String> {
-        let suffix = random_hex(16)?;
+        self.store(random_hex(16), cursor)
+    }
+
+    /// Builds the token from `suffix` and stores the continuation; a
+    /// missing suffix means entropy failed and leaves the table untouched.
+    fn store(&mut self, suffix: Option<String>, cursor: Cursor) -> Option<String> {
+        let suffix = suffix?;
         let token = format!("{}-{suffix}", self.instance);
         while self.order.len() >= CURSOR_CAP {
             if let Some(oldest) = self.order.pop_front() {
@@ -930,10 +938,11 @@ impl Writer {
             if !partition_accepted(&root.join(partition_name(&partition)), self.uid) {
                 continue;
             }
-            let latest = scan_partition(&root, &partition, &mut truncations);
+            let (latest, max_rev) = scan_partition(&root, &partition, &mut truncations);
             if partition == Partition::Daemon {
                 daemon_latest = latest;
             }
+            self.finding_rev = self.finding_rev.max(max_rev);
         }
         for (partition, from, to) in coalesce(truncations) {
             self.write_record(Record::Gap {
@@ -1686,6 +1695,15 @@ impl Scopes {
     }
 }
 
+/// The heartbeat record of one minute: the row that already sums every
+/// bucket of that minute, attributed or not.
+fn heartbeat_body(data: &PartitionData, minute: u64) -> Option<(MinuteBody, bool)> {
+    let entry = data.minutes.get(&minute)?.get(&(None, None, None, false))?;
+    let mut body = MinuteBody::default();
+    body.merge(&entry.body);
+    Some((body, entry.counters))
+}
+
 /// The row of one minute: merged matching records, a coverage gap or
 /// the zero and uncovered states.
 fn minute_row(
@@ -1699,21 +1717,26 @@ fn minute_row(
     minute: u64,
 ) -> Row {
     let filtered = source.is_some() || agent.is_some() || controller.is_some();
-    let mut merged: Option<(MinuteBody, bool)> = if daemon_scope && filtered {
-        None
+    let mut merged: Option<(MinuteBody, bool)> = if daemon_scope && !filtered {
+        heartbeat_body(target, minute)
     } else {
         filtered_minute_body(target, source, agent, controller, minute)
     };
-    for (_, scope) in scopes {
-        if let Some((body, counters)) =
-            filtered_minute_body(scope, source, agent, controller, minute)
-        {
-            match &mut merged {
-                Some((total, ok)) => {
-                    total.merge(&body);
-                    *ok &= counters;
+    // Workspace partitions join filtered daemon pages only: an unfiltered
+    // daemon page reads the heartbeat once, and that heartbeat already
+    // sums every workspace bucket.
+    if !daemon_scope || filtered {
+        for (_, scope) in scopes {
+            if let Some((body, counters)) =
+                filtered_minute_body(scope, source, agent, controller, minute)
+            {
+                match &mut merged {
+                    Some((total, ok)) => {
+                        total.merge(&body);
+                        *ok &= counters;
+                    }
+                    None => merged = Some((body, counters)),
                 }
-                None => merged = Some((body, counters)),
             }
         }
     }
@@ -1766,16 +1789,13 @@ fn range_findings(
             if entry.rev.unwrap_or(0) > boundary_rev {
                 continue;
             }
-            let matches = entry
+            let matches = entry.finding.source.as_deref().is_none_or(|label| {
+                source.is_none_or(|value| safe_source(label) && label == value)
+            }) && entry
                 .finding
-                .source
+                .agent
                 .as_deref()
-                .is_none_or(|label| source.is_none_or(|value| label == value))
-                && entry
-                    .finding
-                    .agent
-                    .as_deref()
-                    .is_none_or(|label| agent.is_none_or(|value| label == value))
+                .is_none_or(|label| agent.is_none_or(|value| label == value))
                 && entry
                     .finding
                     .controller
@@ -1834,8 +1854,9 @@ fn dense_chunk(
 /// Merges the minute records whose label identity matches the filters. An
 /// omitted filter is a wildcard and matches every identity; an exact
 /// filter excludes overflow records and only records whose labels match
-/// every given filter merge. `counters` stays true only while every
-/// merged record carried the analyst counters.
+/// every given filter merge, where a stored source label outside the
+/// shared source shape never matches. `counters` stays true only while
+/// every merged record carried the analyst counters.
 fn filtered_minute_body(
     data: &PartitionData,
     source: Option<&str>,
@@ -1852,8 +1873,12 @@ fn filtered_minute_body(
         if filtered && bucket.3 {
             continue;
         }
-        let matches = source.is_none_or(|value| bucket.0.as_deref() == Some(value))
-            && agent.is_none_or(|value| bucket.1.as_deref() == Some(value))
+        let matches = source.is_none_or(|value| {
+            bucket
+                .0
+                .as_deref()
+                .is_some_and(|label| safe_source(label) && label == value)
+        }) && agent.is_none_or(|value| bucket.1.as_deref() == Some(value))
             && controller.is_none_or(|value| bucket.2.as_deref() == Some(value));
         if !matches {
             continue;
@@ -1977,9 +2002,10 @@ fn scan_partition(
     root: &Path,
     partition: &Partition,
     truncations: &mut Vec<(Partition, u64, u64)>,
-) -> Option<u64> {
+) -> (Option<u64>, u64) {
     let dir = root.join(partition_name(partition));
     let mut latest = None;
+    let mut max_rev = 0;
     for hour in segment_hours(&dir) {
         let path = dir.join(segment_name(hour));
         let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -2012,12 +2038,21 @@ fn scan_partition(
             truncations.push((partition.clone(), from, to));
         }
         for line in String::from_utf8_lossy(&bytes[..complete]).lines() {
-            if let Some(minute) = line_minute(line) {
-                latest = Some(latest.map_or(minute, |seen: u64| seen.max(minute)));
+            match line.split_once(' ') {
+                Some(("f", _)) => {
+                    if let Some(rev) = finding_revision(line) {
+                        max_rev = max_rev.max(rev);
+                    }
+                }
+                _ => {
+                    if let Some(minute) = line_minute(line) {
+                        latest = Some(latest.map_or(minute, |seen: u64| seen.max(minute)));
+                    }
+                }
             }
         }
     }
-    latest
+    (latest, max_rev)
 }
 
 fn parse_line(line: &str) -> Option<(&str, Vec<&str>, &str)> {
@@ -2042,6 +2077,23 @@ fn line_minute(line: &str) -> Option<u64> {
         "s" => number.parse::<u64>().ok().map(|secs| secs / 60),
         _ => None,
     }
+}
+
+/// The revision of a persisted version-1 finding line; none for a
+/// revisionless legacy record.
+fn finding_revision(line: &str) -> Option<u64> {
+    let (kind, rest) = line.split_once(' ')?;
+    if kind != "f" {
+        return None;
+    }
+    let (_, body) = rest.split_once(' ')?;
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return None;
+    };
+    if value.get("v").and_then(Value::as_u64) != Some(VERSION) {
+        return None;
+    }
+    value.get("r").and_then(Value::as_u64)
 }
 
 fn body_version(body: &str) -> Option<u64> {
@@ -2109,11 +2161,13 @@ fn coalesce(mut ranges: Vec<(Partition, u64, u64)>) -> Vec<(Partition, u64, u64)
 pub(crate) fn ensure_private_dir(path: &Path, uid: u32) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(_) => {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
             DirBuilder::new().mode(0o700).recursive(true).create(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            return Ok(());
+            // Creation can race a concurrent swap of the name, so the
+            // final path is vetted before the caller trusts it.
+            fs::symlink_metadata(path)?
         }
+        Err(err) => return Err(err),
     };
     check_private_dir(&metadata, uid)
 }
@@ -2477,6 +2531,46 @@ mod tests {
             Err(HistoryError::ExpiredCursor)
         );
         assert!(cursors.take(&newest, &binding).is_ok());
+    }
+
+    #[test]
+    fn cursor_table_keeps_every_entry_when_entropy_fails() {
+        let mut cursors = Cursors::new("run1".into());
+        let binding = Binding {
+            operation: Operation::History,
+            key: Some("k"),
+            source: None,
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+        };
+        let mut tokens = Vec::new();
+        for _ in 0..CURSOR_CAP {
+            tokens.push(
+                cursors
+                    .insert(cursor(Operation::History, Some("k"), None))
+                    .expect("a token"),
+            );
+        }
+        assert_eq!(
+            cursors.store(None, cursor(Operation::History, Some("k"), None)),
+            None,
+            "no token is created when entropy is unavailable"
+        );
+        assert_eq!(
+            cursors.order.len(),
+            CURSOR_CAP,
+            "the failed insert evicted nothing"
+        );
+        assert_eq!(cursors.table.len(), CURSOR_CAP);
+        for token in &tokens {
+            assert!(
+                cursors.take(token, &binding).is_ok(),
+                "every pre-existing entry is still consumable"
+            );
+        }
     }
 
     pub(crate) fn minute_time(minute: u64) -> SystemTime {
@@ -3942,10 +4036,50 @@ mod properties {
     }
 
     #[test]
+    fn restart_restores_the_persisted_finding_watermark() {
+        let (dir, history) = temp_history();
+        drop(history);
+        let segment_dir = dir.path().join("telemetry/daemon");
+        fs::create_dir_all(&segment_dir).unwrap();
+        let hour = now_minute() / 60;
+        let minute = hour * 60;
+        let findings = format!(
+            "f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"first\",\"severity\":\"info\",\"source\":null,\"agent\":null,\"controller\":null,\"evidence\":{{}},\"r\":1796282530151}}\n\
+             f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"second\",\"severity\":\"info\",\"source\":null,\"agent\":null,\"controller\":null,\"evidence\":{{}},\"r\":1796282530982}}\n",
+            minute * 60 + 30,
+            minute * 60 + 31,
+        );
+        fs::write(segment_dir.join(segment_name(hour)), findings).unwrap();
+        let history = History::spawn(Some(dir.path().join("telemetry")), uid_of(dir.path()));
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(minute),
+                to: Some(minute + 1),
+                limit: None,
+            })
+            .unwrap();
+        let mut rules: Vec<&str> = page
+            .findings
+            .iter()
+            .map(|entry| entry.finding.rule.as_str())
+            .collect();
+        rules.sort();
+        assert_eq!(
+            rules,
+            vec!["first", "second"],
+            "persisted findings survive the restart watermark"
+        );
+    }
+
+    #[test]
     fn sparse_windows_stay_whole_page_compatible() {
         let (_dir, history) = temp_history();
         let base = now_minute() - 30;
-        assert!(history.submit(minute_record(base, Partition::Daemon, 1)));
+        assert!(history.submit(heartbeat_record(base, 1)));
         drain(&history);
         let page = history
             .query(Query::First {
@@ -3966,5 +4100,240 @@ mod properties {
         assert_eq!(*minute, base);
         assert_eq!(body.turns, 1);
         assert_eq!(page.cursor, None, "a whole window ends the chain");
+    }
+
+    fn heartbeat_record(minute: u64, turns: u64) -> Record {
+        Record::Minute {
+            minute,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody {
+                turns,
+                ..MinuteBody::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn unfiltered_daemon_pages_count_the_heartbeat_once() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 30;
+        assert!(history.submit(minute_record(
+            base,
+            Partition::Workspace("k".into()),
+            2
+        )));
+        // The heartbeat already sums the workspace bucket.
+        assert!(history.submit(heartbeat_record(base, 3)));
+        drain(&history);
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(page.rows.len(), 1, "the minute answers once");
+        let Row::Data { body, counters, .. } = &page.rows[0] else {
+            panic!("a data row")
+        };
+        assert_eq!(
+            body.turns, 3,
+            "the heartbeat counts every sample exactly once"
+        );
+        assert!(*counters, "the new heartbeat keeps analyst counters");
+    }
+
+    #[test]
+    fn filtered_daemon_pages_merge_unattributed_labeled_rows() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 30;
+        // The heartbeat sums everything an exact filter must never see.
+        assert!(history.submit(heartbeat_record(base, 4)));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody {
+                source: Some("peer".into()),
+                turns: 1,
+                ..MinuteBody::default()
+            }),
+        }));
+        assert!(history.submit(minute_record(
+            base,
+            Partition::Workspace("k".into()),
+            2
+        )));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: Partition::Workspace("k".into()),
+            body: Box::new(MinuteBody {
+                source: Some("peer".into()),
+                overflow: true,
+                turns: 7,
+                ..MinuteBody::default()
+            }),
+        }));
+        drain(&history);
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: Some("peer".into()),
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(page.rows.len(), 1, "the minute answers once");
+        let Row::Data { body, counters, .. } = &page.rows[0] else {
+            panic!("a data row")
+        };
+        assert_eq!(
+            body.turns, 3,
+            "workspace plus unattributed, without heartbeat or overflow"
+        );
+        assert!(*counters, "exact matches keep analyst counters");
+    }
+
+    #[test]
+    fn path_shaped_stored_sources_never_match_a_filter() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 30;
+        assert!(history.submit(minute_record(base, Partition::Daemon, 1)));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody {
+                source: Some("edge agent".into()),
+                turns: 2,
+                ..MinuteBody::default()
+            }),
+        }));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody {
+                source: Some("retained/bin".into()),
+                turns: 4,
+                ..MinuteBody::default()
+            }),
+        }));
+        assert!(history.submit(Record::Finding {
+            at: minute_time(base),
+            partition: Partition::Daemon,
+            finding: Finding {
+                detector: "collector".into(),
+                rule: "rule".into(),
+                severity: "info",
+                source: Some("retained/bin".into()),
+                agent: None,
+                controller: None,
+                evidence: BTreeMap::new(),
+            },
+        }));
+        drain(&history);
+        let unfiltered = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            unfiltered
+                .findings
+                .iter()
+                .any(|entry| entry.finding.source.as_deref() == Some("retained/bin")),
+            "the stored finding stays readable without a filter"
+        );
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: Some("edge agent".into()),
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let Row::Data { source, body, .. } = &page.rows[0] else {
+            panic!("a data row")
+        };
+        assert_eq!(source.as_deref(), Some("edge agent"));
+        assert_eq!(body.turns, 2, "only the matching safe label merges");
+        let filtered = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: Some("retained/bin".into()),
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            !filtered
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Data { .. })),
+            "a path-shaped filter merges no record and echoes nothing: {:?}",
+            filtered.rows
+        );
+        assert!(
+            filtered.findings.is_empty(),
+            "a path-shaped filter matches no stored finding"
+        );
+    }
+
+    #[test]
+    fn private_directory_is_created_on_missing_and_unsafe_directories_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = uid_of(dir.path());
+        let fresh = dir.path().join("nested").join("state");
+        ensure_private_dir(&fresh, uid).expect("the missing directory is created");
+        let metadata = fs::symlink_metadata(&fresh).unwrap();
+        assert_eq!(
+            metadata.mode() & 0o077,
+            0,
+            "created private without a follow-up chmod"
+        );
+        ensure_private_dir(&fresh, uid).expect("the safe directory stays accepted");
+        let loose = dir.path().join("loose");
+        DirBuilder::new().mode(0o755).create(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_private_dir(&loose, uid).is_err(),
+            "an existing unsafe directory is refused"
+        );
+        let metadata = fs::symlink_metadata(&loose).unwrap();
+        assert_eq!(
+            metadata.mode() & 0o777,
+            0o755,
+            "the unsafe directory keeps its mode"
+        );
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink("loose", &linked).unwrap();
+        assert!(
+            ensure_private_dir(&linked, uid).is_err(),
+            "a symlink is refused"
+        );
+        assert!(
+            fs::symlink_metadata(&linked)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink stays untouched"
+        );
     }
 }

@@ -51,7 +51,7 @@ Omit `cwd` for all workspaces, unlike the CLI default. A scoped failure does not
 
 ## Privacy and coverage
 
-Analyst output uses opaque workspace labels or keys, not paths. Telemetry excludes prompts, answers, permission payloads, tool arguments, session handles and raw tool call IDs. It includes metadata such as approved labels, event kinds, timing and aggregate byte counts. Treat that metadata as sensitive. Telemetry does not measure provider network traffic, token use or billing.
+Analyst output uses opaque workspace labels or keys, not paths. Telemetry excludes prompts, answers, permission payloads, tool arguments, session handles and raw tool call IDs. It includes metadata such as approved labels, event kinds, timing and aggregate byte counts. Source labels with path separators or control characters are reported as unattributed. Treat telemetry metadata as sensitive. Telemetry does not measure provider network traffic, token use or billing.
 
 History retains at most 14 days and 64 MiB. Its `data`, `zero` and `gap` rows distinguish activity, known inactivity and unavailable coverage. Older records can report `coverage.counters: "unavailable"`; do not interpret those counters as measured zeros. Label and tool coverage counts identify aggregation loss.
 
