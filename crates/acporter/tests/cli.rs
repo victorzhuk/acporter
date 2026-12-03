@@ -606,13 +606,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 mod support;
 
-use support::private_dir;
+use support::{private_dir, Pty};
 
 /// One scripted reply of the fixture daemon: the payload under `ok`,
 /// or the static code and message under `error`.
@@ -1137,4 +1137,112 @@ fn human_events_name_their_daemon_instance_across_restarts() {
         "the same seq and worker carry their own instance per restart: {out}"
     );
     assert_eq!(fixture.requests().len(), 2, "one daemon frame per read");
+}
+
+/// Runs the binary on one pseudo-terminal pair and polls the master
+/// until the known page has fully rendered, then returns the status
+/// and the text with the terminal's CR LF pairs folded to newlines.
+fn run_tty(
+    args: &[&str],
+    runtime: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+    known: &str,
+) -> (std::process::ExitStatus, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acporter"));
+    command.args(args).env_clear().env("XDG_RUNTIME_DIR", runtime);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut pty = Pty::spawn(&mut command, 120, 40);
+    let status = pty
+        .wait(Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("args {args:?}: the analyst command finishes"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let raw = pty.output();
+        let rendered = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+        if rendered == known {
+            break String::from_utf8(raw)
+                .unwrap_or_else(|error| panic!("args {args:?}: terminal output is UTF-8: {error}"))
+                .replace("\r\n", "\n");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "args {args:?}: the known page rendered, got {rendered:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    (status, text)
+}
+
+/// The snapshot page renders bare on a terminal for the human read and
+/// under the global JSON prefix through the shared dispatch, one
+/// scoped daemon frame per read.
+#[test]
+fn analyst_page_renders_in_a_terminal_for_human_and_json_reads() {
+    let snapshot_ok = json!({
+        "scope": {"label": "probe-ws"},
+        "slots": {"used": 2, "pendingStarts": 1},
+        "turns": {"completed": 5, "outcomes": {"end_turn": 4, "deadline": 1}},
+        "rejections": {"capacity": 1, "busy": 2},
+        "coverage": {"lost": 1, "overflow": 2, "labels": 0, "tools": 0, "sequence": 41},
+        "history": {
+            "state": "ok",
+            "retainedBytes": 1024,
+            "lastError": null,
+            "journal": {
+                "state": "ok",
+                "retainedBytes": 512,
+                "dropped": 0,
+                "gaps": 0,
+                "lastError": null,
+            },
+        },
+        "engines": [{"name": "burst", "state": "ready", "findings": 2, "dropped": 0, "gaps": 0}],
+    });
+    let human = "\
+Scope: probe-ws
+Slots: used=2 pending=1
+Turns: completed=5 outcomes=end_turn:4,deadline:1
+Rejections: capacity:1,busy:2
+Coverage: lost=1 overflow=2 labels=0 tools=0 sequence=41
+History: ok retainedBytes=1024 lastError=-
+Journal: ok retainedBytes=512 dropped=0 gaps=0 lastError=-
+Engine: burst ready findings=2 dropped=0 gaps=0
+";
+    let fixture = fixture_daemon(vec![
+        ("analyst-snapshot", Scripted::Ok(snapshot_ok.clone())),
+        ("analyst-snapshot", Scripted::Ok(snapshot_ok.clone())),
+    ]);
+    let dir = fixture._dir.path();
+    let ws = dir.join("probe-tty");
+    std::fs::create_dir(&ws).expect("the terminal workspace is created");
+
+    let (status, out) = run_tty(&["telemetry"], dir, Some(&ws), human);
+    assert_eq!(status.code(), Some(0), "telemetry: {status}");
+    assert_eq!(
+        out, human,
+        "the snapshot page renders bare, with no escape decoration"
+    );
+
+    let json_page = format!("{snapshot_ok}\n");
+    let (status, out) = run_tty(&["--json", "telemetry"], dir, Some(&ws), &json_page);
+    assert_eq!(status.code(), Some(0), "--json telemetry: {status}");
+    assert_eq!(
+        out, json_page,
+        "--json prints the compact ok value in a terminal too"
+    );
+    assert_eq!(out.lines().count(), 1, "the json page is one terminal line");
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "one scoped daemon frame per read");
+    assert_eq!(requests[0]["op"], json!("analyst-snapshot"));
+    assert_eq!(
+        requests[0]["cwd"],
+        json!(ws.to_str().unwrap()),
+        "the terminal default scope is the current directory"
+    );
+    assert_eq!(requests[1]["op"], json!("analyst-snapshot"));
+    assert_eq!(requests[1]["cwd"], json!(ws.to_str().unwrap()));
+    assert_eq!(fixture.connections(), 2, "one connection per read");
 }
