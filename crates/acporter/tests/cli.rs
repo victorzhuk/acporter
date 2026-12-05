@@ -1295,6 +1295,39 @@ Engine: burst ready findings=2 dropped=0 gaps=0
     assert_eq!(fixture.connections(), 2, "one connection per read");
 }
 
+/// A turn reply with telemetry passes through `--json` untouched: the
+/// compact line is the daemon's ok value byte for byte.
+#[test]
+fn the_json_prefix_passes_turn_telemetry_through() {
+    let turn = json!({
+        "handle": "ab", "stopReason": "end_turn", "answer": "hi",
+        "turnTelemetry": {
+            "spawnMs": 12, "firstUpdateMs": 5, "turnMs": 900,
+            "cpuUsec": 7, "memoryBytes": 4096, "usageSource": "acp_context",
+            "usage": {"contextUsed": 10, "contextSize": 100,
+                      "cost": {"amount": 1.5, "currency": "USD"}}
+        }
+    });
+    let fixture = fixture_daemon(vec![
+        ("spawn", Scripted::Ok(turn.clone())),
+        ("claim", Scripted::Ok(json!({}))),
+    ]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "spawn", "peer", "hi"], dir, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{turn}\n"),
+        "--json prints the turn value untouched"
+    );
+}
+
 /// A leading `--fleet` pair reaches the daemon as the scoped catalog
 /// request, and the scoped reply prints like any catalog.
 #[test]

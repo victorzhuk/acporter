@@ -393,6 +393,103 @@ fn legacy_handshake_lists_tools_and_calls() {
 
 #[ignore]
 #[test]
+fn turn_telemetry_travels_in_both_result_forms() {
+    require_prerequisites();
+    let usage = r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
+    let daemon = Daemon::start(&["ACP_PEER_USAGE"], &[("ACP_PEER_USAGE", usage)], &[]);
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+    bridge.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let both_forms = |result: &Value, what: &str| {
+        assert_eq!(result["isError"], false, "{what}");
+        let text = result["content"][0]["text"].as_str().expect("the text copy");
+        let parsed: Value = serde_json::from_str(text).expect("the text copy parses");
+        assert_eq!(parsed, result["structuredContent"], "{what}");
+    };
+
+    let spawn = bridge.request(
+        "p",
+        "tools/call",
+        call(
+            "acp_spawn",
+            json!({"source": "peer", "prompt": "usage"}),
+            json!({}),
+        ),
+    );
+    both_forms(&spawn["result"], "spawn");
+    let spawned = &spawn["result"]["structuredContent"];
+    let telemetry = &spawned["turnTelemetry"];
+    assert!(telemetry["spawnMs"].is_u64(), "{spawned}");
+    assert_eq!(telemetry["usageSource"], json!("acp_context"), "{spawned}");
+    assert_eq!(
+        telemetry["usage"],
+        json!({"contextUsed": 10, "contextSize": 100, "cost": {"amount": 1.5, "currency": "USD"}})
+    );
+    let handle = spawned["handle"].as_str().expect("the handle").to_owned();
+
+    let sent = bridge.request(
+        "s",
+        "tools/call",
+        call(
+            "acp_send",
+            json!({"handle": handle, "prompt": "usage"}),
+            json!({}),
+        ),
+    );
+    both_forms(&sent["result"], "send");
+    let warm = &sent["result"]["structuredContent"]["turnTelemetry"];
+    assert_eq!(warm["spawnMs"], Value::Null, "{sent}");
+    assert_eq!(warm["usageSource"], json!("acp_context"));
+
+    let listed = bridge.request(
+        "l",
+        "tools/call",
+        call("acp_status", json!({}), json!({})),
+    );
+    both_forms(&listed["result"], "status");
+    let rows = listed["result"]["structuredContent"]["sessions"]
+        .as_array()
+        .expect("the session rows");
+    assert_eq!(rows.len(), 1, "{listed}");
+    assert!(
+        rows[0].get("turnTelemetry").is_none(),
+        "a list row stays bare: {}",
+        rows[0]
+    );
+
+    let handled = bridge.request(
+        "h",
+        "tools/call",
+        call("acp_status", json!({"handle": handle}), json!({})),
+    );
+    both_forms(&handled["result"], "handled status");
+    assert_eq!(
+        handled["result"]["structuredContent"]["sessions"][0]["turnTelemetry"],
+        sent["result"]["structuredContent"]["turnTelemetry"],
+        "the handled status keeps the last completed turn"
+    );
+
+    let closed = bridge.request(
+        "c",
+        "tools/call",
+        call("acp_close", json!({"handle": handle}), json!({})),
+    );
+    assert_eq!(closed["result"]["isError"], false);
+    assert_eq!(closed["result"]["structuredContent"], json!({}));
+}
+
+#[ignore]
+#[test]
 fn legacy_role_spawn_delivers_the_role_and_refuses_an_empty_one() {
     require_prerequisites();
     let daemon = Daemon::start(

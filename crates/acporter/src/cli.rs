@@ -903,4 +903,37 @@ mod tests {
             "{menu}"
         );
     }
+
+    #[test]
+    fn human_turns_and_status_rows_ignore_turn_telemetry() {
+        let bare = json!({"handle": "ab", "stopReason": "end_turn", "answer": "hi"});
+        let mut with = bare.clone();
+        with["turnTelemetry"] = json!({
+            "spawnMs": 12, "firstUpdateMs": null, "turnMs": 900,
+            "cpuUsec": 7, "memoryBytes": 1, "usageSource": "acp_context",
+            "usage": {"contextUsed": 1, "contextSize": 2, "cost": null}
+        });
+        assert_eq!(turn_text(&with), turn_text(&bare));
+        assert_eq!(turn_text(&with), "Handle: ab\nStop: end_turn\n\nhi");
+
+        let session = json!({
+            "source": "peer", "state": "idle", "agent": null, "model": null,
+            "memoryBytes": 5, "cpuUsec": 7,
+            "turnTelemetry": {"turnMs": 9, "usageSource": "none", "usage": null}
+        });
+        let mut stripped = session.clone();
+        stripped.as_object_mut().expect("an object").remove("turnTelemetry");
+        assert_eq!(row(&session), row(&stripped));
+        assert_eq!(
+            row(&session),
+            [
+                String::from("peer"),
+                String::from("idle"),
+                String::from("-"),
+                String::from("-"),
+                String::from("5"),
+                String::from("7")
+            ]
+        );
+    }
 }

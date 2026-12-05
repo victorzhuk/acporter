@@ -21,7 +21,7 @@ use session::acp::{Decision, Permission, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
 use session::registry::{Binding, Fleet, Pick, Registry};
-use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, TurnToken};
+use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, TurnTelemetry, TurnToken};
 
 use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc::{self, FrameReader, Input, Request};
@@ -546,6 +546,7 @@ enum Terminal {
         handle: Option<String>,
         stop_reason: String,
         answer: String,
+        telemetry: Option<TurnTelemetry>,
     },
     Closed,
     Fault(Fault),
@@ -1654,6 +1655,7 @@ impl Connection {
                             handle: turn.handle,
                             stop_reason: turn.stop_reason,
                             answer: turn.answer,
+                            telemetry: turn.telemetry,
                         },
                         Err(fault) => Terminal::Fault(fault),
                     }
@@ -1677,6 +1679,7 @@ impl Connection {
                             handle: None,
                             stop_reason: turn.stop_reason,
                             answer: turn.answer,
+                            telemetry: turn.telemetry,
                         },
                         Err(fault) => Terminal::Fault(fault),
                     }
@@ -1695,6 +1698,7 @@ impl Connection {
                 handle: Some(handle),
                 stop_reason,
                 answer,
+                telemetry,
             } => {
                 // The result is published before the client learns about it:
                 // a claim or an EOF that arrives first can no longer find a
@@ -1707,7 +1711,7 @@ impl Connection {
                     let _ = self.shared.supervisor.close(&handle, &op.workspace);
                 } else if self
                     .write(
-                        &ipc::turn_reply(id, Some(&handle), &stop_reason, &answer),
+                        &ipc::turn_reply(id, Some(&handle), &stop_reason, &answer, telemetry.as_ref()),
                         op.class(),
                     )
                     .is_err()
@@ -1722,9 +1726,10 @@ impl Connection {
                 handle: None,
                 stop_reason,
                 answer,
+                telemetry,
             } => {
                 let _ = self.write(
-                    &ipc::turn_reply(id, None, &stop_reason, &answer),
+                    &ipc::turn_reply(id, None, &stop_reason, &answer, telemetry.as_ref()),
                     op.class(),
                 );
             }
@@ -1992,7 +1997,8 @@ fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
     json!({ "agents": agents, "sources": sources })
 }
 
-/// One `binds` entry of a catalog row.
+/// One `binds` entry of a catalog row: `body` and the sorted `env` names
+/// when the binding declares them; values never reach the catalog.
 fn binding_row(binding: &Binding) -> Value {
     let set = binding
         .set
@@ -2002,7 +2008,14 @@ fn binding_row(binding: &Binding) -> Value {
             Pick::Value(value) => json!({ "id": selection.id, "value": value }),
         })
         .collect::<Vec<_>>();
-    json!({ "source": binding.source, "set": set })
+    let mut row = json!({ "source": binding.source, "set": set });
+    if let Some(body) = &binding.body {
+        row["body"] = Value::String(body.clone());
+    }
+    if let Some(env) = &binding.env {
+        row["env"] = Value::Array(env.keys().map(|name| Value::String(name.clone())).collect());
+    }
+    row
 }
 
 /// The startup frame-budget guard: the whole catalog reply must fit the
@@ -2020,14 +2033,18 @@ fn catalog_overflow(catalog: &Value) -> Option<String> {
 }
 
 fn entry_frame(entry: Status) -> Value {
-    json!({
+    let mut frame = json!({
         "source": entry.source,
         "state": entry.state,
         "model": entry.model,
         "agent": entry.agent,
         "memoryBytes": entry.memory_bytes,
         "cpuUsec": entry.cpu_usec,
-    })
+    });
+    if let Some(telemetry) = &entry.telemetry {
+        frame["turnTelemetry"] = ipc::telemetry_value(telemetry);
+    }
+    frame
 }
 
 /// Forwards turn progress and permission requests to the operation's client.

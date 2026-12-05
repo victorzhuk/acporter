@@ -69,6 +69,49 @@ fn is_handle(value: &Value) -> bool {
         .is_some_and(|handle| handle.len() == 64 && handle.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// The telemetry object a successful turn reply carries: the seven keys
+/// in wire order, a measured turn length, one of the two usage sources,
+/// and usage either an object or null.
+fn turn_telemetry(reply: &Value) -> &Value {
+    let telemetry = reply
+        .get("turnTelemetry")
+        .expect("the turn reply carries turnTelemetry");
+    assert_eq!(
+        telemetry
+            .as_object()
+            .expect("the turn telemetry object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "spawnMs",
+            "firstUpdateMs",
+            "turnMs",
+            "cpuUsec",
+            "memoryBytes",
+            "usageSource",
+            "usage"
+        ],
+        "the telemetry keys keep the wire order: {telemetry}"
+    );
+    assert!(
+        telemetry["turnMs"].is_u64(),
+        "the turn length is a number: {telemetry}"
+    );
+    assert!(
+        matches!(
+            telemetry["usageSource"].as_str(),
+            Some("acp_context" | "none")
+        ),
+        "the usage source is one of the two names: {telemetry}"
+    );
+    assert!(
+        telemetry["usage"].is_object() || telemetry["usage"].is_null(),
+        "usage is an object or null: {telemetry}"
+    );
+    telemetry
+}
+
 fn state_dir(daemon: &Daemon) -> PathBuf {
     let dirs = daemon.state_dirs();
     assert_eq!(dirs.len(), 1, "expected one state directory: {dirs:?}");
@@ -106,7 +149,12 @@ fn cli_runs_the_four_operations() {
     assert!(is_handle(&spawned["handle"]), "stdout: {spawned}");
     assert_eq!(
         spawned,
-        json!({"answer": "hello world", "handle": spawned["handle"], "stopReason": "end_turn"}),
+        json!({
+            "answer": "hello world",
+            "handle": spawned["handle"],
+            "stopReason": "end_turn",
+            "turnTelemetry": turn_telemetry(&spawned),
+        }),
     );
     let handle = spawned["handle"].as_str().expect("the handle").to_owned();
 
@@ -124,9 +172,14 @@ fn cli_runs_the_four_operations() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let sent = result(&output);
     assert_eq!(
-        result(&output),
-        json!({"answer": "hi", "stopReason": "end_turn"}),
+        sent,
+        json!({
+            "answer": "hi",
+            "stopReason": "end_turn",
+            "turnTelemetry": turn_telemetry(&sent),
+        }),
     );
 
     let output = cli(&daemon, ws.path(), &["close", &handle]);
@@ -622,7 +675,12 @@ fn cli_role_selection_reaches_the_worker_before_prompting() {
     let spawned = result(&output);
     assert_eq!(
         spawned,
-        json!({"answer": "hello worldconfig:role=z-architect;", "handle": spawned["handle"], "stopReason": "end_turn"}),
+        json!({
+            "answer": "hello worldconfig:role=z-architect;",
+            "handle": spawned["handle"],
+            "stopReason": "end_turn",
+            "turnTelemetry": turn_telemetry(&spawned),
+        }),
     );
     let prompts = fs::read_to_string(state_dir(&daemon).join("prompts.log"))
         .expect("the confirmed selection prompts");
@@ -787,7 +845,12 @@ fn cli_status_publishes_approved_and_hides_unapproved_models() {
     let spawned = result(&output);
     assert_eq!(
         spawned,
-        json!({"answer": "hello worldconfig:model=gemini-3-8-flash;", "handle": spawned["handle"], "stopReason": "end_turn"}),
+        json!({
+            "answer": "hello worldconfig:model=gemini-3-8-flash;",
+            "handle": spawned["handle"],
+            "stopReason": "end_turn",
+            "turnTelemetry": turn_telemetry(&spawned),
+        }),
     );
     let handle = spawned["handle"].as_str().expect("the handle").to_owned();
 
@@ -981,7 +1044,12 @@ fn cli_agent_spawn_selects_a_binding_and_reports_identity() {
     assert!(is_handle(&spawned["handle"]), "stdout: {spawned}");
     assert_eq!(
         spawned,
-        json!({"answer": "hello worldconfig:role=plan;", "handle": spawned["handle"], "stopReason": "end_turn"}),
+        json!({
+            "answer": "hello worldconfig:role=plan;",
+            "handle": spawned["handle"],
+            "stopReason": "end_turn",
+            "turnTelemetry": turn_telemetry(&spawned),
+        }),
     );
     let handle = spawned["handle"].as_str().expect("the handle").to_owned();
 

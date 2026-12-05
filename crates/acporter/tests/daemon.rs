@@ -518,7 +518,7 @@ fn status_omits_handles_and_prompts() {
         "end_turn"
     );
 
-    for request in [status(ws.path()), status_of(ws.path(), &handle)] {
+    for (handled, request) in [(false, status(ws.path())), (true, status_of(ws.path(), &handle))] {
         let reply = ok_of(daemon.client().call(request, CALL));
         assert_eq!(
             reply["sessions"].as_array().map(|sessions| sessions.len()),
@@ -537,17 +537,51 @@ fn status_omits_handles_and_prompts() {
             let entry = entry.as_object().expect("a session entry");
             let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
             keys.sort_unstable();
-            assert_eq!(
-                keys,
-                [
-                    "agent",
-                    "cpuUsec",
-                    "memoryBytes",
-                    "model",
-                    "source",
-                    "state"
-                ]
-            );
+            if handled {
+                assert_eq!(
+                    keys,
+                    [
+                        "agent",
+                        "cpuUsec",
+                        "memoryBytes",
+                        "model",
+                        "source",
+                        "state",
+                        "turnTelemetry"
+                    ]
+                );
+                let telemetry = entry["turnTelemetry"]
+                    .as_object()
+                    .expect("the telemetry object");
+                assert_eq!(
+                    telemetry.keys().map(String::as_str).collect::<Vec<_>>(),
+                    [
+                        "spawnMs",
+                        "firstUpdateMs",
+                        "turnMs",
+                        "cpuUsec",
+                        "memoryBytes",
+                        "usageSource",
+                        "usage"
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    keys,
+                    [
+                        "agent",
+                        "cpuUsec",
+                        "memoryBytes",
+                        "model",
+                        "source",
+                        "state"
+                    ]
+                );
+                assert!(
+                    entry.get("turnTelemetry").is_none(),
+                    "a list row carries telemetry: {entry:?}"
+                );
+            }
             assert!(
                 entry["memoryBytes"].is_i64() || entry["memoryBytes"].is_u64(),
                 "memoryBytes is not an integer: {entry:?}"
@@ -2719,4 +2753,367 @@ fn abandoned_operations_are_reclaimed() {
         "the disconnected spawn was never reclaimed: {:?}",
         daemon.state_dirs()
     );
+}
+
+#[ignore]
+#[test]
+fn turn_telemetry_reaches_ipc_spawn_send_and_handled_status() {
+    let ws = private_dir();
+    let usage = r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
+    let daemon = Daemon::start(&["ACP_PEER_USAGE"], &[("ACP_PEER_USAGE", usage)], &[]);
+    let mut client = daemon.client();
+    fn keys(value: &Value) -> Vec<&str> {
+        value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    let spawned = ok_of(client.call(spawn(ws.path(), "peer", "usage"), CALL));
+    assert_eq!(
+        keys(&spawned),
+        ["stopReason", "answer", "handle", "turnTelemetry"]
+    );
+    let cold = &spawned["turnTelemetry"];
+    assert_eq!(
+        keys(cold),
+        [
+            "spawnMs",
+            "firstUpdateMs",
+            "turnMs",
+            "cpuUsec",
+            "memoryBytes",
+            "usageSource",
+            "usage"
+        ]
+    );
+    assert!(cold["spawnMs"].is_u64(), "a cold turn reports the spawn: {cold}");
+    assert!(cold["firstUpdateMs"].is_u64(), "{cold}");
+    assert!(
+        cold["turnMs"].as_u64().expect("the turn length")
+            >= cold["firstUpdateMs"].as_u64().expect("the first update"),
+        "{cold}"
+    );
+    assert!(cold["cpuUsec"].is_u64(), "{cold}");
+    assert!(cold["memoryBytes"].is_u64(), "{cold}");
+    assert_eq!(cold["usageSource"], json!("acp_context"));
+    assert_eq!(keys(&cold["usage"]), ["contextUsed", "contextSize", "cost"]);
+    assert_eq!(keys(&cold["usage"]["cost"]), ["amount", "currency"]);
+    assert_eq!(
+        cold["usage"],
+        json!({"contextUsed": 10, "contextSize": 100, "cost": {"amount": 1.5, "currency": "USD"}})
+    );
+    let handle = handle_of(spawned.clone());
+
+    let sent = ok_of(client.call(send(ws.path(), &handle, "usage"), CALL));
+    assert_eq!(keys(&sent), ["stopReason", "answer", "turnTelemetry"]);
+    let warm = &sent["turnTelemetry"];
+    assert_eq!(warm["spawnMs"], Value::Null, "a warm turn names no spawn: {warm}");
+    assert_eq!(warm["usageSource"], json!("acp_context"));
+    assert_eq!(warm["usage"], cold["usage"]);
+
+    let listed = ok_of(client.call(status_of(ws.path(), &handle), CALL));
+    assert_eq!(listed["sessions"][0]["turnTelemetry"], sent["turnTelemetry"]);
+
+    let unfiltered = ok_of(client.call(status(ws.path()), CALL));
+    assert!(
+        unfiltered["sessions"][0].get("turnTelemetry").is_none(),
+        "a list row stays bare: {unfiltered}"
+    );
+
+    assert_eq!(ok_of(client.call(close(ws.path(), &handle), CALL)), json!({}));
+}
+
+#[ignore]
+#[test]
+fn binding_keys_reach_the_catalog_and_never_the_values() {
+    let toml = concat!(
+        "[[agent]]\nname = \"body-only\"\ndescription = \"B\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"mode\", name = \"Read-only\" }]\nbody = \"/etc/acporter-body.md\"\n",
+        "[[agent]]\nname = \"env-only\"\ndescription = \"E\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"mode\", name = \"Read-only\" }]\n\n[agent.bind.env]\nACP_PROBE_Z = \"zeta-value\"\nACP_PROBE_A = \"alpha-value\"\n",
+        "[[agent]]\nname = \"empty-env\"\ndescription = \"N\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"mode\", name = \"Read-only\" }]\n\n[agent.bind.env]\n",
+        "[[agent]]\nname = \"both\"\ndescription = \"D\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"mode\", name = \"Read-only\" }]\nbody = \"/etc/acporter-both.md\"\n\n[agent.bind.env]\nACP_PROBE_ONE = \"one-value\"\n",
+        "[[agent]]\nname = \"neither\"\ndescription = \"X\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"mode\", name = \"Read-only\" }]\n",
+    );
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), toml);
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let catalog = ok_of(client.call(agents(), CALL));
+    let rows = catalog["agents"].as_array().expect("agent rows");
+    let bind = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .expect("the agent row")["binds"][0]
+            .clone()
+    };
+    assert_eq!(
+        bind("body-only"),
+        json!({"source": "peer", "set": [{"id": "mode", "name": "Read-only"}], "body": "/etc/acporter-body.md"})
+    );
+    assert_eq!(
+        bind("env-only"),
+        json!({"source": "peer", "set": [{"id": "mode", "name": "Read-only"}], "env": ["ACP_PROBE_A", "ACP_PROBE_Z"]})
+    );
+    assert_eq!(
+        bind("empty-env"),
+        json!({"source": "peer", "set": [{"id": "mode", "name": "Read-only"}], "env": []})
+    );
+    assert_eq!(
+        bind("both"),
+        json!({"source": "peer", "set": [{"id": "mode", "name": "Read-only"}], "body": "/etc/acporter-both.md", "env": ["ACP_PROBE_ONE"]})
+    );
+    assert_eq!(
+        bind("neither"),
+        json!({"source": "peer", "set": [{"id": "mode", "name": "Read-only"}]})
+    );
+    let text = serde_json::to_string(&catalog).expect("the catalog serializes");
+    for value in ["zeta-value", "alpha-value", "one-value"] {
+        assert!(!text.contains(value), "{value} reached the catalog: {text}");
+    }
+
+    for args in [
+        vec!["--json", "agents"],
+        vec!["--json", "agents", "--fleet", "default"],
+    ] {
+        let output = daemon.command(&args).output().expect("the cli runs");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8_lossy(&output.stdout);
+        for value in ["zeta-value", "alpha-value", "one-value"] {
+            assert!(!printed.contains(value), "{value} reached the cli: {printed}");
+        }
+        let listed: Value = serde_json::from_str(printed.trim_end()).expect("one catalog line");
+        for agent in listed["agents"].as_array().expect("agent rows") {
+            for binding in agent["binds"].as_array().expect("binds") {
+                assert!(
+                    binding.get("body").is_none_or(|body| body.is_string()),
+                    "{binding}"
+                );
+                if let Some(env) = binding.get("env") {
+                    for name in env.as_array().expect("the env names") {
+                        assert!(name.is_string(), "an env value surfaced: {binding}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[ignore]
+#[test]
+fn extra_ipc_spawn_fields_never_enter_the_plan() {
+    let ws = private_dir();
+    let dir = private_dir();
+    let transcript = dir.path().join("transcript.jsonl");
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_TRANSCRIPT"],
+        &[(
+            "ACP_PEER_TRANSCRIPT",
+            transcript.to_str().expect("a utf-8 path"),
+        )],
+        &[],
+        &[],
+        Some(dir.path()),
+        "",
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+    let cwd = ws.path().to_string_lossy().into_owned();
+    let frame = json!({
+        "id": 7,
+        "op": "spawn",
+        "cwd": cwd,
+        "source": "peer",
+        "prompt": "binding",
+        "env": {"ACP_PEER_LITERAL": "leaked-value"},
+        "body": "/tmp/injected-body.md",
+    });
+    let spawned = ok_of(client.call(frame, CALL));
+    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
+    let answer = spawned["answer"].as_str().expect("the answer");
+    assert!(
+        answer.starts_with("binding-probe: literal=unset token="),
+        "the worker saw no literal: {answer}"
+    );
+
+    let transcript = fs::read_to_string(&transcript).expect("the transcript exists");
+    let requests: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a transcript line"))
+        .collect();
+    assert_eq!(requests[0]["method"], json!("initialize"));
+    let new_session = requests
+        .iter()
+        .find(|request| request["method"] == "session/new")
+        .expect("session/new");
+    assert!(
+        new_session["params"].get("systemPrompt").is_none(),
+        "a stray body reached session/new: {new_session}"
+    );
+
+    let log = daemon.log();
+    assert!(
+        !log.contains("injected-body") && !log.contains("leaked-value"),
+        "the extra fields reached the daemon log: {log}"
+    );
+    ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
+}
+
+#[ignore]
+#[test]
+fn catalog_frame_budget_counts_binding_keys() {
+    fn budget_body() -> String {
+        // Each `é` counts two bytes and each quote escapes to two, so the
+        // wire bytes of the body exceed its scalar count.
+        format!("/{}", "é\"".repeat(400))
+    }
+
+    fn budget_env_names() -> Vec<String> {
+        (0..8)
+            .map(|i| format!("E{i:02}{}", "x".repeat(61)))
+            .collect()
+    }
+
+    fn budget_toml(body: &str, names: &[String], pads: &[usize]) -> String {
+        let mut env_table = String::new();
+        for name in names {
+            env_table.push_str(&format!("{name} = \"v\"\n"));
+        }
+        let binding_sources = [
+            "peer", "peer1", "peer2", "peer3", "peer4", "peer5", "peer6", "peer7",
+        ];
+        let mut bindings = String::new();
+        for source in binding_sources {
+            bindings.push_str(&format!(
+                "\n[[agent.bind]]\nsource = \"{source}\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nbody = '"
+            ));
+            bindings.push_str(body);
+            bindings.push_str("'\n\n[agent.bind.env]\n");
+            bindings.push_str(&env_table);
+        }
+        let mut text = String::new();
+        for source in &binding_sources[1..] {
+            text.push_str(&format!("[sources.{source}]\ncommand = \"/bin/true\"\n"));
+        }
+        for (i, pad) in pads.iter().enumerate() {
+            text.push_str(&format!(
+                "\n[[agent]]\nname = \"pad{i}\"\ndescription = \"{}\"\n{bindings}",
+                "d".repeat(1 + pad),
+            ));
+        }
+        text
+    }
+
+    /// The catalog reply the daemon produces for that registry, measured
+    /// the way `catalog_overflow` measures it: the largest reply id and
+    /// no framing newline.
+    fn budget_catalog(body: &str, names: &[String], pads: &[usize]) -> Value {
+        let binding_sources = [
+            "peer", "peer1", "peer2", "peer3", "peer4", "peer5", "peer6", "peer7",
+        ];
+        let agents: Vec<Value> = pads
+            .iter()
+            .enumerate()
+            .map(|(i, pad)| {
+                json!({
+                    "name": format!("pad{i}"),
+                    "description": "d".repeat(1 + pad),
+                    "disabled": false,
+                    "readOnly": false,
+                    "eligible": true,
+                    "binds": binding_sources
+                        .iter()
+                        .map(|source| {
+                            json!({
+                                "source": source,
+                                "set": [{"id": "mode", "name": "Read-only"}],
+                                "body": body,
+                                "env": names,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        json!({
+            "agents": agents,
+            "sources": ["agy", "droid", "dsh", "omp", "peer", "peer1", "peer2", "peer3", "peer4", "peer5", "peer6", "peer7"],
+        })
+    }
+
+    fn budget_envelope(catalog: &Value) -> usize {
+        format!(
+            "{{\"id\":{},\"ok\":{}}}",
+            u64::MAX,
+            serde_json::to_string(catalog).expect("the catalog serializes")
+        )
+        .len()
+    }
+
+    let body = budget_body();
+    let names = budget_env_names();
+    let measured = |pads: &[usize]| budget_envelope(&budget_catalog(&body, &names, pads));
+    let mut count = 1usize;
+    while measured(&vec![0usize; count + 1]) <= MAX_FRAME {
+        count += 1;
+    }
+    let slack = MAX_FRAME - measured(&vec![0usize; count]);
+    let mut pads = vec![slack / count; count];
+    for pad in pads.iter_mut().take(slack % count) {
+        *pad += 1;
+    }
+    assert!(
+        pads.iter().all(|pad| *pad < 1024),
+        "the description padding stays in its cap: {pads:?}"
+    );
+    assert_eq!(measured(&pads), MAX_FRAME, "the catalog lands on the frame");
+
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(dir.path()),
+        &budget_toml(&body, &names, &pads),
+    );
+    daemon.await_ready();
+    let catalog = ok_of(daemon.client().call(agents(), CALL));
+    assert_eq!(catalog["agents"][0]["binds"][0]["body"], json!(body));
+    assert_eq!(
+        catalog["agents"][0]["binds"][0]["env"]
+            .as_array()
+            .expect("the env names")
+            .len(),
+        8
+    );
+
+    let mut over = pads.clone();
+    over[0] += 1;
+    let dir_over = private_dir();
+    let mut refused = Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(dir_over.path()),
+        &budget_toml(&body, &names, &over),
+    );
+    let exit = refused.wait_exit(Duration::from_secs(30));
+    assert_eq!(
+        exit.and_then(|status| status.code()),
+        Some(1),
+        "the over-budget daemon kept running: {:?}",
+        refused.log()
+    );
+    let log = refused.log();
+    assert!(log.contains("is 1048577 bytes"), "{log}");
+    assert!(log.contains("above the 1048576-byte IPC frame"), "{log}");
 }

@@ -2214,6 +2214,37 @@ mod tests {
     }
 
     #[test]
+    fn the_spawn_description_carries_neither_binding_key() {
+        let catalog = json!({
+            "agents": [
+                {
+                    "name": "probe",
+                    "description": "De",
+                    "eligible": true,
+                    "binds": [{
+                        "source": "peer",
+                        "set": [],
+                        "body": "/tmp/injected-body.md",
+                        "env": ["PROBE_A", "PROBE_B"]
+                    }]
+                },
+                {"name": "plain", "description": "Plain", "eligible": true, "binds": []}
+            ],
+            "sources": ["peer"]
+        });
+        let description = spawn_description(Some(&catalog));
+        assert!(description.contains("probe: De"), "{description}");
+        assert!(
+            !description.contains("body")
+                && !description.contains("env")
+                && !description.contains("/tmp/injected-body.md")
+                && !description.contains("PROBE_A"),
+            "{description}"
+        );
+        assert_eq!(spawn_description(None), SPAWN_BASE);
+    }
+
+    #[test]
     fn classification_sorts_the_envelope() {
         let parsed = classify(&request("ping", json!({})));
         let Parsed::Request { id, method, params } = parsed else {

@@ -11,6 +11,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 use session::acp::{Decision, Permission, PermissionOption, Update};
+use session::supervisor::{TurnTelemetry, UsageSource};
 
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -1086,13 +1087,49 @@ pub fn status_reply(sessions: Vec<Value>) -> Value {
     json!({ "sessions": sessions })
 }
 
-/// The terminal `ok` frame of a turn: handle, stop reason and answer text.
-pub fn turn_reply(id: u64, handle: Option<&str>, stop_reason: &str, answer: &str) -> String {
+/// The terminal `ok` frame of a turn: handle, stop reason, answer text
+/// and the measurements of a completed turn when the session kept them.
+pub fn turn_reply(
+    id: u64,
+    handle: Option<&str>,
+    stop_reason: &str,
+    answer: &str,
+    telemetry: Option<&TurnTelemetry>,
+) -> String {
     let mut turn = json!({ "stopReason": stop_reason, "answer": answer });
     if let Some(handle) = handle {
         turn["handle"] = Value::String(handle.to_owned());
     }
+    if let Some(telemetry) = telemetry {
+        turn["turnTelemetry"] = telemetry_value(telemetry);
+    }
     line(&json!({ "id": id, "ok": turn }))
+}
+
+/// The wire shape of one turn's measurements: a fixed key order, `null`
+/// where a reading is unavailable and a measured zero preserved.
+pub fn telemetry_value(telemetry: &TurnTelemetry) -> Value {
+    json!({
+        "spawnMs": telemetry.spawn_ms,
+        "firstUpdateMs": telemetry.first_update_ms,
+        "turnMs": telemetry.turn_ms,
+        "cpuUsec": telemetry.cpu_usec,
+        "memoryBytes": telemetry.memory_bytes,
+        "usageSource": match telemetry.usage_source {
+            UsageSource::AcpContext => "acp_context",
+            UsageSource::None => "none",
+        },
+        "usage": telemetry.usage.as_ref().map(|usage| {
+            json!({
+                "contextUsed": usage.context_used,
+                "contextSize": usage.context_size,
+                "cost": usage.cost.as_ref().map(|cost| json!({
+                    "amount": cost.amount,
+                    "currency": cost.currency,
+                })),
+            })
+        }),
+    })
 }
 
 fn line(value: &Value) -> String {
@@ -2582,16 +2619,90 @@ mod tests {
             json!({"id":5,"action":"ab","error":{"code":"unknown_action","message":"no pending action ab on operation 5"}})
         );
         assert_eq!(
-            parsed(&turn_reply(4, Some("cd"), "end_turn", "out")),
+            parsed(&turn_reply(4, Some("cd"), "end_turn", "out", None)),
             json!({"id":4,"ok":{"handle":"cd","stopReason":"end_turn","answer":"out"}})
         );
         assert_eq!(
-            parsed(&turn_reply(5, None, "cancelled", "")),
+            parsed(&turn_reply(5, None, "cancelled", "", None)),
             json!({"id":5,"ok":{"stopReason":"cancelled","answer":""}})
         );
         assert_eq!(
             status_reply(vec![json!({"source":"peer","state":"idle"})]),
             json!({"sessions":[{"source":"peer","state":"idle"}]})
+        );
+    }
+
+    #[test]
+    fn turn_telemetry_keeps_the_wire_shape() {
+        use session::acp::{Cost, TurnUsage};
+        let measured = TurnTelemetry {
+            spawn_ms: Some(12),
+            first_update_ms: None,
+            turn_ms: 0,
+            cpu_usec: Some(0),
+            memory_bytes: None,
+            usage_source: UsageSource::AcpContext,
+            usage: Some(TurnUsage {
+                context_used: 10,
+                context_size: 100,
+                cost: Some(Cost {
+                    amount: serde_json::Number::from_f64(1.5).expect("a finite amount"),
+                    currency: "USD".to_owned(),
+                }),
+            }),
+        };
+        let reply = turn_reply(4, Some("cd"), "end_turn", "out", Some(&measured));
+        assert_eq!(
+            reply.trim_end(),
+            "{\"id\":4,\"ok\":{\"stopReason\":\"end_turn\",\"answer\":\"out\",\"handle\":\"cd\",\
+             \"turnTelemetry\":{\"spawnMs\":12,\"firstUpdateMs\":null,\"turnMs\":0,\
+             \"cpuUsec\":0,\"memoryBytes\":null,\"usageSource\":\"acp_context\",\
+             \"usage\":{\"contextUsed\":10,\"contextSize\":100,\
+             \"cost\":{\"amount\":1.5,\"currency\":\"USD\"}}}}}"
+        );
+        let reply_value = parsed(&reply);
+        let turn = reply_value["ok"].as_object().expect("the turn object");
+        assert_eq!(
+            turn.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["stopReason", "answer", "handle", "turnTelemetry"]
+        );
+        let telemetry = turn["turnTelemetry"].as_object().expect("the measurements");
+        assert_eq!(
+            telemetry.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "spawnMs",
+                "firstUpdateMs",
+                "turnMs",
+                "cpuUsec",
+                "memoryBytes",
+                "usageSource",
+                "usage"
+            ]
+        );
+        assert_eq!(
+            telemetry["usage"]
+                .as_object()
+                .expect("the usage object")
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["contextUsed", "contextSize", "cost"]
+        );
+
+        let none = TurnTelemetry {
+            spawn_ms: None,
+            first_update_ms: None,
+            turn_ms: 5,
+            cpu_usec: None,
+            memory_bytes: None,
+            usage_source: UsageSource::None,
+            usage: None,
+        };
+        assert_eq!(
+            turn_reply(6, None, "cancelled", "", Some(&none)).trim_end(),
+            "{\"id\":6,\"ok\":{\"stopReason\":\"cancelled\",\"answer\":\"\",\
+             \"turnTelemetry\":{\"spawnMs\":null,\"firstUpdateMs\":null,\"turnMs\":5,\
+             \"cpuUsec\":null,\"memoryBytes\":null,\"usageSource\":\"none\",\"usage\":null}}}"
         );
     }
 
