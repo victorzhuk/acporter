@@ -660,6 +660,37 @@ fn otlp_identity_attribute_hits(body: &[u8]) -> Vec<&'static str> {
     hits
 }
 
+/// The turn-telemetry wire keys no exported body may carry.
+const TURN_TELEMETRY_KEYS: [&str; 9] = [
+    "turnTelemetry",
+    "spawnMs",
+    "firstUpdateMs",
+    "turnMs",
+    "cpuUsec",
+    "memoryBytes",
+    "usageSource",
+    "contextUsed",
+    "contextSize",
+];
+
+/// The turn-telemetry keys an exported body must never carry, in any
+/// string member; protobuf encodes every string as one length-delimited
+/// field, so a key appears as `0x0a <len> <bytes>`, the same shape the
+/// identity check matches.
+fn otlp_turn_telemetry_hits(body: &[u8]) -> Vec<&'static str> {
+    let mut hits = Vec::new();
+    for key in TURN_TELEMETRY_KEYS {
+        let mut pattern = Vec::with_capacity(key.len() + 2);
+        pattern.push(0x0a);
+        pattern.push(key.len() as u8);
+        pattern.extend_from_slice(key.as_bytes());
+        if body.windows(pattern.len()).any(|window| window == pattern) {
+            hits.push(key);
+        }
+    }
+    hits
+}
+
 /// The native workspace label members of one operator reply: the only
 /// positions the wire format allows to carry the filesystem-derived
 /// bounded label.
@@ -2895,11 +2926,33 @@ fn export_reports_health_against_a_fake_collector() {
         "[telemetry]\nexport = \"otlp\"\nendpoint = \"http://127.0.0.1:{}/v1/metrics\"\ninterval_secs = 1\n",
         collector.port
     );
+    let usage = r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
     let runtime = private_dir();
-    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &toml);
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_USAGE"],
+        &[("ACP_PEER_USAGE", usage)],
+        &[],
+        &[],
+        Some(runtime.path()),
+        &toml,
+    );
     daemon.await_ready();
     let mut client = daemon.client();
-    let _ = ok_of(client.call(spawn(ws.path(), "peer", "notify"), Duration::from_secs(30)));
+    let spawned = ok_of(client.call(spawn(ws.path(), "peer", "usage"), Duration::from_secs(30)));
+
+    // Positive control: the turn really carried its measurements, so the
+    // exported bodies below have something real to miss.
+    let telemetry = &spawned["turnTelemetry"];
+    assert_eq!(
+        telemetry["usageSource"],
+        json!("acp_context"),
+        "the turn carried no usage: {spawned}"
+    );
+    assert_eq!(
+        telemetry["usage"],
+        json!({"contextUsed": 10, "contextSize": 100, "cost": {"amount": 1.5, "currency": "USD"}}),
+        "the turn carried no usage counts: {spawned}"
+    );
 
     let mut snap = Value::Null;
     assert!(
@@ -2930,6 +2983,19 @@ fn export_reports_health_against_a_fake_collector() {
                 .contains("content-type: application/x-protobuf"),
             "the request head lacks the protobuf content type: {head:?}"
         );
+    }
+    let keys: Vec<String> = TURN_TELEMETRY_KEYS
+        .iter()
+        .map(|key| (*key).to_owned())
+        .collect();
+    for (index, body) in bodies.iter().enumerate() {
+        let text = String::from_utf8_lossy(body);
+        for needle in needle_hits(&text, &keys) {
+            panic!("the OTLP body {index} carries the turn-telemetry key {needle}");
+        }
+        for key in otlp_turn_telemetry_hits(body) {
+            panic!("the OTLP body {index} carries the turn-telemetry field {key}");
+        }
     }
 }
 

@@ -13,10 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use support::{
-    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Reply, agents, agents_in, cancel_op, cgroup_dir,
-    claim, close, decision, hello, interrupt, kill, message, parked_bare_unit, parked_worker_unit,
-    private_dir, send, session_bus, spawn, spawn_agent, spawn_agent_in, status, status_of,
-    stop_unit, unit, unit_name, wait_until,
+    Client, Daemon, MAX_FRAME, PEER_ARG, Parked, Pty, Reply, Screen, agents, agents_in,
+    assert_restored, cancel_op, cgroup_dir, claim, close, decision, frame_line_of, hello,
+    interrupt, kill, message, parked_bare_unit, parked_worker_unit, private_dir, send, session_bus,
+    snapshot, spawn, spawn_agent, spawn_agent_in, status, status_of, stop_unit, unit, unit_name,
+    wait_screen, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -3116,4 +3117,249 @@ fn catalog_frame_budget_counts_binding_keys() {
     let log = refused.log();
     assert!(log.contains("is 1048577 bytes"), "{log}");
     assert!(log.contains("above the 1048576-byte IPC frame"), "{log}");
+}
+
+#[ignore]
+#[test]
+fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
+    let ws = private_dir();
+    let usage = r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
+    let daemon = Daemon::start(&["ACP_PEER_USAGE"], &[("ACP_PEER_USAGE", usage)], &[]);
+    let mut client = daemon.client();
+    let spawned = ok_of(client.call(spawn(ws.path(), "peer", "usage"), CALL));
+    assert!(
+        spawned
+            .get("turnTelemetry")
+            .is_some_and(|telemetry| telemetry["turnMs"].is_u64()),
+        "the precondition turn carries telemetry: {spawned}"
+    );
+    let leaked = ["turnTelemetry", "spawnMs", "firstUpdateMs", "usageSource", "contextUsed"];
+    let absent = |value: &Value, surface: &str| {
+        let text = serde_json::to_string(value).expect("the reply serializes");
+        for key in leaked {
+            assert!(!text.contains(key), "{key} reached {surface}: {text}");
+        }
+    };
+
+    absent(&ok_of(client.call(snapshot(Some(ws.path())), CALL)), "the workspace snapshot");
+    absent(&ok_of(client.call(snapshot(None), CALL)), "the daemon snapshot");
+
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("the clock is set")
+        .as_millis() as u64;
+    absent(&ok_of(client.call(json!({"id": 0, "op": "history"}), CALL)), "the history page");
+    absent(
+        &ok_of(
+            client.call(
+                json!({"id": 0, "op": "events", "from": now - 3_600_000, "to": now, "limit": 500}),
+                CALL,
+            ),
+        ),
+        "the journal page",
+    );
+
+    for args in [vec!["--json", "telemetry"], vec!["--json", "history", "--all"]] {
+        let output = daemon.command(&args).output().expect("the cli runs");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8_lossy(&output.stdout);
+        for key in leaked {
+            assert!(
+                !printed.contains(key),
+                "{key} reached the analyst output of {}: {printed}",
+                args.join(" ")
+            );
+        }
+    }
+
+    // Progress frames keep their exact shape during a streamed turn: the
+    // terminal reply id aside, every frame is one id and one update.
+    let mut raw = raw_client(&daemon);
+    raw_spawn(&mut raw, ws.path(), "notify", 9);
+    let mut updates = Vec::new();
+    let end = Instant::now() + CALL;
+    loop {
+        let remaining = end
+            .checked_duration_since(Instant::now())
+            .expect("the streamed spawn never finished");
+        let (_, frame) = frame_line_of(&mut raw, remaining);
+        if frame.get("update").is_some() {
+            let text = serde_json::to_string(&frame).expect("the frame serializes");
+            for key in ["turnTelemetry", "spawnMs", "firstUpdateMs", "usageSource"] {
+                assert!(!text.contains(key), "{key} rode a progress frame: {text}");
+            }
+            assert_eq!(
+                frame.as_object().expect("a frame object").keys().collect::<Vec<_>>(),
+                ["id", "update"],
+                "a progress frame keeps its keys: {frame}"
+            );
+            let kind = frame["update"]["kind"].as_str().expect("the update kind");
+            assert!(
+                matches!(kind, "thought" | "tool_call" | "other"),
+                "a progress frame of an unexpected shape: {frame}"
+            );
+            updates.push(frame);
+            continue;
+        }
+        if frame["id"].as_u64() == Some(9) {
+            break;
+        }
+    }
+    assert!(
+        !updates.is_empty(),
+        "the notify turn streamed no progress frames"
+    );
+
+    let mut command = daemon.command(&["board"]);
+    command.current_dir(ws.path());
+    let mut pty = Pty::spawn(&mut command, 120, 40);
+    let mut screen = Screen::new(120, 40);
+    assert!(
+        wait_screen(&pty, &mut screen, Duration::from_secs(15), |text| {
+            text.contains("connected")
+        }),
+        "the board never connected: {}",
+        screen.text()
+    );
+    let rendered = screen.text();
+    for key in leaked {
+        assert!(!rendered.contains(key), "{key} reached the board: {rendered}");
+    }
+    pty.send(b"q");
+    let status = pty.wait(Duration::from_secs(5)).expect("the board quits on q");
+    assert_restored(&pty, status);
+
+    assert_eq!(
+        ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL)),
+        json!({})
+    );
+}
+
+#[ignore]
+#[test]
+fn a_restricted_fleet_catalog_lists_bindings_without_values() {
+    // The body file stays unwritten: discovery reads the registry only.
+    let body_dir = private_dir();
+    let body = body_dir.path().join("never-written.md");
+    let peer = peer_command();
+    let toml = format!(
+        "[sources.second]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\n\n\
+         [fleets.review]\ndescription = \"Restricted\"\nagents = [\"body-only\", \"both\", \"empty-env\", \"env-only\", \"neither\", \"split\"]\nsources = [\"peer\"]\n\n\
+         [[agent]]\nname = \"body-only\"\ndescription = \"B\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nbody = {body:?}\n\n\
+         [[agent]]\nname = \"env-only\"\ndescription = \"E\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n\n[agent.bind.env]\nACP_PROBE_Z = \"zeta-value\"\nACP_PROBE_A = \"alpha-value\"\n\n\
+         [[agent]]\nname = \"empty-env\"\ndescription = \"N\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n\n[agent.bind.env]\n\n\
+         [[agent]]\nname = \"both\"\ndescription = \"D\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nbody = {body:?}\n\n[agent.bind.env]\nACP_PROBE_ONE = \"one-value\"\n\n\
+         [[agent]]\nname = \"neither\"\ndescription = \"X\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n\n\
+         [[agent]]\nname = \"off-fleet\"\ndescription = \"O\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nbody = {body:?}\n\n\
+         [[agent]]\nname = \"split\"\ndescription = \"S\"\n\n[[agent.bind]]\nsource = \"second\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nbody = {body:?}\n\n[agent.bind.env]\nACP_PROBE_TWO = \"two-value\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nbody = {body:?}\n\n[agent.bind.env]\nACP_PROBE_THREE = \"three-value\"\n"
+    );
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(dir.path()), &toml);
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    let rows = scoped["agents"].as_array().expect("agent rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["name"].as_str().expect("the name"))
+            .collect::<Vec<_>>(),
+        ["body-only", "both", "empty-env", "env-only", "neither", "split"],
+        "the fleet keeps its admitted agents in name order: {scoped}"
+    );
+    let binds = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .expect("the row")["binds"]
+            .as_array()
+            .expect("the binding rows")
+            .clone()
+    };
+    let set_row = json!([{"id": "mode", "name": "Read-only"}]);
+    assert_eq!(
+        binds("body-only")[0],
+        json!({"source": "peer", "set": set_row, "body": body.to_string_lossy()}),
+        "the configured body path lists without a read"
+    );
+    assert_eq!(
+        binds("env-only")[0],
+        json!({"source": "peer", "set": set_row, "env": ["ACP_PROBE_A", "ACP_PROBE_Z"]}),
+        "the binding names list sorted"
+    );
+    assert_eq!(
+        binds("empty-env")[0],
+        json!({"source": "peer", "set": set_row, "env": []}),
+        "an explicit empty env stays distinct from none"
+    );
+    assert_eq!(
+        binds("both")[0],
+        json!({"source": "peer", "set": set_row, "body": body.to_string_lossy(), "env": ["ACP_PROBE_ONE"]}),
+    );
+    assert_eq!(
+        binds("neither")[0],
+        json!({"source": "peer", "set": set_row}),
+    );
+    assert_eq!(
+        binds("split"),
+        vec![json!({"source": "peer", "set": set_row, "body": body.to_string_lossy(), "env": ["ACP_PROBE_THREE"]})],
+        "the binding outside the fleet sources is dropped without reordering"
+    );
+    let text = serde_json::to_string(&scoped).expect("the catalog serializes");
+    for value in ["zeta-value", "alpha-value", "one-value", "two-value", "three-value"] {
+        assert!(!text.contains(value), "{value} reached the scoped catalog: {text}");
+    }
+    assert!(
+        !scoped["sources"]
+            .as_array()
+            .expect("the sources")
+            .contains(&json!("second")),
+        "the excluded source stays out of the scoped list: {scoped}"
+    );
+
+    let unscoped = ok_of(client.call(agents(), CALL));
+    let split = unscoped["agents"]
+        .as_array()
+        .expect("agent rows")
+        .iter()
+        .find(|row| row["name"] == "split")
+        .expect("the split row");
+    assert_eq!(
+        split["binds"].as_array().expect("the binding rows").len(),
+        2,
+        "the unscoped catalog keeps both bindings of split: {split}"
+    );
+
+    let output = daemon
+        .command(&["--json", "agents", "--fleet", "review"])
+        .output()
+        .expect("the cli runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for value in ["zeta-value", "alpha-value", "one-value", "two-value", "three-value"] {
+        assert!(!printed.contains(value), "{value} reached the cli: {printed}");
+    }
+    let listed: Value = serde_json::from_str(printed.trim_end()).expect("one catalog line");
+    assert_eq!(
+        listed["agents"][0]["binds"][0]["body"],
+        json!(body.to_string_lossy()),
+        "the cli prints the configured body path"
+    );
+
+    assert!(!body.exists(), "the body file must stay absent for this proof");
+    let log = daemon.log();
+    assert!(
+        !log.contains("never-written.md"),
+        "the daemon touched the missing body: {log}"
+    );
 }

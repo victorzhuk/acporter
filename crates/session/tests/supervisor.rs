@@ -3297,6 +3297,8 @@ body = {:?}
 }
 
 fn body_failure_classes_map_to_their_fixed_text() {
+    use std::ffi::CString;
+
     let body_dir = tempfile::tempdir().unwrap();
     let absent = body_dir.path().join("absent.md");
     let loose = body_dir.path().join("loose.md");
@@ -3304,6 +3306,23 @@ fn body_failure_classes_map_to_their_fixed_text() {
     fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
     let huge = body_dir.path().join("huge.md");
     fs::write(&huge, vec![b'a'; 65_537]).unwrap();
+    let unreadable = body_dir.path().join("sealed.md");
+    fs::write(&unreadable, "mode-zero body").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let directory = body_dir.path().join("branch");
+    fs::create_dir(&directory).unwrap();
+    let fifo = body_dir.path().join("pipe");
+    let raw = CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0, "mkfifo");
+    let loose_dir = body_dir.path().join("loose-parent");
+    fs::create_dir(&loose_dir).unwrap();
+    fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let guarded = loose_dir.join("guarded.md");
+    fs::write(&guarded, "body in a loose directory").unwrap();
+    let empty = body_dir.path().join("empty.md");
+    fs::write(&empty, "").unwrap();
+    let invalid = body_dir.path().join("invalid.md");
+    fs::write(&invalid, b"\xff").unwrap();
     let bench = setup_agent(
         Limits::default(),
         &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
@@ -3316,7 +3335,7 @@ description = "An absent body"
 [[agent.bind]]
 source = "peer"
 set = [{{ id = "mode", name = "Read-only" }}]
-body = {:?}
+body = {absent:?}
 
 [[agent]]
 name = "loose"
@@ -3325,7 +3344,7 @@ description = "A world-writable body"
 [[agent.bind]]
 source = "peer"
 set = [{{ id = "mode", name = "Read-only" }}]
-body = {:?}
+body = {loose:?}
 
 [[agent]]
 name = "huge"
@@ -3334,17 +3353,83 @@ description = "An oversized body"
 [[agent.bind]]
 source = "peer"
 set = [{{ id = "mode", name = "Read-only" }}]
-body = {:?}
+body = {huge:?}
+
+[[agent]]
+name = "sealed"
+description = "A mode-zero body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {unreadable:?}
+
+[[agent]]
+name = "branch"
+description = "A directory body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {directory:?}
+
+[[agent]]
+name = "pipe"
+description = "A FIFO body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {fifo:?}
+
+[[agent]]
+name = "looseparent"
+description = "A body under a world-writable directory"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {guarded:?}
+
+[[agent]]
+name = "hollow"
+description = "An empty body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {empty:?}
+
+[[agent]]
+name = "mojibake"
+description = "A non-UTF-8 body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {invalid:?}
 "#,
-            absent.display().to_string(),
-            loose.display().to_string(),
-            huge.display().to_string(),
+            absent = absent.display().to_string(),
+            loose = loose.display().to_string(),
+            huge = huge.display().to_string(),
+            unreadable = unreadable.display().to_string(),
+            directory = directory.display().to_string(),
+            fifo = fifo.display().to_string(),
+            guarded = guarded.display().to_string(),
+            empty = empty.display().to_string(),
+            invalid = invalid.display().to_string(),
         ),
     );
     for (name, reason) in [
         ("absent", "missing"),
         ("loose", "untrusted"),
         ("huge", "too large"),
+        ("sealed", "unreadable"),
+        ("branch", "not regular"),
+        ("pipe", "not regular"),
+        ("looseparent", "untrusted"),
+        ("hollow", "empty"),
+        ("mojibake", "not utf-8"),
     ] {
         let ws = tempfile::tempdir().unwrap();
         let error =
@@ -4156,6 +4241,670 @@ fn status_keeps_the_last_completed_turn() {
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
+fn all_eight_skip_clauses_render_for_hidden_labels() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let absent = body_dir.path().join("absent.md");
+    let long = "n".repeat(65);
+    let names = [
+        "../up/one",
+        long.as_str(),
+        "deep/dir",
+        "with space",
+        "semi;colon",
+        "pipe|x",
+        "star*key",
+        "dollar$key",
+    ];
+    let mut registry = String::new();
+    for name in names {
+        registry.push_str(&quoted_source_table(
+            name,
+            &["ACP_PEER_TOKEN", "ACP_PEER_CONTROLS"],
+        ));
+    }
+    registry.push_str(
+        r#"
+[[agent]]
+name = "crowded"
+description = "Skips eight hidden bindings"
+"#,
+    );
+    for name in names {
+        registry.push_str(&format!(
+            r#"
+[[agent.bind]]
+source = "{name}"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+"#,
+            absent.display().to_string(),
+        ));
+    }
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &registry,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error =
+        spawn_agent(&bench.supervisor, "crowded", None, ws.path(), "notify")().unwrap_err();
+    let expected = format!(
+        "the agent has no runnable binding: {}",
+        (1..=8)
+            .map(|index| format!("binding {index} (<source>): body missing"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    assert_eq!(error.to_string(), expected, "all eight clauses render");
+    assert_eq!(error.to_string().matches("(<source>)").count(), 8);
+    assert!(!error.to_string().contains("binding 9"));
+    assert!(
+        error.to_string().len() <= 1400,
+        "the message stays bounded: {}",
+        error.to_string().len()
+    );
+    let skips: Vec<String> = bench
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("skipped binding"))
+        .cloned()
+        .collect();
+    assert_eq!(skips.len(), 8, "eight skip log lines: {skips:?}");
+    assert!(skips.iter().all(|line| line.contains("(<source>)")));
+    assert!(
+        !bench
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("worker acporter-w-")),
+        "no worker started"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+/// One source whose pass-through list omits the capability variable, so
+/// the per-binding literal decides what the worker advertises.
+fn capability_source() -> String {
+    let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
+    format!(
+        "[sources.cap]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_TRANSCRIPT\", \"ACP_PEER_CONTROLS\"]\n",
+        peer.display(),
+    )
+}
+
+fn capability_agent(name: &str, body: &Path, capable: bool) -> String {
+    let env = if capable {
+        "env = { ACP_PEER_SYSTEM_PROMPT = \"1\" }\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+[[agent]]
+name = "{name}"
+description = "Carries a role body"
+
+[[agent.bind]]
+source = "cap"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+{env}"#,
+        body.display().to_string(),
+    )
+}
+
+fn each_worker_evaluates_its_own_capabilities() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    fs::write(&body_path, "capability body sentinel").unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("capable.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &format!(
+            "{}{}",
+            capability_source(),
+            capability_agent("shaped", &body_path, true)
+        ),
+    );
+    let turn = spawn_agent(&bench.supervisor, "shaped", None, ws.path(), "notify")()
+        .expect("the capable worker starts");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let entries = transcript_entries(&transcript_path);
+    let session_new = entries
+        .iter()
+        .find(|(method, _)| method == "session/new")
+        .expect("session/new");
+    assert_eq!(
+        session_new.1["systemPrompt"]["content"][0]["text"],
+        json!("capability body sentinel"),
+        "the capable worker receives the body",
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+
+    // A second worker of the same source advertises nothing: its own
+    // initialize result decides, and the body never reaches session/new.
+    let ws2 = tempfile::tempdir().unwrap();
+    let transcript_path = ws2.path().join("plain.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &format!(
+            "{}{}",
+            capability_source(),
+            capability_agent("plain", &body_path, false)
+        ),
+    );
+    let error =
+        spawn_agent(&bench.supervisor, "plain", None, ws2.path(), "notify")().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: plain: binding 1 (cap): capability `systemPrompt` is missing",
+    );
+    let entries = transcript_entries(&transcript_path);
+    assert_eq!(entries.len(), 1, "initialize only: {entries:?}");
+    assert_eq!(entries[0].0, "initialize");
+    let unit = started_unit(&bench.log);
+    assert_eq!(bench.manager.show(&unit).unwrap().active, "inactive");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    for line in bench.log.lock().unwrap().iter() {
+        assert!(
+            !line.contains("capability body sentinel"),
+            "the log carries the body: {line}"
+        );
+    }
+
+    // A third worker of the same source advertises again: no capability
+    // state outlives a worker.
+    let ws3 = tempfile::tempdir().unwrap();
+    let transcript_path = ws3.path().join("again.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &format!(
+            "{}{}",
+            capability_source(),
+            capability_agent("shaped", &body_path, true)
+        ),
+    );
+    let turn = spawn_agent(&bench.supervisor, "shaped", None, ws3.path(), "notify")()
+        .expect("the third worker is evaluated on its own result");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let entries = transcript_entries(&transcript_path);
+    assert!(entries.iter().any(|(method, params)| method == "session/new"
+        && params["systemPrompt"]["content"][0]["text"] == json!("capability body sentinel")));
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws3.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn an_unconfirmed_route_refuses_a_body_spawn() {
+    const BODY: &str = "unconfirmed body sentinel";
+    const LITERAL: &str = "route literal sentinel";
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    fs::write(&body_path, BODY).unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("transcript.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            ("ACP_PEER_UNCONFIRMED", "1"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &format!(
+            r#"
+[[agent]]
+name = "routed"
+description = "Carries a body and a rejected selection"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+env = {{ ACP_PEER_LITERAL = "{LITERAL}" }}
+"#,
+            body_path.display().to_string(),
+        ),
+    );
+    let error =
+        spawn_agent(&bench.supervisor, "routed", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::Protocol { reason } if *reason == "requested selection was not confirmed"
+        ),
+        "expected the unconfirmed route refusal, got {error}"
+    );
+    assert_eq!(error.code(), "worker_protocol");
+    let entries = transcript_entries(&transcript_path);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        ["initialize", "session/new", "session/set_config_option"],
+        "the body reaches session/new and no prompt follows",
+    );
+    assert_eq!(
+        entries[1].1["systemPrompt"]["content"][0]["text"],
+        json!(BODY),
+        "the body was delivered before the route refusal",
+    );
+    let unit = started_unit(&bench.log);
+    assert_eq!(bench.manager.show(&unit).unwrap().active, "inactive");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    for line in bench.log.lock().unwrap().iter() {
+        assert!(!line.contains(BODY), "the log carries the body: {line}");
+        assert!(
+            !line.contains(LITERAL),
+            "the log carries the literal: {line}"
+        );
+    }
+    assert!(!error.to_string().contains(BODY));
+    assert!(!error.to_string().contains(LITERAL));
+}
+
+fn first_update_latches_one_kind_per_turn() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("message turn");
+    let telemetry = turn.telemetry.as_ref().expect("telemetry");
+    assert!(
+        telemetry.first_update_ms.is_some(),
+        "a message chunk latches the first update"
+    );
+    assert_eq!(telemetry.usage_source, UsageSource::None);
+    let handle = turn.handle.expect("handle");
+
+    let warm = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "flood 1", &|| false)
+        .expect("thought turn");
+    assert!(
+        warm
+            .telemetry
+            .as_ref()
+            .expect("telemetry")
+            .first_update_ms
+            .is_some(),
+        "a thought chunk latches on its own",
+    );
+
+    let warm = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "tools 1", &|| false)
+        .expect("tool turn");
+    assert!(
+        warm
+            .telemetry
+            .as_ref()
+            .expect("telemetry")
+            .first_update_ms
+            .is_some(),
+        "a tool call latches on its own",
+    );
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    // A usage update alone never latches, and measured zeros stay zeros.
+    let bench = setup(
+        Limits::default(),
+        &[(
+            "ACP_PEER_USAGE",
+            r#"[{"sessionUpdate": "usage_update", "used": 0, "size": 0, "cost": {"amount": 0, "currency": "credits"}}]"#,
+        )],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "silent")().expect("silent turn");
+    let telemetry = turn.telemetry.as_ref().expect("telemetry");
+    assert_eq!(
+        telemetry.first_update_ms, None,
+        "usage and metadata are not activity",
+    );
+    assert_eq!(telemetry.usage_source, UsageSource::AcpContext);
+    assert_eq!(
+        telemetry.usage,
+        Some(TurnUsage {
+            context_used: 0,
+            context_size: 0,
+            cost: Some(Cost {
+                amount: serde_json::Number::from(0),
+                currency: "credits".into(),
+            }),
+        }),
+        "measured zeros stay zeros",
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn snapshots_survive_overlap_abort_and_overflow() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = spawn_source(&bench.supervisor, ws.path(), "notify")().expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let first = spawned.telemetry.clone().expect("telemetry");
+
+    // Status queries that overlap a send keep reporting the last snapshot.
+    let worker = {
+        let supervisor = Arc::clone(&bench.supervisor);
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.send(&mut Quiet, &handle, &workspace, "slow 3000", &|| false)
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the send never turned busy",
+    );
+    for _ in 0..3 {
+        let rows = bench.supervisor.status(ws.path(), Some(&handle)).unwrap();
+        assert_eq!(rows[0].state, "busy");
+        assert_eq!(
+            rows[0].telemetry,
+            Some(first.clone()),
+            "the prior snapshot holds during a send",
+        );
+    }
+    let warm = worker.join().expect("send thread").expect("warm turn");
+    assert_eq!(warm.telemetry.as_ref().unwrap().spawn_ms, None);
+    let second = warm.telemetry.expect("telemetry");
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(second.clone()),
+    );
+
+    // An abortable turn parks until the cancel: the prior snapshot holds
+    // while it runs, and the worker's cancelled answer replaces it before
+    // the session idles.
+    let worker = {
+        let supervisor = Arc::clone(&bench.supervisor);
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.send(&mut Quiet, &handle, &workspace, "await-cancel", &|| false)
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the abortable turn never turned busy",
+    );
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(second.clone()),
+        "the prior snapshot holds while the abortable turn runs",
+    );
+    bench.supervisor.cancel(&handle, ws.path()).expect("cancel");
+    let aborted = worker.join().expect("send thread").expect("cancelled turn");
+    assert_eq!(aborted.stop_reason, "cancelled");
+    let cancelled = aborted.telemetry.expect("a cancelled turn reports");
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(cancelled.clone()),
+        "the replacement lands before the session idles",
+    );
+
+    // A silent abort reclaims the session; nothing stays addressable.
+    let worker = {
+        let supervisor = Arc::clone(&bench.supervisor);
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.send(&mut Quiet, &handle, &workspace, "slow 3000", &|| false)
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the aborting send never turned busy",
+    );
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(cancelled.clone()),
+        "the prior snapshot holds while the abort lands",
+    );
+    bench.supervisor.cancel(&handle, ws.path()).expect("cancel");
+    assert!(
+        matches!(worker.join().expect("send thread"), Err(Fault::Cancelled)),
+        "expected the cancelled fault",
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), None)
+            .map(|rows| rows.is_empty())
+            .unwrap_or(false)),
+        "the reclaimed session stayed listed",
+    );
+    assert!(matches!(
+        bench.supervisor.status(ws.path(), Some(&handle)),
+        Err(Fault::UnknownHandle)
+    ));
+
+    // An overflowing answer reclaims the session with a bare fault.
+    let spawned = spawn_source(&bench.supervisor, ws.path(), "notify")().expect("spawn");
+    let handle = spawned.handle.expect("handle");
+    let error = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "answer 1048576", &|| false)
+        .unwrap_err();
+    assert!(
+        matches!(error, Fault::OutputLimit),
+        "expected the output limit, got {error}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), None)
+            .map(|rows| rows.is_empty())
+            .unwrap_or(false)),
+        "the overflowing session stayed listed",
+    );
+    assert!(matches!(
+        bench.supervisor.status(ws.path(), Some(&handle)),
+        Err(Fault::UnknownHandle)
+    ));
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn two_concurrent_handles_keep_their_own_snapshots() {
+    let bench = setup(Limits::default(), &[]);
+    let ws1 = tempfile::tempdir().unwrap();
+    let ws2 = tempfile::tempdir().unwrap();
+    let pending = {
+        let supervisor = Arc::clone(&bench.supervisor);
+        let workspace = ws1.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.spawn(
+                &mut Quiet,
+                &Spawn::Source {
+                    source: "peer".into(),
+                    role: None,
+                    fleet: None,
+                },
+                &workspace,
+                "slow 3000",
+                &|| false,
+                None,
+            )
+        })
+    };
+    let fast = spawn_source(&bench.supervisor, ws2.path(), "notify")()
+        .expect("the second spawn runs concurrently");
+    let fast_handle = fast.handle.expect("handle");
+    let fast_telemetry = fast.telemetry.clone().expect("telemetry");
+    let rows = bench
+        .supervisor
+        .status(ws2.path(), Some(&fast_handle))
+        .unwrap();
+    assert_eq!(rows[0].telemetry, Some(fast_telemetry.clone()));
+
+    let slow = pending.join().expect("spawn thread").expect("slow spawn");
+    let slow_handle = slow.handle.expect("handle");
+    let slow_telemetry = slow.telemetry.clone().expect("telemetry");
+    assert_eq!(
+        bench.supervisor.status(ws1.path(), Some(&slow_handle)).unwrap()[0]
+            .telemetry,
+        Some(slow_telemetry.clone()),
+    );
+    assert_eq!(
+        bench.supervisor.status(ws2.path(), Some(&fast_handle)).unwrap()[0]
+            .telemetry,
+        Some(fast_telemetry.clone()),
+        "the finished handle keeps its own snapshot",
+    );
+    assert!(matches!(
+        bench.supervisor.status(ws1.path(), Some(&fast_handle)),
+        Err(Fault::UnknownHandle)
+    ));
+    bench
+        .supervisor
+        .close(&slow_handle, ws1.path())
+        .expect("close");
+    bench
+        .supervisor
+        .close(&fast_handle, ws2.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_new_handle_starts_with_no_snapshot() {
+    let bench = setup(
+        Limits::default(),
+        &[
+            ("ACP_PEER_USAGE", USAGE_WITH_COST),
+            ("ACP_PEER_USAGE_LATER", USAGE_NULL_COST),
+        ],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("spawn");
+    let first_handle = spawned.handle.expect("handle");
+    let warm = bench
+        .supervisor
+        .send(&mut Quiet, &first_handle, ws.path(), "usage", &|| false)
+        .expect("warm turn");
+    let warm_telemetry = warm.telemetry.expect("telemetry");
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&first_handle)).unwrap()[0]
+            .telemetry,
+        Some(warm_telemetry.clone()),
+    );
+    bench
+        .supervisor
+        .close(&first_handle, ws.path())
+        .expect("close");
+    assert!(
+        matches!(
+            bench.supervisor.status(ws.path(), Some(&first_handle)),
+            Err(Fault::UnknownHandle)
+        ),
+        "the closed snapshot is gone with its session",
+    );
+
+    // The replacement session exposes nothing until its own turn ends:
+    // unfiltered rows carry no detail and no handle resolves yet.
+    let pending = {
+        let supervisor = Arc::clone(&bench.supervisor);
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.spawn(
+                &mut Quiet,
+                &Spawn::Source {
+                    source: "peer".into(),
+                    role: None,
+                    fleet: None,
+                },
+                &workspace,
+                "slow 3000",
+                &|| false,
+                None,
+            )
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), None)
+            .map(|rows| rows.iter().any(|row| row.state != "idle"))
+            .unwrap_or(false)),
+        "the replacement session never appeared",
+    );
+    let rows = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(rows[0].telemetry, None, "no completed turn, no detail");
+    assert!(
+        matches!(
+            bench.supervisor.status(ws.path(), Some("deadbeef")),
+            Err(Fault::UnknownHandle)
+        ),
+        "no snapshot answers before the handle exists",
+    );
+    let fresh = pending.join().expect("spawn thread").expect("fresh spawn");
+    let fresh_handle = fresh.handle.expect("handle");
+    let fresh_telemetry = fresh.telemetry.expect("telemetry");
+    assert!(
+        fresh_telemetry.spawn_ms.is_some(),
+        "the new handle turns cold",
+    );
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&fresh_handle)).unwrap()[0]
+            .telemetry,
+        Some(fresh_telemetry.clone()),
+        "the new handle reports only its own turn",
+    );
+    bench
+        .supervisor
+        .close(&fresh_handle, ws.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -4180,7 +4929,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 54] = [
+    let scenarios: [(&str, fn()); 61] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -4384,6 +5133,34 @@ fn main() {
         (
             "status_keeps_the_last_completed_turn",
             status_keeps_the_last_completed_turn,
+        ),
+        (
+            "all_eight_skip_clauses_render_for_hidden_labels",
+            all_eight_skip_clauses_render_for_hidden_labels,
+        ),
+        (
+            "each_worker_evaluates_its_own_capabilities",
+            each_worker_evaluates_its_own_capabilities,
+        ),
+        (
+            "an_unconfirmed_route_refuses_a_body_spawn",
+            an_unconfirmed_route_refuses_a_body_spawn,
+        ),
+        (
+            "first_update_latches_one_kind_per_turn",
+            first_update_latches_one_kind_per_turn,
+        ),
+        (
+            "snapshots_survive_overlap_abort_and_overflow",
+            snapshots_survive_overlap_abort_and_overflow,
+        ),
+        (
+            "two_concurrent_handles_keep_their_own_snapshots",
+            two_concurrent_handles_keep_their_own_snapshots,
+        ),
+        (
+            "a_new_handle_starts_with_no_snapshot",
+            a_new_handle_starts_with_no_snapshot,
         ),
     ];
     if !ignored {

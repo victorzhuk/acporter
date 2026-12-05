@@ -2591,6 +2591,26 @@ mod tests {
         assert_eq!(error, "acp_spawn: `role` and `agent` exclude each other");
     }
 
+    #[test]
+    fn acp_spawn_refuses_body_and_env_arguments() {
+        let spawn = spawn_tool();
+        let arguments = |value: Value| value.as_object().expect("object").clone();
+
+        let error = validate_arguments(
+            spawn,
+            &arguments(json!({"source": "peer", "prompt": "x", "body": "/tmp/probe.md"})),
+        )
+        .expect_err("a body argument is refused");
+        assert_eq!(error, "acp_spawn: unknown argument `body`");
+
+        let error = validate_arguments(
+            spawn,
+            &arguments(json!({"source": "peer", "prompt": "x", "env": {"A": "b"}})),
+        )
+        .expect_err("an env argument is refused");
+        assert_eq!(error, "acp_spawn: unknown argument `env`");
+    }
+
     /// One catalog agent row with the keys the daemon writes.
     fn catalog_agent(name: &str, description: &str, eligible: bool) -> Value {
         json!({

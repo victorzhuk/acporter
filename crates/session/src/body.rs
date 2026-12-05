@@ -262,4 +262,26 @@ mod tests {
         file.read_to_string(&mut text).expect("read");
         assert_eq!(text, "original");
     }
+
+    #[test]
+    fn a_file_growing_after_open_reads_through_the_held_descriptor() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let path = home.path().join("grow.txt");
+        fs::write(&path, "original").expect("fixture write");
+        let (mut file, _parent) = open(&path).expect("the checks pass");
+
+        // The held descriptor shares the inode, so growth before the one
+        // read is part of the body; only replacement of the path is
+        // invisible behind the checks.
+        use std::io::Write as _;
+        let mut grown = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append");
+        grown.write_all(b" and more").expect("grow");
+
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("read");
+        assert_eq!(text, "original and more");
+    }
 }

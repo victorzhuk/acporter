@@ -1525,7 +1525,8 @@ fn session_keys(session: &Value) -> Vec<&str> {
 /// every entry through both MCP transports, while a legacy daemon's
 /// entries pass through without the field at all on either transport:
 /// the socket shape, not the handshake, decides what status shows. No
-/// handle field appears in any entry.
+/// handle field appears in any entry. A legacy handled status carries no
+/// `turnTelemetry` and stays valid.
 #[ignore]
 #[test]
 fn acp_status_keeps_newer_and_legacy_shapes() {
@@ -1567,6 +1568,29 @@ fn acp_status_keeps_newer_and_legacy_shapes() {
     assert!(
         session.get("handle").is_none(),
         "the newer entry grows no handle field: {status}"
+    );
+    assert!(
+        session.get("turnTelemetry").is_none(),
+        "a list row stays bare of turn telemetry: {status}"
+    );
+    let handle = spawned["result"]["structuredContent"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+    let handled = modern.request(
+        "h",
+        "tools/call",
+        call("acp_status", json!({"handle": handle.clone()}), modern_meta(false)),
+    );
+    assert_eq!(handled["result"]["isError"], false, "{handled}");
+    let handled_keys = session_keys(&handled["result"]["structuredContent"]["sessions"][0]);
+    assert!(
+        handled_keys.contains(&"turnTelemetry"),
+        "the handled status of a completed turn carries its telemetry: {handled}"
+    );
+    assert!(
+        !handled_keys.contains(&"handle"),
+        "the handled status never names the handle: {handled}"
     );
 
     let legacy_client = Bridge::start(&daemon, ws.path());
@@ -1636,6 +1660,18 @@ fn acp_status_keeps_newer_and_legacy_shapes() {
     assert_eq!(
         session_keys(&status["result"]["structuredContent"]["sessions"][0]),
         ["cpuUsec", "memoryBytes", "source", "state"],
+    );
+
+    let status = mixed.request(
+        "h2",
+        "tools/call",
+        call("acp_status", json!({"handle": handle}), json!({})),
+    );
+    assert_eq!(status["result"]["isError"], false);
+    assert_eq!(
+        status["result"]["structuredContent"],
+        json!({"sessions": [entry]}),
+        "a legacy handled status without turnTelemetry stays valid: {status}"
     );
 
     stop.store(true, Ordering::Relaxed);

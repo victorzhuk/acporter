@@ -1328,6 +1328,67 @@ fn the_json_prefix_passes_turn_telemetry_through() {
     );
 }
 
+/// The journal page of a completed telemetry-bearing turn prints under
+/// `--json events` untouched, and the printed bytes carry none of the
+/// turn-telemetry keys.
+#[test]
+fn turn_telemetry_never_reaches_the_json_events_page() {
+    let row = json!({
+        "seq": 9,
+        "at": "2026-01-01T00:00:09Z",
+        "atMs": 9000,
+        "kind": "turn_ended",
+        "source": "peer",
+        "agent": "probe",
+        "controller": "omp",
+        "worker": 1,
+        "instance": "c0d1e2f3-0003",
+        "outcome": "end_turn",
+    });
+    let page = json!({
+        "events": [row],
+        "coverage": {"gaps": 0, "lost": null},
+    });
+    let fixture = fixture_daemon(vec![("events", Scripted::Ok(page.clone()))]);
+    let dir = fixture._dir.path();
+
+    let output = run_in(&["--json", "events", "--from", "1000", "--to", "2000"], dir, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout,
+        format!("{page}\n"),
+        "--json prints the events page untouched"
+    );
+    for key in [
+        "turnTelemetry",
+        "spawnMs",
+        "firstUpdateMs",
+        "turnMs",
+        "cpuUsec",
+        "memoryBytes",
+        "usageSource",
+        "contextUsed",
+        "contextSize",
+    ] {
+        assert!(
+            !stdout.contains(key),
+            "the events page carries the turn-telemetry key {key}: {stdout}"
+        );
+    }
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1, "one events frame");
+    assert_eq!(requests[0]["op"], json!("events"));
+    assert_eq!(requests[0]["from"], json!(1000));
+    assert_eq!(requests[0]["to"], json!(2000));
+}
+
 /// A leading `--fleet` pair reaches the daemon as the scoped catalog
 /// request, and the scoped reply prints like any catalog.
 #[test]

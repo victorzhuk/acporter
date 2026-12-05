@@ -1534,6 +1534,64 @@ fn first_update_follows_message_thought_and_tool() {
         peer.agent.last_prompt().first_update.is_some(),
         "thought and tool updates mark activity"
     );
+
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "flood 1", &mut sink).expect("thought turn");
+    assert!(
+        peer.agent.last_prompt().first_update.is_some(),
+        "a thought chunk alone marks activity"
+    );
+
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "tools 1", &mut sink).expect("tool turn");
+    assert!(
+        peer.agent.last_prompt().first_update.is_some(),
+        "a tool call alone marks activity"
+    );
+}
+
+#[test]
+fn a_full_width_currency_with_zero_counts_is_valid() {
+    let wide = format!(
+        r#"[{{"sessionUpdate": "usage_update", "used": 0, "size": 0, "cost": {{"amount": 0, "currency": "{}"}}}}]"#,
+        "c".repeat(64),
+    );
+    let peer = start_with_pairs(&[("ACP_PEER_USAGE", wide.as_str())]);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    assert_eq!(
+        peer.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 0,
+            context_size: 0,
+            cost: Some(Cost {
+                amount: serde_json::Number::from(0),
+                currency: "c".repeat(64),
+            }),
+        }),
+        "a 64-byte currency with zero counts is a valid update",
+    );
+
+    let credits = start_with_pairs(&[(
+        "ACP_PEER_USAGE",
+        r#"[{"sessionUpdate": "usage_update", "used": 5, "size": 50, "cost": {"amount": 2, "currency": "credits"}}]"#,
+    )]);
+    let session_id = credits.session();
+    let mut sink = Record::default();
+    prompt(&credits.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    assert_eq!(
+        credits.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 5,
+            context_size: 50,
+            cost: Some(Cost {
+                amount: serde_json::Number::from(2),
+                currency: "credits".into(),
+            }),
+        }),
+        "a non-monetary unit projects like a currency",
+    );
 }
 
 #[test]

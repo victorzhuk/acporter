@@ -244,6 +244,57 @@ fn release_keeps_queued_bytes_for_the_source() {
     );
 }
 
+#[test]
+fn an_overlay_release_keeps_queued_bytes_for_the_source() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut command, report) = report_gate(home.path());
+    command.stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // One write: the overlay release and the peer's first request. The
+    // gate reads exactly the announced payload bytes and leaves the rest
+    // of the stream for the source.
+    let mut queued = release_with(&json!({"ACP_PEER_LITERAL": "queued literal"}));
+    queued.extend_from_slice(
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"probe","version":"0"}}}"#,
+    );
+    queued.push(b'\n');
+    stdin.write_all(&queued).unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sent, answer) = mpsc::channel();
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = io::BufReader::new(stdout);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap_or(0);
+        let _ = sent.send((read, line));
+        reader
+    });
+    let (read, line) = answer
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the gate did not answer the request queued behind the overlay");
+    assert!(read > 0, "the source saw no request after the overlay release");
+    let response: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(response["id"], json!(1), "response: {line}");
+    assert_eq!(
+        response["result"]["protocolVersion"],
+        json!(1),
+        "response: {line}"
+    );
+    let mut reader = reader_handle.join().expect("the reader thread ends");
+    let text = binding_turn_from_session(stdin, &mut reader, home.path());
+    assert_eq!(
+        text, "binding-probe: literal=queued literal token=x",
+        "the overlay literal reached the worker alongside the queued bytes"
+    );
+    let status = child.wait().unwrap();
+    assert!(status.success(), "gate exited with {status}");
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        report["env_names"],
+        json!(["ACP_PEER_LITERAL", "ACP_PEER_REPORT", "ACP_PEER_TOKEN"])
+    );
+}
+
 /// The release wire bytes for one overlay: `go {len}` followed by exactly
 /// `len` bytes of JSON.
 fn release_with(overlay: &Value) -> Vec<u8> {
@@ -287,20 +338,35 @@ fn reply_of(reader: &mut BufReader<ChildStdout>, id: u64, line: &mut String) -> 
 fn binding_turn(mut stdin: ChildStdin, child: &mut Child, cwd: &Path) -> String {
     let mut reader = BufReader::new(child.stdout.take().expect("peer stdout"));
     let mut line = String::new();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let initialize = reply_of(&mut reader, 1, &mut line);
+    assert_eq!(initialize["protocolVersion"], json!(1), "{initialize}");
+    binding_turn_from_session(stdin, &mut reader, cwd)
+}
+
+/// Continues one binding turn after its initialize reply: `session/new`
+/// and the `binding` prompt over an existing reader, so a test that
+/// queued the initialize behind a release payload drives the rest itself.
+fn binding_turn_from_session(
+    mut stdin: ChildStdin,
+    reader: &mut BufReader<ChildStdout>,
+    cwd: &Path,
+) -> String {
+    let mut line = String::new();
     let mut send = |id: u64, method: &str, params: Value| {
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         writeln!(stdin, "{request}").unwrap();
         stdin.flush().unwrap();
     };
-    send(
-        1,
-        "initialize",
-        json!({"protocolVersion": 1, "clientCapabilities": {}}),
-    );
-    let initialize = reply_of(&mut reader, 1, &mut line);
-    assert_eq!(initialize["protocolVersion"], json!(1), "{initialize}");
     send(2, "session/new", json!({"cwd": cwd, "mcpServers": []}));
-    let created = reply_of(&mut reader, 2, &mut line);
+    let created = reply_of(reader, 2, &mut line);
     let session_id = created["sessionId"].as_str().expect("sessionId");
     send(
         3,
