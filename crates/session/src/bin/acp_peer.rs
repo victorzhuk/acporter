@@ -44,11 +44,12 @@ fn run() -> io::Result<()> {
     let mut reader = stdin.lock();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut queued_usage = false;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let Some(line) = read_request(&mut reader, &sessions, &stdout, &mut queued_usage)?
+        else {
             return Ok(());
-        }
+        };
         wire("in", line.len(), 1);
         let Ok(Value::Object(request)) = serde_json::from_str(line.trim()) else {
             continue;
@@ -118,6 +119,8 @@ fn run() -> io::Result<()> {
                     .to_string();
                 if !sessions.iter().any(|known| known == &session_id) {
                     failure(id, (-32000, "Unknown session"))
+                } else if let Some(rejection) = prompt_rejection(&request) {
+                    failure(id, (rejection.0, rejection.1.as_str()))
                 } else {
                     match record_prompt(&session_id, &mut prompt_counts) {
                         Ok(turn) => {
@@ -150,6 +153,9 @@ fn run() -> io::Result<()> {
             let session_id = request["params"]["sessionId"].as_str().unwrap_or("");
             let turn = prompt_counts.get(session_id).copied().unwrap_or(1);
             emit_usage(&mut out, session_id, turn)?;
+        }
+        if method == "initialize" {
+            stall_after_initialize();
         }
     }
 }
@@ -1295,6 +1301,76 @@ fn controls_outcome(frame: Option<Value>) -> String {
             .to_owned(),
         Some(frame) if frame.get("ok").is_some() => "ok".into(),
         _ => "no-reply".into(),
+    }
+}
+
+/// A test peer can reject a prompt with a fixed code and a message that
+/// carries a binding literal, to prove literals never reach diagnostics.
+fn prompt_rejection(request: &serde_json::Map<String, Value>) -> Option<(i64, String)> {
+    let code = env::var("ACP_PEER_PROMPT_ERROR")
+        .ok()?
+        .parse::<i64>()
+        .ok()?;
+    let text = request["params"]["prompt"][0]["text"].as_str()?;
+    if text != "fail" {
+        return None;
+    }
+    let literal = env::var("ACP_PEER_LITERAL").unwrap_or_else(|_| "unset".to_owned());
+    Some((code, format!("cannot run the turn: {literal}")))
+}
+
+/// A test peer can stop answering after initialize, so a startup write
+/// can block until its deadline expires or a cancellation fires.
+fn stall_after_initialize() {
+    if let Some(millis) = env::var("ACP_PEER_STALL_AFTER_INIT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(millis));
+    }
+}
+
+/// Reads one request line. With `ACP_PEER_USAGE_ON_PARTIAL`, the peer
+/// emits one usage update as soon as a partial request (no newline yet)
+/// arrives, simulating an update that crosses the request boundary while
+/// the client is still writing it.
+fn read_request(
+    reader: &mut StdinLock<'_>,
+    sessions: &[String],
+    stdout: &io::Stdout,
+    queued: &mut bool,
+) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    if env::var_os("ACP_PEER_USAGE_ON_PARTIAL").is_none() {
+        return if reader.read_line(&mut line)? == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(line))
+        };
+    }
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(None);
+        }
+        if !*queued && !available.contains(&b'\n') && !sessions.is_empty() {
+            *queued = true;
+            let mut out = stdout.lock();
+            emit_usage(&mut out, sessions.last().unwrap(), 1)?;
+        }
+        match available.iter().position(|byte| *byte == b'\n') {
+            Some(end) => {
+                line.push_str(&String::from_utf8_lossy(&available[..end]));
+                line.push('\n');
+                reader.consume(end + 1);
+                return Ok(Some(line));
+            }
+            None => {
+                let count = available.len();
+                line.push_str(&String::from_utf8_lossy(&available));
+                reader.consume(count);
+            }
+        }
     }
 }
 

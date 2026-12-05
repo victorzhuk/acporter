@@ -108,9 +108,17 @@ fn parse(args: &[OsString]) -> Selection<'_> {
 }
 
 fn valid_name(name: &OsStr) -> bool {
-    // Launch variables are the base environment and registry names: ASCII
-    // identifiers of at most 64 bytes.
+    // Launch variables arrive from the registry, whose rule stayed any
+    // non-empty name without `=` or NUL; sources written before the
+    // binding environment existed keep launching.
     let bytes = name.as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&b'=') && !bytes.contains(&0)
+}
+
+/// Overlay keys are binding literals, and the registry admits only ASCII
+/// identifiers of at most 64 bytes for those.
+fn valid_overlay_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
     let Some((head, tail)) = bytes.split_first() else {
         return false;
     };
@@ -190,7 +198,7 @@ fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
         let authorized = names
             .iter()
             .any(|name| name.as_encoded_bytes() == key.as_bytes());
-        if !valid_name(OsStr::new(&key)) || !authorized {
+        if !valid_overlay_name(&key) || !authorized {
             return Err(unexpected_release());
         }
         overlay.insert(key, text.to_owned());

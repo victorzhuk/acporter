@@ -349,8 +349,8 @@ fn a_blocked_write_ends_at_the_deadline() {
     };
     let (elapsed, flooded) = flood.join().expect("flood turn thread");
     assert!(
-        matches!(flooded, Err(AcpError::Io { .. })),
-        "expected Io, got {flooded:?}"
+        matches!(flooded, Err(AcpError::Timeout)),
+        "expected Timeout, got {flooded:?}"
     );
     assert!(
         elapsed < Duration::from_secs(8),
@@ -1556,5 +1556,83 @@ fn usage_alone_never_counts_as_activity() {
             }),
         },
         "usage and metadata never mark activity"
+    );
+}
+
+#[test]
+fn a_new_session_starts_with_an_empty_cost_store() {
+    const NULL_COST: &str =
+        r#"[{"sessionUpdate": "usage_update", "used": 20, "size": 200, "cost": null}]"#;
+    const COSTED: &str =
+        r#"[{"sessionUpdate": "usage_update", "used": 30, "size": 300, "cost": {"amount": 3, "currency": "JPY"}}]"#;
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_USAGE", NULL_COST),
+        ("ACP_PEER_USAGE_LATER", COSTED),
+    ]);
+    let first = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &first, "usage", &mut sink).expect("first turn of the first session");
+    assert_eq!(
+        peer.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 20,
+            context_size: 200,
+            cost: None,
+        }),
+        "the store starts empty, so a null cost reports null",
+    );
+    prompt(&peer.agent, &first, "usage", &mut sink).expect("second turn of the first session");
+    assert_eq!(
+        peer.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 30,
+            context_size: 300,
+            cost: Some(Cost {
+                amount: serde_json::Number::from(3),
+                currency: "JPY".into(),
+            }),
+        }),
+        "the explicit cost lands in the session's store",
+    );
+
+    let second = peer
+        .agent
+        .new_session(peer.home(), LIMIT, &|| false)
+        .expect("the second session opens");
+    let mut sink = Record::default();
+    prompt(&peer.agent, &second, "usage", &mut sink).expect("first turn of the second session");
+    assert_eq!(
+        peer.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 20,
+            context_size: 200,
+            cost: None,
+        }),
+        "the new session does not retain the previous session's cost",
+    );
+}
+
+#[test]
+fn an_update_queued_midwrite_never_counts() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_USAGE", PLAIN_USAGE_UPDATE),
+        ("ACP_PEER_USAGE_ON_PARTIAL", "1"),
+    ]);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let large = format!("junk {}", "x".repeat(256 * 1024));
+    let stop = prompt(&peer.agent, &session_id, &large, &mut sink)
+        .expect("the large turn completes");
+    assert_eq!(stop, "end_turn");
+    let prompted = peer.agent.last_prompt();
+    assert_eq!(
+        prompted.usage,
+        None,
+        "an update that queued while the request was being written predates it",
+    );
+    assert_eq!(
+        prompted.first_update,
+        None,
+        "the dropped update is not turn activity either",
     );
 }

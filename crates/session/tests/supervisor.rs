@@ -61,7 +61,7 @@ struct Bench {
 fn source_table(name: &str) -> String {
     let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
     format!(
-        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\", \"ACP_PEER_USAGE\", \"ACP_PEER_USAGE_LATER\"]\n",
+        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\", \"ACP_PEER_PROMPT_ERROR\", \"ACP_PEER_STALL_AFTER_INIT\", \"ACP_PEER_USAGE\", \"ACP_PEER_USAGE_LATER\"]\n",
         peer.display(),
     )
 }
@@ -3548,6 +3548,305 @@ body = {:?}
     assert_eq!(fs::read_dir(bench2.state.path()).unwrap().count(), 0);
 }
 
+/// One source table whose name is a quoted TOML key, for labels that are
+/// not plain identifiers.
+fn quoted_source_table(name: &str, env: &[&str]) -> String {
+    let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
+    let list = env
+        .iter()
+        .map(|variable| format!("\"{variable}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[sources.\"{name}\"]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [{list}]\n",
+        peer.display(),
+    )
+}
+
+fn a_path_shaped_or_oversized_source_shows_the_placeholder() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let absent = body_dir.path().join("absent.md");
+    let readable = body_dir.path().join("readable.md");
+    fs::write(&readable, "readable body").unwrap();
+    let long = "n".repeat(65);
+    let registry = format!(
+        r#"{hidden}{oversized}{deep}
+[[agent]]
+name = "redacted"
+description = "Skips two hidden sources then refuses"
+
+[[agent.bind]]
+source = "red.act/path"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {absent:?}
+
+[[agent.bind]]
+source = "{long}"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {absent:?}
+
+[[agent.bind]]
+source = "deep/dir"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {readable:?}
+
+[[agent]]
+name = "clean"
+description = "Refuses on a plain name"
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {readable:?}
+"#,
+        hidden = quoted_source_table("red.act/path", &["ACP_PEER_TOKEN", "ACP_PEER_CONTROLS"]),
+        oversized = quoted_source_table(&long, &["ACP_PEER_TOKEN", "ACP_PEER_CONTROLS"]),
+        deep = quoted_source_table("deep/dir", &["ACP_PEER_TOKEN", "ACP_PEER_CONTROLS"]),
+        absent = absent.display().to_string(),
+        long = long,
+        readable = readable.display().to_string(),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &registry,
+    );
+    let error =
+        spawn_agent(&bench.supervisor, "redacted", None, ws.path(), "notify")().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: redacted: binding 3 (<source>): capability `systemPrompt` is missing",
+        "the resolving binding's hidden label shows the placeholder"
+    );
+    let skips: Vec<String> = bench
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("skipped binding"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        skips,
+        vec![
+            "agent redacted skipped binding 1 (<source>): body missing".to_string(),
+            "agent redacted skipped binding 2 (<source>): body missing".to_string(),
+        ],
+        "both hidden labels show the placeholder in the skip log"
+    );
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let error =
+        spawn_agent(&bench.supervisor, "clean", None, ws2.path(), "notify")().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: clean: binding 1 (peer2): capability `systemPrompt` is missing",
+        "a clean identifier keeps its name"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_bound_literal_never_reaches_a_worker_error() {
+    const SENTINEL: &str = "a b \"c\" $d é";
+
+    // A mid-turn rejection on a session whose plan carries literals.
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_PROMPT_ERROR", "-32000"),
+        ],
+        "",
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent(&bench.supervisor, "alpha", None, ws.path(), "fail")().unwrap_err();
+    assert!(
+        matches!(&error, Fault::WorkerRpc { code: -32000, .. }),
+        "expected the prompt rejection code, got {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the worker rejected the request: -32000 the worker message is withheld",
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    for line in bench.log.lock().unwrap().iter() {
+        assert!(!line.contains(SENTINEL), "the log carries the literal: {line}");
+    }
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+
+    // A rejected session/new reports the numeric code alone.
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SESSION_ERROR", "-32602"),
+        ],
+        "",
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error =
+        spawn_agent(&bench.supervisor, "alpha", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::StartFailed { reason }
+                if reason == "the worker rejected the request: -32602"
+        ),
+        "expected the withheld session rejection, got {error}"
+    );
+    assert!(!error.to_string().contains(SENTINEL));
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    for line in bench.log.lock().unwrap().iter() {
+        assert!(!line.contains(SENTINEL), "the log carries the literal: {line}");
+    }
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+
+    // Without binding literals the worker message passes through today.
+    let registry = format!(
+        r#"{echo}
+[[agent]]
+name = "plain"
+description = "Carries no binding literal"
+
+[[agent.bind]]
+source = "echo"
+set = [{{ id = "mode", name = "Read-only" }}]
+"#,
+        echo = quoted_source_table(
+            "echo",
+            &[
+                "ACP_PEER_TOKEN",
+                "ACP_PEER_CONTROLS",
+                "ACP_PEER_SESSION_ERROR",
+                "ACP_PEER_LITERAL",
+            ],
+        ),
+    );
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SESSION_ERROR", "-32602"),
+            ("ACP_PEER_LITERAL", "plain literal sentinel"),
+        ],
+        &registry,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error =
+        spawn_agent(&bench.supervisor, "plain", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::StartFailed { reason }
+                if reason.starts_with("the worker rejected the request: -32602 ")
+                    && reason.contains("cannot apply the role body")
+                    && reason.contains("plain literal sentinel")
+        ),
+        "expected today's message text, got {error}"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_backpressured_body_write_ends_at_its_deadline_or_cancel() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("big.md");
+    fs::write(&body_path, vec![b'a'; 65_536]).unwrap();
+    let limits = Limits {
+        start_timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let vars = [
+        ("ACP_PEER_SYSTEM_PROMPT", "1"),
+        ("ACP_PEER_STALL_AFTER_INIT", "10000"),
+    ];
+
+    // The startup deadline ends a body write the stalled worker never reads.
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("timeout-transcript.jsonl");
+    let bench = setup_agent(
+        limits.clone(),
+        &[
+            vars[0],
+            vars[1],
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &body_agent("backpressured", Some(&body_path)),
+    );
+    let began = Instant::now();
+    let error = spawn_agent(&bench.supervisor, "backpressured", None, ws.path(), "notify")()
+        .unwrap_err();
+    assert!(
+        matches!(&error, Fault::Timeout),
+        "expected the startup deadline, got {error}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "the blocked write took {:?}",
+        began.elapsed()
+    );
+    let entries = transcript_entries(&transcript_path);
+    assert_eq!(entries.len(), 1, "initialize only: {entries:?}");
+    assert_eq!(entries[0].0, "initialize");
+    let unit = started_unit(&bench.log);
+    assert_eq!(bench.manager.show(&unit).unwrap().active, "inactive");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+
+    // A cancel ends the same blocked write.
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("cancel-transcript.jsonl");
+    let bench = setup_agent(
+        limits,
+        &[
+            vars[0],
+            vars[1],
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &body_agent("backpressured", Some(&body_path)),
+    );
+    let flag = Arc::new(AtomicBool::new(false));
+    let spawn = Spawn::Agent {
+        name: "backpressured".into(),
+        source: None,
+        fleet: None,
+    };
+    let error = thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            bench.supervisor.spawn(
+                &mut Quiet,
+                &spawn,
+                ws.path(),
+                "notify",
+                &|| flag.load(Ordering::Acquire),
+                None,
+            )
+        });
+        assert!(
+            wait_until(Duration::from_secs(10), || transcript_path.exists()),
+            "the stalled worker never recorded initialize",
+        );
+        flag.store(true, Ordering::Release);
+        job.join().expect("spawn thread")
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&error, Fault::Cancelled),
+        "expected the cancelled spawn, got {error}"
+    );
+    let entries = transcript_entries(&transcript_path);
+    assert_eq!(entries.len(), 1, "initialize only: {entries:?}");
+    assert_eq!(entries[0].0, "initialize");
+    let unit = started_unit(&bench.log);
+    assert_eq!(bench.manager.show(&unit).unwrap().active, "inactive");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
 const USAGE_WITH_COST: &str =
     r#"[{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}]"#;
 const USAGE_COSTLESS: &str = r#"[{"sessionUpdate":"usage_update","used":100,"size":1000}]"#;
@@ -3881,7 +4180,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 51] = [
+    let scenarios: [(&str, fn()); 54] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -4049,6 +4348,18 @@ fn main() {
         (
             "body_failure_classes_map_to_their_fixed_text",
             body_failure_classes_map_to_their_fixed_text,
+        ),
+        (
+            "a_backpressured_body_write_ends_at_its_deadline_or_cancel",
+            a_backpressured_body_write_ends_at_its_deadline_or_cancel,
+        ),
+        (
+            "a_bound_literal_never_reaches_a_worker_error",
+            a_bound_literal_never_reaches_a_worker_error,
+        ),
+        (
+            "a_path_shaped_or_oversized_source_shows_the_placeholder",
+            a_path_shaped_or_oversized_source_shows_the_placeholder,
         ),
         (
             "a_cold_turn_reports_its_measurements",

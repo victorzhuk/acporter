@@ -130,15 +130,20 @@ fn release_report() {
     let registry = format!(
         "[[agent]]\nname = \"releaser\"\ndescription = \"Release telemetry probe.\"\n\n\
          [[agent.bind]]\nsource = \"peer\"\nbody = {body:?}\n\
-         env = {{ ACP_PEER_LITERAL = \"release literal 42\", RELEASE_PROBE = \"probe-two\" }}\n",
+         env = {{ ACP_PEER_LITERAL = \"release literal 42\", RELEASE_PROBE = \"probe-two\" }}\n\
+         set = [{{ id = \"mode\", name = \"plan\" }}]\n",
     );
     // ACP_PEER_SYSTEM_PROMPT rides the manager client environment into the
     // worker, so the peer fixture advertises the systemPrompt session
-    // capability the body delivery requires.
+    // capability the body delivery requires; ACP_PEER_MODES advertises the
+    // `mode` option the bind `set` selection applies and confirms.
     let mut daemon = Daemon::launch_exe(
         &exe,
-        &["ACP_PEER_SYSTEM_PROMPT"],
-        &[("ACP_PEER_SYSTEM_PROMPT", "1")],
+        &["ACP_PEER_MODES", "ACP_PEER_SYSTEM_PROMPT"],
+        &[
+            ("ACP_PEER_MODES", "plan=Plan mode"),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+        ],
         &[],
         &[],
         Some(runtime.path()),

@@ -337,6 +337,7 @@ impl Agent {
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(String, Option<String>), AcpError> {
+        self.reset_session_state();
         let deadline = Instant::now() + timeout;
         let params = json!({
             "cwd": cwd.to_string_lossy(),
@@ -389,6 +390,7 @@ impl Agent {
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(String, Option<String>), AcpError> {
+        self.reset_session_state();
         let deadline = Instant::now() + timeout;
         let mut params = json!({
             "cwd": cwd.to_string_lossy(),
@@ -460,13 +462,22 @@ impl Agent {
             "prompt": [{"type": "text", "text": text}],
         });
         // The meter admits this prompt before the exchange, so activity
-        // notifications during it attribute to this session only.
-        *self.meter.lock().unwrap() = Some(TurnMeter {
+        // notifications during it attribute to this session only. A
+        // pre-admitted turn keeps the admission instant its caller
+        // recorded, so the first update and the turn span share one clock
+        // origin.
+        let mut meter = self.meter.lock().unwrap();
+        let admitted = match meter.as_ref() {
+            Some(active) if active.session_id == session_id => active.admitted,
+            _ => Instant::now(),
+        };
+        *meter = Some(TurnMeter {
             session_id: session_id.to_owned(),
-            admitted: Instant::now(),
+            admitted,
             first_update: None,
             usage: None,
         });
+        drop(meter);
         let result = self.exchange("session/prompt", params, sink, timeout, cancelled);
         let meter = self.meter.lock().unwrap().take();
         if result.is_ok()
@@ -493,7 +504,8 @@ impl Agent {
                 "method": "session/cancel",
                 "params": {"sessionId": session_id},
             }),
-            SHORT_WRITE_BUDGET,
+            Instant::now() + SHORT_WRITE_BUDGET,
+            &|| false,
         );
     }
 
@@ -518,6 +530,28 @@ impl Agent {
         self.prompted.lock().unwrap().clone()
     }
 
+    /// Publishes the admission instant of this session's next turn, so the
+    /// turn span and the meter's first update share one clock origin.
+    pub(crate) fn admit_turn(&self, session_id: &str, admitted: Instant) {
+        *self.meter.lock().unwrap() = Some(TurnMeter {
+            session_id: session_id.to_owned(),
+            admitted,
+            first_update: None,
+            usage: None,
+        });
+    }
+
+    /// A new ACP session starts with an empty usage store: the retained
+    /// cost and the last prompt belong to the ACP session, never to the
+    /// worker process.
+    fn reset_session_state(&self) {
+        *self.cost.lock().unwrap() = None;
+        *self.prompted.lock().unwrap() = Prompted {
+            first_update: None,
+            usage: None,
+        };
+    }
+
     pub fn wait_end(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut end = self.shared.end.lock().unwrap();
@@ -536,7 +570,12 @@ impl Agent {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn write_message(&self, value: &Value, budget: Duration) -> Result<(), AcpError> {
+    fn write_message(
+        &self,
+        value: &Value,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), AcpError> {
         let out_of_sync = || AcpError::Io {
             source: io::Error::new(
                 ErrorKind::InvalidData,
@@ -546,16 +585,15 @@ impl Agent {
         if self.desynced.load(Ordering::Acquire) {
             return Err(out_of_sync());
         }
-        let deadline = Instant::now() + budget;
         let mut line = value.to_string().into_bytes();
         line.push(b'\n');
-        let _frame = self.lock_frame(deadline)?;
+        let _frame = self.lock_frame(deadline, cancelled)?;
         if self.desynced.load(Ordering::Acquire) {
             return Err(out_of_sync());
         }
         let mut written = 0;
         let mut retries = 0;
-        let result = self.write_frame(&line, &mut written, &mut retries, deadline);
+        let result = self.write_frame(&line, &mut written, &mut retries, deadline, cancelled);
         (self.transfers)(Transfer {
             direction: Direction::Out,
             bytes: written as u64,
@@ -571,20 +609,22 @@ impl Agent {
     // The whole frame holds this lock, so no other writer can splice bytes
     // into a partially written JSON line. `close_input` never takes it and
     // stays free to drop the pipe while a frame waits.
-    fn lock_frame(&self, deadline: Instant) -> Result<MutexGuard<'_, ()>, AcpError> {
+    fn lock_frame(
+        &self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<MutexGuard<'_, ()>, AcpError> {
         loop {
             match self.frames.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
                 Err(TryLockError::WouldBlock) => {}
             }
+            if cancelled() {
+                return Err(AcpError::Closed);
+            }
             if Instant::now() >= deadline {
-                return Err(AcpError::Io {
-                    source: io::Error::new(
-                        ErrorKind::TimedOut,
-                        "another frame holds the worker input",
-                    ),
-                });
+                return Err(AcpError::Timeout);
             }
             std::thread::sleep(WRITE_RETRY);
         }
@@ -596,15 +636,18 @@ impl Agent {
         written: &mut usize,
         retries: &mut u32,
         deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), AcpError> {
+        // The write can block on a backpressured worker: cancellation and
+        // the deadline are polled before every attempt, so a blocked
+        // startup write ends as a timeout or a cancelled call instead of
+        // an I/O failure.
         while *written < line.len() {
+            if cancelled() {
+                return Err(AcpError::Closed);
+            }
             if Instant::now() >= deadline {
-                return Err(AcpError::Io {
-                    source: io::Error::new(
-                        ErrorKind::TimedOut,
-                        "the worker did not read its input in time",
-                    ),
-                });
+                return Err(AcpError::Timeout);
             }
             let attempt = {
                 let mut guard = self.stdin.lock().unwrap();
@@ -650,7 +693,11 @@ impl Agent {
         let rx = self.lock_receiver(deadline, cancelled)?;
         self.drain(&rx, sink, deadline, cancelled)?;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.write_message(&request, deadline.saturating_duration_since(Instant::now()))?;
+        self.write_message(&request, deadline, cancelled)?;
+        // Events that queued while the request was being written predate
+        // it: the worker had not received the request, so nothing it sent
+        // in that window belongs to this call.
+        self.drain(&rx, sink, deadline, cancelled)?;
         loop {
             if cancelled() {
                 return Err(AcpError::Closed);
@@ -850,9 +897,14 @@ impl Agent {
                 "error": {"code": -32601, "message": "Method not found"},
             })
         };
+        // The worker must learn the outcome of its request even while the
+        // turn is being cancelled, so the answer write ignores the cancel
+        // flag and stays bounded by the frame budget and the turn deadline.
         self.write_message(
             &reply,
-            SHORT_WRITE_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
+            Instant::now()
+                + SHORT_WRITE_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
+            &|| false,
         )
     }
 

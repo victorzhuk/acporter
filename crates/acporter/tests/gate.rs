@@ -481,16 +481,9 @@ fn a_release_without_overlay_keeps_todays_behavior() {
 fn values_with_a_multibyte_name_boundary() {
     let multibyte = format!("{}é", "A".repeat(62));
     assert_eq!(multibyte.len(), 64);
-    let mut command = gate(&["gate", "--env", multibyte.as_str(), "--", "/usr/bin/env"]);
-    test_environment(&mut command);
-    let output = command.output().unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "gate accepted {multibyte}: {output:?}"
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stderr), GATE_USAGE);
 
+    // A multibyte name stays a legal launch variable but never an overlay
+    // key: binding literals are ASCII identifiers of at most 64 bytes.
     let home = tempfile::tempdir().unwrap();
     let (mut command, report) = report_gate(home.path());
     command.stderr(Stdio::piped());
@@ -512,6 +505,45 @@ fn values_with_a_multibyte_name_boundary() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("gate: unexpected release"), "{stderr}");
     assert!(!report.exists(), "the source ran without a valid release");
+
+    // A legacy launch name outside the identifier shape still reaches the
+    // worker with the gate's own value.
+    let home = tempfile::tempdir().unwrap();
+    let mut command = gate(&[
+        "gate",
+        "--env",
+        "APP.STATE",
+        "--env",
+        multibyte.as_str(),
+        "--",
+        "/usr/bin/env",
+    ]);
+    test_environment(&mut command);
+    command.env("APP.STATE", "legacy value");
+    command.env(multibyte.as_str(), "wide");
+    command.current_dir(home.path());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "gate exited with {:?}",
+        output.status
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(printed.lines().count(), 2, "the child environment: {printed}");
+    assert!(
+        printed.contains("APP.STATE=legacy value\n"),
+        "the legacy launch name reached the worker: {printed}"
+    );
+    assert!(
+        printed.contains(&format!("{multibyte}=wide\n")),
+        "the 64-byte multibyte launch name reached the worker: {printed}"
+    );
 
     let ascii = "N".repeat(64);
     let mut command = gate(&["gate", "--env", ascii.as_str(), "--"]);

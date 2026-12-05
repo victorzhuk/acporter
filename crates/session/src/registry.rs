@@ -266,7 +266,7 @@ pub enum Invalid {
 impl std::fmt::Display for Invalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Setting { key } => write!(f, "unsupported setting `{key}`"),
+            Self::Setting { key } => write!(f, "unsupported setting `{}`", key.escape_debug()),
             Self::Shape { subject, expected } => write!(f, "{subject} must be {expected}"),
             Self::TwoStatePaths { source } => write!(
                 f,

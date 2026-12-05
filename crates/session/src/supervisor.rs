@@ -236,7 +236,7 @@ pub enum Fault {
     AgentBodySkipped(Vec<BodySkip>),
     #[error(
         "the agent has no runnable binding: {agent}: binding {index} ({binding_source}): capability `{capability}` is missing",
-        binding_source = .r#source,
+        binding_source = source_label(&.r#source),
     )]
     AgentNoCapability {
         agent: String,
@@ -400,6 +400,9 @@ struct Control {
     worker: WorkerId,
     /// Whether the worker runs the read-only mount. Its permission requests are refused.
     read_only: bool,
+    /// Whether the worker's binding carried literals; a worker RPC fault
+    /// then withholds the peer's message.
+    literals: bool,
     began: Mutex<Option<Instant>>,
     /// Per-worker turn counter; `begin_turn` advances it from zero.
     turn: Arc<AtomicU64>,
@@ -667,6 +670,15 @@ fn write_all(
     abort: &dyn Fn() -> bool,
 ) -> Result<(), ReleaseFailure> {
     while !rest.is_empty() {
+        // A writable pipe would take the whole rest in one pass, so the
+        // cancellation and deadline checks must run before every attempt,
+        // not only on a blocked one.
+        if abort() {
+            return Err(ReleaseFailure::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ReleaseFailure::Expired);
+        }
         match stdin.write(rest) {
             Ok(0) => {
                 return Err(ReleaseFailure::Pipe(io::Error::new(
@@ -677,12 +689,6 @@ fn write_all(
             Ok(count) => rest = &rest[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if abort() {
-                    return Err(ReleaseFailure::Cancelled);
-                }
-                if Instant::now() >= deadline {
-                    return Err(ReleaseFailure::Expired);
-                }
                 thread::sleep(RELEASE_SLICE);
             }
             Err(error) => return Err(ReleaseFailure::Pipe(error)),
@@ -811,9 +817,17 @@ fn skip_clauses(skips: &[BodySkip]) -> String {
     joined
 }
 
-fn start_fault(error: AcpError) -> Fault {
+/// The worker controls the message of an RPC error; when the session's
+/// plan carried literals, that text is replaced by this fixed description
+/// so no literal can reach a diagnostic.
+const WITHHELD_RPC_MESSAGE: &str = "the worker message is withheld";
+
+fn start_fault(error: AcpError, literals: bool) -> Fault {
     match error {
         AcpError::Timeout => Fault::Timeout,
+        AcpError::Rpc { code, .. } if literals => Fault::StartFailed {
+            reason: format!("the worker rejected the request: {code}"),
+        },
         error => Fault::StartFailed {
             reason: error.to_string(),
         },
@@ -1242,7 +1256,7 @@ impl Supervisor {
                                     "agent {} skipped binding {} ({}): body {}",
                                     agent.name,
                                     position + 1,
-                                    binding.source,
+                                    source_label(&binding.source),
                                     reason.as_str(),
                                 ));
                                 skips.push(BodySkip {
@@ -1596,6 +1610,7 @@ impl Supervisor {
             worker,
             turn,
             read_only: resolved.read_only,
+            literals: !literals.is_empty(),
             began: Mutex::new(None),
             first_answer: AtomicBool::new(false),
             permission_total: Mutex::new(Duration::ZERO),
@@ -1614,7 +1629,7 @@ impl Supervisor {
                 self.startup_deadline(control.worker, control.turn(), launched);
             }
             self.release(&session, false);
-            return Err(start_fault(error));
+            return Err(start_fault(error, !literals.is_empty()));
         }
         // The body reaches the worker only with an advertised systemPrompt
         // session capability, so the refusal happens before session creation.
@@ -1678,7 +1693,7 @@ impl Supervisor {
                     AcpError::Protocol { reason } if resolved.agent.is_some() => {
                         Fault::Protocol { reason }
                     }
-                    error => start_fault(error),
+                    error => start_fault(error, !literals.is_empty()),
                 });
             }
         }
@@ -2057,9 +2072,16 @@ impl Supervisor {
             worker: control.worker,
             answer: String::new(),
         };
-        // A warm turn reports only the CPU the turn itself added, so the
-        // counter is sampled at admission; a cold one keeps the cumulative
-        // completion value and skips this sample.
+        // One admission instant: the meter counts the first update and
+        // the usage from it, and the turn measures its span from the same
+        // value. A warm turn also samples the CPU counter here, so its
+        // delta covers only this turn; a cold one keeps the cumulative
+        // completion value.
+        let admitted = match *lock(&control.began) {
+            Some(admitted) => admitted,
+            None => Instant::now(),
+        };
+        control.agent.admit_turn(&session_id, admitted);
         let admitted_cpu = if spawn_ms.is_none() {
             resources(&control.cgroup).0
         } else {
@@ -2111,12 +2133,9 @@ impl Supervisor {
                         first_update_ms: prompted
                             .first_update
                             .map(|elapsed| elapsed.as_millis() as u64),
-                        turn_ms: match *lock(&control.began) {
-                            Some(admitted) => {
-                                completed.saturating_duration_since(admitted).as_millis() as u64
-                            }
-                            None => 0,
-                        },
+                        turn_ms: completed
+                            .saturating_duration_since(admitted)
+                            .as_millis() as u64,
                         // The spawn turn keeps the cumulative counter; a
                         // later turn reports its own delta.
                         cpu_usec: match spawn_ms {
@@ -2160,6 +2179,15 @@ impl Supervisor {
             // No stop here: the cleanup owner captures the unit outcome, so
             // the OOM result survives without a second stop.
             Err(AcpError::Closed) => Err(TurnError::Ended),
+            // The session's plan carried literals, so the peer's RPC
+            // message — which could echo one back — is replaced by a
+            // fixed description.
+            Err(AcpError::Rpc { code, .. }) if control.literals => {
+                Err(TurnError::Fault(Fault::WorkerRpc {
+                    code,
+                    message: WITHHELD_RPC_MESSAGE.to_owned(),
+                }))
+            }
             Err(AcpError::Rpc { code, message }) => {
                 Err(TurnError::Fault(Fault::WorkerRpc { code, message }))
             }
