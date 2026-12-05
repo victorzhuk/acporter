@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::acp::{
-    AcpError, Agent, Decision, Permission, TurnSink, Update, set_nonblocking,
+    AcpError, Agent, Decision, Permission, TurnSink, TurnUsage, Update, set_nonblocking,
 };
 use crate::body;
 use crate::launch::{self, LaunchError};
@@ -81,7 +81,9 @@ pub struct Config {
     pub observer: Arc<dyn Observer>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Telemetry carries the acp usage value, which promises `PartialEq` only,
+// so the row and turn types do not claim `Eq`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Status {
     pub source: String,
     pub state: &'static str,
@@ -89,6 +91,29 @@ pub struct Status {
     pub agent: Option<String>,
     pub memory_bytes: Option<u64>,
     pub cpu_usec: Option<u64>,
+    pub telemetry: Option<TurnTelemetry>,
+}
+
+/// Where one turn's usage numbers came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSource {
+    /// A valid usage update reached the active session during the prompt.
+    AcpContext,
+    /// No valid usage update reached the active session during the prompt.
+    None,
+}
+
+/// The measurements of one completed turn; `spawn_ms` is set only on the
+/// turn that started the worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnTelemetry {
+    pub spawn_ms: Option<u64>,
+    pub first_update_ms: Option<u64>,
+    pub turn_ms: u64,
+    pub cpu_usec: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub usage_source: UsageSource,
+    pub usage: Option<TurnUsage>,
 }
 
 /// The answer budget every turn enforces before its answer reaches a caller.
@@ -137,11 +162,12 @@ impl Spawn {
 /// to cancellation between slices.
 const START_SLICE: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub handle: Option<String>,
     pub stop_reason: String,
     pub answer: String,
+    pub telemetry: Option<TurnTelemetry>,
 }
 
 /// The cancellation token of one operation. The session binds a turn to its
@@ -297,6 +323,7 @@ enum TurnError {
 struct TurnDone {
     stop_reason: String,
     answer: String,
+    telemetry: Option<TurnTelemetry>,
 }
 
 struct Session {
@@ -379,6 +406,10 @@ struct Control {
     first_answer: AtomicBool,
     permission_total: Mutex<Duration>,
     tool_keys: Mutex<HashMap<String, Tool>>,
+    /// The worker's control group, sampled at turn admission and completion.
+    cgroup: PathBuf,
+    /// The measurements of the last completed turn.
+    telemetry: Mutex<Option<TurnTelemetry>>,
 }
 
 impl Control {
@@ -843,6 +874,26 @@ fn cpu_usage(cgroup_dir: &Path) -> Option<u64> {
     stat.lines()
         .find_map(|line| line.strip_prefix("usage_usec "))
         .and_then(|value| value.trim().parse().ok())
+}
+
+/// One control-group sample: cumulative CPU microseconds and current
+/// memory bytes.
+fn resources(cgroup_dir: &Path) -> (Option<u64>, Option<u64>) {
+    (
+        cpu_usage(cgroup_dir),
+        read_u64(&cgroup_dir.join("memory.current")),
+    )
+}
+
+/// The CPU a turn added: only when both samples exist and usage did not
+/// move backwards between them.
+fn cpu_delta(admitted: Option<u64>, completion: Option<u64>) -> Option<u64> {
+    match (admitted, completion) {
+        (Some(admitted), Some(completion)) if completion >= admitted => {
+            Some(completion - admitted)
+        }
+        _ => None,
+    }
 }
 
 /// The unit cgroup must already enforce the requested limits; anything else
@@ -1477,7 +1528,7 @@ impl Supervisor {
             reap_child(&mut child);
             return Err(Fault::Isolation { prerequisite });
         }
-        let _ = session.cgroup.set(cgroup_dir);
+        let _ = session.cgroup.set(cgroup_dir.clone());
         if abort() {
             reap_child(&mut child);
             self.release(&session, true);
@@ -1549,6 +1600,8 @@ impl Supervisor {
             first_answer: AtomicBool::new(false),
             permission_total: Mutex::new(Duration::ZERO),
             tool_keys: Mutex::new(HashMap::new()),
+            cgroup: cgroup_dir,
+            telemetry: Mutex::new(None),
         });
         *lock(&session.control) = Some(control.clone());
         let remaining = || start_deadline.saturating_duration_since(Instant::now());
@@ -1595,6 +1648,8 @@ impl Supervisor {
                 &abort,
             )
         };
+        // Only the turn that started the worker carries its ready wait.
+        let ready_ms;
         match opened {
             Ok((session_id, model)) => {
                 *lock(&control.acp_session) = Some(session_id);
@@ -1602,9 +1657,11 @@ impl Supervisor {
                 if let Some(name) = model.as_deref() {
                     let _ = session.model.set(name.to_owned());
                 }
+                let ready = launched.elapsed();
+                ready_ms = Some(ready.as_millis() as u64);
                 self.observer.fact(Fact::Ready {
                     worker,
-                    elapsed: launched.elapsed(),
+                    elapsed: ready,
                     model,
                 });
             }
@@ -1645,13 +1702,14 @@ impl Supervisor {
             warm: false,
             prompt_bytes: prompt.len() as u64,
         });
-        match self.run_turn(&control, prompt, sink, &abort) {
+        match self.run_turn(&control, prompt, sink, &abort, ready_ms) {
             Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
                     handle: Some(handle),
                     stop_reason: done.stop_reason,
                     answer: done.answer,
+                    telemetry: done.telemetry,
                 })
             }
             // The close that set `closing` owns the cleanup.
@@ -1751,13 +1809,14 @@ impl Supervisor {
             warm: true,
             prompt_bytes: prompt.len() as u64,
         });
-        match self.run_turn(&control, prompt, sink, &abort) {
+        match self.run_turn(&control, prompt, sink, &abort, None) {
             Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
                     handle: None,
                     stop_reason: done.stop_reason,
                     answer: done.answer,
+                    telemetry: done.telemetry,
                 })
             }
             // The close that set `closing` owns the cleanup.
@@ -1895,12 +1954,22 @@ impl Supervisor {
                     Phase::Idle { .. } => "idle",
                     Phase::Busy | Phase::Closing => "busy",
                 };
+                // Only a handle-scoped query reports the last turn; the
+                // unfiltered list stays free of per-turn detail.
+                let telemetry = if handle.is_some() {
+                    lock(&session.control)
+                        .as_ref()
+                        .and_then(|control| lock(&control.telemetry).clone())
+                } else {
+                    None
+                };
                 rows.push((
                     session.source.clone(),
                     state,
                     session.model.get().cloned(),
                     session.agent.clone(),
                     session.cgroup.get().cloned(),
+                    telemetry,
                 ));
             }
         }
@@ -1909,7 +1978,7 @@ impl Supervisor {
         }
         Ok(rows
             .into_iter()
-            .map(|(source, state, model, agent, cgroup)| {
+            .map(|(source, state, model, agent, cgroup, telemetry)| {
                 let (memory_bytes, cpu_usec) = match cgroup {
                     Some(dir) => (read_u64(&dir.join("memory.current")), cpu_usage(&dir)),
                     None => (None, None),
@@ -1921,6 +1990,7 @@ impl Supervisor {
                     agent,
                     memory_bytes,
                     cpu_usec,
+                    telemetry,
                 }
             })
             .collect())
@@ -1972,6 +2042,7 @@ impl Supervisor {
         prompt: &str,
         sink: &mut dyn TurnSink,
         abort: &dyn Fn() -> bool,
+        spawn_ms: Option<u64>,
     ) -> Result<TurnDone, TurnError> {
         let session_id =
             lock(&control.acp_session)
@@ -1986,6 +2057,14 @@ impl Supervisor {
             worker: control.worker,
             answer: String::new(),
         };
+        // A warm turn reports only the CPU the turn itself added, so the
+        // counter is sampled at admission; a cold one keeps the cumulative
+        // completion value and skips this sample.
+        let admitted_cpu = if spawn_ms.is_none() {
+            resources(&control.cgroup).0
+        } else {
+            None
+        };
         let ended = || {
             control.closing.load(Ordering::Acquire) || control.cancel_deadline_passed() || abort()
         };
@@ -1996,6 +2075,7 @@ impl Supervisor {
             self.limits.turn_timeout,
             &ended,
         );
+        let completed = Instant::now();
         let answer = assembler.answer;
         // Classify before the match consumes the result.
         let outcome = outcome_of(&result, control, &abort);
@@ -2024,9 +2104,40 @@ impl Supervisor {
                 } else if abort() {
                     Err(TurnError::Fault(Fault::Cancelled))
                 } else {
+                    let prompted = control.agent.last_prompt();
+                    let (completion_cpu, memory_bytes) = resources(&control.cgroup);
+                    let telemetry = TurnTelemetry {
+                        spawn_ms,
+                        first_update_ms: prompted
+                            .first_update
+                            .map(|elapsed| elapsed.as_millis() as u64),
+                        turn_ms: match *lock(&control.began) {
+                            Some(admitted) => {
+                                completed.saturating_duration_since(admitted).as_millis() as u64
+                            }
+                            None => 0,
+                        },
+                        // The spawn turn keeps the cumulative counter; a
+                        // later turn reports its own delta.
+                        cpu_usec: match spawn_ms {
+                            Some(_) => completion_cpu,
+                            None => cpu_delta(admitted_cpu, completion_cpu),
+                        },
+                        memory_bytes,
+                        usage_source: if prompted.usage.is_some() {
+                            UsageSource::AcpContext
+                        } else {
+                            UsageSource::None
+                        },
+                        usage: prompted.usage,
+                    };
+                    // The snapshot lands before the phase turns idle, so a
+                    // status query right behind the turn already carries it.
+                    *lock(&control.telemetry) = Some(telemetry.clone());
                     Ok(TurnDone {
                         stop_reason,
                         answer,
+                        telemetry: Some(telemetry),
                     })
                 }
             }
@@ -2547,5 +2658,29 @@ mod tests {
         assert!(!joined.contains("binding 9"));
         let message = format!("{SKIP_PREFIX}{joined}");
         assert!(message.chars().count() <= 1400, "message fits the budget");
+    }
+
+    #[test]
+    fn cpu_delta_reports_only_a_non_decreasing_pair() {
+        assert_eq!(cpu_delta(None, None), None);
+        assert_eq!(cpu_delta(Some(5), None), None);
+        assert_eq!(cpu_delta(None, Some(5)), None);
+        assert_eq!(cpu_delta(Some(5), Some(5)), Some(0));
+        assert_eq!(cpu_delta(Some(7), Some(5)), None);
+        assert_eq!(cpu_delta(Some(5), Some(9)), Some(4));
+    }
+
+    #[test]
+    fn resources_read_cpu_and_memory_from_a_cgroup_directory() {
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(resources(empty.path()), (None, None));
+        let cgroup = tempfile::tempdir().unwrap();
+        write(
+            cgroup.path(),
+            "cpu.stat",
+            "usage_usec 1234\nuser_usec 900\nsystem_usec 334\nnr_periods 10\n",
+        );
+        write(cgroup.path(), "memory.current", "4096\n");
+        assert_eq!(resources(cgroup.path()), (Some(1234), Some(4096)));
     }
 }

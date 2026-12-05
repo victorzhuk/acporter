@@ -20,12 +20,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use session::acp::{Decision, Permission, TurnSink};
+use session::acp::{Cost, Decision, Permission, TurnSink, TurnUsage};
 use serde_json::json;
 use session::manager::Manager;
 use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, PermissionOutcome, ToolKind, ToolStatus};
 use session::registry::Registry;
-use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, Turn, TurnToken};
+use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, Turn, TurnToken, UsageSource};
 use tempfile::TempDir;
 
 struct Quiet;
@@ -61,7 +61,7 @@ struct Bench {
 fn source_table(name: &str) -> String {
     let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
     format!(
-        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\"]\n",
+        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\", \"ACP_PEER_USAGE\", \"ACP_PEER_USAGE_LATER\"]\n",
         peer.display(),
     )
 }
@@ -3548,6 +3548,315 @@ body = {:?}
     assert_eq!(fs::read_dir(bench2.state.path()).unwrap().count(), 0);
 }
 
+const USAGE_WITH_COST: &str =
+    r#"[{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}]"#;
+const USAGE_COSTLESS: &str = r#"[{"sessionUpdate":"usage_update","used":100,"size":1000}]"#;
+const USAGE_NULL_COST: &str =
+    r#"[{"sessionUpdate":"usage_update","used":200,"size":1000,"cost":null}]"#;
+
+/// A raw source spawn over the `peer` fixture, closure form like `spawn_agent`.
+fn spawn_source<'a>(
+    supervisor: &'a Supervisor,
+    workspace: &'a Path,
+    prompt: &'a str,
+) -> impl Fn() -> Result<Turn, Fault> + 'a {
+    let spawn = Spawn::Source {
+        source: "peer".to_string(),
+        role: None,
+        fleet: None,
+    };
+    move || supervisor.spawn(&mut Quiet, &spawn, workspace, prompt, &|| false, None)
+}
+
+fn a_cold_turn_reports_its_measurements() {
+    let bench = setup(
+        Limits::default(),
+        &[("ACP_PEER_USAGE", USAGE_WITH_COST)],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("cold spawn");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let telemetry = turn.telemetry.as_ref().expect("cold telemetry");
+    assert!(telemetry.spawn_ms.is_some(), "cold spawnMs present");
+    assert!(telemetry.first_update_ms.is_some(), "first update present");
+    assert!(
+        telemetry.turn_ms >= telemetry.first_update_ms.expect("first update"),
+        "the turn spans its first update: {telemetry:?}"
+    );
+    assert!(telemetry.cpu_usec.is_some(), "cpu sampled at completion");
+    assert!(
+        telemetry.memory_bytes.is_some(),
+        "memory sampled at completion"
+    );
+    assert_eq!(telemetry.usage_source, UsageSource::AcpContext);
+    assert_eq!(
+        telemetry.usage,
+        Some(TurnUsage {
+            context_used: 1200,
+            context_size: 200000,
+            cost: Some(Cost {
+                amount: serde_json::Number::from_f64(0.25).expect("finite"),
+                currency: "USD".into(),
+            }),
+        }),
+        "the fixture usage reaches the turn verbatim"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_warm_send_reports_only_its_turn() {
+    let bench = setup(
+        Limits::default(),
+        &[
+            ("ACP_PEER_USAGE", USAGE_WITH_COST),
+            ("ACP_PEER_USAGE_LATER", USAGE_NULL_COST),
+        ],
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let spawned = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("cold spawn");
+    let handle = spawned.handle.expect("handle");
+    let cold = spawned.telemetry.as_ref().expect("cold telemetry");
+    assert!(cold.spawn_ms.is_some(), "the spawn turn carries its ready wait");
+    let warm = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "usage", &|| false)
+        .expect("warm send");
+    let warm_telemetry = warm.telemetry.as_ref().expect("warm telemetry");
+    assert_eq!(warm_telemetry.spawn_ms, None, "a warm turn names no spawn");
+    assert_eq!(warm_telemetry.usage_source, UsageSource::AcpContext);
+    assert!(
+        warm_telemetry.cpu_usec.is_some(),
+        "the warm turn samples its cpu delta"
+    );
+    // A null cost on the second turn keeps the session's first cost.
+    assert_eq!(
+        warm_telemetry.usage,
+        Some(TurnUsage {
+            context_used: 200,
+            context_size: 1000,
+            cost: Some(Cost {
+                amount: serde_json::Number::from_f64(0.25).expect("finite"),
+                currency: "USD".into(),
+            }),
+        }),
+    );
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    // A fresh worker starts with an empty cost store.
+    let bench = setup(Limits::default(), &[("ACP_PEER_USAGE", USAGE_COSTLESS)]);
+    let ws = tempfile::tempdir().unwrap();
+    let fresh = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("fresh spawn");
+    let fresh_telemetry = fresh.telemetry.as_ref().expect("fresh telemetry");
+    assert_eq!(fresh_telemetry.usage_source, UsageSource::AcpContext);
+    assert_eq!(
+        fresh_telemetry.usage,
+        Some(TurnUsage {
+            context_used: 100,
+            context_size: 1000,
+            cost: None,
+        }),
+        "a new session reports no retained cost"
+    );
+    bench
+        .supervisor
+        .close(&fresh.handle.expect("handle"), ws.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_silent_turn_has_no_first_update() {
+    let bench = setup(Limits::default(), &[("ACP_PEER_USAGE", USAGE_COSTLESS)]);
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "silent")().expect("spawn");
+    let telemetry = turn.telemetry.as_ref().expect("telemetry");
+    assert_eq!(
+        telemetry.first_update_ms, None,
+        "a plan update is not a first update"
+    );
+    assert_eq!(telemetry.usage_source, UsageSource::AcpContext);
+    assert_eq!(
+        telemetry.usage,
+        Some(TurnUsage {
+            context_used: 100,
+            context_size: 1000,
+            cost: None,
+        })
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
+fn a_cancelled_response_still_reports() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "cancelled")().expect("spawn");
+    assert_eq!(turn.stop_reason, "cancelled");
+    let telemetry = turn.telemetry.as_ref().expect("a cancelled turn reports too");
+    assert_eq!(telemetry.usage_source, UsageSource::None);
+    assert_eq!(telemetry.usage, None);
+    assert_eq!(telemetry.first_update_ms, None);
+    assert!(telemetry.spawn_ms.is_some());
+    assert!(telemetry.cpu_usec.is_some());
+    assert!(telemetry.memory_bytes.is_some());
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
+fn a_turn_without_usage_reports_none() {
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "notify")().expect("spawn");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let telemetry = turn.telemetry.as_ref().expect("telemetry");
+    assert_eq!(telemetry.usage_source, UsageSource::None);
+    assert_eq!(telemetry.usage, None);
+    assert!(
+        telemetry.first_update_ms.is_some(),
+        "the answer chunk counts as the first update"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
+fn status_keeps_the_last_completed_turn() {
+    // A delayed worker holds a starting row long enough to query it.
+    let starting = setup(Limits::default(), &[("ACP_PEER_START_DELAY_MS", "3000")]);
+    let starting_ws = tempfile::tempdir().unwrap();
+    let pending = {
+        let supervisor = Arc::clone(&starting.supervisor);
+        let workspace = starting_ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.spawn(
+                &mut Quiet,
+                &Spawn::Source {
+                    source: "peer".into(),
+                    role: None,
+                    fleet: None,
+                },
+                &workspace,
+                "echo",
+                &|| false,
+                None,
+            )
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || starting
+            .supervisor
+            .status(starting_ws.path(), None)
+            .map(|rows| rows.iter().any(|row| row.state == "starting"))
+            .unwrap_or(false)),
+        "no starting row",
+    );
+    assert_eq!(
+        starting.supervisor.status(starting_ws.path(), None).unwrap()[0].telemetry,
+        None,
+        "a starting session reports no turn",
+    );
+    let spawned = pending.join().expect("spawn thread").expect("spawn");
+    starting
+        .supervisor
+        .close(&spawned.handle.expect("handle"), starting_ws.path())
+        .expect("close");
+
+    let bench = setup(Limits::default(), &[]);
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_source(&bench.supervisor, ws.path(), "notify")().expect("spawn");
+    let handle = turn.handle.expect("handle");
+    let first = turn.telemetry.clone().expect("telemetry");
+    let rows = bench
+        .supervisor
+        .status(ws.path(), Some(&handle))
+        .expect("status");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].telemetry,
+        Some(first.clone()),
+        "the handle row keeps the turn"
+    );
+    assert_eq!(
+        bench.supervisor.status(ws.path(), None).unwrap()[0].telemetry,
+        None,
+        "an unfiltered row carries no turn detail",
+    );
+
+    // A prompt the worker refuses leaves the session and the previous
+    // snapshot untouched: its prompt log loses write permission, so the
+    // fixture cannot record the prompt.
+    let state_dir = fs::read_dir(bench.state.path())
+        .unwrap()
+        .next()
+        .expect("one state directory")
+        .unwrap()
+        .path();
+    let prompt_log = state_dir.join("prompts.log");
+    fs::set_permissions(&prompt_log, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(
+        matches!(
+            bench
+                .supervisor
+                .send(&mut Quiet, &handle, ws.path(), "notify", &|| false),
+            Err(Fault::WorkerRpc { .. })
+        ),
+        "expected the recoverable rpc failure",
+    );
+    fs::set_permissions(&prompt_log, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(first.clone()),
+        "the refused prompt keeps the previous snapshot",
+    );
+
+    // A busy send keeps the snapshot of the last completed turn.
+    let worker = {
+        let supervisor = Arc::clone(&bench.supervisor);
+        let handle = handle.clone();
+        let workspace = ws.path().to_path_buf();
+        thread::spawn(move || {
+            supervisor.send(&mut Quiet, &handle, &workspace, "slow 3000", &|| false)
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || bench
+            .supervisor
+            .status(ws.path(), Some(&handle))
+            .map(|rows| rows.iter().any(|row| row.state == "busy"))
+            .unwrap_or(false)),
+        "the session never turned busy",
+    );
+    assert!(matches!(
+        bench
+            .supervisor
+            .send(&mut Quiet, &handle, ws.path(), "notify", &|| false),
+        Err(Fault::Busy)
+    ));
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(first.clone()),
+        "the busy send keeps the previous snapshot",
+    );
+    let slow = worker.join().expect("turn thread").expect("turn result");
+    let second = slow.telemetry.expect("telemetry");
+    assert_eq!(second.spawn_ms, None);
+    assert_eq!(
+        bench.supervisor.status(ws.path(), Some(&handle)).unwrap()[0].telemetry,
+        Some(second.clone()),
+        "status follows the completed turn",
+    );
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -3572,7 +3881,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 45] = [
+    let scenarios: [(&str, fn()); 51] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -3740,6 +4049,30 @@ fn main() {
         (
             "body_failure_classes_map_to_their_fixed_text",
             body_failure_classes_map_to_their_fixed_text,
+        ),
+        (
+            "a_cold_turn_reports_its_measurements",
+            a_cold_turn_reports_its_measurements,
+        ),
+        (
+            "a_warm_send_reports_only_its_turn",
+            a_warm_send_reports_only_its_turn,
+        ),
+        (
+            "a_silent_turn_has_no_first_update",
+            a_silent_turn_has_no_first_update,
+        ),
+        (
+            "a_cancelled_response_still_reports",
+            a_cancelled_response_still_reports,
+        ),
+        (
+            "a_turn_without_usage_reports_none",
+            a_turn_without_usage_reports_none,
+        ),
+        (
+            "status_keeps_the_last_completed_turn",
+            status_keeps_the_last_completed_turn,
         ),
     ];
     if !ignored {
