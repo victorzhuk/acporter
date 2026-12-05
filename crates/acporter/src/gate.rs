@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
     fs::File,
@@ -6,9 +7,15 @@ use std::{
     os::fd::AsFd,
     os::unix::process::ExitStatusExt,
     process::{self, Command},
+    str,
 };
 
+use serde_json::Value;
+
 const RELEASE_LIMIT: usize = 64;
+/// A 16 KiB UTF-8 JSON object covers the largest permitted binding
+/// environment; the length is validated before anything is allocated.
+const PAYLOAD_LIMIT: usize = 16 << 10;
 
 /// The one gate synopsis. The session supervisor tests include this
 /// file, so the text stays self-contained and identical in both builds.
@@ -18,16 +25,33 @@ fn usage_error() -> String {
     format!("invalid arguments. Usage: {SYNOPSIS}. See 'acporter gate --help'.")
 }
 
+/// What the release pipe announced: nothing (end of stream), a bare `go`,
+/// or a `go {len}` header followed by exactly `len` bytes of one JSON
+/// object of variable assignments.
+enum Release {
+    Absent,
+    Plain,
+    Overlay(BTreeMap<String, String>),
+}
+
 pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let (names, program, arguments) = parse(args)?;
-    if !released()? {
-        return Ok(());
-    }
+    let overlay = match released(&names)? {
+        Release::Absent => return Ok(()),
+        Release::Plain => BTreeMap::new(),
+        Release::Overlay(overlay) => overlay,
+    };
     let mut command = Command::new(program);
     command.args(arguments).env_clear();
     for name in &names {
-        if let Some(value) = env::var_os(name).filter(|value| !value.as_encoded_bytes().is_empty())
-        {
+        // An overlay value replaces the gate's own variable.
+        let value = overlay
+            .get(name.to_str().unwrap_or(""))
+            .map(OsString::from)
+            .or_else(|| {
+                env::var_os(name).filter(|value| !value.as_encoded_bytes().is_empty())
+            });
+        if let Some(value) = value {
             command.env(name, value);
         }
     }
@@ -84,11 +108,20 @@ fn parse(args: &[OsString]) -> Selection<'_> {
 }
 
 fn valid_name(name: &OsStr) -> bool {
+    // Launch variables are the base environment and registry names: ASCII
+    // identifiers of at most 64 bytes.
     let bytes = name.as_encoded_bytes();
-    !bytes.is_empty() && !bytes.contains(&b'=') && !bytes.contains(&0)
+    let Some((head, tail)) = bytes.split_first() else {
+        return false;
+    };
+    matches!(head, b'A'..=b'Z' | b'a'..=b'z' | b'_')
+        && tail.len() <= 63
+        && tail
+            .iter()
+            .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
-fn released() -> Result<bool, (i32, String)> {
+fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
     let read_error = |error| (1, format!("gate: cannot read the release: {error}"));
     // The duplicate is read one byte at a time: bytes queued past the newline
     // belong to the source, so nothing beyond the release may be consumed.
@@ -115,12 +148,58 @@ fn released() -> Result<bool, (i32, String)> {
         }
     };
     if count == 0 {
-        return Ok(false);
+        return Ok(Release::Absent);
     }
-    if !newline || line != *b"go" {
-        return Err((1, "gate: unexpected release".to_string()));
+    if !newline {
+        return Err(unexpected_release());
     }
-    Ok(true)
+    if line == *b"go" {
+        return Ok(Release::Plain);
+    }
+    let Some(rest) = line.strip_prefix(b"go ") else {
+        return Err(unexpected_release());
+    };
+    if rest.is_empty() || !rest.iter().all(u8::is_ascii_digit) {
+        return Err(unexpected_release());
+    }
+    let length: usize = str::from_utf8(rest)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(unexpected_release)?;
+    if length > PAYLOAD_LIMIT {
+        return Err(unexpected_release());
+    }
+    let mut payload = vec![0u8; length];
+    let mut filled = 0;
+    while filled < length {
+        let read = pipe.read(&mut payload[filled..]).map_err(|_| unexpected_release())?;
+        if read == 0 {
+            return Err(unexpected_release());
+        }
+        filled += read;
+    }
+    let value: Value = serde_json::from_slice(&payload).map_err(|_| unexpected_release())?;
+    let Value::Object(entries) = value else {
+        return Err(unexpected_release());
+    };
+    let mut overlay = BTreeMap::new();
+    for (key, value) in entries {
+        let Some(text) = value.as_str() else {
+            return Err(unexpected_release());
+        };
+        let authorized = names
+            .iter()
+            .any(|name| name.as_encoded_bytes() == key.as_bytes());
+        if !valid_name(OsStr::new(&key)) || !authorized {
+            return Err(unexpected_release());
+        }
+        overlay.insert(key, text.to_owned());
+    }
+    Ok(Release::Overlay(overlay))
+}
+
+fn unexpected_release() -> (i32, String) {
+    (1, "gate: unexpected release".to_string())
 }
 
 fn exit_with(status: &process::ExitStatus) -> Result<(), (i32, String)> {

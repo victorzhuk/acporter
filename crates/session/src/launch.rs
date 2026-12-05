@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -30,6 +31,21 @@ pub fn command(
     state_dir: &Path,
     inherited: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Command, LaunchError> {
+    command_with(registry, name, search_path, state_dir, inherited, &BTreeMap::new())
+}
+
+/// `literals` are the selected binding's environment. They land after the
+/// source's inherited variables and before the private state variable, and
+/// reach the worker only through the release payload, never through the
+/// manager client environment.
+pub fn command_with(
+    registry: &Registry,
+    name: &str,
+    search_path: &OsStr,
+    state_dir: &Path,
+    inherited: impl Fn(&str) -> Option<OsString>,
+    literals: &BTreeMap<String, String>,
+) -> Result<Command, LaunchError> {
     let source = registry.source(name)?;
     if !state_dir.is_absolute() {
         return Err(LaunchError::RelativeStateDir);
@@ -45,6 +61,9 @@ pub fn command(
         if let Some(value) = inherited(name).filter(|value| !value.is_empty()) {
             environment.push((name.as_str(), value));
         }
+    }
+    for (name, value) in literals {
+        environment.push((name.as_str(), OsString::from(value)));
     }
     if let Some(variable) = &source.state_env {
         environment.push((variable, state_dir.as_os_str().to_owned()));

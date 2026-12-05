@@ -1,13 +1,13 @@
 use std::{
     fs,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const GATE_USAGE: &str = "acporter: invalid arguments. Usage: acporter gate [--env NAME]... -- PROGRAM [ARG...]. See 'acporter gate --help'.\n";
 
@@ -41,12 +41,17 @@ fn report_gate(home: &Path) -> (Command, PathBuf) {
         "ACP_PEER_REPORT",
         "--env",
         "ACP_PEER_TOKEN",
+        "--env",
+        "ACP_PEER_LITERAL",
+        "--env",
+        "ACP_PEER_BULK",
         "--",
     ]);
     command.arg(peer_path());
     test_environment(&mut command);
     command.env("ACP_PEER_TOKEN", "x");
     command.env("ACP_PEER_REPORT", &report);
+    command.env("ACP_PEER_LITERAL", "gate-side");
     command.env("UNAPPROVED_KEY", "leak");
     command.current_dir(home);
     command.stdin(Stdio::piped());
@@ -80,7 +85,7 @@ fn gate_runs_the_source_with_only_listed_names() {
     assert_eq!(report["argv"], json!([peer]));
     assert_eq!(
         report["env_names"],
-        json!(["ACP_PEER_REPORT", "ACP_PEER_TOKEN"])
+        json!(["ACP_PEER_LITERAL", "ACP_PEER_REPORT", "ACP_PEER_TOKEN"])
     );
     assert_eq!(report["cwd"], cwd);
 }
@@ -236,5 +241,305 @@ fn release_keeps_queued_bytes_for_the_source() {
         response["result"]["protocolVersion"],
         json!(1),
         "response: {line}"
+    );
+}
+
+/// The release wire bytes for one overlay: `go {len}` followed by exactly
+/// `len` bytes of JSON.
+fn release_with(overlay: &Value) -> Vec<u8> {
+    let payload = serde_json::to_vec(overlay).unwrap();
+    let mut bytes = format!("go {}\n", payload.len()).into_bytes();
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
+/// Waits until the peer has written its report, panicking at the deadline.
+fn await_report(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "the peer did not write its report");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn reply_of(reader: &mut BufReader<ChildStdout>, id: u64, line: &mut String) -> Value {
+    loop {
+        line.clear();
+        if reader.read_line(line).unwrap_or(0) == 0 {
+            panic!("the peer closed its output before the reply to {id}");
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if message.get("id") == Some(&json!(id)) {
+            assert!(
+                message.get("error").is_none(),
+                "request {id} failed: {message}"
+            );
+            return message["result"].clone();
+        }
+    }
+}
+
+/// Drives `initialize`, `session/new` and one `binding` prompt through the
+/// released child and returns the message text the peer produced. Takes
+/// the release stdin so dropping it ends the peer after the turn.
+fn binding_turn(mut stdin: ChildStdin, child: &mut Child, cwd: &Path) -> String {
+    let mut reader = BufReader::new(child.stdout.take().expect("peer stdout"));
+    let mut line = String::new();
+    let mut send = |id: u64, method: &str, params: Value| {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+    };
+    send(
+        1,
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    );
+    let initialize = reply_of(&mut reader, 1, &mut line);
+    assert_eq!(initialize["protocolVersion"], json!(1), "{initialize}");
+    send(2, "session/new", json!({"cwd": cwd, "mcpServers": []}));
+    let created = reply_of(&mut reader, 2, &mut line);
+    let session_id = created["sessionId"].as_str().expect("sessionId");
+    send(
+        3,
+        "session/prompt",
+        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "binding"}]}),
+    );
+    let mut text = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            panic!("the peer closed its output before the prompt reply");
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if message.get("id") == Some(&json!(3)) {
+            assert!(
+                message.get("error").is_none(),
+                "the binding prompt failed: {message}"
+            );
+            assert_eq!(message["result"]["stopReason"], json!("end_turn"));
+            return text;
+        }
+        if message["method"] == "session/update"
+            && message["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            text.push_str(message["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+    }
+}
+
+/// A gate over `/usr/bin/env`: the release decides the whole child
+/// environment and `env` prints it in the canonical order.
+fn overlay_probe(home: &Path) -> Command {
+    let mut command = gate(&[
+        "gate",
+        "--env",
+        "ACP_PEER_TOKEN",
+        "--env",
+        "ACP_PEER_BULK",
+        "--env",
+        "ACP_PEER_REPORT",
+        "--env",
+        "ACP_PEER_LITERAL",
+        "--",
+    ]);
+    command.arg("/usr/bin/env");
+    test_environment(&mut command);
+    command.env("ACP_PEER_TOKEN", "x");
+    command.env("ACP_PEER_REPORT", home.join("gate-report.json"));
+    command.env("ACP_PEER_LITERAL", "gate-side");
+    command.env("UNAPPROVED_KEY", "leak");
+    command.current_dir(home);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[test]
+fn an_overlay_reaches_the_worker_and_wins_over_the_gate_env() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut command, gate_report) = report_gate(home.path());
+    let overlay_report = home.path().join("overlay-report.json");
+    let exotic = "has space, \"quotes\", $dollar, é";
+    let bulk = "b".repeat(1024);
+    let overlay = json!({
+        "ACP_PEER_REPORT": overlay_report.to_string_lossy(),
+        "ACP_PEER_LITERAL": exotic,
+        "ACP_PEER_BULK": bulk,
+    });
+    command.stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&release_with(&overlay)).unwrap();
+    await_report(&overlay_report);
+    assert!(
+        !gate_report.exists(),
+        "the gate environment kept the report path"
+    );
+    let answer = binding_turn(stdin, &mut child, home.path());
+    assert_eq!(
+        answer,
+        format!("binding-probe: literal={exotic} token=x"),
+        "the peer did not receive the overlay literal"
+    );
+    let status = child.wait().unwrap();
+    assert!(status.success(), "gate exited with {status}");
+    let report: Value = serde_json::from_str(&fs::read_to_string(&overlay_report).unwrap()).unwrap();
+    assert_eq!(
+        report["env_names"],
+        json!(["ACP_PEER_BULK", "ACP_PEER_LITERAL", "ACP_PEER_REPORT", "ACP_PEER_TOKEN"]),
+        "the worker environment names"
+    );
+
+    let mut command = overlay_probe(home.path());
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&release_with(&overlay))
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "gate exited with {:?}",
+        output.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "ACP_PEER_BULK={bulk}\nACP_PEER_LITERAL={exotic}\nACP_PEER_REPORT={}\nACP_PEER_TOKEN=x\n",
+            overlay_report.to_string_lossy(),
+        ),
+        "the exact child environment"
+    );
+}
+
+#[test]
+fn a_malformed_or_oversized_overlay_exits_with_the_fixed_text() {
+    let mut truncated = release_with(&json!({"ACP_PEER_LITERAL": "value"}));
+    truncated.truncate(truncated.len() - 3);
+    let cases = vec![
+        truncated,
+        b"go 8{\"k\":\"v\"}".to_vec(),
+        b"go{\"x\":1}".to_vec(),
+        release_with(&json!(["x"])),
+        release_with(&json!({"ACP_PEER_SECRET": "v"})),
+        b"go 16385\n".to_vec(),
+        b"go -1\n".to_vec(),
+        b"go +8\n".to_vec(),
+        b"go abc\n".to_vec(),
+    ];
+    for bytes in cases {
+        let home = tempfile::tempdir().unwrap();
+        let (mut command, report) = report_gate(home.path());
+        command.stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "gate answered {bytes:?} with {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("gate: unexpected release"),
+            "{bytes:?}: {stderr}"
+        );
+        assert!(!report.exists(), "the source ran after {bytes:?}");
+    }
+}
+
+#[test]
+fn a_release_without_overlay_keeps_todays_behavior() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut command, report) = report_gate(home.path());
+    command.stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    await_report(&report);
+    let answer = binding_turn(stdin, &mut child, home.path());
+    assert_eq!(answer, "binding-probe: literal=gate-side token=x");
+    let status = child.wait().unwrap();
+    assert!(status.success(), "gate exited with {status}");
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        report["env_names"],
+        json!(["ACP_PEER_LITERAL", "ACP_PEER_REPORT", "ACP_PEER_TOKEN"])
+    );
+}
+
+#[test]
+fn values_with_a_multibyte_name_boundary() {
+    let multibyte = format!("{}é", "A".repeat(62));
+    assert_eq!(multibyte.len(), 64);
+    let mut command = gate(&["gate", "--env", multibyte.as_str(), "--", "/usr/bin/env"]);
+    test_environment(&mut command);
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "gate accepted {multibyte}: {output:?}"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), GATE_USAGE);
+
+    let home = tempfile::tempdir().unwrap();
+    let (mut command, report) = report_gate(home.path());
+    command.stderr(Stdio::piped());
+    let mut overlay = Map::new();
+    overlay.insert(multibyte.clone(), json!("x"));
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&release_with(&Value::Object(overlay)))
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "gate accepted the overlay key: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("gate: unexpected release"), "{stderr}");
+    assert!(!report.exists(), "the source ran without a valid release");
+
+    let ascii = "N".repeat(64);
+    let mut command = gate(&["gate", "--env", ascii.as_str(), "--"]);
+    command.arg("/usr/bin/env");
+    test_environment(&mut command);
+    command.current_dir(home.path());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut overlay = Map::new();
+    overlay.insert(ascii.clone(), json!("via overlay"));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&release_with(&Value::Object(overlay)))
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "gate exited with {:?}",
+        output.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{ascii}=via overlay\n"),
+        "the 64-byte name reached the worker"
     );
 }

@@ -67,6 +67,27 @@ fn source_table(name: &str) -> String {
 
 fn write_registry(path: &Path, extra: &str) {
     let mut text = source_table("peer");
+    text.push_str(
+        r#"
+[[agent]]
+name = "alpha"
+description = "Carries one binding environment"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+env = { ACP_PEER_LITERAL = "a b \"c\" $d é" }
+
+[[agent]]
+name = "beta"
+description = "Carries two binding variables"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+env = { ACP_PEER_LITERAL = "second 'value'", SECOND_PROBE = "2" }
+"#,
+    );
     text.push_str(extra);
     fs::write(path, text).unwrap();
 }
@@ -177,6 +198,25 @@ fn started_unit(log: &Mutex<Vec<String>>) -> String {
             }
         })
         .expect("worker start log line")
+}
+
+/// One `systemctl --user show --value` property of a started unit.
+fn systemctl_property(unit: &str, property: &str) -> String {
+    let output = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            unit,
+            &format!("--property={property}"),
+            "--value",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "systemctl show {unit} --property={property} failed"
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn wait_until(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -2681,6 +2721,115 @@ fn turn_counters_start_at_one_per_worker() {
         .expect("second close");
 }
 
+fn binding_env_reaches_only_its_worker() {
+    let bench = setup(Limits::default(), &[("ACP_PEER_CONTROLS", MODE_CONTROL)]);
+    let alpha_value = "a b \"c\" $d é";
+    let beta_value = "second 'value'";
+    let workspaces: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let paths: Vec<PathBuf> = workspaces.iter().map(|ws| ws.path().to_path_buf()).collect();
+    let spawns = [
+        Spawn::Agent {
+            name: "alpha".into(),
+            source: None,
+            fleet: None,
+        },
+        Spawn::Agent {
+            name: "beta".into(),
+            source: None,
+            fleet: None,
+        },
+        Spawn::Source {
+            source: "peer".into(),
+            role: None,
+            fleet: None,
+        },
+    ];
+    let mut turns: Vec<Result<Turn, Fault>> = Vec::new();
+    thread::scope(|scope| {
+        let jobs: Vec<_> = spawns
+            .iter()
+            .zip(&paths)
+            .map(|(spawn, workspace)| {
+                let supervisor = Arc::clone(&bench.supervisor);
+                let workspace = workspace.clone();
+                scope.spawn(move || {
+                    supervisor.spawn(&mut Quiet, spawn, &workspace, "binding", &|| false, None)
+                })
+            })
+            .collect();
+        for job in jobs {
+            turns.push(job.join().expect("spawn thread"));
+        }
+    });
+    let mut handles = Vec::new();
+    for (index, turn) in turns.into_iter().enumerate() {
+        let turn = turn.unwrap_or_else(|fault| panic!("spawn {index} failed: {fault}"));
+        assert_eq!(turn.stop_reason, "end_turn", "spawn {index}");
+        let expected = match index {
+            0 => format!("binding-probe: literal={alpha_value} token=tconfig:mode=read-only;"),
+            1 => format!("binding-probe: literal={beta_value} token=tconfig:mode=read-only;"),
+            _ => "binding-probe: literal=unset token=t".to_string(),
+        };
+        assert_eq!(turn.answer, expected, "spawn {index}");
+        handles.push((paths[index].clone(), turn.handle.expect("handle")));
+    }
+    // Every worker holds its own state directory.
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 3);
+    let units: Vec<String> = {
+        let log = bench.log.lock().unwrap();
+        let mut units: Vec<String> = log
+            .iter()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                match (words.next(), words.next()) {
+                    (Some("worker"), Some(unit)) if unit.starts_with("acporter-w-") => {
+                        Some(unit.to_string())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        units.sort();
+        units.dedup();
+        units
+    };
+    assert_eq!(units.len(), 3, "one unit per spawn: {units:?}");
+    let mut literal_flags = 0;
+    for unit in &units {
+        let environment = systemctl_property(unit, "Environment");
+        for leaked in [alpha_value, beta_value, "ACP_PEER_LITERAL", "SECOND_PROBE"] {
+            assert!(
+                !environment.contains(leaked),
+                "{unit} Environment carries {leaked}: {environment}"
+            );
+        }
+        let exec_start = systemctl_property(unit, "ExecStart");
+        if exec_start.contains("--env ACP_PEER_LITERAL") {
+            literal_flags += 1;
+        }
+        assert!(
+            !exec_start.contains("ACP_PEER_LITERAL="),
+            "{unit} ExecStart carries a literal value: {exec_start}"
+        );
+        for leaked in [alpha_value, beta_value] {
+            assert!(!exec_start.contains(leaked), "{unit} ExecStart: {exec_start}");
+        }
+    }
+    // Only a selected catalog worker receives binding literals, so the raw
+    // worker's gate arguments list no literal name and exactly the two
+    // binding workers carry the flag.
+    assert_eq!(literal_flags, 2, "one flag per binding worker: {units:?}");
+    for line in bench.log.lock().unwrap().iter() {
+        for leaked in [alpha_value, beta_value] {
+            assert!(!line.contains(leaked), "the log carries {leaked}: {line}");
+        }
+    }
+    for (workspace, handle) in &handles {
+        bench.supervisor.close(handle, workspace).expect("close");
+    }
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -2705,7 +2854,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 35] = [
+    let scenarios: [(&str, fn()); 36] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -2785,6 +2934,10 @@ fn main() {
         (
             "answer_bytes_survive_rejected_chunks_and_failures",
             answer_bytes_survive_rejected_chunks_and_failures,
+        ),
+        (
+            "binding_env_reaches_only_its_worker",
+            binding_env_reaches_only_its_worker,
         ),
         (
             "busy_and_capacity_with_small_limits",

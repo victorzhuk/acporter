@@ -1,6 +1,6 @@
 //! Workspace-bound sessions over supervised workers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::acp::{AcpError, Agent, Decision, Permission, TurnSink, Update};
+use crate::acp::{
+    AcpError, Agent, Decision, Permission, TurnSink, Update, set_nonblocking,
+};
 use crate::launch::{self, LaunchError};
 use crate::manager::{
     Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitInfo, UnitPlan,
@@ -302,6 +304,8 @@ struct Plan {
     bundle: Vec<Selection>,
     agent: Option<String>,
     read_only: bool,
+    /// The binding's literal environment; `None` for a raw source.
+    env: Option<BTreeMap<String, String>>,
 }
 
 /// One tracked tool call of the current turn; `kind` is the first kind the
@@ -557,13 +561,72 @@ fn canonical_dir(path: &Path) -> Result<PathBuf, Fault> {
     Ok(real)
 }
 
-fn write_release(child: &mut Child) -> io::Result<()> {
-    let stdin = child
-        .stdin
-        .as_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the worker stdin is closed"))?;
-    stdin.write_all(b"go\n")?;
-    stdin.flush()
+/// Why a release write failed: the pipe broke, the startup deadline passed,
+/// or the spawn was cancelled while the write was blocked.
+enum ReleaseFailure {
+    Pipe(io::Error),
+    Expired,
+    Cancelled,
+}
+
+const RELEASE_SLICE: Duration = Duration::from_millis(10);
+
+fn write_release(
+    child: &mut Child,
+    payload: Option<&[u8]>,
+    deadline: Instant,
+    abort: &dyn Fn() -> bool,
+) -> Result<(), ReleaseFailure> {
+    let stdin = child.stdin.as_mut().ok_or_else(|| {
+        ReleaseFailure::Pipe(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the worker stdin is closed",
+        ))
+    })?;
+    set_nonblocking(stdin).map_err(ReleaseFailure::Pipe)?;
+    // The worker gate reads the release only after containment succeeded,
+    // so a slow pipe is bounded by the remaining startup deadline instead
+    // of blocking forever.
+    match payload {
+        None => write_all(stdin, b"go\n", deadline, abort)?,
+        Some(payload) => {
+            let header = format!("go {}\n", payload.len());
+            write_all(stdin, header.as_bytes(), deadline, abort)?;
+            write_all(stdin, payload, deadline, abort)?;
+        }
+    }
+    stdin.flush().map_err(ReleaseFailure::Pipe)
+}
+
+fn write_all(
+    stdin: &mut std::process::ChildStdin,
+    mut rest: &[u8],
+    deadline: Instant,
+    abort: &dyn Fn() -> bool,
+) -> Result<(), ReleaseFailure> {
+    while !rest.is_empty() {
+        match stdin.write(rest) {
+            Ok(0) => {
+                return Err(ReleaseFailure::Pipe(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the worker stdin accepted no bytes",
+                )));
+            }
+            Ok(count) => rest = &rest[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if abort() {
+                    return Err(ReleaseFailure::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(ReleaseFailure::Expired);
+                }
+                thread::sleep(RELEASE_SLICE);
+            }
+            Err(error) => return Err(ReleaseFailure::Pipe(error)),
+        }
+    }
+    Ok(())
 }
 
 /// Waits up to 2 seconds for the `systemd-run` wrapper, then kills it, so no
@@ -990,6 +1053,7 @@ impl Supervisor {
                     bundle: Vec::new(),
                     agent: None,
                     read_only: false,
+                    env: None,
                 })
             }
             Spawn::Agent { name, source, .. } => {
@@ -1034,6 +1098,7 @@ impl Supervisor {
                     bundle: binding.set.clone(),
                     agent: Some(agent.name.clone()),
                     read_only: agent.read_only,
+                    env: binding.env.clone(),
                 })
             }
         }
@@ -1098,12 +1163,15 @@ impl Supervisor {
                 reason: format!("cannot create the state directory: {error}"),
             }
         })?;
-        let command = match launch::command(
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let literals = resolved.env.as_ref().unwrap_or(&empty);
+        let command = match launch::command_with(
             &self.registry,
             &resolved.source,
             &self.search_path,
             &state_dir,
             |name| (self.inherited)(name),
+            literals,
         ) {
             Ok(command) => command,
             Err(error) => {
@@ -1111,11 +1179,25 @@ impl Supervisor {
                 return Err(error.into());
             }
         };
+        let payload = match (!literals.is_empty()).then(|| serde_json::to_vec(&literals)) {
+            Some(Ok(bytes)) => Some(bytes),
+            Some(Err(_)) => {
+                let _ = fs::remove_dir_all(&state_dir);
+                return Err(Fault::StartFailed {
+                    reason: "cannot release the worker gate".into(),
+                });
+            }
+            None => None,
+        };
         let mut gate_argv = vec![exe.into_os_string(), OsString::from("gate")];
         let mut env = Vec::new();
         for (name, value) in command.get_envs() {
             let Some(value) = value else { continue };
-            env.push((name.to_os_string(), value.to_os_string()));
+            // Literals travel on the release pipe only; their names still
+            // reach the gate so the payload keys are authorized there.
+            if !name.to_str().is_some_and(|text| literals.contains_key(text)) {
+                env.push((name.to_os_string(), value.to_os_string()));
+            }
             gate_argv.push(OsString::from("--env"));
             gate_argv.push(name.to_os_string());
         }
@@ -1277,12 +1359,28 @@ impl Supervisor {
             self.release(&session, true);
             return Err(Fault::Cancelled);
         }
-        if write_release(&mut child).is_err() {
-            self.release(&session, false);
-            reap_child(&mut child);
-            return Err(Fault::StartFailed {
-                reason: "cannot release the worker gate".into(),
-            });
+        match write_release(&mut child, payload.as_deref(), start_deadline, abort) {
+            Ok(()) => {}
+            Err(ReleaseFailure::Cancelled) => {
+                reap_child(&mut child);
+                self.release(&session, true);
+                return Err(Fault::Cancelled);
+            }
+            Err(ReleaseFailure::Pipe(error)) => {
+                (self.log)(&format!("cannot release the worker gate: {error}"));
+                self.release(&session, false);
+                reap_child(&mut child);
+                return Err(Fault::StartFailed {
+                    reason: "cannot release the worker gate".into(),
+                });
+            }
+            Err(_) => {
+                self.release(&session, false);
+                reap_child(&mut child);
+                return Err(Fault::StartFailed {
+                    reason: "cannot release the worker gate".into(),
+                });
+            }
         }
         let turn = Arc::new(AtomicU64::new(0));
         let transfers: observe::TransferSink = {

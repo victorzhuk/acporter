@@ -272,3 +272,100 @@ fn state_directory_must_be_absolute() {
         "{failed:?}"
     );
 }
+
+#[test]
+fn command_with_orders_base_source_literals_state() {
+    let (dir, registry) = peer_registry();
+    let state = dir.path().join("state");
+    let report = dir.path().join("report.json");
+    let search_path = std::env::var_os("PATH").unwrap();
+    let inherited: BTreeMap<&str, OsString> = BTreeMap::from([
+        ("HOME", "/home/u".into()),
+        ("LANG", "C".into()),
+        ("TMPDIR", "/tmp".into()),
+        ("ACP_PEER_TOKEN", "source-token".into()),
+        ("ACP_PEER_REPORT", report.clone().into_os_string()),
+    ]);
+    let literals = BTreeMap::from([
+        ("ACP_PEER_TOKEN".to_string(), "literal-token".to_string()),
+        ("ZZ_LITERAL".to_string(), "zz".to_string()),
+    ]);
+    let command = launch::command_with(
+        &registry,
+        "peer",
+        &search_path,
+        &state,
+        |name| inherited.get(name).cloned(),
+        &literals,
+    )
+    .unwrap();
+    let environment: Vec<(String, String)> = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.unwrap().to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    // get_envs iterates in name order; the values carry the contract: the
+    // base variables, the source `env`, then the literals, then the state
+    // variable, and a literal equal to a source name keeps the literal.
+    assert_eq!(
+        environment,
+        vec![
+            (
+                "ACP_PEER_HOME".to_string(),
+                state.to_string_lossy().into_owned()
+            ),
+            (
+                "ACP_PEER_REPORT".to_string(),
+                report.to_string_lossy().into_owned()
+            ),
+            ("ACP_PEER_TOKEN".to_string(), "literal-token".to_string()),
+            ("HOME".to_string(), "/home/u".to_string()),
+            ("LANG".to_string(), "C".to_string()),
+            (
+                "PATH".to_string(),
+                search_path.to_string_lossy().into_owned()
+            ),
+            ("TMPDIR".to_string(), "/tmp".to_string()),
+            ("ZZ_LITERAL".to_string(), "zz".to_string()),
+        ],
+    );
+
+    let command = launch::command(&registry, "peer", &search_path, &state, |name| {
+        inherited.get(name).cloned()
+    })
+    .unwrap();
+    let environment: Vec<(String, String)> = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.unwrap().to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        environment,
+        vec![
+            (
+                "ACP_PEER_HOME".to_string(),
+                state.to_string_lossy().into_owned()
+            ),
+            (
+                "ACP_PEER_REPORT".to_string(),
+                report.to_string_lossy().into_owned()
+            ),
+            ("ACP_PEER_TOKEN".to_string(), "source-token".to_string()),
+            ("HOME".to_string(), "/home/u".to_string()),
+            ("LANG".to_string(), "C".to_string()),
+            (
+                "PATH".to_string(),
+                search_path.to_string_lossy().into_owned()
+            ),
+            ("TMPDIR".to_string(), "/tmp".to_string()),
+        ],
+    );
+}

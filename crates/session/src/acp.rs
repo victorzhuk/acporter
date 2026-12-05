@@ -942,7 +942,7 @@ fn text_at(value: &Value, key: &str) -> String {
 
 // The descriptor is owned by the `ChildStdin` handle and stays open for the
 // duration of the call, so the two `fcntl` calls touch only a valid descriptor.
-fn set_nonblocking(file: &ChildStdin) -> io::Result<()> {
+pub(crate) fn set_nonblocking(file: &ChildStdin) -> io::Result<()> {
     let descriptor = file.as_raw_fd();
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
     if flags < 0 {
