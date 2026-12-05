@@ -1,7 +1,7 @@
 //! Release report measurements on the release candidate: stripped size,
-//! cold worker start, and warm IPC p95 with the board attached. Needs a
-//! user manager and runs `#[ignore]`d, serially, behind the disposable
-//! manager wrapper.
+//! cold worker start, warm IPC p95 with the board attached, one binding
+//! turn's telemetry, and the catalog row shape. Needs a user manager and
+//! runs `#[ignore]`d, serially, behind the disposable manager wrapper.
 
 mod support;
 
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use support::{
     Daemon, Pty, Reply, Screen, assert_restored, close, frame_line_of, private_dir, raw_client,
-    release_exe, require_prerequisites, snapshot, spawn, wait_screen, wait_until,
+    release_exe, require_prerequisites, snapshot, spawn, spawn_agent, wait_screen, wait_until,
 };
 
 const CALL: Duration = Duration::from_secs(20);
@@ -122,7 +122,28 @@ fn release_report() {
     // The daemon refuses to start without XDG_RUNTIME_DIR, so the launch
     // names a private runtime instead of the shared fallback.
     let runtime = private_dir();
-    let mut daemon = Daemon::launch_exe(&exe, &[], &[], &[], &[], Some(runtime.path()), "");
+    // The body sits in the owner-only runtime directory, so the spawn trust
+    // checks (file and parent below 0o022) accept it.
+    let body = runtime.path().join("release-body.md");
+    fs::write(&body, "release body for the telemetry probe\n")
+        .expect("the binding body is written");
+    let registry = format!(
+        "[[agent]]\nname = \"releaser\"\ndescription = \"Release telemetry probe.\"\n\n\
+         [[agent.bind]]\nsource = \"peer\"\nbody = {body:?}\n\
+         env = {{ ACP_PEER_LITERAL = \"release literal 42\", RELEASE_PROBE = \"probe-two\" }}\n",
+    );
+    // ACP_PEER_SYSTEM_PROMPT rides the manager client environment into the
+    // worker, so the peer fixture advertises the systemPrompt session
+    // capability the body delivery requires.
+    let mut daemon = Daemon::launch_exe(
+        &exe,
+        &["ACP_PEER_SYSTEM_PROMPT"],
+        &[("ACP_PEER_SYSTEM_PROMPT", "1")],
+        &[],
+        &[],
+        Some(runtime.path()),
+        &registry,
+    );
     daemon.await_ready();
     let mut client = daemon.client();
 
@@ -212,6 +233,83 @@ fn release_report() {
     }
     drop(raw);
 
+    // One binding agent turn through the release binary: the body rides
+    // the session request, the literals reach only this worker, and the
+    // reply carries the telemetry object of a turn without usage updates.
+    let binding = ok_of(client.call(spawn_agent(ws.path(), "releaser", None, "binding"), CALL));
+    assert_eq!(
+        binding["stopReason"], "end_turn",
+        "the binding turn completes: {binding}"
+    );
+    assert!(
+        binding["answer"]
+            .as_str()
+            .is_some_and(|text| text.contains("literal=release literal 42")),
+        "the binding literal reaches the worker: {binding}"
+    );
+    let object = binding["turnTelemetry"]
+        .as_object()
+        .expect("the binding turn reply carries turnTelemetry");
+    assert_eq!(
+        object["usageSource"], "none",
+        "the binding turn sees no usage updates: {object:?}"
+    );
+    assert!(
+        object["usage"].is_null(),
+        "the usage stays null: {object:?}"
+    );
+    for name in [
+        "spawnMs",
+        "firstUpdateMs",
+        "turnMs",
+        "cpuUsec",
+        "memoryBytes",
+    ] {
+        assert!(
+            object[name].is_u64(),
+            "the telemetry field {name} is a number: {object:?}"
+        );
+    }
+    let measured = |name: &str| object[name].as_u64().expect("checked above");
+
+    let listing = daemon
+        .command_exe(&exe, &["--json", "agents"])
+        .output()
+        .expect("the candidate binary lists the catalog");
+    assert!(listing.status.success(), "the catalog listing failed");
+    let text = String::from_utf8_lossy(&listing.stdout);
+    let catalog: Value = serde_json::from_str(text.trim()).expect("the catalog listing parses");
+    let binds = catalog["agents"]
+        .as_array()
+        .expect("the catalog rows")
+        .iter()
+        .flat_map(|row| row["binds"].as_array().into_iter().flatten());
+    let mut body_rows = 0;
+    let mut env_keys = 0;
+    let mut first_body = None;
+    for bind in binds {
+        if bind["body"].is_string() {
+            body_rows += 1;
+            first_body = first_body.or(Some(bind));
+        }
+        env_keys += bind["env"].as_array().map_or(0, |names| names.len());
+    }
+    let bind = first_body.expect("the catalog carries the binding body");
+    assert_eq!(
+        bind["body"],
+        body.to_str().expect("the body path is UTF-8"),
+        "the catalog carries the body path"
+    );
+    assert_eq!(
+        bind["env"],
+        json!(["ACP_PEER_LITERAL", "RELEASE_PROBE"]),
+        "the catalog carries the binding names in order"
+    );
+    assert!(
+        !text.contains("release literal 42") && !text.contains("probe-two"),
+        "the catalog carries no binding value: {text}"
+    );
+
     let exporter = ok_of(client.call(snapshot(None), CALL));
     let exporter_mode = exporter["exporter"]["mode"]
         .as_str()
@@ -275,6 +373,15 @@ fn release_report() {
     println!(
         "RELEASE_RECORD | provider-time | providerTime=not-measured note=sources-run-without-timing"
     );
+    println!(
+        "RELEASE_RECORD | turn-telemetry | spawnMs={} firstUpdateMs={} turnMs={} cpuUsec={} memoryBytes={} usageSource=none",
+        measured("spawnMs"),
+        measured("firstUpdateMs"),
+        measured("turnMs"),
+        measured("cpuUsec"),
+        measured("memoryBytes"),
+    );
+    println!("RELEASE_RECORD | catalog | body={body_rows} envKeys={env_keys} valuesAbsent=true");
 
     assert_eq!(cold.len(), 30, "every cold sample exists");
     assert_eq!(warm.len(), 200, "every warm sample exists");

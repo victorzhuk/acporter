@@ -95,6 +95,8 @@ require_record "$out/release.records" 'RELEASE_RECORD | cold-spawn |'
 require_record "$out/release.records" 'RELEASE_RECORD | daemon-timing |'
 require_record "$out/release.records" 'RELEASE_RECORD | warm-status-p95 |'
 require_record "$out/release.records" 'RELEASE_RECORD | provider-time |'
+require_record "$out/release.records" 'RELEASE_RECORD | turn-telemetry |'
+require_record "$out/release.records" 'RELEASE_RECORD | catalog |'
 require_record "$out/install.records" 'INSTALL_RECORD | healthy |'
 for state in enabled/active enabled/inactive disabled/inactive; do
   require_record "$out/install.records" "INSTALL_RECORD | rollback | prior=$state |"
