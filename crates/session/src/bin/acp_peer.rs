@@ -56,29 +56,55 @@ fn run() -> io::Result<()> {
         let (Some(id), Some(method)) = (request.get("id"), method_of(&request)) else {
             continue;
         };
+        transcribe(method, request.get("params").unwrap_or(&Value::Null));
         let response = match method {
             "initialize" => {
                 start_delay();
-                reply(
-                    id,
-                    json!({
-                        "protocolVersion": 1,
-                        "agentCapabilities": {"loadSession": false},
-                        "authMethods": [],
-                        "agentInfo": {"name": "acp_peer", "version": env!("CARGO_PKG_VERSION")},
-                    }),
-                )
-            }
-            "session/new" => match new_session(&mut sessions) {
-                Ok(session_id) => {
-                    let mut result = json!({"sessionId": session_id});
-                    if let Some(options) = advertised_config() {
-                        result["configOptions"] = options;
-                    }
-                    reply(id, result)
+                let mut capabilities = json!({"loadSession": false});
+                match env::var("ACP_PEER_SYSTEM_PROMPT").as_deref() {
+                    Ok("1") => capabilities["sessionCapabilities"] =
+                        json!({"systemPrompt": {}}),
+                    Ok("mode") => capabilities["sessionCapabilities"] =
+                        json!({"systemPrompt": {"mode": {}}}),
+                    _ => {}
                 }
-                Err(rejected) => failure(id, rejected),
-            },
+                let version = env::var("ACP_PEER_VERSION")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1);
+                if let Some(code) = initialize_error_code() {
+                    failure(id, (code, "the requested protocol version is not supported"))
+                } else {
+                    reply(
+                        id,
+                        json!({
+                            "protocolVersion": version,
+                            "agentCapabilities": capabilities,
+                            "authMethods": [],
+                            "agentInfo": {"name": "acp_peer", "version": env!("CARGO_PKG_VERSION")},
+                        }),
+                    )
+                }
+            }
+            "session/new" => {
+                if let Some(code) = session_error_code() {
+                    failure(id, (code, &session_rejection_message(&request)))
+                } else {
+                    match new_session(&mut sessions) {
+                        Ok(session_id) => {
+                            if usage_when() == "pre" {
+                                emit_usage(&mut out, &session_id, 1)?;
+                            }
+                            let mut result = json!({"sessionId": session_id});
+                            if let Some(options) = advertised_config() {
+                                result["configOptions"] = options;
+                            }
+                            reply(id, result)
+                        }
+                        Err(rejected) => failure(id, rejected),
+                    }
+                }
+            }
             "session/set_config_option" => {
                 match set_config_option(&request, &mut sessions, &mut applied) {
                     Ok(applied) => reply(id, applied),
@@ -94,8 +120,15 @@ fn run() -> io::Result<()> {
                     failure(id, (-32000, "Unknown session"))
                 } else {
                     match record_prompt(&session_id, &mut prompt_counts) {
-                        Ok(()) => {
-                            match prompt_turn(&request, &session_id, launch, &mut reader, &mut out)?
+                        Ok(turn) => {
+                            match prompt_turn(
+                                &request,
+                                &session_id,
+                                launch,
+                                turn,
+                                &mut reader,
+                                &mut out,
+                            )?
                             {
                                 Some(stop) => {
                                     report_applied(&session_id, &applied, &mut out)?;
@@ -113,6 +146,11 @@ fn run() -> io::Result<()> {
         wire("out", response.to_string().len() + 1, 1);
         writeln!(out, "{response}")?;
         out.flush()?;
+        if method == "session/prompt" && usage_when() == "post" {
+            let session_id = request["params"]["sessionId"].as_str().unwrap_or("");
+            let turn = prompt_counts.get(session_id).copied().unwrap_or(1);
+            emit_usage(&mut out, session_id, turn)?;
+        }
     }
 }
 
@@ -120,6 +158,7 @@ fn prompt_turn(
     request: &serde_json::Map<String, Value>,
     session_id: &str,
     launch: &str,
+    turn: u32,
     reader: &mut StdinLock<'_>,
     out: &mut StdoutLock<'_>,
 ) -> io::Result<Option<&'static str>> {
@@ -183,6 +222,59 @@ fn prompt_turn(
                 }),
             )?;
         }
+        return Ok(Some("end_turn"));
+    }
+    if text == "usage" {
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "usage turn"}},
+                },
+            }),
+        )?;
+        if usage_when() == "turn" {
+            emit_usage(out, session_id, turn)?;
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "silent" {
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "plan", "entries": []},
+                },
+            }),
+        )?;
+        if usage_when() == "turn" {
+            emit_usage(out, session_id, turn)?;
+        }
+        return Ok(Some("end_turn"));
+    }
+    if text == "cancelled" {
+        return Ok(Some("cancelled"));
+    }
+    if text == "binding" {
+        let literal = env::var("ACP_PEER_LITERAL").unwrap_or_else(|_| "unset".into());
+        let token = env::var("ACP_PEER_TOKEN").unwrap_or_else(|_| "unset".into());
+        emit(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("binding-probe: literal={literal} token={token}")}},
+                },
+            }),
+        )?;
         return Ok(Some("end_turn"));
     }
     if text == "split" {
@@ -1215,6 +1307,94 @@ fn start_delay() {
     }
 }
 
+/// Appends one JSON line per received request when `ACP_PEER_TRANSCRIPT`
+/// names a file.
+fn transcribe(method: &str, params: &Value) {
+    let Some(path) = env::var_os("ACP_PEER_TRANSCRIPT") else {
+        return;
+    };
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(file, "{}", json!({"method": method, "params": params}));
+}
+
+fn initialize_error_code() -> Option<i64> {
+    env::var("ACP_PEER_INITIALIZE_ERROR")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+fn session_error_code() -> Option<i64> {
+    env::var("ACP_PEER_SESSION_ERROR")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+/// The fixture rejection for a body-bearing `session/new`: it echoes the
+/// received system prompt text and the literal, so tests can prove the
+/// client reports the numeric code alone.
+fn session_rejection_message(request: &serde_json::Map<String, Value>) -> String {
+    let text = request["params"]["systemPrompt"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let literal = env::var("ACP_PEER_LITERAL").unwrap_or_else(|_| "unset".into());
+    format!("cannot apply the role body: {text} {literal}")
+}
+
+/// When the fixture emits usage: during the turn (default), before the
+/// first prompt of a session, or after the prompt reply.
+fn usage_when() -> &'static str {
+    match env::var("ACP_PEER_USAGE_WHEN").as_deref() {
+        Ok("pre") => "pre",
+        Ok("post") => "post",
+        _ => "turn",
+    }
+}
+
+/// The usage updates one turn emits: `ACP_PEER_USAGE` on the first
+/// turn of a session, `ACP_PEER_USAGE_LATER` from the second turn
+/// onward when it is set; an unparsable value emits nothing.
+fn usage_pool(turn: u32) -> Vec<Value> {
+    let name = if turn > 1 && env::var_os("ACP_PEER_USAGE_LATER").is_some() {
+        "ACP_PEER_USAGE_LATER"
+    } else {
+        "ACP_PEER_USAGE"
+    };
+    let Some(text) = env::var_os(name) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Value>(text.to_string_lossy().as_ref())
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The session attribution of one usage notification.
+fn usage_session_id(session_id: &str) -> Value {
+    match env::var("ACP_PEER_USAGE_SESSION").as_deref() {
+        Ok("foreign") => json!("peer-foreign"),
+        Ok("missing") => Value::Null,
+        _ => json!(session_id),
+    }
+}
+
+/// Emits the configured usage notifications; the caller decides when.
+fn emit_usage(out: &mut StdoutLock<'_>, session_id: &str, turn: u32) -> io::Result<()> {
+    let session = usage_session_id(session_id);
+    for update in usage_pool(turn) {
+        let mut params = json!({"update": update});
+        if !session.is_null() {
+            params["sessionId"] = session.clone();
+        }
+        emit(
+            out,
+            &json!({"jsonrpc": "2.0", "method": "session/update", "params": params}),
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether the worker could create a file in its own working directory at
 /// launch; the `write-probe` answer reports it as the `launch` field.
 fn probe_launch() -> &'static str {
@@ -1388,19 +1568,21 @@ fn new_session(sessions: &mut Vec<String>) -> Result<String, (i64, &'static str)
     Ok(session_id)
 }
 
-fn record_prompt(session_id: &str, counts: &mut HashMap<String, u32>) -> Result<(), ()> {
+fn record_prompt(session_id: &str, counts: &mut HashMap<String, u32>) -> Result<u32, ()> {
     let count = counts.entry(session_id.to_string()).or_insert(0);
     *count += 1;
+    let turn = *count;
     let Some(home) = env::var_os("ACP_PEER_HOME") else {
-        return Ok(());
+        return Ok(turn);
     };
-    let record = format!("{session_id} {count}\n");
+    let record = format!("{session_id} {turn}\n");
     OpenOptions::new()
         .create(true)
         .append(true)
         .open(Path::new(&home).join("prompts.log"))
         .and_then(|mut file| file.write_all(record.as_bytes()))
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    Ok(turn)
 }
 
 fn reply(id: &Value, result: Value) -> Value {

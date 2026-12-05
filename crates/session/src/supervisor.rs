@@ -681,6 +681,7 @@ fn outcome_of(
         Err(AcpError::Rpc { .. }) => Outcome::WorkerError,
         Err(AcpError::Protocol { .. }) => Outcome::Protocol,
         Err(AcpError::ProtocolVersion { .. }) => Outcome::Protocol,
+        Err(AcpError::SessionRejected { .. }) => Outcome::Protocol,
     }
 }
 
@@ -1343,7 +1344,7 @@ impl Supervisor {
         let opened = if resolved.agent.is_some() {
             control
                 .agent
-                .new_session_with_bundle(&workspace, &resolved.bundle, remaining(), &abort)
+                .new_session_with_bundle(&workspace, &resolved.bundle, None, remaining(), &abort)
         } else {
             control.agent.new_session_with_role(
                 &workspace,
@@ -1814,6 +1815,11 @@ impl Supervisor {
             // arm exists for exhaustiveness and keeps the protocol outcome.
             Err(AcpError::ProtocolVersion { .. }) => Err(TurnError::Fault(Fault::Protocol {
                 reason: "protocol version",
+            })),
+            // Session creation refuses before any turn, so this arm
+            // exists for exhaustiveness and keeps the protocol outcome.
+            Err(AcpError::SessionRejected { .. }) => Err(TurnError::Fault(Fault::Protocol {
+                reason: "session creation",
             })),
             Err(AcpError::Io { ref source }) => Err(TurnError::Fault(Fault::WorkerFailed {
                 reason: source.to_string(),

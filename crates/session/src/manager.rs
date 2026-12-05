@@ -21,7 +21,7 @@ pub const UNIT_SUFFIX: &str = ".service";
 pub const RECLAIM_LIMIT: usize = 64;
 
 const CGROUP_FS: &str = "/sys/fs/cgroup";
-const CONTROL_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+pub(crate) const CONTROL_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WAIT_ACTIVE_SLEEP: Duration = Duration::from_millis(20);
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);

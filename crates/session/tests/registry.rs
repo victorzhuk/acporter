@@ -1,7 +1,7 @@
 mod support;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     os::unix::fs::PermissionsExt,
@@ -617,6 +617,12 @@ const SELECTION_SET_SHAPE: &str = "an array of 1 to 8 tables";
 const SELECTION_ID_SHAPE: &str = "1 to 64 characters of letters, digits, `_` or `-` that starts with a letter, unused by an earlier selection of the binding";
 const SELECTION_ENTRY_SHAPE: &str =
     "exactly one of `name` or `value`, 1 to 256 characters without control characters";
+const BINDING_BODY_SHAPE: &str =
+    "an absolute path of 1 to 4096 characters without control characters";
+const BINDING_ENV_SHAPE: &str = "a table of at most 8 entries";
+const BINDING_ENV_NAME_SHAPE: &str =
+    "a name of 1 to 64 characters of ASCII letters, digits or `_` that starts with a letter or `_`";
+const BINDING_ENV_VALUE_SHAPE: &str = "a string of 1 to 256 characters without control characters";
 
 fn invalid(text: &str) -> Invalid {
     let dir = tempfile::tempdir().unwrap();
@@ -657,6 +663,8 @@ fn agents_parse_in_name_order() {
                 id: "role".to_owned(),
                 pick: Pick::Name("Architect".to_owned()),
             }],
+            body: None,
+            env: None,
         }]
     );
     let alpha = registry.agent("alpha").unwrap();
@@ -1142,6 +1150,220 @@ fn scalar_and_oversized_fleets_are_rejected() {
 }
 
 #[test]
+fn binding_body_and_env_parse_within_caps() {
+    let body = format!("/{}", "r".repeat(4095));
+    let long_name = format!("N{}", "x".repeat(63));
+    let value = "v".repeat(256);
+    let table: String = (1..=8)
+        .map(|index| {
+            if index == 1 {
+                format!("{long_name} = {value:?}\n")
+            } else {
+                format!("e{index} = \"n{index}\"\n")
+            }
+        })
+        .collect();
+    let (_, registry) = user(&format!(
+        "[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{{ id = \"role\", value = \"x\" }}]\nbody = {body:?}\n[agent.bind.env]\n{table}"
+    ));
+    let binding = &registry.agent("a").unwrap().binds[0];
+    assert_eq!(binding.body.as_deref(), Some(body.as_str()));
+    let env = binding.env.as_ref().unwrap();
+    assert_eq!(env.len(), 8);
+    assert_eq!(env[long_name.as_str()], value);
+    assert_eq!(env["e8"], "n8");
+
+    let (_, registry) = user(
+        "[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\nbody = \"/roles/review.md\"\nenv = {}\n",
+    );
+    let binding = &registry.agent("a").unwrap().binds[0];
+    assert_eq!(binding.body.as_deref(), Some("/roles/review.md"));
+    assert_eq!(binding.env, Some(BTreeMap::new()));
+
+    let (_, registry) = user(&bound(
+        "source = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n",
+    ));
+    let binding = &registry.agent("a").unwrap().binds[0];
+    assert_eq!(binding.body, None);
+    assert_eq!(binding.env, None);
+}
+
+#[test]
+fn binding_body_and_env_boundaries_reject() {
+    let body_4097 = format!("/{}", "r".repeat(4096));
+    let name_65 = format!("N{}", "x".repeat(64));
+    let value_257 = "v".repeat(257);
+    let nine = (1..=9)
+        .map(|index| format!("a{index} = \"1\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases: Vec<(String, &'static str, &'static str)> = vec![
+        (
+            format!("body = {body_4097:?}"),
+            "`body`",
+            BINDING_BODY_SHAPE,
+        ),
+        (
+            "body = \"roles/review\"".to_owned(),
+            "`body`",
+            BINDING_BODY_SHAPE,
+        ),
+        (
+            "body = \"/r\\u0001\"".to_owned(),
+            "`body`",
+            BINDING_BODY_SHAPE,
+        ),
+        ("body = 7".to_owned(), "`body`", BINDING_BODY_SHAPE),
+        ("env = \"A=1\"".to_owned(), "`env`", BINDING_ENV_SHAPE),
+        (format!("env = {{{nine}}}"), "`env`", BINDING_ENV_SHAPE),
+        (
+            format!("env = {{ {name_65:?} = \"1\" }}"),
+            "`env` entry `1`",
+            BINDING_ENV_NAME_SHAPE,
+        ),
+        (
+            "env = { \"\" = \"1\" }".to_owned(),
+            "`env` entry `1`",
+            BINDING_ENV_NAME_SHAPE,
+        ),
+        (
+            "env = { 7k = \"1\" }".to_owned(),
+            "`env` entry `1`",
+            BINDING_ENV_NAME_SHAPE,
+        ),
+        (
+            "env = { \"a-b\" = \"1\" }".to_owned(),
+            "`env` entry `1`",
+            BINDING_ENV_NAME_SHAPE,
+        ),
+        (
+            format!("env = {{ k = {value_257:?} }}"),
+            "`env` entry `1`",
+            BINDING_ENV_VALUE_SHAPE,
+        ),
+        (
+            "env = { k = \"\" }".to_owned(),
+            "`env` entry `1`",
+            BINDING_ENV_VALUE_SHAPE,
+        ),
+        (
+            "env = { k = \"v\\u0007\" }".to_owned(),
+            "`env` entry `1`",
+            BINDING_ENV_VALUE_SHAPE,
+        ),
+        (
+            "env = { k = 7 }".to_owned(),
+            "`env` entry `1`",
+            BINDING_ENV_VALUE_SHAPE,
+        ),
+    ];
+    for (entry, suffix, expected) in cases {
+        let reason = invalid(&bound(&format!(
+            "source = \"dsh\"\nset = [{{ id = \"role\", value = \"x\" }}]\n{entry}"
+        )));
+        let (subject, found) = shape_of(&reason);
+        assert!(subject.ends_with(suffix), "{entry}: {subject}");
+        assert_eq!(found, expected, "{entry}");
+    }
+
+    let reason = invalid(&bound(&format!(
+        "source = \"dsh\"\nset = [{{ id = \"role\", value = \"x\" }}]\n{}",
+        "env = { a1 = \"1\", a2 = \"1\", a3 = \"1\", a4 = \"1\", a5 = \"1\", a6 = \"1\", \"z-b\" = \"1\", \"z-c\" = \"1\" }",
+    )));
+    let (subject, expected) = shape_of(&reason);
+    assert!(subject.ends_with("`env` entry `7`"), "{subject}");
+    assert_eq!(expected, BINDING_ENV_NAME_SHAPE);
+    assert!(!subject.contains("z-b"), "{subject}");
+
+    let reason = invalid(&bound("bodyx = \"/r\"\n"));
+    assert!(
+        matches!(&reason, Invalid::Setting { key } if key == "agent.bind.bodyx"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn binding_env_rejects_every_reserved_name() {
+    for name in [
+        "HOME",
+        "LANG",
+        "PATH",
+        "TMPDIR",
+        "LC_ALL",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        let text = format!(
+            "[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{{ id = \"role\", value = \"x\" }}]\nenv = {{ {name:?} = \"1\" }}\n"
+        );
+        let reason = invalid(&text);
+        assert!(
+            matches!(
+                &reason,
+                Invalid::ReservedBindingEnv { agent, index: 1, name: reserved }
+                    if agent == "a" && reserved == name
+            ),
+            "{name}: {reason}"
+        );
+        assert!(
+            reason.to_string().contains("names the reserved variable"),
+            "{reason}"
+        );
+    }
+
+    let reason = invalid(
+        "[sources.peer]\ncommand = \"peer\"\nenv = [\"MY_VAR\"]\n\n[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"role\", value = \"x\" }]\nenv = { MY_VAR = \"1\" }\n",
+    );
+    assert!(
+        matches!(&reason, Invalid::ReservedBindingEnv { name, index: 1, .. } if name == "MY_VAR"),
+        "{reason}"
+    );
+
+    let reason = invalid(
+        "[sources.peer]\ncommand = \"peer\"\nstate_env = \"PEER_HOME\"\n\n[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{ id = \"role\", value = \"x\" }]\nenv = { PEER_HOME = \"1\" }\n",
+    );
+    assert!(
+        matches!(&reason, Invalid::ReservedBindingEnv { name, index: 1, .. } if name == "PEER_HOME"),
+        "{reason}"
+    );
+
+    let (_, registry) = user(
+        "[sources.peer]\ncommand = \"peer\"\nenv = [\"MY_VAR\"]\n\n[sources.other]\ncommand = \"other\"\n\n[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"other\"\nset = [{ id = \"role\", value = \"x\" }]\nenv = { MY_VAR = \"1\" }\n",
+    );
+    assert_eq!(
+        registry.agent("a").unwrap().binds[0].env.as_ref().unwrap()["MY_VAR"],
+        "1"
+    );
+
+    let (_, registry) = user(
+        "[sources.dsh]\ncommand = \"dsh\"\n\n[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\nenv = { DEEPSEEK_API_KEY = \"1\" }\n",
+    );
+    assert!(
+        registry.agent("a").unwrap().binds[0]
+            .env
+            .as_ref()
+            .unwrap()
+            .contains_key("DEEPSEEK_API_KEY")
+    );
+
+    let reason = invalid(
+        "[[agent]]\nname = \"a\"\ndescription = \"d\"\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\n\n[[agent.bind]]\nsource = \"omp\"\nset = [{ id = \"role\", value = \"x\" }]\nenv = { TMPDIR = \"1\" }\n",
+    );
+    assert!(
+        matches!(&reason, Invalid::ReservedBindingEnv { index: 2, name, .. } if name == "TMPDIR"),
+        "{reason}"
+    );
+
+    let reason = invalid(
+        "[[agent]]\nname = \"a\"\ndescription = \"d\"\ndisabled = true\n\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"x\" }]\nenv = { PATH = \"1\" }\n",
+    );
+    assert!(
+        matches!(&reason, Invalid::ReservedBindingEnv { agent, name, .. } if agent == "a" && name == "PATH"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn the_read_only_table_qualifies_only_its_rows() {
     let mode = Selection {
         id: "mode".to_owned(),
@@ -1178,6 +1400,8 @@ fn the_read_only_table_qualifies_only_its_rows() {
     let binding = Binding {
         source: "peer".to_owned(),
         set: vec![mode.clone()],
+        body: None,
+        env: None,
     };
     let read_only = Agent {
         name: "reviewer".to_owned(),
@@ -1192,6 +1416,8 @@ fn the_read_only_table_qualifies_only_its_rows() {
         binds: vec![Binding {
             source: "codex".to_owned(),
             set: vec![mode],
+            body: None,
+            env: None,
         }],
         ..read_only.clone()
     };
@@ -1210,6 +1436,71 @@ fn the_read_only_table_qualifies_only_its_rows() {
         ..writable
     };
     assert!(!disabled.eligible());
+}
+
+#[test]
+fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
+    let qualified = Binding {
+        source: "codex".to_owned(),
+        set: vec![Selection {
+            id: "mode".to_owned(),
+            pick: Pick::Name("Read-only".to_owned()),
+        }],
+        body: None,
+        env: None,
+    };
+    let read_only = Agent {
+        name: "reviewer".to_owned(),
+        description: "Reviews changes.".to_owned(),
+        disabled: false,
+        read_only: true,
+        binds: vec![qualified.clone()],
+    };
+    assert!(read_only.binding_is_qualified(&qualified));
+    assert!(read_only.eligible());
+
+    let with_body = Binding {
+        body: Some("/roles/reviewer.md".to_owned()),
+        ..qualified.clone()
+    };
+    assert!(!read_only.binding_is_qualified(&with_body));
+    let with_env = Binding {
+        env: Some(BTreeMap::from([(
+            "REVIEW_TOKEN".to_owned(),
+            "1".to_owned(),
+        )])),
+        ..qualified.clone()
+    };
+    assert!(!read_only.binding_is_qualified(&with_env));
+    let with_both = Binding {
+        body: with_body.body.clone(),
+        env: with_env.env.clone(),
+        ..qualified.clone()
+    };
+    assert!(!read_only.binding_is_qualified(&with_both));
+    let empty_env = Binding {
+        env: Some(BTreeMap::new()),
+        ..qualified.clone()
+    };
+    assert!(read_only.binding_is_qualified(&empty_env));
+
+    let writable = Agent {
+        read_only: false,
+        ..read_only.clone()
+    };
+    assert!(writable.binding_is_qualified(&with_body));
+    assert!(writable.binding_is_qualified(&with_env));
+
+    let changed = Agent {
+        binds: vec![with_body.clone()],
+        ..read_only.clone()
+    };
+    assert!(!changed.eligible());
+    let mixed = Agent {
+        binds: vec![with_body.clone(), qualified],
+        ..read_only.clone()
+    };
+    assert!(mixed.eligible());
 }
 
 #[test]

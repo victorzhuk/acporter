@@ -25,6 +25,16 @@ const AGENT_BIND_CAP: usize = 8;
 const AGENT_SET_CAP: usize = 8;
 const AGENT_DESCRIPTION_CAP: usize = 1024;
 const AGENT_ENTRY_CAP: usize = 256;
+const BINDING_BODY_CAP: usize = 4096;
+const BINDING_ENV_CAP: usize = 8;
+const BINDING_ENV_NAME_LEN: usize = 64;
+const BINDING_ENV_VALUE_CAP: usize = 256;
+const BINDING_BODY_SHAPE: &str =
+    "an absolute path of 1 to 4096 characters without control characters";
+const BINDING_ENV_SHAPE: &str = "a table of at most 8 entries";
+const BINDING_ENV_NAME_SHAPE: &str =
+    "a name of 1 to 64 characters of ASCII letters, digits or `_` that starts with a letter or `_`";
+const BINDING_ENV_VALUE_SHAPE: &str = "a string of 1 to 256 characters without control characters";
 const AGENT_LIST_SHAPE: &str = "an array of at most 64 tables";
 const AGENT_NAME_SHAPE: &str = "1 to 64 characters of lowercase letters, digits or `-` that starts with a letter, unused by an earlier agent";
 const AGENT_DESCRIPTION_SHAPE: &str = "1 to 1024 characters without control characters";
@@ -75,6 +85,8 @@ pub struct Selection {
 pub struct Binding {
     pub source: String,
     pub set: Vec<Selection>,
+    pub body: Option<String>,
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 /// One `[[agent]]` registration.
@@ -91,7 +103,10 @@ impl Agent {
     /// A writable agent accepts every binding; a read-only agent accepts
     /// only a qualified bundle.
     pub fn binding_is_qualified(&self, binding: &Binding) -> bool {
-        !self.read_only || qualified_read_only(&binding.source, &binding.set)
+        !self.read_only
+            || (qualified_read_only(&binding.source, &binding.set)
+                && binding.body.is_none()
+                && binding.env.as_ref().is_none_or(BTreeMap::is_empty))
     }
 
     /// Enabled with at least one qualified binding.
@@ -236,6 +251,11 @@ pub enum Invalid {
         agent: String,
         source: String,
     },
+    ReservedBindingEnv {
+        agent: String,
+        index: usize,
+        name: String,
+    },
     Member {
         fleet: String,
         kind: &'static str,
@@ -258,6 +278,13 @@ impl std::fmt::Display for Invalid {
                 "agent `{}` binds source `{}` that no profile defines",
                 agent.escape_debug(),
                 source.escape_debug()
+            ),
+            Self::ReservedBindingEnv { agent, index, name } => write!(
+                f,
+                "agent `{}`: bind `{}`: `env` names the reserved variable `{}`",
+                agent.escape_debug(),
+                index,
+                name.escape_debug()
             ),
             Self::Member { fleet, kind, name } => write!(
                 f,
@@ -301,13 +328,27 @@ impl Registry {
                 telemetry = parsed_telemetry;
             }
             for agent in parsed_agents {
-                for binding in &agent.binds {
-                    if !sources.contains_key(&binding.source) {
+                for (index, binding) in agent.binds.iter().enumerate() {
+                    let Some(source) = sources.get(&binding.source) else {
                         return Err(RegistryError::Invalid {
                             path: real.clone(),
                             reason: Invalid::Bind {
                                 agent: agent.name.clone(),
                                 source: binding.source.clone(),
+                            },
+                        });
+                    };
+                    if let Some(name) = binding
+                        .env
+                        .as_ref()
+                        .and_then(|env| env.keys().find(|name| reserved_env(name, source)))
+                    {
+                        return Err(RegistryError::Invalid {
+                            path: real.clone(),
+                            reason: Invalid::ReservedBindingEnv {
+                                agent: agent.name.clone(),
+                                index: index + 1,
+                                name: (*name).clone(),
                             },
                         });
                     }
@@ -987,7 +1028,7 @@ fn binding(
     table: &toml::Table,
 ) -> Result<Binding, Invalid> {
     for key in table.keys() {
-        if !matches!(key.as_str(), "source" | "set") {
+        if !matches!(key.as_str(), "source" | "set" | "body" | "env") {
             return Err(Invalid::Setting {
                 key: format!("agent.bind.{key}"),
             });
@@ -1010,6 +1051,50 @@ fn binding(
             BINDING_SOURCES_SHAPE,
         ));
     }
+    let body = match table.get("body") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(path)
+                if path.starts_with('/')
+                    && (1..=BINDING_BODY_CAP).contains(&path.chars().count())
+                    && !path.chars().any(char::is_control) =>
+            {
+                Some(path.to_owned())
+            }
+            _ => {
+                return Err(invalid_shape(
+                    &format!("{label}: bind `{index}`: `body`"),
+                    BINDING_BODY_SHAPE,
+                ));
+            }
+        },
+    };
+    let env = match table.get("env") {
+        None => None,
+        Some(toml::Value::Table(entries)) if entries.len() <= BINDING_ENV_CAP => {
+            let mut literals = BTreeMap::new();
+            for (position, (name, value)) in entries.iter().enumerate() {
+                let subject = format!("{label}: bind `{index}`: `env` entry `{}`", position + 1);
+                if !valid_env_name(name) {
+                    return Err(invalid_shape(&subject, BINDING_ENV_NAME_SHAPE));
+                }
+                let Some(value) = value
+                    .as_str()
+                    .filter(|value| valid_bounded(value, BINDING_ENV_VALUE_CAP))
+                else {
+                    return Err(invalid_shape(&subject, BINDING_ENV_VALUE_SHAPE));
+                };
+                literals.insert(name.to_owned(), value.to_owned());
+            }
+            Some(literals)
+        }
+        Some(_) => {
+            return Err(invalid_shape(
+                &format!("{label}: bind `{index}`: `env`"),
+                BINDING_ENV_SHAPE,
+            ));
+        }
+    };
     let set = table
         .get("set")
         .and_then(toml::Value::as_array)
@@ -1034,6 +1119,8 @@ fn binding(
     Ok(Binding {
         source,
         set: selections,
+        body,
+        env,
     })
 }
 
@@ -1110,6 +1197,26 @@ fn valid_selection_id(id: &str) -> bool {
 
 fn valid_bounded(text: &str, cap: usize) -> bool {
     !text.is_empty() && text.chars().count() <= cap && !text.chars().any(char::is_control)
+}
+
+/// Binding env names are byte-bounded ASCII identifiers so the launch path
+/// can carry them without quoting.
+fn valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    matches!(bytes.first(), Some(first) if first.is_ascii_alphabetic() || *first == b'_')
+        && bytes.len() <= BINDING_ENV_NAME_LEN
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+/// A binding literal must not shadow a name the launch environment owns.
+fn reserved_env(name: &str, source: &Source) -> bool {
+    BASE_ENV.contains(&name)
+        || name == "LC_ALL"
+        || crate::manager::CONTROL_VARIABLES.contains(&name)
+        || source.env.iter().any(|declared| declared == name)
+        || source.state_env.as_deref() == Some(name)
 }
 
 fn trust(path: &Path, owner: u32) -> Result<Option<PathBuf>, RegistryError> {

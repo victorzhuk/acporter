@@ -22,6 +22,9 @@ const TICK: Duration = Duration::from_millis(100);
 const WRITE_RETRY: Duration = Duration::from_millis(10);
 const SHORT_WRITE_BUDGET: Duration = Duration::from_secs(1);
 
+/// The one ACP version this client requests and accepts.
+pub(crate) const PROTOCOL_VERSION: u64 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Update {
@@ -114,11 +117,51 @@ pub enum AcpError {
     Protocol { reason: &'static str },
     #[error("ACP protocol version mismatch: requested {requested}, agent returned {returned}")]
     ProtocolVersion { requested: u64, returned: String },
+    #[error("the worker rejected session creation: {code}")]
+    SessionRejected { code: i64 },
     #[error("worker I/O failed: {source}")]
     Io {
         #[source]
         source: io::Error,
     },
+}
+
+/// The cumulative session cost one worker reported with a usage update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cost {
+    pub amount: serde_json::Number,
+    pub currency: String,
+}
+
+/// The context counts and cost of one completed turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnUsage {
+    pub context_used: u64,
+    pub context_size: u64,
+    pub cost: Option<Cost>,
+}
+
+/// What one completed prompt observed: its first activity and its usage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prompted {
+    pub first_update: Option<Duration>,
+    pub usage: Option<TurnUsage>,
+}
+
+/// The initialize reply one worker gave: its negotiated version and its
+/// own capability advertisement.
+struct SessionCaps {
+    version: u64,
+    agent_capabilities: Value,
+}
+
+/// The admission state of one prompt: which session it belongs to, when
+/// it was admitted, and the activity observed while it was outstanding.
+struct TurnMeter {
+    session_id: String,
+    admitted: Instant,
+    first_update: Option<Duration>,
+    usage: Option<TurnUsage>,
 }
 
 enum Event {
@@ -202,6 +245,11 @@ pub struct Agent {
     rx: Mutex<Receiver<Event>>,
     next_id: AtomicU64,
     transfers: TransferSink,
+    caps: Mutex<Option<SessionCaps>>,
+    // Lock order: `meter` outer, `cost` inner, nowhere else.
+    meter: Mutex<Option<TurnMeter>>,
+    cost: Mutex<Option<Cost>>,
+    prompted: Mutex<Prompted>,
 }
 
 impl Agent {
@@ -236,6 +284,13 @@ impl Agent {
             rx: Mutex::new(receiver),
             next_id: AtomicU64::new(1),
             transfers,
+            caps: Mutex::new(None),
+            meter: Mutex::new(None),
+            cost: Mutex::new(None),
+            prompted: Mutex::new(Prompted {
+                first_update: None,
+                usage: None,
+            }),
         })
     }
 
@@ -245,12 +300,19 @@ impl Agent {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<u64, AcpError> {
         let params = json!({
-            "protocolVersion": 1,
+            "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {},
             "clientInfo": {"name": "acporter", "version": env!("CARGO_PKG_VERSION")},
         });
         let result = self.exchange("initialize", params, &mut PassSink, timeout, cancelled)?;
-        negotiated_version(&result)
+        let version = negotiated_version(&result)?;
+        // Each worker's own successful reply governs its capabilities, so
+        // a second worker never reuses the first one's advertisement.
+        *self.caps.lock().unwrap() = Some(SessionCaps {
+            version,
+            agent_capabilities: result["agentCapabilities"].clone(),
+        });
+        Ok(version)
     }
 
     pub fn new_session(
@@ -316,20 +378,38 @@ impl Agent {
 
     /// Opens the session and applies `bundle` to the advertised controls in
     /// order, then confirms every applied selection before returning. All
-    /// selections share one startup deadline.
+    /// selections share one startup deadline. `body` travels as one
+    /// `systemPrompt` append block on the creation request itself; a
+    /// worker rejection of that request reports its numeric code alone.
     pub fn new_session_with_bundle(
         &self,
         cwd: &Path,
         bundle: &[Selection],
+        body: Option<&str>,
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(String, Option<String>), AcpError> {
         let deadline = Instant::now() + timeout;
-        let params = json!({
+        let mut params = json!({
             "cwd": cwd.to_string_lossy(),
             "mcpServers": [],
         });
-        let result = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
+        if let Some(text) = body {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": text}],
+            });
+        }
+        // Only a body-bearing session creation reports a worker rejection
+        // by its numeric code; every later refusal keeps its own mapping.
+        let result = match self.exchange("session/new", params, &mut PassSink, timeout, cancelled)
+        {
+            Ok(result) => result,
+            Err(AcpError::Rpc { code, .. }) if body.is_some() => {
+                return Err(AcpError::SessionRejected { code });
+            }
+            Err(error) => return Err(error),
+        };
         let Some(id) = result["sessionId"].as_str().filter(|id| !id.is_empty()) else {
             return Err(AcpError::Protocol {
                 reason: "session id",
@@ -379,7 +459,25 @@ impl Agent {
             "sessionId": session_id,
             "prompt": [{"type": "text", "text": text}],
         });
-        let result = self.exchange("session/prompt", params, sink, timeout, cancelled)?;
+        // The meter admits this prompt before the exchange, so activity
+        // notifications during it attribute to this session only.
+        *self.meter.lock().unwrap() = Some(TurnMeter {
+            session_id: session_id.to_owned(),
+            admitted: Instant::now(),
+            first_update: None,
+            usage: None,
+        });
+        let result = self.exchange("session/prompt", params, sink, timeout, cancelled);
+        let meter = self.meter.lock().unwrap().take();
+        if result.is_ok()
+            && let Some(meter) = meter
+        {
+            *self.prompted.lock().unwrap() = Prompted {
+                first_update: meter.first_update,
+                usage: meter.usage,
+            };
+        }
+        let result = result?;
         match result["stopReason"].as_str() {
             Some(reason) => Ok(reason.to_string()),
             None => Err(AcpError::Protocol {
@@ -405,6 +503,19 @@ impl Agent {
 
     pub fn diagnostics(&self) -> Vec<u8> {
         self.shared.diagnostics.lock().unwrap().clone()
+    }
+
+    /// Whether this worker's own initialize reply advertised `name` under
+    /// its negotiated version's session capability path.
+    pub fn session_capability(&self, name: &str) -> bool {
+        let caps = self.caps.lock().unwrap();
+        caps.as_ref()
+            .is_some_and(|caps| session_capability(&caps.agent_capabilities, caps.version, name))
+    }
+
+    /// What the last completed prompt observed.
+    pub fn last_prompt(&self) -> Prompted {
+        self.prompted.lock().unwrap().clone()
     }
 
     pub fn wait_end(&self, timeout: Duration) -> bool {
@@ -749,6 +860,10 @@ impl Agent {
         if method != "session/update" {
             return;
         }
+        self.track(
+            &params,
+            params["update"]["sessionUpdate"].as_str().unwrap_or(""),
+        );
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str().unwrap_or("");
         let mapped = match kind {
@@ -778,6 +893,45 @@ impl Agent {
         };
         if let Some(update) = mapped {
             sink.update(update);
+        }
+    }
+
+    /// Attributes activity before the notification reaches the sink: the
+    /// meter counts its own session only, a first activity latches once,
+    /// and a malformed usage update is ignored as a whole.
+    fn track(&self, params: &Value, kind: &str) {
+        let mut meter = self.meter.lock().unwrap();
+        let Some(active) = meter.as_mut() else {
+            return;
+        };
+        if params["sessionId"].as_str() != Some(active.session_id.as_str()) {
+            return;
+        }
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
+                if active.first_update.is_none() {
+                    active.first_update = Some(active.admitted.elapsed());
+                }
+            }
+            "usage_update" => {
+                if let Some(usage) = usage_update(&params["update"]) {
+                    // Lock order: the meter stays locked while `cost` is
+                    // taken; nothing takes them the other way around.
+                    let cost = match usage.cost {
+                        Some(cost) => {
+                            *self.cost.lock().unwrap() = Some(cost.clone());
+                            Some(cost)
+                        }
+                        None => self.cost.lock().unwrap().clone(),
+                    };
+                    active.usage = Some(TurnUsage {
+                        context_used: usage.context_used,
+                        context_size: usage.context_size,
+                        cost,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -974,6 +1128,93 @@ mod tests {
     }
 
     #[test]
+    fn capability_paths_follow_the_negotiated_version() {
+        let v1 = json!({"sessionCapabilities": {"systemPrompt": {}, "flat": "yes"}});
+        assert!(session_capability(&v1, 1, "systemPrompt"));
+        assert!(
+            !session_capability(&v1, 1, "flat"),
+            "a non-object value advertises nothing"
+        );
+        assert!(!session_capability(&v1, 1, "missing"));
+        assert!(!session_capability(&json!({}), 1, "systemPrompt"));
+        assert!(
+            !session_capability(&json!({"session": {"systemPrompt": {}}}), 1, "systemPrompt"),
+            "another capability root does not count"
+        );
+        assert!(
+            !session_capability(
+                &json!({"sessionCapabilities": {"systemPrompt": null}}),
+                1,
+                "systemPrompt"
+            )
+        );
+        assert!(
+            !session_capability(&json!({"sessionCapabilities": {"systemPrompt": {}}}), 2, "systemPrompt"),
+            "an unimplemented version advertises nothing"
+        );
+    }
+
+    #[test]
+    fn usage_updates_read_only_valid_members() {
+        assert_eq!(
+            usage_update(&json!({"sessionUpdate": "usage_update", "used": 10, "size": 100})),
+            Some(TurnUsage {
+                context_used: 10,
+                context_size: 100,
+                cost: None,
+            })
+        );
+        assert_eq!(
+            usage_update(&json!({
+                "sessionUpdate": "usage_update",
+                "used": 10,
+                "size": 100,
+                "cost": {"amount": 1.5, "currency": "USD"},
+            })),
+            Some(TurnUsage {
+                context_used: 10,
+                context_size: 100,
+                cost: Some(Cost {
+                    amount: serde_json::Number::from_f64(1.5).expect("finite"),
+                    currency: "USD".into(),
+                }),
+            })
+        );
+        for malformed in [
+            json!({"used": -1, "size": 100}),
+            json!({"used": 10, "size": 1.5}),
+            json!({"used": 10, "size": 1e30}),
+            json!({"used": 10, "size": 100, "cost": "USD"}),
+            json!({"used": 10, "size": 100, "cost": {"amount": "1", "currency": "USD"}}),
+            json!({
+                "used": 10,
+                "size": 100,
+                "cost": {"amount": 1, "currency": "U".repeat(65)},
+            }),
+            json!({
+                "used": 10,
+                "size": 100,
+                "cost": {"amount": 1, "currency": "US\u{0}D"},
+            }),
+            json!({"used": 10, "size": 100, "cost": {"amount": 1, "currency": ""}}),
+        ] {
+            assert!(
+                usage_update(&malformed).is_none(),
+                "a malformed update must be refused: {malformed}"
+            );
+        }
+        assert_eq!(
+            usage_update(&json!({"used": 10, "size": 100, "cost": null})),
+            Some(TurnUsage {
+                context_used: 10,
+                context_size: 100,
+                cost: None,
+            }),
+            "a null cost carries no value and retains"
+        );
+    }
+
+    #[test]
     fn version_failures_report_requested_and_bounded_returned_text() {
         assert_eq!(
             negotiated_version(&json!({"protocolVersion": 1})).ok(),
@@ -1016,12 +1257,53 @@ mod tests {
     }
 }
 
+/// One capability read path per negotiated protocol version: only the
+/// version's own advertisement counts, and an unimplemented version
+/// advertises nothing.
+fn session_capability(agent_capabilities: &Value, version: u64, name: &str) -> bool {
+    match version {
+        1 => agent_capabilities["sessionCapabilities"][name].is_object(),
+        _ => false,
+    }
+}
+
+/// Reads one `usage_update` as bounded context counts and an optional
+/// cost; any malformed member refuses the whole update. A missing or
+/// null cost carries no value and lets the caller retain the last one.
+fn usage_update(update: &Value) -> Option<TurnUsage> {
+    let context_used = update["used"].as_u64()?;
+    let context_size = update["size"].as_u64()?;
+    let cost = match update.get("cost") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(cost_of(value)?),
+    };
+    Some(TurnUsage {
+        context_used,
+        context_size,
+        cost,
+    })
+}
+
+/// One cost object: a numeric amount and a nonempty currency of at most
+/// 64 UTF-8 bytes without control characters.
+fn cost_of(value: &Value) -> Option<Cost> {
+    let currency = value.get("currency")?.as_str()?;
+    let amount = value.get("amount")?.as_number()?.clone();
+    let valid = !currency.is_empty()
+        && currency.len() <= 64
+        && !currency.chars().any(char::is_control);
+    valid.then_some(Cost {
+        amount,
+        currency: currency.to_owned(),
+    })
+}
+
 /// The negotiated protocol version: only numeric `1` is accepted. Every
 /// other or missing value becomes `ProtocolVersion` carrying a bounded,
 /// control-free rendering of what the agent returned.
 fn negotiated_version(result: &Value) -> Result<u64, AcpError> {
-    if result["protocolVersion"].as_u64() == Some(1) {
-        return Ok(1);
+    if result["protocolVersion"].as_u64() == Some(PROTOCOL_VERSION) {
+        return Ok(PROTOCOL_VERSION);
     }
     let returned = match result["protocolVersion"].as_str() {
         Some(text) => text.to_string(),
@@ -1033,7 +1315,7 @@ fn negotiated_version(result: &Value) -> Result<u64, AcpError> {
         .take(128)
         .collect();
     Err(AcpError::ProtocolVersion {
-        requested: 1,
+        requested: PROTOCOL_VERSION,
         returned,
     })
 }

@@ -1,6 +1,7 @@
 //! Supervised ACP v1 sessions over named local stdio sources.
 
 pub mod acp;
+pub mod body;
 pub mod launch;
 pub mod manager;
 pub mod observe;

@@ -537,7 +537,7 @@ fn default_attach(
                 pick: Pick::Name(name.to_owned()),
             }];
             if let Ok((id, _)) =
-                agent.new_session_with_bundle(workspace, &selection, TIMEOUT, &|| false)
+                agent.new_session_with_bundle(workspace, &selection, None, TIMEOUT, &|| false)
             {
                 return Ok((id, name));
             }

@@ -8,7 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use session::acp::{AcpError, Agent, Decision, PermissionOption, TurnSink, Update};
+use serde_json::Value;
+
+use session::acp::{
+    AcpError, Agent, Cost, Decision, PermissionOption, Prompted, TurnSink, TurnUsage, Update,
+};
 use session::registry::{Pick, Selection};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -983,7 +987,7 @@ fn mode_and_effort_bundle() -> Vec<Selection> {
 fn open_bundle(peer: &Peer, bundle: &[Selection]) -> Result<(String, Option<String>), AcpError> {
     peer.agent.initialize(LIMIT, &|| false).expect("initialize");
     peer.agent
-        .new_session_with_bundle(peer.home(), bundle, LIMIT, &|| false)
+        .new_session_with_bundle(peer.home(), bundle, None, LIMIT, &|| false)
 }
 
 #[test]
@@ -1109,5 +1113,448 @@ fn a_duplicated_final_control_refuses_the_bundle() {
     assert!(
         !peer.home().join("prompts.log").exists(),
         "a duplicated final control prompts nothing"
+    );
+}
+
+/// Starts a peer whose requests land in a transcript file inside its own
+/// home; returns the peer and that transcript's path.
+fn start_transcribing(pairs: &[(&str, &str)]) -> (Peer, std::path::PathBuf) {
+    let home = tempfile::tempdir().expect("peer home tempdir");
+    let transcript = home.path().join("transcript.jsonl");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acp_peer"));
+    command
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.env("ACP_PEER_TOKEN", "t");
+    command.env("ACP_PEER_HOME", home.path());
+    command.env("ACP_PEER_WIRE", home.path().join("wire.log"));
+    command.env("ACP_PEER_TRANSCRIPT", &transcript);
+    for (name, value) in pairs {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("spawn acp_peer");
+    let agent = Arc::new(
+        Agent::from_child(&mut child, session::observe::discard_transfers())
+            .expect("agent over the peer pipes"),
+    );
+    (Peer { home, child, agent }, transcript)
+}
+
+fn transcript_entries(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .expect("the transcript exists")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("transcript lines are JSON"))
+        .collect()
+}
+
+fn transcribed(entries: &[Value], method: &str) -> Value {
+    entries
+        .iter()
+        .find(|entry| entry["method"] == method)
+        .unwrap_or_else(|| panic!("no transcribed {method} request"))
+        .clone()
+}
+
+#[test]
+fn initialize_requests_the_pinned_version() {
+    let (peer, transcript) = start_transcribing(&[]);
+    assert_eq!(
+        peer.agent.initialize(LIMIT, &|| false).expect("initialize"),
+        1
+    );
+    let entries = transcript_entries(&transcript);
+    assert_eq!(entries.len(), 1, "initialize is the first request");
+    assert_eq!(entries[0]["method"], "initialize");
+    assert_eq!(entries[0]["params"]["protocolVersion"], 1);
+    assert_eq!(entries[0]["params"]["clientInfo"]["name"], "acporter");
+}
+
+#[test]
+fn capabilities_follow_the_worker() {
+    let plain = Peer::start(true);
+    assert!(!plain.agent.session_capability("systemPrompt"));
+    plain.agent.initialize(LIMIT, &|| false).expect("initialize");
+    assert!(
+        !plain.agent.session_capability("systemPrompt"),
+        "an unadvertised capability stays absent"
+    );
+
+    let bare = start_with_pairs(&[("ACP_PEER_SYSTEM_PROMPT", "1")]);
+    bare.agent.initialize(LIMIT, &|| false).expect("initialize");
+    assert!(bare.agent.session_capability("systemPrompt"));
+    assert!(!bare.agent.session_capability("routes"));
+
+    let mode = start_with_pairs(&[("ACP_PEER_SYSTEM_PROMPT", "mode")]);
+    mode.agent.initialize(LIMIT, &|| false).expect("initialize");
+    assert!(mode.agent.session_capability("systemPrompt"));
+}
+
+#[test]
+fn another_version_fails_before_session_new() {
+    let (peer, transcript) = start_transcribing(&[("ACP_PEER_VERSION", "2")]);
+    let failed = peer.agent.initialize(LIMIT, &|| false);
+    match failed {
+        Err(AcpError::ProtocolVersion {
+            requested,
+            returned,
+        }) => {
+            assert_eq!(requested, 1);
+            assert_eq!(returned, "2");
+        }
+        other => panic!("expected a version mismatch, got {other:?}"),
+    }
+    let entries = transcript_entries(&transcript);
+    assert_eq!(
+        entries.len(),
+        1,
+        "no session/new follows a version refusal"
+    );
+    assert_eq!(entries[0]["method"], "initialize");
+}
+
+#[test]
+fn an_initialize_rejection_reports_the_code() {
+    let peer = start_with_pairs(&[("ACP_PEER_INITIALIZE_ERROR", "-32022")]);
+    let refused = peer.agent.initialize(LIMIT, &|| false);
+    match refused {
+        Err(AcpError::Rpc { code, .. }) => assert_eq!(code, -32022),
+        other => panic!("expected an Rpc rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_body_reaches_session_new_as_one_append_block() {
+    const BODY: &str = "  first line\n\tsecond line é — keep whitespace  ";
+    let (peer, transcript) = start_transcribing(&[
+        ("ACP_PEER_SYSTEM_PROMPT", "1"),
+        ("ACP_PEER_ROLES", "standard"),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (session, _) = peer
+        .agent
+        .new_session_with_bundle(peer.home(), &[], Some(BODY), LIMIT, &|| false)
+        .expect("the body-bearing session opens");
+    assert!(session.starts_with("peer-"));
+    let created = transcribed(&transcript_entries(&transcript), "session/new");
+    assert_eq!(
+        created["params"],
+        serde_json::json!({
+            "cwd": peer.home().to_string_lossy(),
+            "mcpServers": [],
+            "systemPrompt": {
+                "mode": "append",
+                "content": [{"type": "text", "text": BODY}],
+            },
+        }),
+        "the body travels as one append text block, whitespace and multibyte preserved"
+    );
+}
+
+#[test]
+fn no_body_keeps_todays_session_new_params() {
+    let (peer, transcript) = start_transcribing(&[]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    peer.agent
+        .new_session(peer.home(), LIMIT, &|| false)
+        .expect("session/new");
+    let created = transcribed(&transcript_entries(&transcript), "session/new");
+    assert_eq!(
+        created["params"],
+        serde_json::json!({
+            "cwd": peer.home().to_string_lossy(),
+            "mcpServers": [],
+        }),
+    );
+    assert!(created["params"].get("systemPrompt").is_none());
+}
+
+#[test]
+fn a_rejected_body_reports_only_the_code() {
+    const BODY: &str = "MARK_BODY_3f91 role text";
+    const LITERAL: &str = "MARK_LITERAL_9a04";
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_SYSTEM_PROMPT", "1"),
+        ("ACP_PEER_SESSION_ERROR", "-32602"),
+        ("ACP_PEER_LITERAL", LITERAL),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let refused =
+        peer.agent
+            .new_session_with_bundle(peer.home(), &[], Some(BODY), LIMIT, &|| false);
+    match refused {
+        Err(error @ AcpError::SessionRejected { code }) => {
+            assert_eq!(code, -32602);
+            let text = error.to_string();
+            assert_eq!(text, "the worker rejected session creation: -32602");
+            assert!(
+                !text.contains(BODY) && !text.contains(LITERAL),
+                "the error carries submitted text: {text}"
+            );
+        }
+        other => panic!("expected a session rejection, got {other:?}"),
+    }
+    let diagnostics = String::from_utf8(peer.agent.diagnostics()).expect("diagnostics are utf-8");
+    assert!(!diagnostics.contains(BODY));
+    assert!(!diagnostics.contains(LITERAL));
+}
+
+#[test]
+fn bundle_refusals_keep_their_errors() {
+    let unconfirmed = start_with_pairs(&[
+        ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+        ("ACP_PEER_UNCONFIRMED", "1"),
+    ]);
+    unconfirmed
+        .agent
+        .initialize(LIMIT, &|| false)
+        .expect("initialize");
+    let refused = unconfirmed.agent.new_session_with_bundle(
+        unconfirmed.home(),
+        &mode_and_effort_bundle(),
+        Some("body"),
+        LIMIT,
+        &|| false,
+    );
+    match refused {
+        Err(AcpError::Protocol { reason }) => {
+            assert_eq!(reason, "requested selection was not confirmed");
+        }
+        other => panic!("expected the bundle refusal, got {other:?}"),
+    }
+
+    let rejected = start_with_pairs(&[("ACP_PEER_SESSION_ERROR", "-32000")]);
+    rejected
+        .agent
+        .initialize(LIMIT, &|| false)
+        .expect("initialize");
+    let refused =
+        rejected
+            .agent
+            .new_session_with_bundle(rejected.home(), &[], None, LIMIT, &|| false);
+    match refused {
+        Err(AcpError::Rpc { code, .. }) => assert_eq!(code, -32000),
+        other => panic!("expected a plain Rpc refusal, got {other:?}"),
+    }
+}
+
+const ONE_USAGE_UPDATE: &str =
+    r#"[{"sessionUpdate": "usage_update", "used": 120, "size": 4096, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
+const PLAIN_USAGE_UPDATE: &str =
+    r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100}]"#;
+
+#[test]
+fn usage_updates_supply_context_and_cost() {
+    let peer = start_with_pairs(&[("ACP_PEER_USAGE", ONE_USAGE_UPDATE)]);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    let stop = prompt(&peer.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    assert_eq!(stop, "end_turn");
+    let prompted = peer.agent.last_prompt();
+    assert!(
+        prompted.first_update.is_some(),
+        "the message chunk marks the first update"
+    );
+    assert_eq!(
+        prompted.usage,
+        Some(TurnUsage {
+            context_used: 120,
+            context_size: 4096,
+            cost: Some(Cost {
+                amount: serde_json::Number::from_f64(1.5).expect("finite"),
+                currency: "USD".into(),
+            }),
+        }),
+    );
+}
+
+#[test]
+fn cost_is_retained_per_session() {
+    let peer = start_with_pairs(&[
+        (
+            "ACP_PEER_USAGE",
+            r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": {"amount": 2, "currency": "EUR"}}]"#,
+        ),
+        (
+            "ACP_PEER_USAGE_LATER",
+            r#"[{"sessionUpdate": "usage_update", "used": 20, "size": 200, "cost": null}]"#,
+        ),
+    ]);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "usage", &mut sink).expect("first turn");
+    assert_eq!(
+        peer.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 10,
+            context_size: 100,
+            cost: Some(Cost {
+                amount: serde_json::Number::from(2),
+                currency: "EUR".into(),
+            }),
+        }),
+    );
+    prompt(&peer.agent, &session_id, "usage", &mut sink).expect("second turn");
+    assert_eq!(
+        peer.agent.last_prompt().usage,
+        Some(TurnUsage {
+            context_used: 20,
+            context_size: 200,
+            cost: Some(Cost {
+                amount: serde_json::Number::from(2),
+                currency: "EUR".into(),
+            }),
+        }),
+        "a null cost keeps the session's last cost"
+    );
+}
+
+#[test]
+fn a_turn_without_usage_reports_none() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "notify", &mut sink).expect("notify turn");
+    let prompted = peer.agent.last_prompt();
+    assert!(prompted.first_update.is_some());
+    assert_eq!(prompted.usage, None);
+}
+
+#[test]
+fn foreign_or_malformed_usage_is_ignored() {
+    let malformed = serde_json::json!([
+        {"sessionUpdate": "usage_update", "used": -1, "size": 100},
+        {"sessionUpdate": "usage_update", "used": 10, "size": 1.5},
+        {"sessionUpdate": "usage_update", "used": 10, "size": 1e30},
+        {
+            "sessionUpdate": "usage_update",
+            "used": 10,
+            "size": 100,
+            "cost": {"amount": 1, "currency": "U".repeat(65)},
+        },
+        {
+            "sessionUpdate": "usage_update",
+            "used": 10,
+            "size": 100,
+            "cost": "USD",
+        },
+        {
+            "sessionUpdate": "usage_update",
+            "used": 10,
+            "size": 100,
+            "cost": {"amount": "1", "currency": "USD"},
+        },
+    ])
+    .to_string();
+    let peer = start_with_pairs(&[("ACP_PEER_USAGE", malformed.as_str())]);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    let prompted = peer.agent.last_prompt();
+    assert!(prompted.first_update.is_some());
+    assert_eq!(prompted.usage, None, "every malformed update is ignored");
+
+    let foreign = start_with_pairs(&[
+        ("ACP_PEER_USAGE", PLAIN_USAGE_UPDATE),
+        ("ACP_PEER_USAGE_SESSION", "foreign"),
+    ]);
+    let session_id = foreign.session();
+    let mut sink = Record::default();
+    prompt(&foreign.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    assert_eq!(
+        foreign.agent.last_prompt().usage,
+        None,
+        "a foreign session never counts"
+    );
+
+    let missing = start_with_pairs(&[
+        ("ACP_PEER_USAGE", PLAIN_USAGE_UPDATE),
+        ("ACP_PEER_USAGE_SESSION", "missing"),
+    ]);
+    let session_id = missing.session();
+    let mut sink = Record::default();
+    prompt(&missing.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    assert_eq!(
+        missing.agent.last_prompt().usage,
+        None,
+        "a missing session never counts"
+    );
+}
+
+#[test]
+fn pre_prompt_and_late_updates_do_not_count() {
+    let pre = start_with_pairs(&[
+        ("ACP_PEER_USAGE", PLAIN_USAGE_UPDATE),
+        ("ACP_PEER_USAGE_WHEN", "pre"),
+    ]);
+    let session_id = pre.session();
+    let mut sink = Record::default();
+    prompt(&pre.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    let prompted = pre.agent.last_prompt();
+    assert!(prompted.first_update.is_some());
+    assert_eq!(prompted.usage, None, "a pre-prompt update never counts");
+
+    let post = start_with_pairs(&[
+        ("ACP_PEER_USAGE", PLAIN_USAGE_UPDATE),
+        ("ACP_PEER_USAGE_WHEN", "post"),
+    ]);
+    let session_id = post.session();
+    let mut sink = Record::default();
+    prompt(&post.agent, &session_id, "usage", &mut sink).expect("usage turn");
+    let prompted = post.agent.last_prompt();
+    assert!(prompted.first_update.is_some());
+    assert_eq!(prompted.usage, None, "a late update never counts");
+}
+
+#[test]
+fn first_update_follows_message_thought_and_tool() {
+    let peer = Peer::start(true);
+    let session_id = peer.session();
+
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "usage", &mut sink).expect("message turn");
+    assert!(
+        peer.agent.last_prompt().first_update.is_some(),
+        "a message marks the first update"
+    );
+
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "silent", &mut sink).expect("silent turn");
+    assert_eq!(
+        peer.agent.last_prompt().first_update,
+        None,
+        "a plan update is no activity"
+    );
+
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "notify", &mut sink).expect("notify turn");
+    assert!(
+        peer.agent.last_prompt().first_update.is_some(),
+        "thought and tool updates mark activity"
+    );
+}
+
+#[test]
+fn usage_alone_never_counts_as_activity() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_USAGE", r#"[{"sessionUpdate": "usage_update", "used": 7, "size": 70}]"#),
+    ]);
+    let session_id = peer.session();
+    let mut sink = Record::default();
+    prompt(&peer.agent, &session_id, "silent", &mut sink).expect("silent turn");
+    let prompted = peer.agent.last_prompt();
+    assert_eq!(
+        prompted,
+        Prompted {
+            first_update: None,
+            usage: Some(TurnUsage {
+                context_used: 7,
+                context_size: 70,
+                cost: None,
+            }),
+        },
+        "usage and metadata never mark activity"
     );
 }
