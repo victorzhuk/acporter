@@ -30,9 +30,44 @@ source = "dsh"
 set = [{ id = "role", value = "z-architect" }]
 ```
 
+### Body and environment
+
+Set `body`, `env`, or both in `[[agent.bind]]`.
+
+| Key | Requirement |
+| --- | --- |
+| `body` | An absolute path of 1 to 4096 characters without control characters. |
+| `env` | A table of at most 8 entries. Names use 1 to 64 ASCII letters, digits or `_` and start with a letter or `_`. Values are literal strings of 1 to 256 characters without control characters. |
+
+`env = {}` sets no variables but appears as an empty list in catalog JSON. Omitting `env` omits the field.
+
+Do not use the base environment names (`HOME`, `LANG`, `PATH`, `TMPDIR`), `LC_ALL`, or the manager control names (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`). The registry also reserves the bound source's effective `env` and `state_env` names, even when those variables are unset. It checks bindings of disabled agents too.
+
+The worker receives the base environment, source `env`, binding literals, then `state_env`. Names travel in argv. Literal values travel on the release pipe, never in the manager client environment, argv, or diagnostics.
+
+The daemon checks the file and its resolved parent before starting a worker:
+
+| Check | Rule |
+| --- | --- |
+| Path | Resolve symlinks to their targets. Open the final entry relative to the opened parent without following a replacement symlink. |
+| Type | Require a regular file. Reject FIFOs without blocking, and reject sockets. |
+| Owner | Require the file and its resolved parent directory to have the daemon's effective UID. |
+| Mode | Require `mode & 0o022 == 0` on both the file and its resolved parent directory. |
+| Read | Read once from the verified descriptor at spawn. Require 1 to 65,536 bytes of valid UTF-8. |
+
+Later turns do not reread the body. A new spawn checks the file again.
+
+An unpinned spawn logs one skip per unusable body and tries the next binding. A pinned spawn with an unusable body returns `agent_unavailable`. So does an unpinned spawn that records body skips and finds no runnable binding.
+
+The message starts with `the agent has no runnable binding:` and joins `binding {index} ({source}): body {reason}` clauses with `; `. The index starts at 1. The message has at most 8 clauses and 1,400 characters, including the prefix. Reasons are `missing`, `unreadable`, `not regular`, `untrusted`, `too large`, `empty`, and `not utf-8`.
+
+For a binding with a body, the worker's ACP v1 `initialize` result must advertise `agentCapabilities.sessionCapabilities.systemPrompt` as an object. If it does, the daemon sends the exact body in one `systemPrompt` text block with mode `append` in `session/new`. The caller's prompt stays unchanged. Without a body, the daemon omits `systemPrompt`.
+
+If the worker does not advertise the capability, spawn returns `agent_unavailable` before `session/new` with `` capability `systemPrompt` is missing ``. If the worker rejects a body-bearing `session/new`, spawn returns `start_failed` with `the worker rejected session creation: {code}`, where `{code}` is the numeric RPC code. Neither failure sends a prompt or tries another binding. These diagnostics omit the body path and text.
+
 ## Select an agent
 
-Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and optionally `source` to `acp_spawn`. Without a pin, the first runnable binding wins. A `source` pin selects one binding and never falls through to another. A binding is runnable when it is qualified and its source executable resolves.
+Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and optionally `source` to `acp_spawn`. Without a pin, the first runnable binding wins. A `source` pin selects one binding and never falls through to another. The daemon checks fleet membership, the pin, read-only qualification, and executable availability before inspecting a body. A binding that passes those checks is runnable if its body is usable or absent.
 
 | Error code | Meaning |
 | --- | --- |
@@ -43,6 +78,8 @@ Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and 
 ## Read-only agents
 
 A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount, and the daemon refuses the worker's approval requests without prompting the client. This build qualifies one binding: Codex with mode Read-only.
+
+A body or a nonempty `env` disqualifies a read-only binding. An empty `env` does not affect qualification.
 
 ```toml
 [sources.codex]
@@ -93,6 +130,8 @@ Run `acporter agents` for the catalog and its bindings, or `acporter --json agen
 | `enabled` | The enabled agent has a qualified writable binding. |
 
 The table lists configured sources after the agent rows. Qualification does not check whether a source executable is available; spawn checks that separately. A daemon without catalog support reports `the connected daemon does not support the agent catalog; upgrade the daemon to use agents`.
+
+In unscoped and fleet-scoped catalog JSON, each binding includes `body` as the configured path when present and `env` as an ASCII-sorted list of names when present. The list never includes values.
 
 ## Fleets
 
@@ -152,6 +191,8 @@ Register the host to launch `acporter stdio-bridge --fleet review`. See [Registe
 ```
 
 On each `tools/list` request, the bridge asks for that fleet's catalog. The `acp_spawn` description advertises only agents and sources from that catalog. An unknown fleet returns a discovery error with `error.data.code` set to `unknown_fleet`. If the daemon is unreachable or lacks fleet support, discovery lists only the four base tools without catalog entries. The bridge does not cache the fallback, retry unscoped, or let a spawn escape the fleet.
+
+MCP discovery omits both binding keys: it shows neither body paths nor `env` names. `acp_spawn` does not accept `body` or `env` arguments.
 
 Fleets limit the registration that selects them. They do not restrict other callers running as the same user.
 

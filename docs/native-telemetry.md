@@ -2,7 +2,7 @@
 
 The daemon measures workload from startup, whether or not a client reads telemetry. It counts IPC and ACP bytes from the daemon's perspective, including newline delimiters. Complete frames count once. Partial transfers count as bytes only. The shared handshake, observation traffic, and export traffic are excluded. Unattributable caller traffic stays at daemon scope. A source outside the registry adds no source label.
 
-Snapshots include worker state, resource samples, rejection and backpressure counts, and latency distributions for cold readiness, warm first answer, turn duration, and permission wait. A failed resource read is unavailable, not zero. Telemetry does not retain prompts, answers, permission payloads, tool arguments, session handles, or raw tool call IDs. It does not measure provider network traffic, token use, or billing.
+Snapshots include worker state, resource samples, rejection and backpressure counts, and latency distributions for cold readiness, warm first answer, turn duration, and permission wait. A failed resource read is unavailable, not zero. Workload telemetry does not retain prompts, answers, permission payloads, tool arguments, session handles, or raw tool call IDs. It does not measure provider network traffic, token use, or billing.
 
 ## Private IPC reads
 
@@ -39,6 +39,26 @@ interval_secs = 60
 The endpoint must be HTTP with a loopback IP literal and explicit port. IPv6 loopback is `[::1]`. The interval accepts 1 through 3600 seconds, default 60. The daemon sends cumulative counters and histograms and current gauges in OTLP/HTTP protobuf. Vector 0.57.0 accepts protobuf on this endpoint, not OTLP/JSON, and requires unpacked histogram bucket counts and explicit bounds. The collector owns onward transport.
 
 Export attributes are limited to enumerated link, direction, operation, outcome, and reason, plus configured registry source labels. The snapshot reports `mode`, `lastSuccess`, `attempted`, `succeeded`, `failed`, `rejected`, `partial`, and `lastError`. Requests and retries are bounded. Failed batches are not replayed from disk.
+
+## Turn telemetry
+
+Successful `spawn` and `send` replies include `turnTelemetry` for every worker stop reason, including `cancelled`. IPC, CLI JSON, and both MCP result forms carry the same object. Terminal text stays unchanged. Older daemons may omit the object.
+
+| Field | Measurement |
+| --- | --- |
+| `spawnMs` | Elapsed time from startup to ready on a cold spawn. `null` on a warm send. |
+| `firstUpdateMs` | Time from turn admission to the first message, thought, or tool update for the active session. `null` if none arrives. |
+| `turnMs` | Time from turn admission to completion. |
+| `cpuUsec` | Worker unit CPU time in microseconds. Cold: cumulative at completion. Warm: completion minus admission. `null` if a required sample is missing or the counter decreases. |
+| `memoryBytes` | Worker memory in bytes, from `memory.current` at completion. |
+| `usageSource` | `acp_context` if a valid usage update arrived, otherwise `none`. |
+| `usage` | An object with `contextUsed`, `contextSize`, and `cost`, or `null` if no valid usage update arrived. |
+
+Durations are whole monotonic milliseconds. An unavailable measurement is `null`. A measured `0` stays `0`.
+
+Only valid updates for the active ACP session during its prompt count. The last valid update supplies `contextUsed` and `contextSize` as unsigned 64-bit counts of used and total session context, not turn token counts. `cost` contains a numeric `amount` in the reported `currency`, which may be a unit such as `credits`. Missing or null cost retains the last valid non-null cost for that ACP session. Until the session reports a cost, `cost` is `null`. With no valid update on the turn, `usageSource` is `none` and `usage` is `null`, even if the session has a retained cost.
+
+Status for one handle reports the last completed turn at `sessions[0].turnTelemetry`. A later busy or failed send does not replace it. Fault replies, unfiltered status rows even when only one session matches, and status before any completed turn omit `turnTelemetry`. The object does not enter snapshots, history, the journal, analyst or board output, or OTLP export.
 
 ## Acceptance record
 
