@@ -8,7 +8,7 @@ An operator can register and verify the local bridge for an explicitly selected 
 
 ### Requirement: Host-aware setup
 
-Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected profile, and print the registration of the absolute executable with stdio-bridge as a separate argument. Setup SHALL write no host settings. With `--verify` it SHALL report one enabled registration of that executable and the tools the bridge lists.
+Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected profile, and print the registration of the absolute executable with stdio-bridge as a separate argument. Setup SHALL write no host settings. With `--verify` it SHALL report one enabled registration of that executable and the tools the bridge lists. A fleet-bound registration SHALL use the same name and exact argv in preview, classification, native readback, verification, and bridge probe.
 
 #### Scenario: Preview
 
@@ -22,7 +22,7 @@ Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected prof
 
 #### Scenario: Already registered
 
-- **WHEN** the effective registration already matches in a scope that setup verifies for that host
+- **WHEN** the effective registration already matches, including through supported config imports
 - **THEN** `--verify` reports `registered` without rewriting the configuration
 
 #### Scenario: Refused registration
@@ -42,15 +42,15 @@ Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected prof
 
 #### Scenario: Droid effective registration
 
-- **WHEN** the operator applies the P1-proven droid user registration and requests verification
-- **THEN** setup verifies the user file, exact executable and arguments, enabled state, the native `connected user stdio` row, and bridge tools
-- **AND** setup runs native readback from a neutral directory without writing host settings or launching the caller's project MCP servers
+- **WHEN** the operator applies the P1-proven droid registration and requests verification
+- **THEN** setup verifies the effective file, exact executable and arguments, enabled state, exact native list state, and bridge tools
+- **AND** setup reports `registered` only when all checks succeed without writing host settings
 
 #### Scenario: Droid registration cannot be established
 
-- **WHEN** a project or folder entry defines `acporter`, even with a matching launch
-- **THEN** setup refuses verification before running native readback
-- **AND** a connected row from a source other than `user` cannot establish registration
+- **WHEN** an imported or project override shadows a matching entry, or the effective launch cannot be established
+- **THEN** setup reports a conflict or unverified result, not `registered`
+- **AND** a same-named connected row and a matching shadowed file are insufficient evidence
 
 #### Scenario: Droid source and host
 
@@ -81,6 +81,27 @@ Setup SHALL support Pi, Codex, omp, dsh, agy, and droid, honor the selected prof
 - **WHEN** the effective Codex entry omits `tool_timeout_sec` or sets it below `1865`
 - **THEN** `--verify` exits 1 and states the minimum timeout
 
+#### Scenario: Fleet registration preview and verification
+
+- **WHEN** setup previews or verifies a fleet-bound registration on any supported host
+- **THEN** the launch includes `stdio-bridge --fleet NAME` as three arguments
+- **AND** the printed verification command repeats the selected profile and fleet or telemetry mode
+- **AND** verification checks the effective registration and scoped catalog without retrying unscoped
+- **AND** an unsupported or offline daemon reports its actual failure
+
+#### Scenario: Bare and mismatched registrations
+
+- **WHEN** each supported host has a bare, matching fleet, or mismatched fleet registration
+- **THEN** setup classifies the exact effective launch without modifying any host setting
+- **AND** a mismatched fleet is a conflict
+- **AND** Codex profile overlays and timeout, dsh profile rules, imports, inactive entries, and sibling servers remain intact
+
+#### Scenario: Droid fleet delimiter
+
+- **WHEN** P2 probes the droid fleet registration in a disposable home
+- **THEN** it uses the exact P1-tested delimiter and proves the effective entry stores all three bridge arguments
+- **AND** setup provides manual JSON instead if proof fails
+
 ### Requirement: Nested host startup
 
 The broker SHALL prevent accidental recursive delegation and deny worker-addressed controls from its own workers.
@@ -98,13 +119,13 @@ The broker SHALL prevent accidental recursive delegation and deny worker-address
 
 #### Scenario: Droid child imports registration
 
-- **WHEN** a droid-shaped nested fixture still inside its broker-owned worker cgroup reaches the same daemon as its parent and requests a spawn
+- **WHEN** a droid-shaped nested fixture reaches the same daemon as its parent and requests a spawn, including a fleet-scoped spawn
 - **THEN** the daemon returns `nested_spawn` without changing state
 - **AND** an independent parent request to that endpoint succeeds
 - **AND** failure to find the socket is not evidence of nested denial
 
 #### Scenario: Droid child requests worker-addressed control
 
-- **WHEN** a droid-shaped nested fixture still inside its broker-owned worker cgroup reaches that same daemon and requests interrupt, kill, or message by worker id
+- **WHEN** a droid-shaped nested fixture reaches that same daemon and requests interrupt, kill, or message by worker id
 - **THEN** the daemon returns `nested_control` without changing state
 - **AND** existing handle-addressed semantics and the worker environment allowlist remain unchanged

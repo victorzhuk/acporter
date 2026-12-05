@@ -8,7 +8,7 @@ CLI users and MCP hosts can submit turns, observe progress, and decide permissio
 
 ### Requirement: Public operations
 
-The CLI SHALL expose spawn, send, close, and status. The MCP bridge SHALL expose the corresponding acp_spawn, acp_send, acp_close, and acp_status tools with validated input schemas. Status SHALL add `model`: a confirmed model display name on the bounded safe local list, or null if unconfirmed or unapproved. Legacy peers MAY omit it. No new handle fields SHALL appear. Other session results SHALL remain unchanged.
+The CLI SHALL expose spawn, send, close, and status. MCP SHALL enforce input schemas for `acp_spawn`, `acp_send`, `acp_close`, and `acp_status`. Status SHALL report `model` as a confirmed name on the bounded safe local list or null. Legacy peers MAY omit it. Status SHALL add catalog `agent` or null. Spawn SHALL accept an agent or a source. No new handle fields SHALL appear. Other session results SHALL remain unchanged except `turnTelemetry`.
 
 #### Scenario: First terminal result
 
@@ -34,6 +34,31 @@ The CLI SHALL expose spawn, send, close, and status. The MCP bridge SHALL expose
 
 - **WHEN** a confirmed model name is an unapproved path or no model is confirmed
 - **THEN** status reports `model` as null and does not disclose the name
+
+#### Scenario: Agent spawn
+
+- **WHEN** a caller supplies an agent and prompt without a source
+- **THEN** the daemon selects an eligible binding and returns the first terminal result
+
+#### Scenario: Agent with role refused
+
+- **WHEN** an `acp_spawn` request supplies both `agent` and `role`
+- **THEN** the bridge returns `invalid_arguments` before contacting the daemon
+
+#### Scenario: Missing source and agent
+
+- **WHEN** an `acp_spawn` request supplies neither `source` nor `agent`
+- **THEN** the bridge returns `invalid_arguments` before contacting the daemon
+
+#### Scenario: Invalid agent spawn fields
+
+- **WHEN** a request supplies an empty, duplicate, or conflicting field
+- **THEN** the boundary rejects the request before daemon contact or worker startup
+
+#### Scenario: Legacy daemon without agent support
+
+- **WHEN** a caller sends an agent spawn through a client connected to a daemon without boolean true agent support
+- **THEN** the client refuses the request before writing the spawn frame
 
 ### Requirement: MCP revision compatibility
 
@@ -159,7 +184,7 @@ The CLI SHALL offer root and command help on stdout without the daemon, a parent
 
 ### Requirement: CLI result destinations
 
-The four one-shot session commands SHALL print readable results on terminal stdout and compact JSON on redirected stdout. A global `--json` prefix SHALL select compact JSON on either destination. MCP and IPC results SHALL remain unchanged, except for the additive status `model` field.
+The four one-shot session commands SHALL print readable results on terminal stdout and compact JSON on redirected stdout. A global `--json` prefix SHALL select compact JSON on either destination. MCP and IPC results SHALL remain unchanged, except for additive `model`, `agent`, and `turnTelemetry` fields. The global `--json` prefix SHALL also select compact JSON for `agents`. The existing mirror command-specific JSON form remains separate. Fleet-scoped `agents` SHALL use the same global prefix.
 
 #### Scenario: Terminal session lifecycle
 
@@ -183,6 +208,22 @@ The four one-shot session commands SHALL print readable results on terminal stdo
 
 - **WHEN** terminal, redirected, explicit JSON, and MCP callers query newer and legacy peers
 - **THEN** newer status includes the additive string or null `model`, legacy status may omit it, and no new handle field appears
+
+#### Scenario: Catalog JSON output
+
+- **WHEN** the operator invokes `acporter --json agents`
+- **THEN** stdout contains the complete catalog as one compact JSON value and a terminating newline
+
+#### Scenario: Fleet catalog JSON output
+
+- **WHEN** the operator invokes `acporter --json agents --fleet NAME`
+- **THEN** stdout contains the scoped catalog as one compact JSON value and a terminating newline
+
+#### Scenario: Turn telemetry in JSON results only
+
+- **WHEN** spawn or send completes a turn on redirected stdout, with the global `--json` prefix, or through MCP and IPC
+- **THEN** the result carries the additive `turnTelemetry` object
+- **AND** the same turn on a terminal prints today's output without turn telemetry
 
 ### Requirement: Analyst CLI result destinations
 
@@ -254,3 +295,88 @@ The CLI and MCP bridge SHALL accept an optional non-empty spawn role. A role-bea
 
 - **WHEN** the caller supplies a mode or permission control as `acp_spawn.role`
 - **THEN** the broker refuses the value before sending the first prompt
+
+### Requirement: Advertised agents in the tool list
+
+The bridge SHALL list eligible enabled agents and safe source names. It SHALL omit unqualified read-only bindings, model values, paths, and internal policy, including binding body paths and env keys. Discovery SHALL have a deadline and not block other requests. It SHALL return the static base list if the catalog is unavailable. Neither dynamic nor fallback lists SHALL be publicly cached. Descriptions SHALL fit 6,000 Unicode characters in complete lines and give the exact omitted count.
+
+#### Scenario: Catalog listed
+
+- **WHEN** the daemon returns a catalog to the session bridge
+- **THEN** the spawn tool description lists eligible agent names and descriptions and the safe source names
+
+#### Scenario: Empty catalog
+
+- **WHEN** no eligible agents exist but raw sources are available
+- **THEN** discovery advertises the available raw source names
+
+#### Scenario: Daemon unreachable
+
+- **WHEN** the daemon cannot answer the catalog request
+- **THEN** the bridge lists the base session tools without a catalog
+
+#### Scenario: Discovery recovery
+
+- **WHEN** the daemon recovers after a discovery timeout
+- **THEN** fresh discovery returns current eligible entries instead of a cached fallback
+
+#### Scenario: Unicode listing limit
+
+- **WHEN** the eligible listing exceeds 6,000 characters
+- **THEN** the bridge keeps complete Unicode lines and reports the exact number of omitted entries
+
+#### Scenario: Binding keys stay out of the tool list
+
+- **WHEN** the daemon returns a catalog whose bindings carry `body` and `env` keys
+- **THEN** the spawn tool description carries no body path and no env key name
+
+### Requirement: Fleet-scoped bridge discovery
+
+The bridge SHALL scope catalog discovery to its configured fleet. It SHALL distinguish an unknown fleet from an unavailable catalog and SHALL NOT retry unscoped or cache discovery results.
+
+#### Scenario: Fleet narrows advertisement
+
+- **WHEN** a session bridge selects a fleet and the daemon returns its catalog
+- **THEN** the spawn tool description lists only agents and sources permitted by that fleet
+- **AND** it excludes disabled agents and unqualified read-only bindings
+
+#### Scenario: Unknown fleet response
+
+- **WHEN** the daemon answers a fleet-scoped catalog request with `unknown_fleet`
+- **THEN** the bridge returns `unknown_fleet` for that call instead of listing the base tools
+
+#### Scenario: Fleet catalog unavailable
+
+- **WHEN** an offline or unsupported daemon cannot answer a fleet-scoped catalog request
+- **THEN** the bridge lists only the static base session tools without a catalog
+- **AND** it does not retry unscoped or cache the fallback
+
+#### Scenario: Fleet discovery isolation
+
+- **WHEN** discovery requests catalogs for different fleets or follows daemon recovery
+- **THEN** each request uses fresh data and never exposes a cached list from another fleet
+
+### Requirement: Turn telemetry in session results
+
+Successful spawn and send results SHALL carry `turnTelemetry`.
+Single-handle status SHALL carry the last completed result at `sessions[0].turnTelemetry` if one exists. Terminal output SHALL remain unchanged. IPC, CLI JSON, and both MCP representations SHALL forward the object unchanged. Legacy peers MAY omit it.
+
+#### Scenario: Send result telemetry
+
+- **WHEN** a send completes a turn on a started worker
+- **THEN** the CLI JSON and MCP send results carry that turn's `turnTelemetry` object with `spawnMs` null
+
+#### Scenario: Telemetry in status
+
+- **WHEN** status is requested for one handle after a turn ended with a worker stop reason
+- **THEN** the result carries that turn's `turnTelemetry` object in both MCP representations and in CLI JSON
+
+#### Scenario: One row in a list
+
+- **WHEN** an unfiltered status request returns exactly one session
+- **THEN** the row omits `turnTelemetry`. Only a request with a handle selects the retained object
+
+#### Scenario: Legacy daemon without telemetry
+
+- **WHEN** a client connected to a daemon without turn telemetry spawns, sends, or queries status
+- **THEN** results omit `turnTelemetry`, the client accepts them, and every existing field is unchanged
