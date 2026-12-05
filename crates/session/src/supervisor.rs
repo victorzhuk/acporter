@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::acp::{
     AcpError, Agent, Decision, Permission, TurnSink, Update, set_nonblocking,
 };
+use crate::body;
 use crate::launch::{self, LaunchError};
 use crate::manager::{
     Manager, ManagerError, RECLAIM_LIMIT, UNIT_PREFIX, UNIT_SUFFIX, UnitEvent, UnitInfo, UnitPlan,
@@ -25,7 +26,7 @@ use crate::observe::{
     ToolStatus, WorkerId,
 };
 use crate::random_hex;
-use crate::registry::{Binding, Fleet, Registry, RegistryError, Selection};
+use crate::registry::{Fleet, Registry, RegistryError, Selection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -177,6 +178,15 @@ impl TurnToken {
     }
 }
 
+/// One binding whose body could not be read; one clause of the
+/// `AgentBodySkipped` fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodySkip {
+    pub index: usize,
+    pub source: String,
+    pub reason: body::Reason,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Fault {
@@ -196,6 +206,20 @@ pub enum Fault {
     UnknownAgent,
     #[error("the agent has no runnable binding")]
     AgentUnavailable,
+    #[error("the agent has no runnable binding: {clauses}", clauses = skip_clauses(.0))]
+    AgentBodySkipped(Vec<BodySkip>),
+    #[error(
+        "the agent has no runnable binding: {agent}: binding {index} ({binding_source}): capability `{capability}` is missing",
+        binding_source = .r#source,
+    )]
+    AgentNoCapability {
+        agent: String,
+        index: usize,
+        // Raw identifier: a plain `source` field is thiserror's implicit
+        // error source, which a String field cannot be.
+        r#source: String,
+        capability: &'static str,
+    },
     #[error("no configured fleet matches this name")]
     UnknownFleet,
     #[error("the requested agent or source is outside the selected fleet")]
@@ -237,7 +261,9 @@ impl Fault {
             Fault::UnknownHandle => "unknown_handle",
             Fault::UnknownWorker => "unknown_worker",
             Fault::UnknownAgent => "unknown_agent",
-            Fault::AgentUnavailable => "agent_unavailable",
+            Fault::AgentUnavailable
+            | Fault::AgentBodySkipped(_)
+            | Fault::AgentNoCapability { .. } => "agent_unavailable",
             Fault::UnknownFleet => "unknown_fleet",
             Fault::NotInFleet => "not_in_fleet",
             Fault::Isolation { .. } => "isolation_unavailable",
@@ -306,6 +332,11 @@ struct Plan {
     read_only: bool,
     /// The binding's literal environment; `None` for a raw source.
     env: Option<BTreeMap<String, String>>,
+    /// The binding body read at plan time; `None` for a raw source or a
+    /// binding without one.
+    body: Option<String>,
+    /// The 1-based index of the resolved binding; `None` for a raw source.
+    index: Option<usize>,
 }
 
 /// One tracked tool call of the current turn; `kind` is the first kind the
@@ -694,6 +725,61 @@ fn sanitize_diagnostic(text: &str) -> String {
     lines.join(" | ")
 }
 
+/// The characters a fault clause must never carry: a label holding any of
+/// them reads like a command fragment instead of a name.
+fn is_shell_character(character: char) -> bool {
+    matches!(
+        character,
+        ' ' | '\t' | '\r' | '\n' | '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '\\'
+            | '"' | '\'' | '*' | '?' | '~' | '#' | '!' | '[' | ']' | '{' | '}'
+    )
+}
+
+/// A source label lands in a fault clause; anything path-shaped,
+/// shell-bearing or oversized shows the fixed placeholder instead.
+fn source_label(label: &str) -> String {
+    if label.contains('/')
+        || label.contains('.')
+        || label.chars().count() > 64
+        || label.chars().any(is_shell_character)
+    {
+        String::from("<source>")
+    } else {
+        label.to_owned()
+    }
+}
+
+const SKIP_CLAUSE_CAP: usize = 8;
+/// The wire budget of one refusal message, including the prefix below.
+const SKIP_MESSAGE_CAP: usize = 1400;
+const SKIP_PREFIX: &str = "the agent has no runnable binding: ";
+
+/// Joins the skip clauses of one refusal: the first 8 bindings, kept within
+/// the fixed message budget.
+fn skip_clauses(skips: &[BodySkip]) -> String {
+    let mut joined = String::new();
+    for skip in skips.iter().take(SKIP_CLAUSE_CAP) {
+        let clause = format!(
+            "binding {} ({}): body {}",
+            skip.index,
+            source_label(&skip.source),
+            skip.reason.as_str(),
+        );
+        let separator = if joined.is_empty() { "" } else { "; " };
+        if SKIP_PREFIX.chars().count()
+            + joined.chars().count()
+            + separator.chars().count()
+            + clause.chars().count()
+            > SKIP_MESSAGE_CAP
+        {
+            break;
+        }
+        joined.push_str(separator);
+        joined.push_str(&clause);
+    }
+    joined
+}
+
 fn start_fault(error: AcpError) -> Fault {
     match error {
         AcpError::Timeout => Fault::Timeout,
@@ -1054,6 +1140,8 @@ impl Supervisor {
                     agent: None,
                     read_only: false,
                     env: None,
+                    body: None,
+                    index: None,
                 })
             }
             Spawn::Agent { name, source, .. } => {
@@ -1065,41 +1153,72 @@ impl Supervisor {
                 if !fleet.allows_agent(name) {
                     return Err(Fault::NotInFleet);
                 }
-                let candidates: &[Binding] = match source {
-                    Some(pin) => {
-                        let binding = agent
-                            .binds
-                            .iter()
-                            .find(|binding| binding.source == *pin)
-                            .ok_or(Fault::AgentUnavailable)?;
-                        if !fleet.allows_source(&binding.source) {
+                let mut skips = Vec::new();
+                for (position, binding) in agent.binds.iter().enumerate() {
+                    // A pin narrows the candidates; a binding outside it is
+                    // never a candidate for this spawn.
+                    if let Some(pin) = source
+                        && binding.source != *pin
+                    {
+                        continue;
+                    }
+                    // A pinned binding outside the fleet is a caller
+                    // mistake; an unpinned one is a lower candidate.
+                    if !fleet.allows_source(&binding.source) {
+                        if source.is_some() {
                             return Err(Fault::NotInFleet);
                         }
-                        std::slice::from_ref(binding)
+                        continue;
                     }
-                    None => &agent.binds,
-                };
-                let binding = candidates
-                    .iter()
-                    .find(|binding| {
-                        fleet.allows_source(&binding.source)
-                            && agent.binding_is_qualified(binding)
-                            && launch::resolvable(
-                                &self.registry,
-                                &binding.source,
-                                &self.search_path,
-                            )
-                            .is_ok()
-                    })
-                    .ok_or(Fault::AgentUnavailable)?;
-                Ok(Plan {
-                    source: binding.source.clone(),
-                    role: None,
-                    bundle: binding.set.clone(),
-                    agent: Some(agent.name.clone()),
-                    read_only: agent.read_only,
-                    env: binding.env.clone(),
-                })
+                    if !agent.binding_is_qualified(binding)
+                        || launch::resolvable(
+                            &self.registry,
+                            &binding.source,
+                            &self.search_path,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    // The body is read only after every cheaper check, and
+                    // only for the binding that would otherwise run.
+                    let text = match binding.body.as_deref() {
+                        None => None,
+                        Some(path) => match body::read(Path::new(path)) {
+                            Ok(text) => Some(text),
+                            Err(reason) => {
+                                (self.log)(&format!(
+                                    "agent {} skipped binding {} ({}): body {}",
+                                    agent.name,
+                                    position + 1,
+                                    binding.source,
+                                    reason.as_str(),
+                                ));
+                                skips.push(BodySkip {
+                                    index: position + 1,
+                                    source: binding.source.clone(),
+                                    reason,
+                                });
+                                continue;
+                            }
+                        },
+                    };
+                    return Ok(Plan {
+                        source: binding.source.clone(),
+                        role: None,
+                        bundle: binding.set.clone(),
+                        agent: Some(agent.name.clone()),
+                        read_only: agent.read_only,
+                        env: binding.env.clone(),
+                        body: text,
+                        index: Some(position + 1),
+                    });
+                }
+                if skips.is_empty() {
+                    Err(Fault::AgentUnavailable)
+                } else {
+                    Err(Fault::AgentBodySkipped(skips))
+                }
             }
         }
     }
@@ -1137,6 +1256,11 @@ impl Supervisor {
             return Err(Fault::Capacity);
         }
         let resolved = self.plan(spawn)?;
+        // Nothing exists yet at this point, so a cancelled spawn leaves no
+        // state behind.
+        if abort() {
+            return Err(Fault::Cancelled);
+        }
         if resolved.read_only
             && let Some(prerequisite) = read_only_workspace_prerequisite(&workspace)
         {
@@ -1439,10 +1563,30 @@ impl Supervisor {
             self.release(&session, false);
             return Err(start_fault(error));
         }
+        // The body reaches the worker only with an advertised systemPrompt
+        // session capability, so the refusal happens before session creation.
+        if resolved.body.is_some()
+            && let (Some(agent), Some(index)) = (resolved.agent.clone(), resolved.index)
+            && !control.agent.session_capability("systemPrompt")
+        {
+            self.release(&session, false);
+            return Err(Fault::AgentNoCapability {
+                agent,
+                index,
+                r#source: resolved.source.clone(),
+                capability: "systemPrompt",
+            });
+        }
         let opened = if resolved.agent.is_some() {
             control
                 .agent
-                .new_session_with_bundle(&workspace, &resolved.bundle, None, remaining(), &abort)
+                .new_session_with_bundle(
+                    &workspace,
+                    &resolved.bundle,
+                    resolved.body.as_deref(),
+                    remaining(),
+                    &abort,
+                )
         } else {
             control.agent.new_session_with_role(
                 &workspace,
@@ -2347,5 +2491,61 @@ mod tests {
     #[test]
     fn sanitize_diagnostic_keeps_printable_lines() {
         assert_eq!(sanitize_diagnostic("a\nb\x1b[31m"), "a | b[31m");
+    }
+
+    #[test]
+    fn source_label_hides_path_shell_and_oversized_labels() {
+        assert_eq!(source_label("peer"), "peer");
+        assert_eq!(source_label("peer2"), "peer2");
+        assert_eq!(source_label("café-menu_2"), "café-menu_2");
+        assert_eq!(source_label("/bin/echo"), "<source>");
+        assert_eq!(source_label("tools/fx"), "<source>");
+        assert_eq!(source_label("."), "<source>");
+        assert_eq!(source_label(".."), "<source>");
+        assert_eq!(source_label("fx.acp"), "<source>");
+        assert_eq!(source_label("two words"), "<source>");
+        assert_eq!(source_label("a;b"), "<source>");
+        assert_eq!(source_label("$(id)"), "<source>");
+        assert_eq!(source_label(&"x".repeat(64)), "x".repeat(64));
+        assert_eq!(source_label(&"x".repeat(65)), "<source>");
+    }
+
+    #[test]
+    fn skip_clauses_join_cap_and_label() {
+        let path_like: Vec<BodySkip> = (1..=8)
+            .map(|index| BodySkip {
+                index,
+                source: format!("/opt/tools/source-{index}"),
+                reason: body::Reason::Missing,
+            })
+            .collect();
+        assert_eq!(
+            skip_clauses(&path_like),
+            "binding 1 (<source>): body missing; \
+             binding 2 (<source>): body missing; \
+             binding 3 (<source>): body missing; \
+             binding 4 (<source>): body missing; \
+             binding 5 (<source>): body missing; \
+             binding 6 (<source>): body missing; \
+             binding 7 (<source>): body missing; \
+             binding 8 (<source>): body missing"
+        );
+        let long: Vec<BodySkip> = (1..=9)
+            .map(|index| BodySkip {
+                index,
+                source: "x".repeat(64),
+                reason: body::Reason::Untrusted,
+            })
+            .collect();
+        let joined = skip_clauses(&long);
+        assert_eq!(
+            joined.matches("; ").count(),
+            7,
+            "nine skips keep eight clauses: {joined}"
+        );
+        assert!(joined.contains("binding 8 ("));
+        assert!(!joined.contains("binding 9"));
+        let message = format!("{SKIP_PREFIX}{joined}");
+        assert!(message.chars().count() <= 1400, "message fits the budget");
     }
 }

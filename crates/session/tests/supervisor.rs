@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use session::acp::{Decision, Permission, TurnSink};
+use serde_json::json;
 use session::manager::Manager;
 use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, PermissionOutcome, ToolKind, ToolStatus};
 use session::registry::Registry;
@@ -60,13 +61,15 @@ struct Bench {
 fn source_table(name: &str) -> String {
     let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
     format!(
-        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\"]\n",
+        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\"]\n",
         peer.display(),
     )
 }
 
 fn write_registry(path: &Path, extra: &str) {
     let mut text = source_table("peer");
+    text.push_str(&source_table("peer2"));
+    text.push_str(&source_table("peer3"));
     text.push_str(
         r#"
 [[agent]]
@@ -2830,6 +2833,721 @@ fn binding_env_reaches_only_its_worker() {
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
+/// One `[[agent]]` table whose single binding carries `body` when given.
+fn body_agent(name: &str, body: Option<&Path>) -> String {
+    let body = match body {
+        Some(path) => format!("body = {:?}\n", path.display().to_string()),
+        None => String::new(),
+    };
+    format!(
+        r#"
+[[agent]]
+name = "{name}"
+description = "Carries a role body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+{body}"#
+    )
+}
+
+/// The request lines one fixture transcript recorded.
+fn transcript_entries(path: &Path) -> Vec<(String, serde_json::Value)> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            (
+                value["method"].as_str().expect("transcript method").to_string(),
+                value["params"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn a_body_reaches_session_new_before_the_prompt() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    let body_text = "role body\nline two\ttab é\n";
+    fs::write(&body_path, body_text).unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("transcript.jsonl");
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &body_agent("bodied", Some(&body_path)),
+    );
+    let turn = spawn_agent(&bench.supervisor, "bodied", None, ws.path(), "notify")()
+        .expect("spawn with a body");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, "hello worldconfig:mode=read-only;");
+    let entries = transcript_entries(&transcript_path);
+    let methods: Vec<&str> = entries.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/prompt"
+        ],
+        "the body travels before the prompt: {methods:?}"
+    );
+    let (_, session_new) = entries
+        .iter()
+        .find(|(method, _)| method == "session/new")
+        .expect("session/new");
+    assert_eq!(
+        session_new["systemPrompt"],
+        json!({
+            "mode": "append",
+            "content": [{"type": "text", "text": body_text}],
+        }),
+        "the body text survives verbatim"
+    );
+    let (_, prompted) = entries
+        .iter()
+        .find(|(method, _)| method == "session/prompt")
+        .expect("session/prompt");
+    assert_eq!(
+        prompted["prompt"],
+        json!([{"type": "text", "text": "notify"}]),
+        "the prompt is unchanged"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+
+    let ws_plain = tempfile::tempdir().unwrap();
+    let (bench_plain, facts_plain) = setup_agent_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+        ],
+        &body_agent("plain", None),
+    );
+    let plain = spawn_agent(&bench_plain.supervisor, "plain", None, ws_plain.path(), "notify")()
+        .expect("spawn without a body");
+    assert_eq!(plain.stop_reason, "end_turn");
+    // Transfer facts scale with the request bytes and `Closed` depends on
+    // the close order, so the comparison covers the spawn-and-turn trail:
+    // every other observation must match one for one.
+    let kinds = |facts: &Mutex<Vec<Fact>>| -> Vec<String> {
+        facts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fact| {
+                !matches!(fact, Fact::Transfer { .. } | Fact::Closed { .. })
+            })
+            .map(|fact| {
+                let text = format!("{fact:?}");
+                // The discriminant only: the Debug text carries elapsed
+                // times that differ between runs.
+                text.split(" {").next().unwrap_or(&text).to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        kinds(&facts),
+        kinds(&facts_plain),
+        "a body adds no observation beyond the extra transfer"
+    );
+    bench_plain
+        .supervisor
+        .close(&plain.handle.expect("handle"), ws_plain.path())
+        .expect("close");
+}
+
+fn a_body_without_capability_refuses_before_session_new() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    fs::write(&body_path, "silent body sentinel").unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("transcript.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &body_agent("worker", Some(&body_path)),
+    );
+    let error = spawn_agent(&bench.supervisor, "worker", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Fault::AgentNoCapability { capability: "systemPrompt", .. }
+        ),
+        "expected the capability refusal, got {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: worker: binding 1 (peer): capability `systemPrompt` is missing"
+    );
+    let entries = transcript_entries(&transcript_path);
+    assert_eq!(entries.len(), 1, "initialize only: {entries:?}");
+    assert_eq!(entries[0].0, "initialize");
+    let unit = started_unit(&bench.log);
+    assert_eq!(bench.manager.show(&unit).unwrap().active, "inactive");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    for line in bench.log.lock().unwrap().iter() {
+        assert!(
+            !line.contains("silent body sentinel"),
+            "the log carries the body: {line}"
+        );
+        assert!(
+            !line.contains(body_path.to_string_lossy().as_ref()),
+            "the log carries the body path: {line}"
+        );
+    }
+}
+
+fn a_rejected_body_reports_only_the_code() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    fs::write(&body_path, "rejected body sentinel").unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            ("ACP_PEER_SESSION_ERROR", "-32602"),
+        ],
+        &format!(
+            r#"
+[[agent]]
+name = "rejected"
+description = "Carries a rejected role body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+env = {{ ACP_PEER_LITERAL = "rejected literal sentinel" }}
+"#,
+            body_path.display().to_string(),
+        ),
+    );
+    let error =
+        spawn_agent(&bench.supervisor, "rejected", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::StartFailed { reason }
+                if reason == "the worker rejected session creation: -32602"
+        ),
+        "expected the session rejection code, got {error}"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    for line in bench.log.lock().unwrap().iter() {
+        assert!(
+            !line.contains("rejected body sentinel"),
+            "the log carries the body: {line}"
+        );
+        assert!(
+            !line.contains("rejected literal sentinel"),
+            "the log carries the literal: {line}"
+        );
+    }
+}
+
+fn another_version_or_a_rejected_initialize_starts_no_prompt() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    fs::write(&body_path, "version body sentinel").unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_VERSION", "2"),
+        ],
+        &body_agent("versioned", Some(&body_path)),
+    );
+    let error =
+        spawn_agent(&bench.supervisor, "versioned", None, ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::StartFailed { reason }
+                if reason == "ACP protocol version mismatch: requested 1, agent returned 2"
+        ),
+        "expected the version mismatch, got {error}"
+    );
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let transcript_path = ws2.path().join("transcript.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_INITIALIZE_ERROR", "-32022"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &body_agent("refused", Some(&body_path)),
+    );
+    let error = spawn_agent(&bench.supervisor, "refused", None, ws2.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::StartFailed { reason } if reason.contains("-32022")
+        ),
+        "expected the initialize rejection code, got {error}"
+    );
+    let entries = transcript_entries(&transcript_path);
+    assert_eq!(entries.len(), 1, "initialize only: {entries:?}");
+    assert_eq!(entries[0].0, "initialize");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn an_unrunnable_body_skips_to_the_next_binding() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let missing = body_dir.path().join("absent.md");
+    let second = body_dir.path().join("second.md");
+    fs::write(&second, "second body text").unwrap();
+    let third = body_dir.path().join("third.md");
+    fs::write(&third, "third body text").unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("transcript.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &format!(
+            r#"
+[sources.ghost]
+command = "acporter-no-such-binary-7f3a"
+args = []
+
+[[agent]]
+name = "skippy"
+description = "Skips an absent body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent]]
+name = "ghostfirst"
+description = "Skips an unresolvable source without reading"
+
+[[agent.bind]]
+source = "ghost"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+"#,
+            missing.display().to_string(),
+            second.display().to_string(),
+            missing.display().to_string(),
+            third.display().to_string(),
+        ),
+    );
+    let turn = spawn_agent(&bench.supervisor, "skippy", None, ws.path(), "notify")()
+        .expect("the second binding runs");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let entries = transcript_entries(&transcript_path);
+    let session_new = entries
+        .iter()
+        .find(|(method, _)| method == "session/new")
+        .expect("session/new");
+    assert_eq!(
+        session_new.1["systemPrompt"]["content"][0]["text"],
+        json!("second body text"),
+        "the readable second binding runs"
+    );
+    let skips: Vec<String> = bench
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("skipped binding"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        skips,
+        vec!["agent skippy skipped binding 1 (peer): body missing".to_string()],
+        "one skip line"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let turn = spawn_agent(&bench.supervisor, "ghostfirst", None, ws2.path(), "notify")()
+        .expect("the unresolvable source is skipped without a body read");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert!(
+        !bench
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("agent ghostfirst skipped")),
+        "an unresolvable binding leaves no skip line"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws2.path())
+        .expect("close");
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn a_pinned_bad_body_reports_its_clause() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let missing = body_dir.path().join("absent.md");
+    let empty = body_dir.path().join("empty.md");
+    fs::write(&empty, "").unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &format!(
+            r#"
+[[agent]]
+name = "single"
+description = "One binding with an absent body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent]]
+name = "double"
+description = "Two bindings with bad bodies"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+"#,
+            missing.display().to_string(),
+            missing.display().to_string(),
+            empty.display().to_string(),
+        ),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error =
+        spawn_agent(&bench.supervisor, "single", Some("peer"), ws.path(), "notify")().unwrap_err();
+    assert!(
+        matches!(error, Fault::AgentBodySkipped(_)),
+        "expected the pinned body skip, got {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: binding 1 (peer): body missing"
+    );
+    let error = spawn_agent(&bench.supervisor, "double", None, ws.path(), "notify")().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: binding 1 (peer): body missing; binding 2 (peer2): body empty"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    assert!(
+        !bench
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("worker acporter-w-")),
+        "no worker started"
+    );
+}
+
+fn body_failure_classes_map_to_their_fixed_text() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let absent = body_dir.path().join("absent.md");
+    let loose = body_dir.path().join("loose.md");
+    fs::write(&loose, "world-writable body").unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o666)).unwrap();
+    let huge = body_dir.path().join("huge.md");
+    fs::write(&huge, vec![b'a'; 65_537]).unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &format!(
+            r#"
+[[agent]]
+name = "absent"
+description = "An absent body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent]]
+name = "loose"
+description = "A world-writable body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent]]
+name = "huge"
+description = "An oversized body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+"#,
+            absent.display().to_string(),
+            loose.display().to_string(),
+            huge.display().to_string(),
+        ),
+    );
+    for (name, reason) in [
+        ("absent", "missing"),
+        ("loose", "untrusted"),
+        ("huge", "too large"),
+    ] {
+        let ws = tempfile::tempdir().unwrap();
+        let error =
+            spawn_agent(&bench.supervisor, name, Some("peer"), ws.path(), "notify")().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("the agent has no runnable binding: binding 1 (peer): body {reason}"),
+            "agent {name}"
+        );
+    }
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+}
+
+fn an_excluded_or_unqualified_binding_is_never_inspected() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let excluded = body_dir.path().join("excluded.md");
+    fs::write(&excluded, "never read").unwrap();
+    let only = body_dir.path().join("only.md");
+    fs::write(&only, "never read either").unwrap();
+    let first = body_dir.path().join("first.md");
+    fs::write(&first, "never read too").unwrap();
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &format!(
+            r#"
+{}
+[sources.ghost]
+command = "acporter-no-such-binary-7f3a"
+args = []
+
+[[agent]]
+name = "excluded"
+description = "Bound outside the sealed fleet"
+
+[[agent.bind]]
+source = "ghost"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[fleets.sealed]
+description = "Excludes ghost"
+sources = ["peer"]
+
+[[agent]]
+name = "onlybody"
+description = "Read-only with a body"
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent]]
+name = "bodiedfirst"
+description = "Read-only, first binding carries a body"
+read_only = true
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent.bind]]
+source = "codex"
+set = [{{ id = "mode", name = "Read-only" }}]
+"#,
+            source_table("codex"),
+            excluded.display().to_string(),
+            only.display().to_string(),
+            first.display().to_string(),
+        ),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent_fleet(
+        &bench.supervisor,
+        "excluded",
+        Some("ghost"),
+        Some("sealed"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
+    assert!(matches!(error, Fault::NotInFleet), "got {error}");
+
+    let error =
+        spawn_agent(&bench.supervisor, "onlybody", None, ws.path(), "notify")().unwrap_err();
+    assert!(matches!(error, Fault::AgentUnavailable), "got {error}");
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    assert!(
+        !bench
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("skipped binding")),
+        "no binding was inspected"
+    );
+
+    let turn = spawn_agent(&bench.supervisor, "bodiedfirst", None, ws.path(), "notify")()
+        .expect("the qualified binding still starts");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, "hello worldconfig:mode=read-only;");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status[0].source, "codex");
+    assert_eq!(status[0].agent.as_deref(), Some("bodiedfirst"));
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
+fn a_changed_body_applies_to_the_next_spawn_only() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    fs::write(&body_path, "body A sentinel").unwrap();
+    let registry = format!(
+        r#"
+[[agent]]
+name = "mutable"
+description = "Carries a replaceable role body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+"#,
+        body_path.display().to_string(),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("transcript.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &registry,
+    );
+    let turn = spawn_agent(&bench.supervisor, "mutable", None, ws.path(), "notify")()
+        .expect("spawn with body A");
+    let handle = turn.handle.expect("handle");
+    let entries = transcript_entries(&transcript_path);
+    let session_new = entries
+        .iter()
+        .find(|(method, _)| method == "session/new")
+        .expect("session/new");
+    assert_eq!(
+        session_new.1["systemPrompt"]["content"][0]["text"],
+        json!("body A sentinel")
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|(method, _)| method == "session/new")
+            .count(),
+        1
+    );
+    fs::write(&body_path, "body B sentinel").unwrap();
+    let warm = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "notify", &|| false)
+        .expect("send after the body changed");
+    assert_eq!(warm.stop_reason, "end_turn");
+    assert_eq!(
+        transcript_entries(&transcript_path)
+            .iter()
+            .filter(|(method, _)| method == "session/new")
+            .count(),
+        1,
+        "a warm turn reads no body"
+    );
+    fs::remove_file(&body_path).unwrap();
+    let warm = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "notify", &|| false)
+        .expect("send after the body disappeared");
+    assert_eq!(warm.stop_reason, "end_turn");
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let bench2 = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+        ],
+        &registry,
+    );
+    let error = spawn_agent(&bench2.supervisor, "mutable", None, ws2.path(), "notify")().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the agent has no runnable binding: binding 1 (peer): body missing"
+    );
+    assert_eq!(fs::read_dir(bench2.state.path()).unwrap().count(), 0);
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some((command, rest)) = args.split_first()
@@ -2854,7 +3572,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 36] = [
+    let scenarios: [(&str, fn()); 45] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -2986,6 +3704,42 @@ fn main() {
         (
             "turn_counters_start_at_one_per_worker",
             turn_counters_start_at_one_per_worker,
+        ),
+        (
+            "a_body_reaches_session_new_before_the_prompt",
+            a_body_reaches_session_new_before_the_prompt,
+        ),
+        (
+            "a_body_without_capability_refuses_before_session_new",
+            a_body_without_capability_refuses_before_session_new,
+        ),
+        (
+            "a_changed_body_applies_to_the_next_spawn_only",
+            a_changed_body_applies_to_the_next_spawn_only,
+        ),
+        (
+            "a_pinned_bad_body_reports_its_clause",
+            a_pinned_bad_body_reports_its_clause,
+        ),
+        (
+            "a_rejected_body_reports_only_the_code",
+            a_rejected_body_reports_only_the_code,
+        ),
+        (
+            "an_excluded_or_unqualified_binding_is_never_inspected",
+            an_excluded_or_unqualified_binding_is_never_inspected,
+        ),
+        (
+            "an_unrunnable_body_skips_to_the_next_binding",
+            an_unrunnable_body_skips_to_the_next_binding,
+        ),
+        (
+            "another_version_or_a_rejected_initialize_starts_no_prompt",
+            another_version_or_a_rejected_initialize_starts_no_prompt,
+        ),
+        (
+            "body_failure_classes_map_to_their_fixed_text",
+            body_failure_classes_map_to_their_fixed_text,
         ),
     ];
     if !ignored {
