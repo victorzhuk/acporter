@@ -170,14 +170,16 @@ Leave agy, omp, and dsh registrations on the bare `stdio-bridge` launch. For thi
 
 ### Seed selection proof
 
-Agree on the expected source and model for each probe before running it. Run the probes from one disposable workspace. For each seeded dsh binding, use the unscoped command below with `role` set to the catalog name. This verifies dsh wins the configured priority. For each seeded droid binding, use the explicitly pinned command.
+Run the probes from one disposable workspace. Use the approved installed registry from steps 9 and 10. For each seeded dsh binding, use the unscoped command below with `role` set to the catalog name. This verifies dsh wins the configured priority. For each seeded droid binding, use the explicitly pinned command.
 
 ```sh
 acporter --json spawn --agent "$role" 'Reply with the single word OK. Do not use tools.'
 acporter --json spawn --agent "$role" --source droid 'Reply with the single word OK. Do not use tools.'
 ```
 
-For each returned `handle`, use `acporter --json status "$handle"` from the same workspace. Require the expected `agent`, `source`, and confirmed `model`. Close every returned handle with `acporter close "$handle"`, even on a mismatch. A complete seed has 13 successful dsh probes and four successful droid probes. Report omissions and unverified selections explicitly.
+Require a successful ACP-confirmed launch with the configured selections for each probe. For each returned `handle`, use `acporter --json status "$handle"` from the same workspace. Require the expected `agent` and `source`. Record the dsh model as `not requested`. For droid, require the expected confirmed model label in status if the label is on the publication allowlist. If the confirmed label is outside the allowlist, record the droid status model as `not published`. A `null` status model alone does not indicate refusal.
+
+Close every returned handle with `acporter close "$handle"`, even on a mismatch. A complete seed has 13 successful dsh probes and four successful droid probes. Report omissions and unverified selections explicitly.
 
 If a provider refuses a selection, report the refusal and the binding. Do not accept the failed rollout. Apply steps 11 and 12. After verified recovery, remove the refused binding in one corrected installation round, starting with a new private candidate and fresh approval. Omit and report any role or alias left without a valid binding. Repeat verification on the corrected rollout. If the corrected round fails, recover and report the blocker.
 
