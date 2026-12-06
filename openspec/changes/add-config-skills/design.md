@@ -122,15 +122,13 @@ Seed the 13 writable roles: `z-coder`, `z-debugger`, `z-docs`, `z-go-coder`, `z-
 
 Omit and report the 12 read-only roles: `z-architect`, `z-market`, `z-qa-tester`, `z-researcher`, `z-review-arch`, `z-review-general`, `z-review-perf`, `z-review-qa`, `z-review-quality`, `z-review-sec`, `z-review-ux`, and `z-scout`. The installed Codex build has no current read-only qualification. Repeat qualification separately before seeding these roles. Never advertise an empty or unverified role.
 
-Writable roles retain their intended dsh bindings and may use the following additional ordered bindings:
-
-- `z-coder`, `z-go-coder`, `z-rust-coder`, and `z-ts-coder`: droid with `body` set to the absolute path of the matching role file. Use `[{ id = "autonomy_level", value = "auto-medium" }, { id = "model", name = "Sonnet 5.5" }, { id = "reasoning_effort", name = "High" }]`.
+Writable roles retain their intended dsh bindings. Omit and report the four droid coder bindings on installed droid 1.28.0 because `droid exec --output-format acp` does not advertise `agentCapabilities.sessionCapabilities.systemPrompt`; a body-bearing binding is not runnable. Do not substitute a body-less droid binding that would label a role-less worker with the catalog agent name.
 
 `reviewer`, `plan-reviewer`, and `architect` are read-only aliases. Each is omitted if its target role is absent or no qualified binding remains. The seed must not use agy `Default` or `Plan`, droid `normal` or `spec`, a prompt, or a successful control RPC as confinement evidence.
 
 Create `[fleets.droid]` with `sources = ["dsh", "codex", "agy", "omp"]` and `[fleets.codex]` with `sources = ["dsh", "droid", "agy", "omp"]`. Omit their agent lists. Keep agy, omp, and dsh registrations on the built-in `default` fleet. Edit only `mcpServers.acporter.args` in `~/.factory/mcp.json` to `["stdio-bridge", "--fleet", "droid"]`. Do not run `droid mcp add`. Set Codex `[mcp_servers.acporter]` args to `["stdio-bridge", "--fleet", "codex"]`. Preserve its `env` and `tool_timeout_sec = 1865`.
 
-After installation, run one positive spawn per seeded dsh binding and one explicitly pinned spawn per droid binding from the approved installed registry. Require ACP confirmation of the exact configured bundle before the first prompt. Verify the selected agent and source in status. Record the dsh model as not requested. Record the droid status model as not published when the confirmed label is outside the publication allowlist; successful launch against the approved registry is the selection evidence. A null status model alone is not a provider refusal. Close each session. If ACP refuses a selection, report and remove that binding through one corrected installation round with fresh approval.
+After installation, run one positive spawn per seeded dsh binding from the approved installed registry. Require ACP confirmation of the exact configured bundle before the first prompt. Verify the selected agent and source in status. Record the dsh model as not requested. Report omitted droid bindings and do not run pinned droid probes. A null status model alone is not a provider refusal. Close each session. If ACP refuses a selection, report and remove that binding through one corrected installation round with fresh approval.
 
 ## Risks / Trade-offs
 
