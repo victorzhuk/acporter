@@ -143,7 +143,7 @@ The bridge and daemon SHALL bound input and output and remain responsive to canc
 
 ### Requirement: Offline CLI help
 
-The CLI SHALL offer root and command help on stdout without the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known. Help SHALL cover board and mirror commands, agent catalog and spawn, fleet selection, analyst commands, and telemetry registration. The mirror's existing command-specific `--json` form SHALL NOT introduce a global alias.
+The CLI SHALL offer root and command help on stdout without the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known. Help SHALL cover board and mirror commands, agent catalog and spawn, fleet selection, analyst commands, telemetry registration, and offline config check. The mirror's existing command-specific `--json` form SHALL NOT introduce a global alias.
 
 #### Scenario: Root and command help
 
@@ -181,6 +181,12 @@ The CLI SHALL offer root and command help on stdout without the daemon, a parent
 - **WHEN** the operator requests root help or help for `telemetry`, `history`, `events`, `telemetry-bridge`, or telemetry setup
 - **THEN** offline help lists the applicable command and its options
 - **AND** existing help topics and flag-looking prompt data remain unchanged
+
+#### Scenario: Config check help
+
+- **WHEN** the operator invokes `config -h`, `config --help`, `config check -h`, `config check --help`, `help config`, or `help config check`
+- **THEN** the CLI prints the same offline help page on stdout and exits 0 with no stderr
+- **AND** the page shows `acporter config check [--file PATH]`, the global JSON form, and the calling-process PATH limitation
 
 ### Requirement: CLI result destinations
 
@@ -380,3 +386,27 @@ Single-handle status SHALL carry the last completed result at `sessions[0].turnT
 
 - **WHEN** a client connected to a daemon without turn telemetry spawns, sends, or queries status
 - **THEN** results omit `turnTelemetry`, the client accepts them, and every existing field is unchanged
+
+### Requirement: Config check result destinations
+
+The CLI SHALL accept only the global `--json` prefix for configuration checks. It SHALL preserve the predecessor CLI help and result contracts.
+
+#### Scenario: Config JSON output
+
+- **WHEN** the operator invokes `acporter --json config check [--file PATH]`
+- **THEN** stdout contains one compact JSON value and one terminating newline
+- **AND** a valid check exits 0 and an invalid, untrusted, or explicitly missing file exits 1
+- **AND** stderr is empty in both cases
+
+#### Scenario: Config human output
+
+- **WHEN** the operator invokes `acporter config check [--file PATH]`
+- **THEN** success writes the agent table, sources, fleets, telemetry export, and warnings to stdout with no stderr
+- **AND** failure exits 1 with no stdout and writes `acporter: config check: <text>` on stderr
+
+#### Scenario: Config invalid invocation
+
+- **WHEN** an operator repeats `--json`, places it after the command, or supplies invalid arguments
+- **THEN** the CLI exits 2 before connecting and preserves the predecessor usage diagnostic contract
+- **AND** a config usage error writes `acporter: invalid arguments. Usage: acporter config check [--file PATH]. See 'acporter config --help'.` on stderr with no stdout
+- **AND** the global JSON scope diagnostic lists `config`
