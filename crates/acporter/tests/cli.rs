@@ -17,6 +17,7 @@ const SWARM_SETUP: &str = "acporter swarm-setup --conversation <ID> [--app-data-
 const BRIDGE: &str = "acporter stdio-bridge [--fleet <NAME>]";
 const SETUP: &str =
     "acporter setup <HOST> [--profile <NAME>] [--telemetry | --fleet <NAME>] [--verify]";
+const CONFIG: &str = "acporter config check [--file PATH]";
 const TELEMETRY: &str = "acporter telemetry [--all | --workspace <PATH>]";
 const HISTORY: &str = "acporter history [--all | --workspace <PATH>] [--source <S>] [--agent <A>] [--controller <C>] [--from <MIN>] [--to <MIN>] [--limit <N>] [--cursor <T>]";
 const EVENTS: &str = "acporter events [--all | --workspace <PATH>] [--from <MS>] [--to <MS>] [--source <S>] [--agent <A>] [--controller <C>] [--instance <I>] [--worker <N>] [--kind <K>] [--limit <N>] [--cursor <T>]";
@@ -383,6 +384,7 @@ fn every_command_has_a_help_page() {
         ("events", EVENTS, "--instance I"),
         ("telemetry-bridge", TELEMETRY_BRIDGE, "acp_events"),
         ("setup", SETUP, "--verify"),
+        ("config", CONFIG, "--file"),
         ("install", INSTALL, "--unit <PATH>"),
         ("gate", GATE, "--env NAME"),
     ] {
@@ -511,7 +513,7 @@ fn the_global_json_prefix_dispatches_the_session_command() {
 
 #[test]
 fn the_global_json_prefix_stays_scoped() {
-    let scope = "acporter: --json applies only to spawn, send, status, close, agents, telemetry, history, events. Run 'acporter --help'.\n";
+    let scope = "acporter: --json applies only to spawn, send, status, close, agents, config, telemetry, history, events. Run 'acporter --help'.\n";
     for args in [
         vec!["--json"],
         vec!["--json", "help"],
@@ -1619,5 +1621,612 @@ fn a_daemon_without_fleets_refuses_before_writing() {
     assert!(
         requests[0].get("fleet").is_none(),
         "no scoped frame was written"
+    );
+}
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+/// A 0600 registry file in a 0700 directory, as the trust check requires.
+fn config_fixture(content: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, content).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    (dir, path)
+}
+
+/// Plants a trusted `acporter/config.toml` under `root` after `nest`.
+fn planted_config(root: &Path, nest: &[&str], content: &str) {
+    let mut dir = root.to_path_buf();
+    for part in nest {
+        dir.push(part);
+    }
+    dir.push("acporter");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, content).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Runs the binary with a cleared environment plus `env`; `config check`
+/// must stay offline, so no daemon is reachable in any of these runs.
+fn run_config(args: &[&str], env: &[(&str, &OsString)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_acporter"));
+    command.args(args).env_clear();
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+fn assert_config_ok(output: &Output) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice(&output.stdout).expect("the report is one JSON line")
+}
+
+fn human_lines(expected: &[&str]) -> String {
+    let mut text = expected.join("\n");
+    text.push('\n');
+    text
+}
+
+#[test]
+fn config_check_reports_the_packaged_defaults() {
+    let output = run(&["--json", "config", "check"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"ok\":true,\"sources\":[\"agy\",\"droid\",\"dsh\",\"omp\"],\"agents\":[],\"fleets\":[{\"name\":\"default\",\"configured\":{\"agents\":null,\"sources\":null},\"effective\":{\"agents\":0,\"sources\":4}}],\"telemetry\":{\"export\":\"noop\"},\"warnings\":[\"PATH is not set; PATH-relative executables were not checked\"]}\n",
+    );
+
+    let human = run(&["config", "check"]);
+    assert_eq!(human.status.code(), Some(0));
+    assert!(human.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&human.stdout),
+        human_lines(&[
+            "No agents are defined.",
+            "Sources: agy, droid, dsh, omp",
+            "Fleets:",
+            "  default  agents all  sources all  effective 0 agents, 4 sources",
+            "Telemetry export: noop",
+            "Warnings:",
+            "  PATH is not set; PATH-relative executables were not checked",
+        ]),
+    );
+}
+
+#[test]
+fn config_check_reports_a_candidate_file() {
+    let (dir, path) = config_fixture(
+        "[sources.alpha]\ncommand = \"/nonexistent/acporter-fixture-alpha\"\n\n\
+         [sources.beta]\ncommand = \"acporter-fixture-beta\"\n\n\
+         [[agent]]\nname = \"sleeper\"\ndescription = \"Fixture sleeper\"\ndisabled = true\n\n\
+         [[agent.bind]]\nsource = \"alpha\"\n\n\
+         [[agent.bind.set]]\nid = \"role\"\nvalue = \"sleeper\"\n\n\
+         [[agent]]\nname = \"writer\"\ndescription = \"Fixture writer\"\n\n\
+         [[agent.bind]]\nsource = \"alpha\"\nbody = \"/tmp/roles/writer.md\"\n\
+         [agent.bind.env]\nFIXTURE_TOKEN = \"s3cret-value\"\n\n\
+         [[agent.bind.set]]\nid = \"role\"\nvalue = \"writer\"\n\n\
+         [[agent.bind]]\nsource = \"beta\"\n\n\
+         [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n\n\
+         [fleets.narrow]\nsources = [\"beta\"]\n\n\
+         [fleets.open]\ndescription = \"Everything admitted\"\n\n\
+         [fleets.shut]\nagents = []\nsources = []\n\n\
+         [fleets.unbound]\nsources = [\"agy\"]\n",
+    );
+    let empty = tempfile::tempdir().unwrap();
+    let search = OsString::from(empty.path().as_os_str());
+    let file = path.to_str().unwrap();
+
+    let output = run_config(
+        &["--json", "config", "check", "--file", file],
+        &[("PATH", &search)],
+    );
+    let report = assert_config_ok(&output);
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(
+        report["sources"],
+        json!(["agy", "alpha", "beta", "droid", "dsh", "omp"])
+    );
+    let agents = report["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0]["name"], json!("sleeper"));
+    assert_eq!(agents[0]["disabled"], json!(true));
+    assert_eq!(agents[0]["eligible"], json!(false));
+    assert_eq!(agents[0]["binds"], json!([{ "source": "alpha", "set": [{ "id": "role", "value": "sleeper" }] }]));
+    assert_eq!(agents[1]["name"], json!("writer"));
+    assert_eq!(agents[1]["readOnly"], json!(false));
+    assert_eq!(agents[1]["eligible"], json!(true));
+    assert_eq!(
+        agents[1]["binds"],
+        json!([
+            {
+                "source": "alpha",
+                "set": [{ "id": "role", "value": "writer" }],
+                "body": "/tmp/roles/writer.md",
+                "env": ["FIXTURE_TOKEN"],
+            },
+            {
+                "source": "beta",
+                "set": [{ "id": "mode", "name": "Read-only" }],
+            },
+        ])
+    );
+    let fleets = report["fleets"].as_array().unwrap();
+    let names: Vec<_> = fleets
+        .iter()
+        .map(|fleet| fleet["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default", "narrow", "open", "shut", "unbound"]);
+    assert_eq!(
+        fleets[0]["configured"],
+        json!({ "agents": null, "sources": null })
+    );
+    assert_eq!(fleets[0]["effective"], json!({ "agents": 1, "sources": 6 }));
+    assert_eq!(fleets[1]["configured"], json!({ "agents": null, "sources": 1 }));
+    assert_eq!(fleets[1]["effective"], json!({ "agents": 1, "sources": 1 }));
+    assert_eq!(
+        fleets[2]["configured"],
+        json!({ "agents": null, "sources": null })
+    );
+    assert_eq!(fleets[2]["effective"], json!({ "agents": 1, "sources": 6 }));
+    assert_eq!(fleets[3]["configured"], json!({ "agents": 0, "sources": 0 }));
+    assert_eq!(fleets[3]["effective"], json!({ "agents": 0, "sources": 0 }));
+    // `unbound` omits the agents list but admits only agy, which no
+    // agent binds: the omission alone yields no effective agents.
+    assert_eq!(fleets[4]["configured"], json!({ "agents": null, "sources": 1 }));
+    assert_eq!(fleets[4]["effective"], json!({ "agents": 0, "sources": 1 }));
+    assert_eq!(report["telemetry"], json!({ "export": "noop" }));
+    assert_eq!(
+        report["warnings"],
+        json!([
+            "agent sleeper: source alpha executable not found",
+            "agent writer: source alpha executable not found",
+            "agent writer: source beta executable not found",
+            "source agy executable not found",
+            "source droid executable not found",
+            "source dsh executable not found",
+            "source omp executable not found",
+        ])
+    );
+
+    let human = run_config(&["config", "check", "--file", file], &[("PATH", &search)]);
+    assert_eq!(human.status.code(), Some(0));
+    assert!(human.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&human.stdout),
+        human_lines(&[
+            "AGENT    STATE     BINDINGS     DESCRIPTION",
+            "sleeper  disabled  alpha        Fixture sleeper",
+            "writer   enabled   alpha, beta  Fixture writer",
+            "Sources: agy, alpha, beta, droid, dsh, omp",
+            "Fleets:",
+            "  default  agents all  sources all  effective 1 agents, 6 sources",
+            "  narrow   agents all  sources 1  effective 1 agents, 1 sources",
+            "  open     agents all  sources all  effective 1 agents, 6 sources",
+            "  shut     agents 0  sources 0  effective 0 agents, 0 sources",
+            "  unbound  agents all  sources 1  effective 0 agents, 1 sources",
+            "Telemetry export: noop",
+            "Warnings:",
+            "  agent sleeper: source alpha executable not found",
+            "  agent writer: source alpha executable not found",
+            "  agent writer: source beta executable not found",
+            "  source agy executable not found",
+            "  source droid executable not found",
+            "  source dsh executable not found",
+            "  source omp executable not found",
+        ]),
+    );
+    drop(dir);
+}
+
+#[test]
+fn config_check_reports_telemetry_export() {
+    let (dir, path) = config_fixture("[telemetry]\nexport = \"otlp\"\n");
+    let empty = tempfile::tempdir().unwrap();
+    let search = OsString::from(empty.path().as_os_str());
+    let file = path.to_str().unwrap();
+
+    let output = run_config(
+        &["--json", "config", "check", "--file", file],
+        &[("PATH", &search)],
+    );
+    assert_eq!(assert_config_ok(&output)["telemetry"], json!({ "export": "otlp" }));
+
+    let human = run_config(&["config", "check", "--file", file], &[("PATH", &search)]);
+    assert_eq!(human.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("Telemetry export: otlp"), "{stdout}");
+    drop(dir);
+}
+
+#[test]
+fn config_check_rejects_a_missing_explicit_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent.toml");
+    let missing = format!("{}: registry file does not exist", absent.display());
+
+    let output = run_config(
+        &["--json", "config", "check", "--file", absent.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{{\"ok\":false,\"error\":\"{missing}\"}}\n"),
+    );
+
+    let human = run_config(
+        &["config", "check", "--file", absent.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(human.status.code(), Some(1));
+    assert!(human.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&human.stderr),
+        format!("acporter: config check: {missing}\n"),
+    );
+
+    // A flag-looking operand stays file data.
+    let output = run_config(&["--json", "config", "check", "--file", "-x"], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"ok\":false,\"error\":\"-x: registry file does not exist\"}\n",
+    );
+
+    // A non-UTF-8 path is preserved, lossily displayed.
+    let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .args(["--json", "config", "check", "--file"])
+        .arg(OsString::from(OsStr::from_bytes(b"\xff")))
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["error"],
+        json!(format!(
+            "{}: registry file does not exist",
+            Path::new(OsStr::from_bytes(b"\xff")).display()
+        )),
+    );
+}
+
+#[test]
+fn config_check_rejects_invalid_content() {
+    let (dir, path) = config_fixture("[sources.bad\ncommand = \"/x\"\n");
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], json!(false));
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(&format!("{}: ", path.display())),
+        "{error}"
+    );
+    assert!(error.contains("malformed registry at line"), "{error}");
+    drop(dir);
+}
+
+#[test]
+fn config_check_rejects_an_untrusted_file() {
+    let (dir, path) = config_fixture("[sources.ok]\ncommand = \"/bin/true\"\n");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["error"],
+        json!(format!(
+            "{}: untrusted registry: writable by another user",
+            path.display()
+        )),
+    );
+    drop(dir);
+}
+
+#[test]
+fn config_check_resolves_the_implicit_path() {
+    let home = tempfile::tempdir().unwrap();
+    planted_config(
+        home.path(),
+        &[".config"],
+        "[sources.homeonly]\ncommand = \"/bin/true\"\n",
+    );
+    let xdg = tempfile::tempdir().unwrap();
+    planted_config(xdg.path(), &[], "[sources.xdgonly]\ncommand = \"/bin/true\"\n");
+    let empty = tempfile::tempdir().unwrap();
+    let search = OsString::from(empty.path().as_os_str());
+    let home_var = OsString::from(home.path().as_os_str());
+    let xdg_var = OsString::from(xdg.path().as_os_str());
+    let relative = OsString::from("relative/config");
+
+    let sources = |output: &Output| -> Vec<String> {
+        let report = assert_config_ok(output);
+        report["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // An absolute XDG_CONFIG_HOME wins over HOME.
+    let output = run_config(
+        &["--json", "config", "check"],
+        &[
+            ("HOME", &home_var),
+            ("XDG_CONFIG_HOME", &xdg_var),
+            ("PATH", &search),
+        ],
+    );
+    let found = sources(&output);
+    assert!(found.contains(&"xdgonly".to_owned()), "{found:?}");
+    assert!(!found.contains(&"homeonly".to_owned()), "{found:?}");
+
+    // A relative XDG_CONFIG_HOME falls back to an absolute HOME.
+    let output = run_config(
+        &["--json", "config", "check"],
+        &[
+            ("HOME", &home_var),
+            ("XDG_CONFIG_HOME", &relative),
+            ("PATH", &search),
+        ],
+    );
+    let found = sources(&output);
+    assert!(found.contains(&"homeonly".to_owned()), "{found:?}");
+    assert!(!found.contains(&"xdgonly".to_owned()), "{found:?}");
+
+    // Neither variable resolves: the packaged defaults are checked.
+    let output = run_config(
+        &["--json", "config", "check"],
+        &[("XDG_CONFIG_HOME", &relative), ("PATH", &search)],
+    );
+    assert_eq!(sources(&output), ["agy", "droid", "dsh", "omp"]);
+}
+
+#[test]
+fn config_check_warns_about_missing_executables() {
+    let empty = tempfile::tempdir().unwrap();
+    let search = OsString::from(empty.path().as_os_str());
+    let warnings = |output: &Output| -> Vec<String> {
+        let report = assert_config_ok(output);
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|warning| warning.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // An unreferenced source with a missing absolute command.
+    let (dir, path) =
+        config_fixture("[sources.absent]\ncommand = \"/nonexistent/acporter-absent-cmd\"\n");
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[("PATH", &search)],
+    );
+    assert_eq!(
+        warnings(&output),
+        [
+            "source absent executable not found",
+            "source agy executable not found",
+            "source droid executable not found",
+            "source dsh executable not found",
+            "source omp executable not found",
+        ],
+    );
+    drop(dir);
+
+    // A PATH-relative command resolves against the entries.
+    let (dir, path) = config_fixture("[sources.rel]\ncommand = \"acporter-rel-cmd\"\n");
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[("PATH", &search)],
+    );
+    assert_eq!(
+        warnings(&output),
+        [
+            "source agy executable not found",
+            "source droid executable not found",
+            "source dsh executable not found",
+            "source omp executable not found",
+            "source rel executable not found",
+        ],
+    );
+    drop(dir);
+
+    // An empty PATH entry stops the relative checks but not the
+    // absolute ones.
+    let (dir, path) = config_fixture(
+        "[sources.absent]\ncommand = \"/nonexistent/acporter-absent-cmd\"\n\n\
+         [sources.rel]\ncommand = \"acporter-rel-cmd\"\n",
+    );
+    let broken = OsString::from(format!("{}::", empty.path().display()));
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[("PATH", &broken)],
+    );
+    assert_eq!(
+        warnings(&output),
+        [
+            "PATH entry 1 is empty or relative; PATH-relative executables were not checked",
+            "source absent executable not found",
+        ],
+    );
+    drop(dir);
+
+    // Eligibility ignores executable availability.
+    let (dir, path) = config_fixture(
+        "[sources.absent]\ncommand = \"/nonexistent/acporter-absent-cmd\"\n\n\
+         [[agent]]\nname = \"hoper\"\ndescription = \"Fixture hoper\"\n\n\
+         [[agent.bind]]\nsource = \"absent\"\n\n\
+         [[agent.bind.set]]\nid = \"task\"\nvalue = \"hope\"\n",
+    );
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[("PATH", &search)],
+    );
+    let report = assert_config_ok(&output);
+    assert_eq!(report["agents"][0]["eligible"], json!(true));
+    drop(dir);
+
+    // No PATH at all: relative commands are skipped, absolute ones are
+    // still checked.
+    let (dir, path) =
+        config_fixture("[sources.absent]\ncommand = \"/nonexistent/acporter-absent-cmd\"\n");
+    let output = run_config(
+        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(
+        warnings(&output),
+        [
+            "PATH is not set; PATH-relative executables were not checked",
+            "source absent executable not found",
+        ],
+    );
+    drop(dir);
+}
+
+#[test]
+fn config_check_keeps_secrets_out_of_its_output() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body = body_dir.path().join("writer.md");
+    fs::write(&body, "s3cret-body-content\n").unwrap();
+    let (dir, path) = config_fixture(&format!(
+        "[sources.secret]\ncommand = \"/nonexistent/acporter-secret-cmd\"\n\
+         args = [\"--token\", \"s3cret-args-value\"]\n\n\
+         [[agent]]\nname = \"keeper\"\ndescription = \"Fixture keeper\"\n\n\
+         [[agent.bind]]\nsource = \"secret\"\nbody = \"{}\"\n\
+         [agent.bind.env]\nFIXTURE_SECRET_NAME = \"s3cret-env-value\"\n\n\
+         [[agent.bind.set]]\nid = \"task\"\nvalue = \"keeper\"\n",
+        body.display()
+    ));
+    let empty = tempfile::tempdir().unwrap();
+    let search = OsString::from(empty.path().as_os_str());
+    let file = path.to_str().unwrap();
+
+    let json = run_config(
+        &["--json", "config", "check", "--file", file],
+        &[("PATH", &search)],
+    );
+    assert_eq!(json.status.code(), Some(0));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&json.stdout),
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert!(!text.contains("s3cret-args-value"), "{text}");
+    assert!(!text.contains("s3cret-env-value"), "{text}");
+    assert!(!text.contains("s3cret-body-content"), "{text}");
+    assert!(text.contains(&body.display().to_string()), "{text}");
+    assert!(text.contains("FIXTURE_SECRET_NAME"), "{text}");
+
+    let human = run_config(&["config", "check", "--file", file], &[("PATH", &search)]);
+    assert_eq!(human.status.code(), Some(0));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&human.stdout),
+        String::from_utf8_lossy(&human.stderr)
+    );
+    assert!(!text.contains("s3cret-args-value"), "{text}");
+    assert!(!text.contains("s3cret-env-value"), "{text}");
+    assert!(!text.contains("s3cret-body-content"), "{text}");
+    drop(dir);
+}
+
+#[test]
+fn config_check_usage_errors() {
+    for args in [
+        vec!["config"],
+        vec!["config", "bogus"],
+        vec!["config", "-h", "extra"],
+        vec!["config", "check", "--file"],
+        vec!["config", "check", "--file", "a", "--file", "b"],
+        vec!["config", "check", "--file", "a", "b"],
+        vec!["config", "check", "extra"],
+        vec!["config", "check", "--json"],
+    ] {
+        assert_usage(&args, &usage_line(CONFIG, "config"));
+    }
+}
+
+#[test]
+fn config_check_help_forms() {
+    let page = run(&["help", "config"]);
+    assert_eq!(
+        page.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&page.stderr)
+    );
+    assert!(page.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&page.stdout);
+    assert!(
+        stdout.starts_with("Usage: acporter config check [--file PATH]\n\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("acporter --json config check [--file PATH]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Executable checks use the calling process's PATH"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Example:"), "{stdout}");
+    assert!(stdout.ends_with('\n'), "{stdout}");
+    assert!(!stdout.ends_with("\n\n"), "{stdout}");
+
+    for args in [
+        vec!["config", "-h"],
+        vec!["config", "--help"],
+        vec!["config", "check", "-h"],
+        vec!["config", "check", "--help"],
+        vec!["help", "config", "check"],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            stdout,
+            "{args:?}"
+        );
+    }
+
+    let root = run(&["--help"]);
+    let root = String::from_utf8_lossy(&root.stdout);
+    assert!(
+        root.contains("\n  config   Check a registry configuration offline."),
+        "{root}"
+    );
+    assert!(
+        root.contains("agents, config, telemetry, history, events"),
+        "{root}"
     );
 }

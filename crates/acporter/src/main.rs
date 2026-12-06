@@ -2,6 +2,7 @@ mod analyst;
 mod board;
 mod cli;
 mod client;
+mod config;
 mod daemon;
 mod endpoint;
 mod gate;
@@ -48,6 +49,7 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         return cli::print_result(&page);
     }
     match name {
+        "config" => config::run(rest, json),
         "daemon" => daemon::run(rest),
         "gate" => gate::run(rest),
         "install" => install::run(rest),
@@ -83,9 +85,10 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     }
 }
 
-/// Reserves the global `--json` prefix for the five one-shot session
-/// commands and the three analyst reads: repeat it, aim it at another
-/// command, or give it nothing to aim at, and the command never runs.
+/// Reserves the global `--json` prefix for the six one-shot commands
+/// (`config` included) and the three analyst reads: repeat it, aim it at
+/// another command, or give it nothing to aim at, and the command never
+/// runs.
 fn global_json<'a>(
     name: &'a str,
     rest: &'a [OsString],
@@ -105,7 +108,8 @@ fn global_json<'a>(
     };
     if !matches!(
         command,
-        "spawn" | "send" | "status" | "close" | "agents" | "telemetry" | "history" | "events"
+        "spawn" | "send" | "status" | "close" | "agents" | "config" | "telemetry" | "history"
+            | "events"
     ) {
         return Err((2, help::JSON_SCOPE.to_owned()));
     }
@@ -117,8 +121,10 @@ fn main() -> ExitCode {
     let code = match run(&args) {
         Ok(()) => 0,
         Err((code, message)) => {
-            let flat = message.replace(['\n', '\r'], " ");
-            eprintln!("acporter: {}", clean(&flat));
+            if !message.is_empty() {
+                let flat = message.replace(['\n', '\r'], " ");
+                eprintln!("acporter: {}", clean(&flat));
+            }
             code
         }
     };

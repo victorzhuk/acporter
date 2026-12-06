@@ -20,6 +20,7 @@ Sessions:
   board   Open the live terminal board for this directory.
 
 Setup and service:
+  config   Check a registry configuration offline.
   setup    Print registration steps or verify a parent host.
   daemon   Run the daemon that owns the sessions and the socket.
   install  Install a tagged release binary and its user unit.
@@ -40,7 +41,7 @@ Options:
   -h, --help  Show this page; 'acporter help COMMAND' shows one command.
   --version   Print the version and exit.
   --json      Force machine output for spawn, send, status, close,
-              agents, telemetry, history, events.
+              agents, config, telemetry, history, events.
 
 Next steps:
   acporter setup codex
@@ -56,7 +57,7 @@ pub(crate) const MISSING: &str = "missing command. Run 'acporter --help'.";
 /// `acporter:` body when the global machine-output prefix aims at a
 /// command without machine output, or at nothing.
 pub(crate) const JSON_SCOPE: &str =
-    "--json applies only to spawn, send, status, close, agents, telemetry, history, events. Run 'acporter --help'.";
+    "--json applies only to spawn, send, status, close, agents, config, telemetry, history, events. Run 'acporter --help'.";
 
 /// `acporter:` body for a repeated global machine-output prefix.
 pub(crate) const JSON_REPEATED: &str = "--json given more than once. Run 'acporter --help'.";
@@ -67,7 +68,7 @@ struct Command {
     body: &'static str,
 }
 
-const COMMANDS: [Command; 17] = [
+const COMMANDS: [Command; 18] = [
     Command {
         name: "daemon",
         synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
@@ -289,6 +290,34 @@ Example:
   acporter setup droid",
     },
     Command {
+        name: "config",
+        synopsis: "acporter config check [--file PATH]",
+        body: "Check a registry configuration offline: the agent catalog, the
+fleets, the telemetry export mode and the executable warnings. The
+check never contacts the daemon or the telemetry store.
+
+Without '--file' the user registry is checked:
+$XDG_CONFIG_HOME/acporter/config.toml, else
+$HOME/.config/acporter/config.toml; a missing file checks the
+packaged defaults. An explicit file must be a trusted registry:
+owned by this user and not writable by group or others, in a
+directory under the same rule.
+
+  --file <PATH>  Check this file instead of the user registry.
+
+Machine output:
+'acporter --json config check [--file PATH]' prints one compact
+JSON line with 'ok', the catalog, the fleet counts, the telemetry
+export mode and the warnings.
+
+Executable checks use the calling process's PATH. The daemon uses
+its user service's PATH.
+
+Example:
+  acporter config check
+  acporter --json config check --file ./candidate.toml",
+    },
+    Command {
         name: "install",
         synopsis: "acporter install <TAG> --unit <PATH>",
         body: "Install a tagged release binary and its user unit for this
@@ -465,6 +494,10 @@ pub(crate) fn command(args: &[OsString]) -> Result<(), (i32, String)> {
             },
             None => Err((2, unknown(None))),
         },
+        [name, sub] if name.to_str() == Some("config") && sub.to_str() == Some("check") => {
+            let page = page("config").expect("config has a help page");
+            cli::print_result(&page)
+        }
         _ => Err((2, ROOT_USAGE.to_owned())),
     }
 }

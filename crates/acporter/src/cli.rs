@@ -415,7 +415,7 @@ const AGENT_COLUMNS: [&str; 4] = ["AGENT", "STATE", "BINDINGS", "DESCRIPTION"];
 
 /// The agent catalog as a compact table with the sources line; any
 /// other shape keeps its JSON so nothing is invented.
-fn agents_table(value: &Value) -> String {
+pub(crate) fn agents_table(value: &Value) -> String {
     let Some(agents) = value.get("agents").and_then(Value::as_array) else {
         return json_line(value);
     };

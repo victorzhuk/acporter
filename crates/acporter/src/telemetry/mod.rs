@@ -1638,7 +1638,7 @@ fn push_metric(
     });
 }
 
-fn export_mode(mode: Export) -> &'static str {
+pub(crate) fn export_mode(mode: Export) -> &'static str {
     match mode {
         Export::Noop => "noop",
         Export::Otlp => "otlp",

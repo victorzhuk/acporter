@@ -1954,7 +1954,7 @@ fn fault_frame(id: u64, fault: &Fault) -> String {
 /// enabled agents the fleet admits survive, and only bindings to sources
 /// the fleet admits that pass the same qualified rule; a row without a
 /// surviving binding is dropped, and its `eligible` is exactly `true`.
-fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
+pub(crate) fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
     let agents = registry
         .agents()
         .filter(|agent| match fleet {

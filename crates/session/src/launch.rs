@@ -79,7 +79,7 @@ pub fn command_with(
 }
 
 /// Resolves the executable of source `name` without building a command.
-pub(crate) fn resolvable(
+pub fn resolvable(
     registry: &Registry,
     name: &str,
     search_path: &OsStr,
