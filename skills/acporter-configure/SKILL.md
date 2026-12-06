@@ -132,20 +132,9 @@ Keep `[sources.dsh]` and `[sources.codex]` byte for byte. Preserve other source 
 
 Read each description from the frontmatter of `~/.agents/agents/<NAME>.md`. Join continuation lines with one space. Skip and report a missing file or a description that cannot meet the schema. Do not recreate an absent role through an alias.
 
-Set the first binding to `source = "dsh"` with `set = [{ id = "role", value = "<NAME>" }]`. For `z-coder`, `z-go-coder`, `z-rust-coder`, and `z-ts-coder`, add a second binding:
+Give each seeded role one binding: `source = "dsh"` with `set = [{ id = "role", value = "<NAME>" }]`.
 
-```toml
-[[agent.bind]]
-source = "droid"
-body = "/absolute/path/to/role.md"
-set = [
-  { id = "autonomy_level", value = "auto-medium" },
-  { id = "model", name = "Sonnet 5.5" },
-  { id = "reasoning_effort", name = "High" },
-]
-```
-
-Replace `body` with the absolute path to the matching `~/.agents/agents/<NAME>.md` file. Do not store a literal `~` in the registry.
+Omit and report the droid bindings for `z-coder`, `z-go-coder`, `z-rust-coder`, and `z-ts-coder`. In droid 1.28.0, `droid exec --output-format acp` lacks `systemPrompt` support and cannot pass the role prompt. Do not substitute bindings without `body`.
 
 Omit and report these 12 read-only roles until the installed build is qualified: `z-architect`, `z-market`, `z-qa-tester`, `z-researcher`, `z-review-arch`, `z-review-general`, `z-review-perf`, `z-review-qa`, `z-review-quality`, `z-review-sec`, `z-review-ux`, and `z-scout`. Omit and report `reviewer`, `plan-reviewer`, and `architect` when their targets are absent or unqualified.
 
@@ -170,16 +159,15 @@ Leave agy, omp, and dsh registrations on the bare `stdio-bridge` launch. For thi
 
 ### Seed selection proof
 
-Run the probes from one disposable workspace. Use the approved installed registry from steps 9 and 10. For each seeded dsh binding, use the unscoped command below with `role` set to the catalog name. This verifies dsh wins the configured priority. For each seeded droid binding, use the explicitly pinned command.
+Run the probes from one disposable workspace. Use the approved installed registry from steps 9 and 10. Run the unscoped command once per seeded role with `role` set to the catalog name. This verifies that the unscoped launch selects dsh.
 
 ```sh
 acporter --json spawn --agent "$role" 'Reply with the single word OK. Do not use tools.'
-acporter --json spawn --agent "$role" --source droid 'Reply with the single word OK. Do not use tools.'
 ```
 
-Require a successful ACP-confirmed launch with the configured selections for each probe. For each returned `handle`, use `acporter --json status "$handle"` from the same workspace. Require the expected `agent` and `source`. Record the dsh model as `not requested`. For droid, require the expected confirmed model label in status if the label is on the publication allowlist. If the confirmed label is outside the allowlist, record the droid status model as `not published`. A `null` status model alone does not indicate refusal.
+Require a successful ACP-confirmed launch with the configured selections for each probe. For each returned `handle`, use `acporter --json status "$handle"` from the same workspace. Require the expected `agent` and `source = "dsh"`. Record the dsh model as `not requested`. A `null` status model alone does not indicate refusal.
 
-Close every returned handle with `acporter close "$handle"`, even on a mismatch. A complete seed has 13 successful dsh probes and four successful droid probes. Report omissions and unverified selections explicitly.
+Close every returned handle with `acporter close "$handle"`, even on a mismatch. A complete seed has 13 successful dsh probes. Report the four omitted droid bindings, other omissions, and unverified selections.
 
 If a provider refuses a selection, report the refusal and the binding. Do not accept the failed rollout. Apply steps 11 and 12. After verified recovery, remove the refused binding in one corrected installation round, starting with a new private candidate and fresh approval. Omit and report any role or alias left without a valid binding. Repeat verification on the corrected rollout. If the corrected round fails, recover and report the blocker.
 
