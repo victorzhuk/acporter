@@ -130,7 +130,7 @@ Writable roles retain their intended dsh bindings and may use the following addi
 
 Create `[fleets.droid]` with `sources = ["dsh", "codex", "agy", "omp"]` and `[fleets.codex]` with `sources = ["dsh", "droid", "agy", "omp"]`. Omit their agent lists. Keep agy, omp, and dsh registrations on the built-in `default` fleet. Edit only `mcpServers.acporter.args` in `~/.factory/mcp.json` to `["stdio-bridge", "--fleet", "droid"]`. Do not run `droid mcp add`. Set Codex `[mcp_servers.acporter]` args to `["stdio-bridge", "--fleet", "codex"]`. Preserve its `env` and `tool_timeout_sec = 1865`.
 
-After installation, run one positive spawn per seeded dsh binding and one explicitly pinned spawn per droid binding. Verify the selected role, source, and confirmed model in status. Close each session. If a provider refuses a selection, report and remove that binding through one corrected installation round with fresh approval.
+After installation, run one positive spawn per seeded dsh binding and one explicitly pinned spawn per droid binding from the approved installed registry. Require ACP confirmation of the exact configured bundle before the first prompt. Verify the selected agent and source in status. Record the dsh model as not requested. Record the droid status model as not published when the confirmed label is outside the publication allowlist; successful launch against the approved registry is the selection evidence. A null status model alone is not a provider refusal. Close each session. If ACP refuses a selection, report and remove that binding through one corrected installation round with fresh approval.
 
 ## Risks / Trade-offs
 

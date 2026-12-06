@@ -25,7 +25,7 @@
 - [ ] 5.1 Run strict validation for `add-config-skills`. Verify that all scenarios pass validation.
 - [ ] 5.2 Run `acporter config check` on the live registry. Verify success and inspect every warning.
 - [ ] 5.3 Verify unqualified read-only agent pins to dsh, droid, and agy are denied without a prompt. Verify omitted aliases are not advertised.
-- [ ] 5.4 Verify every seeded dsh binding and each explicitly pinned droid binding. Verify selected source, agent, and confirmed model in status. Report refused selections and remove refused bindings in one corrected installation round.
+- [ ] 5.4 Verify every seeded dsh binding and each explicitly pinned droid binding. Require ACP-confirmed launch from the approved registry and verify agent and source in status. Record dsh model as not requested and droid status model as not published when the confirmed label is outside the publication allowlist. Report refused selections and remove refused bindings in one corrected installation round.
 - [ ] 5.5 From a droid controller session spawn writable `agent = "z-coder"` through MCP. Verify that `acp_telemetry` from an analyst host shows the agent.
  
 ## 6. Contract regression
