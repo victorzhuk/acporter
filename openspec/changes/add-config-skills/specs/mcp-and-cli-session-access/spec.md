@@ -45,8 +45,9 @@ The CLI SHALL offer root and command help on stdout without the daemon, a parent
 
 #### Scenario: Config check help
 
-- **WHEN** the operator requests help for `config` or `config check`
-- **THEN** the CLI prints the applicable offline synopsis
+- **WHEN** the operator invokes `config -h`, `config --help`, `config check -h`, `config check --help`, `help config`, or `help config check`
+- **THEN** the CLI prints the same offline help page on stdout and exits 0 with no stderr
+- **AND** the page shows `acporter config check [--file PATH]`, the global JSON form, and the calling-process PATH limitation
 
 ## ADDED Requirements
 
@@ -59,8 +60,17 @@ The CLI SHALL accept only the global `--json` prefix for configuration checks. I
 - **WHEN** the operator invokes `acporter --json config check [--file PATH]`
 - **THEN** stdout contains one compact JSON value and one terminating newline
 - **AND** a valid check exits 0 and an invalid, untrusted, or explicitly missing file exits 1
+- **AND** stderr is empty in both cases
+
+#### Scenario: Config human output
+
+- **WHEN** the operator invokes `acporter config check [--file PATH]`
+- **THEN** success writes the agent table, sources, fleets, telemetry export, and warnings to stdout with no stderr
+- **AND** failure exits 1 with no stdout and writes `acporter: config check: <text>` on stderr
 
 #### Scenario: Config invalid invocation
 
 - **WHEN** an operator repeats `--json`, places it after the command, or supplies invalid arguments
 - **THEN** the CLI exits 2 before connecting and preserves the predecessor usage diagnostic contract
+- **AND** a config usage error writes `acporter: invalid arguments. Usage: acporter config check [--file PATH]. See 'acporter config --help'.` on stderr with no stdout
+- **AND** the global JSON scope diagnostic lists `config`

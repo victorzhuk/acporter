@@ -15,6 +15,7 @@ The CLI SHALL validate a registry without contacting the daemon or disclosing se
 - **WHEN** an operator checks a valid trusted registry
 - **THEN** the CLI exits 0 and reports sources, agent bindings, fleet member counts, telemetry mode, and missing executable warnings
 - **AND** JSON output includes `ok`, `sources`, `agents`, `fleets`, `telemetry`, and `warnings`
+- **AND** binding rows include configured body paths and environment names without environment values, body contents, or source arguments
 
 #### Scenario: Invalid candidate
 
@@ -29,8 +30,11 @@ The CLI SHALL validate a registry without contacting the daemon or disclosing se
 
 #### Scenario: Missing executable
 
-- **WHEN** a valid agent binding references a source whose executable is absent from `PATH`
-- **THEN** the check succeeds and reports `agent <a>: source <s> executable not found` for that binding
+- **WHEN** the executable check finds a missing executable on a source referenced by a configured binding
+- **THEN** the check succeeds and reports `agent <a>: source <s> executable not found` for each affected binding
+- **AND** a checked missing executable on a source without configured bindings reports `source <s> executable not found`
+- **AND** the check reports an unset or invalid calling-process PATH before missing-executable warnings and still checks absolute commands
+- **AND** executable availability does not change eligibility, read-only status, or fleet counts
 
 #### Scenario: Registry location and defaults
 
@@ -42,10 +46,12 @@ The CLI SHALL validate a registry without contacting the daemon or disclosing se
 
 #### Scenario: Fleet counts
 
-- **WHEN** fleet source or agent membership is omitted or explicitly empty
+- **WHEN** a fleet omits a membership list, supplies an empty list, or excludes a source bound to an admitted agent
 - **THEN** human output shows `all` for omitted membership and `0` for an empty list
 - **AND** structured configured counts use null for omitted lists and zero for empty lists
-- **AND** effective eligible agent and source counts apply membership filters without executable availability
+- **AND** effective source counts include registered, admitted sources
+- **AND** effective agent counts include enabled, admitted agents with a qualified binding to an admitted source
+- **AND** executable availability does not affect either effective count
 
 ### Requirement: Bundled configuration skills
 
@@ -61,6 +67,7 @@ The source repository SHALL provide configuration and telemetry analysis skills.
 - **WHEN** the configuration skill installs a candidate registry
 - **THEN** it validates the private candidate and presents a verified secret-free preview
 - **AND** it requires approval and a cooperative exclusive edit window before any automated rewrite
+- **AND** the operator approves the candidate SHA-256 and exact host-entry changes
 - **AND** it checks active workers and requests confirmation before restart when workers are active
 - **AND** it rechecks candidate bytes, original identity, host entries, and worker count immediately before install and restart
 - **AND** it restores only owned unchanged writes in reverse order after failure and reports conflicts
@@ -126,11 +133,13 @@ The source repository SHALL provide configuration and telemetry analysis skills.
 - **THEN** it derives the path beside `Registry::user_path`, creates it exclusively with private permissions, and rejects symlinks or collisions
 - **AND** it preserves original registry bytes, unrelated TOML, and host settings
 - **AND** it keeps secrets out of questions, previews, diffs, and reports
+- **AND** it uses mode `0700` for private directories and `0600` for private files
+- **AND** it deletes backups only after successful verification
 
 #### Scenario: No changes or recovery failure
 
 - **WHEN** the approved candidate and registrations contain no differences
-- **THEN** the procedure skips installation and restart
+- **THEN** the procedure skips backup creation, installation, and restart
 - **AND** after partial failure it restarts only after verifying a coherent configuration, verifies recovery separately, and reports unresolved conflicts without a blind second restart
 
 #### Scenario: Analysis procedure

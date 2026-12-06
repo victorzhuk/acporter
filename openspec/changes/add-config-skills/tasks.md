@@ -17,15 +17,15 @@
 
 ## 4. Operator configuration
 
-- [ ] 4.1 Preserve the existing dsh and codex source tables. Construct the seed in `design.md`, including only qualified read-only bindings. Report missing role files, missing alias targets, and roles omitted for lack of qualification. Verify the candidate offline.
-- [ ] 4.2 Add the droid and codex fleets and registrations in `design.md`. Apply through the configure procedure after probe P2. Verify approval, exclusive edit window, registry and entry backups, conflict protection, active-worker confirmation, restart, and each changed registration.
+- [ ] 4.1 Preserve existing dsh and codex source tables. Construct the 13-role writable seed. Set `body` to the matching role file on each droid coder binding. Report missing roles, missing alias targets, and all 12 omitted read-only roles. Verify the candidate offline.
+- [ ] 4.2 Add the droid and codex fleets and registrations in `design.md`. Edit only the droid JSON `args` member and the Codex `args` line. Verify approval, exclusive edit window, registry and entry backups, conflict protection, active-worker confirmation, restart, and each changed registration. Delete private backups after successful verification.
 
 ## 5. Verification
 
 - [ ] 5.1 Run strict validation for `add-config-skills`. Verify that all scenarios pass validation.
 - [ ] 5.2 Run `acporter config check` on the live registry. Verify success and inspect every warning.
 - [ ] 5.3 Verify unqualified read-only agent pins to dsh, droid, and agy are denied without a prompt. Verify omitted aliases are not advertised.
-- [ ] 5.4 Verify positive catalog selection with a writable role or a qualified read-only binding. Verify selected source, agent, and confirmed model in status.
+- [ ] 5.4 Verify every seeded dsh binding and each explicitly pinned droid binding. Verify selected source, agent, and confirmed model in status. Report refused selections and remove refused bindings in one corrected installation round.
 - [ ] 5.5 From a droid controller session spawn writable `agent = "z-coder"` through MCP. Verify that `acp_telemetry` from an analyst host shows the agent.
  
 ## 6. Contract regression

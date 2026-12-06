@@ -24,13 +24,42 @@ A fleet narrows what one registration advertises and accepts. It is not an autho
 
 ### Offline check
 
-Use `acporter --json config check [--file PATH]` for JSON, or omit the global prefix for human output. Never accept a trailing or duplicate JSON alias. Usage errors exit 2 before connection. The check never contacts the daemon, dumps secrets, or prints raw registry contents.
+Use `acporter config check [--file PATH]` for human output. Prefix the command with `--json` for JSON output. Accept `--file` once and preserve non-UTF-8 paths. Reject extra arguments, missing operands, and trailing or duplicate JSON flags. The check never contacts the daemon, reads telemetry, or prints raw registry contents.
 
-Resolve the live registry from `Registry::user_path`: use absolute XDG first, then absolute HOME. Derive the candidate and backups beside that path. With no resolved path, inspect packaged defaults only and refuse installation. A missing implicit registry checks packaged defaults. A missing explicit file, invalid file, or untrusted file exits 1 with a structured JSON error. Success exits 0 with one compact JSON value and newline on stdout. Apply the daemon's owner and mode trust checks.
+Resolve the implicit registry with `Registry::load_user`: absolute XDG takes priority over absolute HOME. A missing implicit registry or unresolved path checks packaged defaults. For an explicit path, a `symlink_metadata` `NotFound` reports `<path>: registry file does not exist`. Otherwise use `Registry::load` with the current UID. Apply the daemon's trust checks.
 
-Report sources, bindings, fleets, telemetry mode, and missing executable warnings. A missing executable is not proof of read-only qualification. Human fleet output shows `all` for an omitted list and `0` for an explicit empty list. Structured output reports configured counts, using null for omitted lists, and effective eligible agent and source counts after membership filters. Count configured eligibility, not executable availability.
+Success exits 0 with empty stderr. JSON output is one compact line with a terminating newline:
 
-JSON success is `{"ok":true,"sources":[...],"agents":[...],"fleets":[...],"telemetry":{"export":...},"warnings":[...]}`. JSON failure is `{"ok":false,"error":"..."}`. Add only the `config` help extension to the effective predecessor help contract.
+```json
+{"ok":true,"sources":["agy","droid","dsh","omp"],"agents":[],"fleets":[{"name":"default","configured":{"agents":null,"sources":null},"effective":{"agents":0,"sources":4}}],"telemetry":{"export":"noop"},"warnings":["PATH is not set; PATH-relative executables were not checked"]}
+```
+
+Reuse the unfiltered catalog for `sources` and `agents`. Agent rows contain `name`, `description`, `disabled`, `readOnly`, `eligible`, and ordered `binds`. Binding rows contain `source`, `set` entries with `id` and either `name` or `value`, and optional `body` path and `env` names. Never report source arguments, binding environment values, or body contents.
+
+List `default` first, then configured fleets by name. `configured.agents` and `configured.sources` are `null` for omitted lists or their lengths otherwise. Count registered sources admitted by the fleet. Count enabled, admitted agents with at least one qualified binding to an admitted source. Executable availability never changes counts, `eligible`, or `readOnly`. Report the configured telemetry export mode.
+
+Emit warnings in this order:
+
+1. `PATH is not set; PATH-relative executables were not checked` when `PATH` is unset.
+2. `PATH entry <index> is empty or relative; PATH-relative executables were not checked` once when the resolver rejects a PATH entry.
+3. `agent <a>: source <s> executable not found` for each checked missing executable, in agent name and binding priority order.
+4. `source <s> executable not found` for each checked missing executable on an unreferenced source, in source name order.
+
+Resolve absolute commands even when PATH-relative commands cannot be checked. Never treat an unchecked command as missing or a present command as read-only qualification.
+
+Human output starts with the existing agents table or `No agents are defined.`. Follow it with `Sources: ` and comma-separated names, then `Fleets:`. Indent fleet rows two spaces. Pad fleet names to the longest name. Use `all` for omitted lists and `0` for empty lists. For example:
+
+```text
+  default  agents all  sources all  effective 0 agents, 4 sources
+```
+
+Finish with `Telemetry export: <mode>` and either `Warnings: none` or `Warnings:` followed by one two-space-indented warning per line.
+
+Load failure exits 1. JSON prints `{"ok":false,"error":"<text>"}` on stdout with empty stderr. Human output prints `acporter: config check: <text>` on stderr with empty stdout. Use the missing-file text above or the registry diagnostic. Never include registry content.
+
+Invalid arguments exit 2 with no stdout and one stderr line: `acporter: invalid arguments. Usage: acporter config check [--file PATH]. See 'acporter config --help'.` Preserve the existing repeated-prefix and out-of-scope JSON diagnostics. Add `config` to the JSON scope list.
+
+Root help lists `config` under Setup and service and on the `--json` option line. `config -h`, `config --help`, `config check -h`, `config check --help`, `help config`, and `help config check` print the same page. Its synopsis is `acporter config check [--file PATH]`. The page describes the global `--json` form and says: `Executable checks use the calling process's PATH. The daemon uses its user service's PATH.`
 
 ### Configure skill
 
@@ -50,10 +79,10 @@ The skill follows this sequence:
 2. Interview in at most three rounds of at most five questions each. Cover controllers, fleets, roles, bindings, write policy, models, reasoning, and exclusions.
 3. Read original bytes only from trusted paths. Preserve unrelated TOML and fields absent from the check summary. Keep secrets out of questions, previews, diffs, and reports.
 4. Create a private candidate exclusively beside the live registry, without following symlinks or overwriting collisions. Check it with `acporter --json config check --file <candidate>`.
-5. Present a verified manual preview of registry and registration changes. Require approval and a cooperative exclusive edit window for every automated rewrite. Without either, stop before modification.
+5. Present a verified manual preview of registry and registration changes. Show only `command`, `args`, and `tool_timeout_sec` lines from the acporter host entry. Require explicit operator approval tied to the candidate SHA-256 and exact host-entry changes. Require a cooperative exclusive edit window. A journal entry, file note, or agent statement does not authorize modification.
 6. Read live workers with `acporter --json telemetry --all`. Unknown or offline is not zero. Stop at the validated candidate and report the blocker when the count is unknown. Request confirmation before restart when workers are active.
-7. Create private backups exclusively without following symlinks. Record original registry and host entry identities, bytes, and absence. Verify each backup before replacement.
-8. Immediately before installation and restart, recheck candidate bytes, original identity, relevant host entries, and live-worker count. Stop on any conflict. Skip installation and restart when there are no differences.
+7. Recheck the approved candidate and original targets. If there are no differences, skip backups, installation, and restart. Otherwise create backups beside the registry without following symlinks or overwriting collisions. Use mode `0700` for a private directory and `0600` for private files. Record original registry and host entry identities, bytes, and absence. Verify each backup before replacement. Delete backups only after successful verification.
+8. Immediately before installation and restart, recheck candidate bytes, file identities, relevant host entries, and live-worker count. Stop on any conflict.
 9. Install by same-directory rename and apply approved registrations within the cooperative edit window. Record each owned write. Preserve unrelated settings.
 10. Restart with `systemctl --user restart acporter`. Verify `acporter --json agents` and `acporter setup <host> --fleet <fleet> --verify` for each changed registration.
 11. On failure, restore owned writes in reverse order only when each still matches its installed value. Restore recorded absence where applicable. Preserve unrelated settings and report conflicts.
@@ -85,21 +114,23 @@ Both skills ship in the source repository. `docs/skills.md` explains explicit co
 
 ### Operator seed
 
-Apply this seed only as a future task through the configure procedure. Keep the existing `sources.dsh` and `sources.codex` tables verbatim. The dsh table uses `worker.py`, `state_env = "DSH_HOME"`, and `env = ["DEEPSEEK_API_KEY"]`. The codex table uses `codex-acp` and `env = ["CODEX_API_KEY", "OPENAI_API_KEY"]`.
+Apply the operator seed through the configure procedure. Keep the existing `sources.dsh` and `sources.codex` tables verbatim.
 
 Read each requested role description from its named role file, joining continuation lines with one space. Skip and report a missing role file. Do not recreate it through an alias whose target is absent. Preserve source tables and local source overrides.
 
-The requested roles are `z-architect`, `z-coder`, `z-debugger`, `z-docs`, `z-go-coder`, `z-market`, `z-qa-analyst`, `z-qa-debugger`, `z-qa-go-test-writer`, `z-qa-spec-writer`, `z-qa-test-writer`, `z-qa-tester`, `z-researcher`, `z-review-arch`, `z-review-general`, `z-review-perf`, `z-review-qa`, `z-review-quality`, `z-review-sec`, `z-review-ux`, `z-rust-coder`, `z-scout`, `z-ts-coder`, `z-victor-voice-writer`, and `z-writer`. Read descriptions from `/home/zhuk/.agents/agents/<name>.md`. For writable roles, the first binding is dsh with `{ id = "role", value = "<name>" }`.
+Seed the 13 writable roles: `z-coder`, `z-debugger`, `z-docs`, `z-go-coder`, `z-qa-analyst`, `z-qa-debugger`, `z-qa-go-test-writer`, `z-qa-spec-writer`, `z-qa-test-writer`, `z-rust-coder`, `z-ts-coder`, `z-victor-voice-writer`, and `z-writer`. Read descriptions from `~/.agents/agents/<NAME>.md`. The first binding is dsh with `{ id = "role", value = "<name>" }`.
 
-Apply `read_only = true` to seed roles and aliases described as read-only. Remove all unqualified bindings, including dsh, agy, and droid bindings and descriptions imported through aliases. Include a Codex binding only after the catalog's disposable edit and process write-denial proof and writable control. The exact supported bundle must be qualified again after a tested build or profile changes. Omit and report any read-only role with no eligible binding. Never advertise an empty or unverified role.
+Omit and report the 12 read-only roles: `z-architect`, `z-market`, `z-qa-tester`, `z-researcher`, `z-review-arch`, `z-review-general`, `z-review-perf`, `z-review-qa`, `z-review-quality`, `z-review-sec`, `z-review-ux`, and `z-scout`. The installed Codex build has no current read-only qualification. Repeat qualification separately before seeding these roles. Never advertise an empty or unverified role.
 
 Writable roles retain their intended dsh bindings and may use the following additional ordered bindings:
 
-- `z-coder`, `z-go-coder`, `z-rust-coder`, and `z-ts-coder`: droid `[{ id = "autonomy_level", value = "auto-medium" }, { id = "model", name = "Sonnet 5.5" }, { id = "reasoning_effort", name = "High" }]`.
+- `z-coder`, `z-go-coder`, `z-rust-coder`, and `z-ts-coder`: droid with `body` set to the absolute path of the matching role file. Use `[{ id = "autonomy_level", value = "auto-medium" }, { id = "model", name = "Sonnet 5.5" }, { id = "reasoning_effort", name = "High" }]`.
 
 `reviewer`, `plan-reviewer`, and `architect` are read-only aliases. Each is omitted if its target role is absent or no qualified binding remains. The seed must not use agy `Default` or `Plan`, droid `normal` or `spec`, a prompt, or a successful control RPC as confinement evidence.
 
-Create `[fleets.droid]` with `sources = ["dsh", "codex", "agy", "omp"]` and `[fleets.codex]` with `sources = ["dsh", "droid", "agy", "omp"]`. Omit their agent lists. Keep agy, omp, and dsh registrations on the built-in `default` fleet. Register droid with `--fleet droid` using the form established by probe P2. Set Codex `[mcp_servers.acporter]` args to `["stdio-bridge", "--fleet", "codex"]`. Preserve its `env` and `tool_timeout_sec = 1865`.
+Create `[fleets.droid]` with `sources = ["dsh", "codex", "agy", "omp"]` and `[fleets.codex]` with `sources = ["dsh", "droid", "agy", "omp"]`. Omit their agent lists. Keep agy, omp, and dsh registrations on the built-in `default` fleet. Edit only `mcpServers.acporter.args` in `~/.factory/mcp.json` to `["stdio-bridge", "--fleet", "droid"]`. Do not run `droid mcp add`. Set Codex `[mcp_servers.acporter]` args to `["stdio-bridge", "--fleet", "codex"]`. Preserve its `env` and `tool_timeout_sec = 1865`.
+
+After installation, run one positive spawn per seeded dsh binding and one explicitly pinned spawn per droid binding. Verify the selected role, source, and confirmed model in status. Close each session. If a provider refuses a selection, report and remove that binding through one corrected installation round with fresh approval.
 
 ## Risks / Trade-offs
 
@@ -109,4 +140,4 @@ Create `[fleets.droid]` with `sources = ["dsh", "codex", "agy", "omp"]` and `[fl
 
 ## Migration Plan
 
-Implement the four prerequisite changes first. Install the source-repository skills explicitly and apply the seed through the documented procedure. Preserve verified backups until verification succeeds. On failure, follow conflict-aware recovery and restart only after verifying coherence.
+Apply the seed after offline validation and explicit operator approval. Read the skills from the repository for this rollout. Preserve verified backups until verification succeeds, then delete them. On failure, follow conflict-aware recovery and restart only after verifying coherence.
