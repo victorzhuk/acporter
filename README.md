@@ -9,6 +9,8 @@ A same-user broker for ACP coding agents. A parent agent (Codex, agy, Pi, omp, d
 
 Both paths require a systemd user manager with the memory controller enabled. Run `acporter --help` to check the commands supported by the installed version.
 
+The release binary, systemd user unit, and release installer do not install skills. `make install` does not install them either. Use the [configuration and telemetry analysis skills](docs/skills.md) from a source checkout, or explicitly copy or symlink them into your host's skills directory.
+
 ## Make targets
 
 | Target | Runs |
@@ -109,4 +111,4 @@ Use the swarm ID printed by setup. The anchor selects the local daemon. Do not c
 
 ## More
 
-[Agent catalog](docs/agents.md) · [Live board](docs/live-board.md) · [Telemetry access](docs/telemetry-access.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)
+[Agent catalog](docs/agents.md) · [Skills](docs/skills.md) · [Live board](docs/live-board.md) · [Telemetry access](docs/telemetry-access.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)

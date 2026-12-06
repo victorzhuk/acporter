@@ -2230,3 +2230,50 @@ fn config_check_help_forms() {
         "{root}"
     );
 }
+
+#[test]
+fn skill_files_declare_name_and_description() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for dir in ["acporter-analyze", "acporter-configure"] {
+        let path = root.join("skills").join(dir).join("SKILL.md");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut front = text.lines();
+        assert_eq!(
+            front.next(),
+            Some("---"),
+            "{}: missing frontmatter",
+            path.display()
+        );
+        let expected = format!("name: {dir}");
+        let mut name = false;
+        let mut description = None;
+        let mut closed = false;
+        for line in front {
+            if line == "---" {
+                closed = true;
+                break;
+            }
+            if line == expected {
+                name = true;
+            } else if let Some(rest) = line.strip_prefix("description: ") {
+                description = Some(rest.trim());
+            }
+        }
+        assert!(closed, "{}: unterminated frontmatter", path.display());
+        assert!(
+            name,
+            "{}: name does not match the directory",
+            path.display()
+        );
+        let description = description
+            .unwrap_or_else(|| panic!("{}: missing description", path.display()));
+        assert!(
+            !description.is_empty()
+                && !description.starts_with('>')
+                && !description.starts_with('|'),
+            "{}: description is not one line of text",
+            path.display()
+        );
+    }
+}
