@@ -63,10 +63,14 @@ fn run() -> io::Result<()> {
                 start_delay();
                 let mut capabilities = json!({"loadSession": false});
                 match env::var("ACP_PEER_SYSTEM_PROMPT").as_deref() {
-                    Ok("1") => capabilities["sessionCapabilities"] =
-                        json!({"systemPrompt": {}}),
-                    Ok("mode") => capabilities["sessionCapabilities"] =
-                        json!({"systemPrompt": {"mode": {}}}),
+                    Ok("1") => capabilities["sessionCapabilities"] = json!({"systemPrompt": {}}),
+                    Ok("mode") => {
+                        capabilities["sessionCapabilities"] = json!({"systemPrompt": {"mode": {}}})
+                    }
+                    Ok("fx") => {
+                        capabilities["sessionCapabilities"] = json!({"systemPrompt": {}});
+                        capabilities["_meta"] = json!({"fx": {"steering": true}});
+                    }
                     _ => {}
                 }
                 let version = env::var("ACP_PEER_VERSION")
@@ -90,6 +94,8 @@ fn run() -> io::Result<()> {
             "session/new" => {
                 if let Some(code) = session_error_code() {
                     failure(id, (code, &session_rejection_message(&request)))
+                } else if let Some(reason) = system_prompt_shape_error(&request["params"]) {
+                    failure(id, (-32602, reason))
                 } else {
                     match new_session(&mut sessions) {
                         Ok(session_id) => {
@@ -1407,13 +1413,35 @@ fn session_error_code() -> Option<i64> {
         .and_then(|value| value.parse::<i64>().ok())
 }
 
+/// The text of the one system prompt block in either wire shape: the ACP
+/// object `{mode, content}` or the bare fx array.
+fn system_prompt_text(params: &Value) -> &str {
+    let prompt = &params["systemPrompt"];
+    let blocks = if prompt.is_object() { &prompt["content"] } else { prompt };
+    blocks[0]["text"].as_str().unwrap_or("")
+}
+
+/// Rejects a `systemPrompt` whose shape is not the one the advertised
+/// worker kind reads: a standard worker and fx each refuse the other shape.
+fn system_prompt_shape_error(params: &Value) -> Option<&'static str> {
+    let Some(prompt) = params.get("systemPrompt") else {
+        return None;
+    };
+    let object = prompt.is_object() && prompt["mode"] == "append";
+    match env::var("ACP_PEER_SYSTEM_PROMPT").as_deref() {
+        Ok("fx") if prompt.is_array() => None,
+        Ok("fx") => Some("systemPrompt must be an array of content blocks"),
+        Ok("1" | "mode") if object => None,
+        Ok("1" | "mode") => Some("systemPrompt must be an object with mode append"),
+        _ => None,
+    }
+}
+
 /// The fixture rejection for a body-bearing `session/new`: it echoes the
 /// received system prompt text and the literal, so tests can prove the
 /// client reports the numeric code alone.
 fn session_rejection_message(request: &serde_json::Map<String, Value>) -> String {
-    let text = request["params"]["systemPrompt"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("");
+    let text = system_prompt_text(&request["params"]);
     let literal = env::var("ACP_PEER_LITERAL").unwrap_or_else(|_| "unset".into());
     format!("cannot apply the role body: {text} {literal}")
 }

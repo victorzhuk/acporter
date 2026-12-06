@@ -380,7 +380,7 @@ impl Agent {
     /// Opens the session and applies `bundle` to the advertised controls in
     /// order, then confirms every applied selection before returning. All
     /// selections share one startup deadline. `body` travels as one
-    /// `systemPrompt` append block on the creation request itself; a
+    /// `systemPrompt` text block on the creation request itself; a
     /// worker rejection of that request reports its numeric code alone.
     pub fn new_session_with_bundle(
         &self,
@@ -397,10 +397,7 @@ impl Agent {
             "mcpServers": [],
         });
         if let Some(text) = body {
-            params["systemPrompt"] = json!({
-                "mode": "append",
-                "content": [{"type": "text", "text": text}],
-            });
+            params["systemPrompt"] = system_prompt(text, self.fx_worker());
         }
         // Only a body-bearing session creation reports a worker rejection
         // by its numeric code; every later refusal keeps its own mapping.
@@ -523,6 +520,13 @@ impl Agent {
         let caps = self.caps.lock().unwrap();
         caps.as_ref()
             .is_some_and(|caps| session_capability(&caps.agent_capabilities, caps.version, name))
+    }
+
+    /// Whether this worker's own initialize reply marks it as fx.
+    fn fx_worker(&self) -> bool {
+        let caps = self.caps.lock().unwrap();
+        caps.as_ref()
+            .is_some_and(|caps| fx_worker(&caps.agent_capabilities))
     }
 
     /// What the last completed prompt observed.
@@ -1207,6 +1211,18 @@ mod tests {
     }
 
     #[test]
+    fn only_an_fx_object_marks_the_worker() {
+        assert!(fx_worker(&json!({"_meta": {"fx": {"steering": true}}})));
+        assert!(fx_worker(&json!({"_meta": {"fx": {}}})));
+        assert!(!fx_worker(&json!({"_meta": {"fx": null}})));
+        assert!(!fx_worker(&json!({"_meta": {"fx": true}})));
+        assert!(
+            !fx_worker(&json!({"sessionCapabilities": {"systemPrompt": {}}})),
+            "the capability alone does not mark fx"
+        );
+    }
+
+    #[test]
     fn usage_updates_read_only_valid_members() {
         assert_eq!(
             usage_update(&json!({"sessionUpdate": "usage_update", "used": 10, "size": 100})),
@@ -1317,6 +1333,24 @@ fn session_capability(agent_capabilities: &Value, version: u64, name: &str) -> b
         1 => agent_capabilities["sessionCapabilities"][name].is_object(),
         _ => false,
     }
+}
+
+/// The body's `systemPrompt` value for one worker. ACP v1 defines an
+/// object with a required mode. fx rejects that object with
+/// `invalid_params` and reads only the bare content array.
+fn system_prompt(text: &str, fx_array: bool) -> Value {
+    let block = json!({"type": "text", "text": text});
+    if fx_array {
+        json!([block])
+    } else {
+        json!({"mode": "append", "content": [block]})
+    }
+}
+
+/// Whether the worker's own initialize reply marks it as fx through
+/// `agentCapabilities._meta.fx`, the namespace fx documents.
+fn fx_worker(agent_capabilities: &Value) -> bool {
+    agent_capabilities["_meta"]["fx"].is_object()
 }
 
 /// Reads one `usage_update` as bounded context counts and an optional

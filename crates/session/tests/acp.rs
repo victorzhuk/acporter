@@ -1254,6 +1254,32 @@ fn a_body_reaches_session_new_as_one_append_block() {
 }
 
 #[test]
+fn an_fx_worker_receives_the_body_as_one_text_block() {
+    const BODY: &str = "  fx role body\n\tsecond line é — keep whitespace  ";
+    let (peer, transcript) = start_transcribing(&[
+        ("ACP_PEER_SYSTEM_PROMPT", "fx"),
+        ("ACP_PEER_ROLES", "standard"),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    assert!(peer.agent.session_capability("systemPrompt"));
+    let (session, _) = peer
+        .agent
+        .new_session_with_bundle(peer.home(), &[], Some(BODY), LIMIT, &|| false)
+        .expect("the fx worker opens the body-bearing session");
+    assert!(session.starts_with("peer-"));
+    let created = transcribed(&transcript_entries(&transcript), "session/new");
+    assert_eq!(
+        created["params"],
+        serde_json::json!({
+            "cwd": peer.home().to_string_lossy(),
+            "mcpServers": [],
+            "systemPrompt": [{"type": "text", "text": BODY}],
+        }),
+        "fx reads the bare content array, whitespace and multibyte preserved"
+    );
+}
+
+#[test]
 fn no_body_keeps_todays_session_new_params() {
     let (peer, transcript) = start_transcribing(&[]);
     peer.agent.initialize(LIMIT, &|| false).expect("initialize");

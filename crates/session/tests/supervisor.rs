@@ -2969,6 +2969,64 @@ fn a_body_reaches_session_new_before_the_prompt() {
         .expect("close");
 }
 
+fn an_fx_worker_receives_the_body_as_one_text_block() {
+    let body_dir = tempfile::tempdir().unwrap();
+    let body_path = body_dir.path().join("role.md");
+    let body_text = "fx role body\nline two\ttab é\n";
+    fs::write(&body_path, body_text).unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let transcript_path = ws.path().join("transcript.jsonl");
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_CONTROL),
+            ("ACP_PEER_SYSTEM_PROMPT", "fx"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &body_agent("fxshaped", Some(&body_path)),
+    );
+    let turn = spawn_agent(&bench.supervisor, "fxshaped", None, ws.path(), "notify")()
+        .expect("spawn with a body on an fx worker");
+    assert_eq!(turn.stop_reason, "end_turn");
+    let entries = transcript_entries(&transcript_path);
+    let methods: Vec<&str> = entries.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/prompt"
+        ],
+        "the body travels before the prompt: {methods:?}"
+    );
+    let (_, session_new) = entries
+        .iter()
+        .find(|(method, _)| method == "session/new")
+        .expect("session/new");
+    assert_eq!(
+        session_new["systemPrompt"],
+        json!([{"type": "text", "text": body_text}]),
+        "fx reads the bare content array with the body verbatim"
+    );
+    let (_, prompted) = entries
+        .iter()
+        .find(|(method, _)| method == "session/prompt")
+        .expect("session/prompt");
+    assert_eq!(
+        prompted["prompt"],
+        json!([{"type": "text", "text": "notify"}]),
+        "the prompt is unchanged"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+}
+
 fn a_body_without_capability_refuses_before_session_new() {
     let body_dir = tempfile::tempdir().unwrap();
     let body_path = body_dir.path().join("role.md");
@@ -4929,7 +4987,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 61] = [
+    let scenarios: [(&str, fn()); 62] = [
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,
@@ -5065,6 +5123,10 @@ fn main() {
         (
             "a_body_reaches_session_new_before_the_prompt",
             a_body_reaches_session_new_before_the_prompt,
+        ),
+        (
+            "an_fx_worker_receives_the_body_as_one_text_block",
+            an_fx_worker_receives_the_body_as_one_text_block,
         ),
         (
             "a_body_without_capability_refuses_before_session_new",

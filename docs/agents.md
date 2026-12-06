@@ -61,7 +61,7 @@ An unpinned spawn logs one skip per unusable body and tries the next binding. A 
 
 The message starts with `the agent has no runnable binding:` and joins `binding {index} ({source}): body {reason}` clauses with `; `. The index starts at 1. The message has at most 8 clauses and 1,400 characters, including the prefix. Reasons are `missing`, `unreadable`, `not regular`, `untrusted`, `too large`, `empty`, and `not utf-8`.
 
-For a binding with a body, the worker's ACP v1 `initialize` result must advertise `agentCapabilities.sessionCapabilities.systemPrompt` as an object. If it does, the daemon sends the exact body in one `systemPrompt` text block with mode `append` in `session/new`. The caller's prompt stays unchanged. Without a body, the daemon omits `systemPrompt`.
+For a binding with a body, the worker's ACP v1 `initialize` result must advertise `agentCapabilities.sessionCapabilities.systemPrompt` as an object. If it does, the daemon sends the exact body as one text content block in `systemPrompt` in `session/new`: as the ACP object `{mode: "append", content: [...]}`, or as the bare content array when the result carries `agentCapabilities._meta.fx` as an object, because fx rejects the object. The caller's prompt stays unchanged. Without a body, the daemon omits `systemPrompt`.
 
 If the worker does not advertise the capability, spawn returns `agent_unavailable` before `session/new` with `` capability `systemPrompt` is missing ``. If the worker rejects a body-bearing `session/new`, spawn returns `start_failed` with `the worker rejected session creation: {code}`, where `{code}` is the numeric RPC code. Neither failure sends a prompt or tries another binding. These diagnostics omit the body path and text.
 
