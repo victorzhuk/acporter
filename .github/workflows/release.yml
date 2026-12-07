@@ -30,6 +30,8 @@ jobs:
           set -eu
           rustup show
           rustup target add "$TARGET"
+      - name: Workspace tests
+        run: timeout 300s make test
       - name: Build
         run: cargo build --locked --profile release-musl -j 2 --target "$TARGET" -p acporter --bin acporter
       - name: Tag matches the build version

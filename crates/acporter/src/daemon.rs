@@ -40,10 +40,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         current_uid().map_err(|error| (1, format!("cannot read the user identity: {error}")))?;
     let registry = Registry::load_user(|name| std::env::var_os(name), uid)
         .map_err(|error| (1, error.to_string()))?;
-    let unscoped = catalog(&registry, None);
-    if let Some(message) = catalog_overflow(&unscoped) {
-        return Err((1, message));
-    }
+    let unscoped = validated_catalog(&registry).map_err(|error| (1, error))?;
     // Fleet-scoped catalogs are precomputed once: a scope only removes
     // rows, bindings and sources from the unscoped catalog, so every
     // scoped reply stays inside the frame budget the guard checked above.
@@ -66,6 +63,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 .map(|value| PathBuf::from(value).join(".local/state/acporter/telemetry"))
         });
     let journal_dir = history_dir.as_ref().map(|dir| dir.join("journal"));
+    let endpoint =
+        Endpoint::bind(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let history = history::History::spawn(history_dir, uid);
     let collector = Collector::start(
         telemetry_settings,
@@ -76,8 +75,6 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         uid,
     )
     .map_err(|error| (1, format!("cannot start telemetry: {error}")))?;
-    let endpoint =
-        Endpoint::bind(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
     let manager =
         Manager::connect(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
@@ -314,6 +311,21 @@ struct Entry {
     deadline: Instant,
 }
 
+impl Unclaimed {
+    fn take_for_reclaim(&mut self, matches: impl Fn(&Entry) -> bool) -> Vec<String> {
+        let mut due = Vec::new();
+        for (handle, claim) in &mut self.entries {
+            if let Claim::Live(entry) = claim
+                && matches(entry)
+            {
+                due.push(handle.clone());
+                *claim = Claim::Reaped;
+            }
+        }
+        due
+    }
+}
+
 impl Shared {
     /// Publishes a spawn result for its owner to claim. The dead check and
     /// the insert share the registry lock with `end`'s sweep, so a
@@ -339,81 +351,39 @@ impl Shared {
     /// A send or close that names a handle adopts it, so the reaper cannot
     /// reclaim a session now in use. The entry only moves for the workspace
     /// that owns the session; a tombstone never moves.
-    fn adopt(&self, handle: &str, workspace: &Path) {
+    fn adopt(&self, handle: &str, workspace: &Path) -> bool {
         let mut registry = lock(&self.unclaimed);
         let adopted = match registry.entries.get(handle) {
             Some(Claim::Live(entry)) => same_workspace(&entry.workspace, workspace),
-            _ => false,
+            Some(Claim::Reaped) => return false,
+            None => false,
         };
         if adopted {
             registry.entries.remove(handle);
         }
+        true
     }
 
-    /// Takes a just-published result back: its terminal frame never reached
-    /// the client, so nobody can claim it.
-    fn retract(&self, handle: &str) {
-        lock(&self.unclaimed).entries.remove(handle);
-    }
-
-    /// Closes every unclaimed spawn result of one connection; the claim that
-    /// removed an entry first can no longer lose its session to this sweep.
     fn drop_connection(&self, connection: u64) {
-        let due: Vec<(String, PathBuf)> = {
-            let mut registry = lock(&self.unclaimed);
-            let handles: Vec<String> = registry
-                .entries
-                .iter()
-                .filter_map(|(handle, claim)| match claim {
-                    Claim::Live(entry) if entry.connection == connection => Some(handle.clone()),
-                    _ => None,
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| match registry.entries.remove(&handle) {
-                    Some(Claim::Live(entry)) => Some((handle, entry.workspace)),
-                    _ => None,
-                })
-                .collect()
-        };
-        self.reclaim(due, false);
+        self.reclaim_matching(|entry| entry.connection == connection, false);
     }
 
-    /// Closes unclaimed spawn results past their claim deadline.
     fn expire_unclaimed(&self) {
         let now = Instant::now();
-        let due: Vec<(String, PathBuf)> = {
-            let mut registry = lock(&self.unclaimed);
-            let handles: Vec<String> = registry
-                .entries
-                .iter()
-                .filter_map(|(handle, claim)| match claim {
-                    Claim::Live(entry) if entry.deadline <= now => Some(handle.clone()),
-                    _ => None,
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| match registry.entries.remove(&handle) {
-                    Some(Claim::Live(entry)) => {
-                        registry.entries.insert(handle.clone(), Claim::Reaped);
-                        Some((handle, entry.workspace))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        self.reclaim(due, true);
+        self.reclaim_matching(|entry| entry.deadline <= now, true);
+    }
+
+    fn reclaim_matching(&self, matches: impl Fn(&Entry) -> bool, announce: bool) {
+        let due = lock(&self.unclaimed).take_for_reclaim(matches);
+        self.reclaim(due, announce);
     }
 
     /// Closes the sessions of reaped entries outside the registry lock, then
     /// retires their tombstones. While a tombstone stands, a claim fails
     /// instead of adopting a session in teardown.
-    fn reclaim(&self, due: Vec<(String, PathBuf)>, announce: bool) {
-        for (handle, workspace) in &due {
-            let _ = self.supervisor.close(handle, workspace);
-            if announce {
+    fn reclaim(&self, due: Vec<String>, announce: bool) {
+        for handle in &due {
+            if self.supervisor.close_unclaimed(handle).is_ok() && announce {
                 eprintln!("acporter: reclaimed an unclaimed session");
             }
         }
@@ -421,7 +391,7 @@ impl Shared {
             return;
         }
         let mut registry = lock(&self.unclaimed);
-        for (handle, _) in &due {
+        for handle in &due {
             if matches!(registry.entries.get(handle), Some(Claim::Reaped)) {
                 registry.entries.remove(handle);
             }
@@ -657,6 +627,9 @@ impl Connection {
                     return self.end();
                 }
             };
+            if self.dead.load(Ordering::Acquire) {
+                return self.end();
+            }
             let bytes = (line.len() + 1) as u64;
             match parse_line(&line) {
                 Ok(Input::Request(id, request)) => {
@@ -1164,6 +1137,19 @@ impl Connection {
     }
 
     fn request(self: &Arc<Self>, id: u64, request: Request) {
+        let refusal_class = match &request {
+            Request::Agents { .. }
+            | Request::Observe { .. }
+            | Request::Events { .. }
+            | Request::History { .. }
+            | Request::AnalystHistory { .. }
+            | Request::Snapshot { .. }
+            | Request::AnalystSnapshot { .. } => Class::Observation,
+            _ => Class::Unclassified,
+        };
+        if self.duplicate(id, refusal_class) {
+            return;
+        }
         if let Some((code, text)) = Connection::nested_denial(self.nested, &request) {
             let _ = self.write(&ipc::error(Some(id), code, text), Class::Unclassified);
             return;
@@ -1301,9 +1287,6 @@ impl Connection {
                 return;
             }
             Request::Status { cwd, handle } => {
-                if self.duplicate(id) {
-                    return;
-                }
                 let class = Class::Workload {
                     op: Operation::Status,
                     key: self.workspace_key_of(Some(&cwd)),
@@ -1324,9 +1307,6 @@ impl Connection {
                 return;
             }
             Request::Interrupt { cwd, worker } => {
-                if self.duplicate(id) {
-                    return;
-                }
                 let class = Class::Workload {
                     op: Operation::Interrupt,
                     key: self.workspace_key_of(cwd.as_deref()),
@@ -1349,9 +1329,6 @@ impl Connection {
                 return;
             }
             Request::Kill { cwd, worker } => {
-                if self.duplicate(id) {
-                    return;
-                }
                 let resolved = self
                     .shared
                     .supervisor
@@ -1384,9 +1361,6 @@ impl Connection {
                 worker,
                 prompt,
             } => {
-                if self.duplicate(id) {
-                    return;
-                }
                 let resolved = self
                     .shared
                     .supervisor
@@ -1486,9 +1460,7 @@ impl Connection {
         thread::spawn(move || connection.operate(id, op));
     }
 
-    /// Rejects a duplicate in-flight id before any correlated frame of the
-    /// new request can reach the client, and refuses past the in-flight
-    /// budget with a terminal error instead of a closed connection.
+    /// Admit an operation within the per-connection budget.
     fn open(
         &self,
         id: u64,
@@ -1506,11 +1478,6 @@ impl Connection {
         };
         {
             let ops = lock(&self.ops);
-            if ops.contains_key(&id) {
-                drop(ops);
-                self.refuse(&format!("id {id} is already in use"), refusal_class);
-                return None;
-            }
             if ops.len() >= MAX_IN_FLIGHT {
                 drop(ops);
                 if !matches!(kind, Kind::Observe) {
@@ -1527,24 +1494,27 @@ impl Connection {
         // still inserting, and a finished spawn result must never be
         // reclaimed from its new owner. Adoption stays inside the workspace
         // that owns the session.
-        if let Some(handle) = handle {
-            self.shared.adopt(handle, &workspace);
-        }
         let op = Arc::new(Op::new(kind, workspace, key, source));
+        if let Some(handle) = handle
+            && !self.shared.adopt(handle, &op.workspace)
+        {
+            let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), op.class());
+            return None;
+        }
         lock(&self.ops).insert(id, Arc::clone(&op));
         Some(op)
     }
 
-    fn duplicate(&self, id: u64) -> bool {
+    fn duplicate(&self, id: u64, class: Class) -> bool {
         if lock(&self.ops).contains_key(&id) {
-            self.refuse(&format!("id {id} is already in use"), Class::Unclassified);
+            self.refuse(&format!("id {id} is already in use"), class);
             return true;
         }
         false
     }
 
     fn claim(&self, id: u64, cwd: &str, handle: &str, class: Class) {
-        if self.duplicate(id) {
+        if self.duplicate(id, Class::Unclassified) {
             return;
         }
         // Held across the status probe so the reaper cannot reclaim the
@@ -1708,18 +1678,14 @@ impl Connection {
                     .shared
                     .register(self.as_ref(), &handle, op.workspace.clone());
                 if !published {
-                    let _ = self.shared.supervisor.close(&handle, &op.workspace);
-                } else if self
-                    .write(
+                    let _ = self.shared.supervisor.close_unclaimed(&handle);
+                } else {
+                    // A failed write closes the connection. Its disconnect sweep
+                    // and explicit claims share the same ownership decision.
+                    let _ = self.write(
                         &ipc::turn_reply(id, Some(&handle), &stop_reason, &answer, telemetry.as_ref()),
                         op.class(),
-                    )
-                    .is_err()
-                {
-                    // The client never learned the handle, so nobody can
-                    // claim it: the entry goes away with the failed write.
-                    self.shared.retract(&handle);
-                    let _ = self.shared.supervisor.close(&handle, &op.workspace);
+                    );
                 }
             }
             Terminal::Turn {
@@ -1926,9 +1892,8 @@ fn unknown_workspace(id: u64) -> String {
 /// Whether a stored spawn workspace and a request workspace name the same
 /// directory, symlinks included.
 fn same_workspace(stored: &Path, requested: &Path) -> bool {
-    if stored == requested {
-        return true;
-    }
+    // A path that no longer resolves must not adopt: the entry stays for
+    // disconnect or expiry to reclaim.
     match (stored.canonicalize(), requested.canonicalize()) {
         (Ok(stored), Ok(requested)) => stored == requested,
         _ => false,
@@ -1946,6 +1911,15 @@ fn rejected_action(id: u64, action: &str) -> String {
 
 fn fault_frame(id: u64, fault: &Fault) -> String {
     ipc::error(Some(id), fault.code(), &fault.to_string())
+}
+
+pub(crate) fn validated_catalog(registry: &Registry) -> Result<Value, String> {
+    let value = catalog(registry, None);
+    if let Some(error) = catalog_overflow(&value) {
+        return Err(error);
+    }
+    telemetry::export_endpoint(registry.telemetry())?;
+    Ok(value)
 }
 
 /// The trusted registry's agent catalog with its source names, all in name

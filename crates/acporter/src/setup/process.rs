@@ -208,7 +208,10 @@ impl JsonlTalk {
             let mut line = String::new();
             loop {
                 line.clear();
-                match reader.read_line(&mut line) {
+                match (&mut reader)
+                    .take((LINE_CAP + 1) as u64)
+                    .read_line(&mut line)
+                {
                     Ok(0) | Err(_) => break,
                     Ok(_) if line.len() > LINE_CAP => break,
                     Ok(_) => {
@@ -259,11 +262,11 @@ impl JsonlTalk {
         }
     }
 
-    /// Closes the child's stdin, waits up to five seconds, then kills it.
-    pub(super) fn finish(mut self) {
+    /// Closes the child's stdin, waits until `deadline`, then kills it.
+    pub(super) fn finish(mut self, deadline: Instant) {
         drop(self.stdin.take());
         if let Some(mut child) = self.child.take() {
-            let _ = stop(&mut child, Duration::from_secs(5));
+            let _ = stop(&mut child, deadline.saturating_duration_since(Instant::now()));
         }
     }
 }
@@ -358,7 +361,7 @@ pub(super) fn bridge_lists_tools(
         });
         if listed { Ok(()) } else { Err(failure()) }
     })();
-    talk.finish();
+    talk.finish(deadline);
     listed
 }
 
@@ -404,6 +407,26 @@ fn stop(child: &mut Child, grace: Duration) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn an_oversized_unterminated_reply_is_rejected_with_the_pipe_still_open() {
+        let script = format!("head -c {} /dev/zero; read hold", LINE_CAP + 1);
+        let mut talk = JsonlTalk::spawn("sh", ["-c", &script]).unwrap();
+        let error = talk
+            .reply(1, Instant::now() + Duration::from_secs(3))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A past deadline must not grant a fresh stop grace: the child is
+    /// killed at once.
+    #[test]
+    fn finish_kills_immediately_past_the_deadline() {
+        let talk = JsonlTalk::spawn("sleep", ["30"]).unwrap();
+        let start = Instant::now();
+        talk.finish(start);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     /// A registration whose command is a script answering the MCP
     /// handshake with `tools`; the directory keeps the script alive.

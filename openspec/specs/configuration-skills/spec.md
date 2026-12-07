@@ -167,3 +167,12 @@ The source repository SHALL provide configuration and telemetry analysis skills.
 - **AND** it flags nonzero OOM, timeout, capacity rejection, backpressure, coverage loss, label loss, and gaps
 - **AND** it groups findings by rule when at least two recur and avoids division by zero
 - **AND** it never invents evidence beyond the 3-day/64-MiB event or 14-day/64-MiB minute ceilings
+
+### Requirement: Offline startup validation
+
+The offline check SHALL apply the daemon’s serialized catalog budget and active OTLP endpoint rules without running services.
+
+#### Scenario: The endpoint or catalog is invalid
+
+- **WHEN** the selected exporter cannot use its endpoint or the catalog exceeds the IPC limit
+- **THEN** the check exits with a validation error and omits the endpoint value

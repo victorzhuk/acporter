@@ -310,6 +310,7 @@ enum Phase {
     Idle { since: Instant },
     Busy,
     Closing,
+    RetryClose { expected: bool },
 }
 
 /// A failed turn whose fault is known, or one where the worker ended without
@@ -337,6 +338,8 @@ struct Session {
     agent: Option<String>,
     worker: WorkerId,
     phase: Mutex<Phase>,
+    /// A concurrent close waits for the launcher to hand over the manager child.
+    launching: Mutex<()>,
     control: Mutex<Option<Arc<Control>>>,
     /// The token whose turn is current. Written only under the phase lock
     /// at admission, so a cancel binds to exactly one turn.
@@ -344,6 +347,19 @@ struct Session {
 }
 
 impl Session {
+    fn claim_close(&self) -> Result<Option<Arc<Control>>, Fault> {
+        let mut phase = lock(&self.phase);
+        if matches!(*phase, Phase::Closing | Phase::RetryClose { .. }) {
+            return Err(Fault::UnknownHandle);
+        }
+        *phase = Phase::Closing;
+        let control = lock(&self.control).take();
+        if let Some(control) = &control {
+            control.closing.store(true, Ordering::Release);
+        }
+        Ok(control)
+    }
+
     fn is_starting(&self) -> bool {
         matches!(&*lock(&self.phase), Phase::Starting)
     }
@@ -1177,6 +1193,12 @@ impl Supervisor {
         let session = sessions
             .values()
             .find(|session| session.worker == worker)
+            .filter(|session| {
+                !matches!(
+                    *lock(&session.phase),
+                    Phase::Closing | Phase::RetryClose { .. }
+                )
+            })
             .filter(|session| wanted.as_ref().is_none_or(|dir| session.workspace == *dir))
             .ok_or(Fault::UnknownWorker)?;
         Ok((session.handle.clone(), session.workspace.clone()))
@@ -1419,11 +1441,13 @@ impl Supervisor {
             agent: resolved.agent.clone(),
             worker,
             phase: Mutex::new(Phase::Starting),
+            launching: Mutex::new(()),
             control: Mutex::new(None),
             admitted: Mutex::new(None),
         });
         // The publication check repeats the budget check so concurrent
         // spawns cannot exceed either limit.
+        let launching = lock(&session.launching);
         let mut capacity = false;
         {
             let mut sessions = lock(&self.sessions);
@@ -1619,6 +1643,7 @@ impl Supervisor {
             telemetry: Mutex::new(None),
         });
         *lock(&session.control) = Some(control.clone());
+        drop(launching);
         let remaining = || start_deadline.saturating_duration_since(Instant::now());
         if let Err(error) = control.agent.initialize(remaining(), &abort) {
             if abort() && matches!(error, AcpError::Closed) {
@@ -1703,7 +1728,7 @@ impl Supervisor {
         ));
         {
             let mut phase = lock(&session.phase);
-            if abort() {
+            if abort() || !matches!(*phase, Phase::Starting) {
                 drop(phase);
                 self.release(&session, true);
                 return Err(Fault::Cancelled);
@@ -1809,7 +1834,9 @@ impl Supervisor {
                         *phase = Phase::Busy;
                     }
                     Phase::Busy => busy = Some(session.worker),
-                    Phase::Starting | Phase::Closing => return Err(Fault::UnknownHandle),
+                    Phase::Starting | Phase::Closing | Phase::RetryClose { .. } => {
+                        return Err(Fault::UnknownHandle);
+                    }
                 }
             }
             (session, control, busy)
@@ -1919,35 +1946,29 @@ impl Supervisor {
 
     pub fn close(&self, handle: &str, workspace: &Path) -> Result<(), Fault> {
         let workspace = canonical_dir(workspace)?;
-        let (session, control) = {
-            let mut sessions = lock(&self.sessions);
-            let session = sessions
-                .get(handle)
-                .filter(|session| session.workspace == workspace)
-                .cloned()
-                .ok_or(Fault::UnknownHandle)?;
-            // The claim and the `closing` flag land in one section so a turn
-            // error can never run its own cleanup.
-            *lock(&session.phase) = Phase::Closing;
-            let control = lock(&session.control).take();
-            if let Some(control) = &control {
-                control.closing.store(true, Ordering::Release);
-            }
-            sessions.remove(&session.handle);
-            (session, control)
-        };
-        // Teardown writes the final cancel request, so the worker stays
-        // attributed until the stop completes.
-        let (exit, result) = match self.shutdown(&session, control.as_deref()) {
-            Ok(ended) => (ended.exit, Ok(())),
-            Err(error) => (Exit::default(), Err(Fault::Manager(error))),
-        };
-        self.observer.fact(Fact::Closed {
-            worker: session.worker,
-            expected: true,
-            exit,
-        });
-        result
+        let session = lock(&self.sessions)
+            .get(handle)
+            .filter(|session| session.workspace == workspace)
+            .cloned()
+            .ok_or(Fault::UnknownHandle)?;
+        self.close_session(&session)
+    }
+
+    /// Reclaims a spawn result owned by the daemon even if its workspace moved.
+    pub fn close_unclaimed(&self, handle: &str) -> Result<(), Fault> {
+        let session = lock(&self.sessions)
+            .get(handle)
+            .cloned()
+            .ok_or(Fault::UnknownHandle)?;
+        self.close_session(&session)
+    }
+
+    fn close_session(&self, session: &Session) -> Result<(), Fault> {
+        let launching = lock(&session.launching);
+        let control = session.claim_close()?;
+        drop(launching);
+        self.finish_close(session, control.as_deref(), true)?;
+        Ok(())
     }
 
     pub fn status(&self, workspace: &Path, handle: Option<&str>) -> Result<Vec<Status>, Fault> {
@@ -1967,7 +1988,8 @@ impl Supervisor {
                 let state = match &*lock(&session.phase) {
                     Phase::Starting => "starting",
                     Phase::Idle { .. } => "idle",
-                    Phase::Busy | Phase::Closing => "busy",
+                    Phase::Busy => "busy",
+                    Phase::Closing | Phase::RetryClose { .. } => continue,
                 };
                 // Only a handle-scoped query reports the last turn; the
                 // unfiltered list stays free of per-turn detail.
@@ -2011,43 +2033,26 @@ impl Supervisor {
             .collect())
     }
 
-    /// Closes sessions idle for `limits.session_idle_ttl`. Call about once per second.
+    /// Retries pending stops and closes sessions past the idle deadline.
     pub fn reap(&self) {
-        let due: Vec<(Arc<Session>, Option<Arc<Control>>)> = {
-            let mut sessions = lock(&self.sessions);
+        let mut due = Vec::new();
+        {
+            let sessions = lock(&self.sessions);
             let now = Instant::now();
-            let candidates: Vec<Arc<Session>> = sessions.values().cloned().collect();
-            let mut due = Vec::new();
-            for session in candidates {
-                {
-                    let mut phase = lock(&session.phase);
-                    let overdue = matches!(
-                        &*phase,
-                        Phase::Idle { since } if *since + self.limits.session_idle_ttl <= now
-                    );
-                    if !overdue {
-                        continue;
-                    }
-                    // Claiming under the phase lock keeps reap from closing a
-                    // session a concurrent send just turned busy.
-                    *phase = Phase::Closing;
-                }
+            for session in sessions.values() {
+                let mut phase = lock(&session.phase);
+                let expected = match *phase {
+                    Phase::RetryClose { expected } => expected,
+                    Phase::Idle { since } if since + self.limits.session_idle_ttl <= now => true,
+                    _ => continue,
+                };
+                *phase = Phase::Closing;
                 let control = lock(&session.control).take();
-                sessions.remove(&session.handle);
-                due.push((session.clone(), control));
+                due.push((session.clone(), control, expected));
             }
-            due
-        };
-        for (session, control) in due {
-            let exit = match self.shutdown(&session, control.as_deref()) {
-                Ok(ended) => ended.exit,
-                Err(_) => Exit::default(),
-            };
-            self.observer.fact(Fact::Closed {
-                worker: session.worker,
-                expected: true,
-                exit,
-            });
+        }
+        for (session, control, expected) in due {
+            let _ = self.finish_close(&session, control.as_deref(), expected);
         }
     }
 
@@ -2254,40 +2259,37 @@ impl Supervisor {
         });
     }
 
-    /// Claims cleanup under the session map lock and returns the outcome the
+    /// Claims cleanup under the session phase lock and returns the outcome the
     /// one authoritative stop captured. A caller that lost the claim to a
     /// concurrent close reports the unit state without stopping it.
     fn release(&self, session: &Arc<Session>, expected: bool) -> String {
-        let (claimed, control) = {
-            let mut sessions = lock(&self.sessions);
-            if sessions.remove(&session.handle).is_none() {
-                (false, None)
-            } else {
-                *lock(&session.phase) = Phase::Closing;
-                let control = lock(&session.control).take();
-                if let Some(control) = &control {
-                    control.closing.store(true, Ordering::Release);
-                }
-                (true, control)
-            }
-        };
-        if !claimed {
+        let Ok(control) = session.claim_close() else {
             let info = self.manager.show(&session.unit).unwrap_or_default();
             return UnitExit::of(&info).outcome;
-        }
-        let ended = match self.shutdown(session, control.as_deref()) {
-            Ok(ended) => ended,
-            Err(error) => UnitExit {
-                outcome: error.to_string(),
-                exit: Exit::default(),
-            },
         };
+        match self.finish_close(session, control.as_deref(), expected) {
+            Ok(ended) => ended.outcome,
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn finish_close(
+        &self,
+        session: &Session,
+        control: Option<&Control>,
+        expected: bool,
+    ) -> Result<UnitExit, ManagerError> {
+        let ended = self.shutdown(session, control).inspect_err(|error| {
+            (self.log)(&format!("worker {} stop failed ({error})", session.unit));
+            *lock(&session.phase) = Phase::RetryClose { expected };
+        })?;
+        lock(&self.sessions).remove(&session.handle);
         self.observer.fact(Fact::Closed {
             worker: session.worker,
             expected,
             exit: ended.exit,
         });
-        ended.outcome
+        Ok(ended)
     }
 
     fn shutdown(
@@ -2302,39 +2304,24 @@ impl Supervisor {
                 control.agent.cancel(&session_id);
             }
             control.agent.close_input();
-            if !control.agent.wait_end(self.limits.close_grace) {
-                self.log_stop_failure(&session.unit, self.manager.stop(&session.unit));
-            }
-        } else if let Ok(info) = self.manager.show(&session.unit)
-            && matches!(
-                info.active.as_str(),
-                "active" | "activating" | "deactivating"
-            )
-        {
-            self.log_stop_failure(&session.unit, self.manager.stop(&session.unit));
+            control.agent.wait_end(self.limits.close_grace);
         }
         let stopped = self.manager.stop(&session.unit);
+        if let Some(control) = control {
+            join_waiter(control);
+        }
+        stopped?;
         let info = self.manager.show(&session.unit).unwrap_or_default();
         if info.active == "failed" {
             self.manager.reset_failed(&session.unit);
         }
         let outcome = unit_outcome(&info);
         (self.log)(&format!("worker {} ended ({outcome})", session.unit));
-        if let Some(control) = control {
-            join_waiter(control);
-        }
         let _ = fs::remove_dir_all(&session.state_dir);
-        stopped?;
         Ok(UnitExit {
             outcome,
             exit: unit_exit(&info),
         })
-    }
-
-    fn log_stop_failure(&self, unit: &str, result: Result<(), ManagerError>) {
-        if let Err(error) = result {
-            (self.log)(&format!("worker {unit} stop failed ({error})"));
-        }
     }
 }
 

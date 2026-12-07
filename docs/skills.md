@@ -19,7 +19,7 @@ Run `acporter config check` to validate the user registry. If the registry is ab
 acporter --json config check --file ./candidate.toml
 ```
 
-The check does not contact the daemon or read telemetry. It reports the catalog, fleet counts, telemetry export mode, and executable warnings. Review the warnings even when validation succeeds. Executable checks use the calling process's `PATH`, not the daemon's. A successful check does not verify that a binding can launch.
+The check does not contact the daemon or read telemetry. It rejects an oversized catalog or an unusable OTLP endpoint before restart. It reports the catalog, fleet counts, telemetry export mode, and executable warnings. Review the warnings even when validation succeeds. Executable checks use the calling process's `PATH`, not the daemon's. A successful check does not verify that a binding can launch.
 
 ## Install for host discovery (optional)
 

@@ -214,3 +214,7 @@ The mount stage ran Codex with its own sandbox disabled, so only the mount refus
 ## Rollback
 
 After callers stop naming the agents, remove their names from fleet lists before removing their `[[agent]]` tables. This does not delete raw source registrations.
+
+## Worker cleanup
+
+Closing a session retires its handle. The worker keeps its capacity slot until systemd confirms the stop. If the manager is unavailable, the daemon keeps the state directory and retries on subsequent cleanup passes.

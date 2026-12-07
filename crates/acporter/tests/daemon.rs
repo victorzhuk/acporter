@@ -267,6 +267,19 @@ fn wait_for_descendants(cgroup: &Path) -> bool {
 fn second_daemon_fails_and_live_socket_survives() {
     let ws = private_dir();
     let first = Daemon::start(&[], &[], &[]);
+    let hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 3600
+        - 1;
+    // A truncated previous-hour segment: recovery rewrites such a tail, and
+    // only the endpoint owner may reach telemetry after the bind.
+    let segment = first
+        .telemetry_dir()
+        .join("daemon")
+        .join(format!("seg-{hour}.jsonl"));
+    fs::write(&segment, b"x").unwrap();
     let mut second = Daemon::launch(&[], &[], &[], &[], Some(first.runtime.as_path()));
     let exit = second.wait_exit(CALL).expect("the second daemon exits");
     assert!(!exit.success());
@@ -280,6 +293,22 @@ fn second_daemon_fails_and_live_socket_survives() {
         Some(0)
     );
     assert!(first.socket.exists());
+    let starts: usize = fs::read_dir(first.telemetry_dir().join("daemon"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|segment| {
+            segment
+                .lines()
+                .filter(|line| line.starts_with("s "))
+                .count()
+        })
+        .sum();
+    assert_eq!(starts, 1, "only the endpoint owner records a start");
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        b"x",
+        "the losing daemon recovered telemetry"
+    );
 }
 
 #[ignore]
@@ -2090,6 +2119,17 @@ fn a_catalog_above_the_frame_budget_refuses_startup() {
         .expect("the daemon exits");
     assert!(!exit.success());
     let log = daemon.log();
+    let check = daemon
+        .command(&["--json", "config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(
+        log.trim(),
+        format!("acporter: {}", report["error"].as_str().unwrap())
+    );
     assert!(log.contains("the agent catalog reply is "), "log: {log}");
     assert!(
         log.contains("above the 1048576-byte IPC frame"),
@@ -2247,6 +2287,109 @@ fn terminal_of(client: &mut Client, id: u64, deadline: Duration) -> Value {
             continue;
         }
         return frame;
+    }
+}
+
+#[test]
+#[ignore]
+fn claim_and_disconnect_choose_one_cleanup_owner() {
+    let ws = private_dir();
+    let tools = private_dir();
+    let paths = std::env::var_os("PATH").unwrap();
+    let tool = |name| {
+        std::env::split_paths(&paths)
+            .map(|p| p.join(name))
+            .find(|p| p.is_file())
+            .unwrap()
+    };
+    std::os::unix::fs::symlink(tool("systemd-run"), tools.path().join("systemd-run")).unwrap();
+    let shim = tools.path().join("systemctl");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+dir=${{0%/*}}
+if [ "$2" = stop ] && [ -f "$dir/hold" ]; then
+    touch "$dir/stopping"
+    while [ -f "$dir/hold" ]; do sleep 0.02; done
+fi
+exec '{}' "$@"
+"#,
+            tool("systemctl").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", tools.path().display(), paths.to_str().unwrap());
+    let daemon = Daemon::start(&[], &[("PATH", &path)], &[]);
+    let mut origin = raw_client(&daemon);
+    let mut adopter = raw_client(&daemon);
+    let mut handles = Vec::new();
+    for id in 1..=3 {
+        raw_spawn(&mut origin, ws.path(), "echo", id);
+        handles.push(handle_of(terminal_of(&mut origin, id, CALL)["ok"].clone()));
+    }
+    raw_claim(&mut adopter, ws.path(), &handles[0]);
+    let hold = tools.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    drop(origin);
+    let started = wait_until(CALL, || tools.path().join("stopping").exists());
+    let refusals: Vec<_> = handles[1..]
+        .iter()
+        .map(|handle| adopter.call(claim(ws.path(), handle), CALL))
+        .collect();
+    fs::remove_file(hold).unwrap();
+    assert!(started);
+    for refusal in refusals {
+        assert_eq!(err_of(refusal).0, "unknown_handle");
+    }
+    ok_of(adopter.call(send(ws.path(), &handles[0], "echo"), CALL));
+    ok_of(adopter.call(close(ws.path(), &handles[0]), CALL));
+    assert!(wait_until(CALL, || daemon.state_dirs().is_empty()));
+}
+
+#[test]
+#[ignore]
+fn an_observation_cannot_reuse_a_pending_turn_id() {
+    let ws = private_dir();
+    let daemon = Daemon::start(&[], &[], &[]);
+    for mut duplicate in [agents(), snapshot(None)] {
+        let mut client = raw_client(&daemon);
+        let before = daemon.state_dirs();
+        raw_spawn(&mut client, ws.path(), "echo", 1);
+        let handle = handle_of(terminal_of(&mut client, 1, CALL)["ok"].clone());
+        let dir = daemon
+            .state_dirs()
+            .into_iter()
+            .find(|dir| !before.contains(dir))
+            .expect("the echo spawn has a state dir");
+        let worker = unit_name(&dir);
+        raw_spawn(&mut client, ws.path(), "permission", 9);
+        permission_of(&mut client, 9);
+        duplicate["id"] = json!(9);
+        let mut claim = claim(ws.path(), &handle);
+        claim["id"] = json!(10);
+        // Both frames sit in the reader buffer past the refusal: the claim
+        // must not dispatch, or it removes the entry the disconnect reclaims.
+        client.send_raw(format!("{duplicate}\n{claim}\n").as_bytes());
+        let reply = frame_of(&mut client, CALL);
+        assert_eq!(reply.get("id"), Some(&Value::Null));
+        assert_eq!(reply["error"]["code"], "invalid_request");
+        assert_connection_closed(&mut client, "duplicate operation ID");
+        drop(client);
+        assert!(
+            wait_until(Duration::from_secs(2), || unit(&worker)
+                .get("ActiveState")
+                .is_none_or(|state| state != "active")),
+            "the echo worker was not stopped before the claim expiry"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || !daemon
+                .state_dirs()
+                .contains(&dir)),
+            "the pipelined claim kept the echo worker alive: {:?}",
+            daemon.state_dirs()
+        );
     }
 }
 
@@ -2741,16 +2884,39 @@ fn abandoned_operations_are_reclaimed() {
     // connected, and promptly when the client disconnects.
     let mut holder = raw_client(&daemon);
     raw_spawn(&mut holder, ws.path(), "echo", 1);
+    handle_of(terminal_of(&mut holder, 1, CALL)["ok"].clone());
     assert!(
         wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
         "the unclaimed spawn was never reclaimed: {:?}",
         daemon.state_dirs()
     );
     let mut leaver = raw_client(&daemon);
-    raw_spawn(&mut leaver, ws.path(), "echo", 1);
+    let workspace = ws.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    raw_spawn(&mut leaver, &workspace, "echo", 1);
+    let handle = handle_of(terminal_of(&mut leaver, 1, CALL)["ok"].clone());
+    let dir = daemon
+        .state_dirs()
+        .pop()
+        .expect("the spawn has a state dir");
+    let worker = unit_name(&dir);
+    fs::rename(&workspace, ws.path().join("moved")).unwrap();
+    // The renamed path fails adoption, so the send reaches the supervisor's
+    // workspace check and the entry stays for the disconnect to reclaim.
+    raw_send(&mut leaver, &workspace, &handle, "echo", 2);
+    assert_eq!(
+        terminal_of(&mut leaver, 2, CALL)["error"]["code"],
+        "invalid_workspace"
+    );
     drop(leaver);
     assert!(
-        wait_until(Duration::from_secs(5), || daemon.state_dirs().is_empty()),
+        wait_until(Duration::from_secs(2), || unit(&worker)
+            .get("ActiveState")
+            .is_none_or(|state| state != "active")),
+        "the disconnected worker was not stopped before the claim expiry"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || daemon.state_dirs().is_empty()),
         "the disconnected spawn was never reclaimed: {:?}",
         daemon.state_dirs()
     );

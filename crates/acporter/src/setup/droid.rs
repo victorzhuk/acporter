@@ -53,37 +53,17 @@ pub(super) fn host(
     })
 }
 
-/// The nearest `.git` file or directory at or above `from`.
-fn git_root(from: &Path) -> Option<PathBuf> {
-    let mut current = from.to_path_buf();
-    loop {
-        if current.join(".git").exists() {
-            return Some(current);
-        }
-        current = current.parent()?.to_path_buf();
-    }
-}
-
-/// The directories whose `.factory/mcp.json` droid applies: the working
-/// directory alone without a Git root, otherwise every directory from the
-/// working directory through the nearest Git root, inclusive.
-fn scan_dirs(cwd: &Path) -> Vec<PathBuf> {
-    let Some(root) = git_root(cwd) else {
-        return vec![cwd.to_path_buf()];
-    };
+/// Scan through the nearest Git root, or just the working directory outside Git.
+fn scan_dirs<'a>(ancestors: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
     let mut dirs = Vec::new();
-    let mut current = cwd.to_path_buf();
-    loop {
-        let at_root = current == root;
-        dirs.push(current.clone());
-        if at_root {
+    for dir in ancestors {
+        dirs.push(dir);
+        if dir.join(".git").exists() {
             return dirs;
         }
-        match current.parent() {
-            Some(parent) => current = parent.to_path_buf(),
-            None => return dirs,
-        }
     }
+    dirs.truncate(1);
+    dirs
 }
 
 /// The entry fields that neither change the launch nor filter tools.
@@ -113,7 +93,7 @@ impl Droid {
     /// before the native readback runs; the user destination is skipped
     /// there because `classify` reads it itself.
     fn refuse_project_override(&self, registration: &Registration) -> Result<(), SetupError> {
-        for dir in scan_dirs(&self.cwd) {
+        for dir in scan_dirs(self.cwd.ancestors()) {
             let path = dir.join(".factory/mcp.json");
             if path == self.destination {
                 continue;
@@ -697,7 +677,7 @@ mod tests {
         let home = home.path().to_path_buf();
         let other = table(entry(&[("command", json!("/bin/other"))]));
 
-        write_layer(&root.join("above"), &other);
+        write_layer(&root, &other);
         fs::create_dir_all(root.join("repo/.git")).unwrap();
         let git_file = write_layer(&root.join("repo"), &other);
         let mid_file = write_layer(&root.join("repo/mid"), &other);
@@ -723,11 +703,11 @@ mod tests {
         write_layer(&root.join("plain"), &other);
         let plain_sub = root.join("plain/sub");
         fs::create_dir_all(&plain_sub).unwrap();
-        assert_eq!(
-            classified(&plain_sub, &home, ""),
-            Ok(Classification::Absent),
-            "an ancestor applied without a Git root"
-        );
+        let within_fixture = plain_sub
+            .ancestors()
+            .take_while(|path| path.starts_with(&root));
+        assert_eq!(scan_dirs(within_fixture), [plain_sub.as_path()]);
+        fs::create_dir(plain_sub.join(".git")).unwrap();
         let plain_cwd = write_layer(&plain_sub, &other);
         assert_source(
             project_error(&plain_sub, &home),

@@ -548,6 +548,15 @@ pub(crate) struct Collector {
     engine_findings: Mutex<Receiver<engine::EngineFinding>>,
 }
 
+pub(crate) fn export_endpoint(settings: &Telemetry) -> Result<Option<export::Endpoint>, String> {
+    match settings.export {
+        Export::Noop => Ok(None),
+        Export::Otlp => export::parse_endpoint(settings.endpoint.as_deref().unwrap_or_default())
+            .map(Some)
+            .map_err(|reason| format!("telemetry.endpoint: {reason}")),
+    }
+}
+
 impl Collector {
     /// Starts the collector. An `Otlp` export with an unusable endpoint is
     /// a configuration error; `Noop` starts no exporter thread. The journal
@@ -561,16 +570,7 @@ impl Collector {
         journal_dir: Option<PathBuf>,
         uid: u32,
     ) -> Result<Arc<Collector>, String> {
-        let endpoint = match settings.export {
-            Export::Noop => None,
-            Export::Otlp => {
-                let url = settings.endpoint.as_deref().unwrap_or_default();
-                Some(
-                    export::parse_endpoint(url)
-                        .map_err(|reason| format!("telemetry.endpoint {url}: {reason}"))?,
-                )
-            }
-        };
+        let endpoint = export_endpoint(&settings)?;
         let (findings, engine_findings) = sync_channel(engine::FINDING_QUEUE);
         let engines = engine::Engines::start(&settings.detectors, findings);
         let journal = journal::Journal::start(history.instance(), journal_dir, uid);

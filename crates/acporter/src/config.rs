@@ -63,7 +63,10 @@ fn check(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
         Err(error) => return fail(json, error.to_string()),
     };
 
-    let catalog = daemon::catalog(&registry, None);
+    let catalog = match daemon::validated_catalog(&registry) {
+        Ok(catalog) => catalog,
+        Err(error) => return fail(json, error),
+    };
     let warnings = warnings(&registry);
     if json {
         let mut fleets = vec![fleet_row("default", &Fleet::DEFAULT, &registry)];

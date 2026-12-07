@@ -129,3 +129,12 @@ The broker SHALL prevent accidental recursive delegation and deny worker-address
 - **WHEN** a droid-shaped nested fixture reaches that same daemon and requests interrupt, kill, or message by worker id
 - **THEN** the daemon returns `nested_control` without changing state
 - **AND** existing handle-addressed semantics and the worker environment allowlist remain unchanged
+
+### Requirement: Bounded subprocess reads
+
+Setup SHALL enforce its 4 MiB bridge line limit during reads. Manager control commands SHALL enforce deadlines and a 4 MiB capture limit per stream.
+
+#### Scenario: Output exceeds its budget
+
+- **WHEN** a helper exceeds the byte limit before ending a line or stream
+- **THEN** the command fails within its deadline and captures only bounded output

@@ -44,10 +44,16 @@ gh release download "$tag" --repo "$repo" --dir "$out" --clobber \
 for asset in acporter acporter.service install.sh; do
   gh release verify-asset "$tag" "$out/$asset" --repo "$repo" >/dev/null
 done
-cmp release/acporter.service "$out/acporter.service"
-cmp release/install.sh "$out/install.sh"
+for asset in acporter.service install.sh; do
+  cmp "release/$asset" "$out/$asset" || {
+    echo "release/accept.sh: release/$asset differs from the $tag asset; check out a commit whose release/$asset matches $tag" >&2
+    exit 1
+  }
+done
 chmod 0755 "$out/acporter"
 [ "$("$out/acporter" --version)" = "acporter ${tag#v}" ]
+digest=$(sha256sum "$out/acporter")
+digest=${digest%% *}
 : > "$out/scenarios"
 run_scenario() {
   name=$1
@@ -61,17 +67,21 @@ run_scenario() {
 scenario() {
   name=$1
   shift
-  run_scenario "$name" crates/acporter/tests/support/manager.sh "$@"
+  echo "$name candidate_sha256=$digest" >> "$out/scenarios"
+  run_scenario "$name" crates/acporter/tests/support/manager.sh env "ACP_RELEASE_EXE=$out/acporter" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" "$@"
 }
-candidate="ACP_RELEASE_EXE=$out/acporter"
 release_tag="ACP_RELEASE_TAG=$tag"
 # The wrapper replaces HOME with a disposable one, so the toolchain state is
 # carried by absolute path: the caller's values when set, otherwise the
 # canonical locations under the original HOME.
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
 rustup_home=${RUSTUP_HOME:-"$HOME/.rustup"}
-scenario release env "$candidate" "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test release -- --ignored --test-threads=1 --nocapture
-scenario install env "$candidate" "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test install -- --ignored --test-threads=1 --nocapture
+# Fixture binaries live with the acceptance harness, including when its
+# commit is newer than the verified release.
+export CARGO_TARGET_DIR="$root/target"
+timeout 300 cargo build --locked -j 2 -p session --bin acp_peer
+scenario release env "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test release -- --ignored --test-threads=1 --nocapture
+scenario install env "$release_tag" "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test install -- --ignored --test-threads=1 --nocapture
 scenario hosts env "CARGO_HOME=$cargo_home" "RUSTUP_HOME=$rustup_home" timeout 900 cargo test --locked -j 2 -p acporter --test setup host_acceptance_matrix -- --exact --ignored --test-threads=1 --nocapture
 # live_sources reads the host's provider credentials, so it runs outside the
 # disposable manager with the inherited environment.
@@ -102,17 +112,34 @@ require_record "$out/install.records" 'INSTALL_RECORD | healthy |'
 for state in enabled/active enabled/inactive disabled/inactive; do
   require_record "$out/install.records" "INSTALL_RECORD | rollback | prior=$state |"
 done
-require_record "$out/install.records" 'INSTALL_RECORD | foreign-build |'
-require_record "$out/install.records" 'INSTALL_RECORD | first-install |'
-require_record "$out/install.records" 'INSTALL_RECORD | concurrent-edit |'
-for host in pi codex omp dsh agy; do require_record "$out/hosts.records" "SETUP_RECORD | $host |"; done
-for source in agy omp dsh; do require_record "$out/sources.records" "LIVE_RECORD | $source |"; done
+for record in foreign-build first-install concurrent-edit failed-prior garbled-reports failed-stop incomplete-recovery; do
+  require_record "$out/install.records" "INSTALL_RECORD | $record |"
+done
+for host in pi codex omp dsh agy droid; do
+  require_record "$out/hosts.records" "SETUP_RECORD | $host |"
+  require_record "$out/hosts.records" "SETUP_RECORD | $host fleet review |"
+done
+for source in agy omp dsh droid; do
+  require_record "$out/sources.records" "LIVE_RECORD | $source |"
+done
+require_record "$out/sources.log" "test live_agy_model_config ..."
 # Exact filters that match no test still exit 0, so each start marker
 # proves the named test ran while the scenario exit status above gates its
 # outcome. The memory test prints its ISOLATION_RECORD before libtest
 # prints ok, so that record is required on its own.
 for name in two_turns_reach_one_worker_and_wrong_workspace_fails unavailable_isolation_fails_spawn_before_the_source_runs memory_exhaustion_fails_one_session_only; do
   require_record "$out/isolation.log" "test $name ..."
+done
+for name in \
+  nested_worker_cannot_spawn_while_the_parent_can \
+  droid_shaped_child_cannot_spawn_or_control_while_the_parent_can \
+  agy_shaped_child_cannot_spawn_while_the_parent_can \
+  dsh_shaped_child_cannot_spawn_while_the_parent_can \
+  droid_shaped_fleet_child_keeps_its_nested_denial \
+  host_setup_keeps_source_launch_settings \
+  a_nested_worker_may_list_the_catalog \
+  a_nested_worker_keeps_its_denial_for_fleet_spawns; do
+  require_record "$out/nested.log" "test $name ..."
 done
 require_record "$out/isolation.records" 'ISOLATION_RECORD hog='
 size=$(sed -n 's/^RELEASE_RECORD | release |.*sizeTarget=\([a-z]*\).*/\1/p' "$out/release.records" | head -n 1)

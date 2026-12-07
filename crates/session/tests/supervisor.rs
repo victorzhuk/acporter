@@ -142,9 +142,22 @@ fn setup_with(
     observer: Arc<dyn observe::Observer>,
     extra: &str,
 ) -> Bench {
-    let connect =
-        || Manager::connect(|name| std::env::var_os(name)).expect("reachable user manager");
-    let control = connect();
+    setup_manager(
+        limits,
+        vars,
+        observer,
+        extra,
+        Manager::connect(|name| std::env::var_os(name)).unwrap(),
+    )
+}
+
+fn setup_manager(
+    limits: Limits,
+    vars: &[(&str, &str)],
+    observer: Arc<dyn observe::Observer>,
+    extra: &str,
+    control: Manager,
+) -> Bench {
     let registry_home = tempfile::tempdir().unwrap();
     let registry_file = registry_home.path().join("sources.toml");
     write_registry(&registry_file, extra);
@@ -183,7 +196,7 @@ fn setup_with(
         supervisor: Arc::new(supervisor),
         log,
         state,
-        manager: connect(),
+        manager: Manager::connect(|name| std::env::var_os(name)).unwrap(),
     }
 }
 
@@ -4010,6 +4023,94 @@ fn spawn_source<'a>(
     move || supervisor.spawn(&mut Quiet, &spawn, workspace, prompt, &|| false, None)
 }
 
+fn failed_close_holds_capacity_until_reap() {
+    let tools = tempfile::tempdir().unwrap();
+    let tool = |name| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap()
+    };
+    symlink(tool("systemd-run"), tools.path().join("systemd-run")).unwrap();
+    let shim = tools.path().join("systemctl");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+dir=${{0%/*}}
+if [ -e "$dir/fail" ]; then
+    case "$2" in
+        stop)
+            touch "$dir/stopping"
+            while [ ! -e "$dir/resume" ]; do sleep 0.02; done
+            exit 1 ;;
+        show) echo ActiveState=active; exit 0 ;;
+    esac
+fi
+exec '{}' "$@"
+"#,
+            tool("systemctl").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let manager = Manager::connect(|name| match name {
+        "PATH" => Some(tools.path().into()),
+        _ => std::env::var_os(name),
+    })
+    .unwrap();
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let bench = setup_manager(
+        Limits {
+            max_sessions: 1,
+            ..Limits::default()
+        },
+        &[],
+        Arc::new(Recorder {
+            facts: facts.clone(),
+        }),
+        "",
+        manager,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let spawn = spawn_source(&bench.supervisor, ws.path(), "echo");
+    let handle = spawn().unwrap().handle.unwrap();
+    fs::write(tools.path().join("fail"), "").unwrap();
+    thread::scope(|scope| {
+        let closing = scope.spawn(|| bench.supervisor.close(&handle, ws.path()));
+        let stopped = wait_until(Duration::from_secs(8), || {
+            tools.path().join("stopping").exists()
+        });
+        let during_close = spawn();
+        fs::write(tools.path().join("resume"), "").unwrap();
+        assert!(stopped);
+        assert!(matches!(during_close, Err(Fault::Capacity)));
+        assert!(matches!(closing.join().unwrap(), Err(Fault::Manager(_))));
+    });
+    assert!(matches!(
+        bench.supervisor.send(&mut Quiet, &handle, ws.path(), "echo", &|| false),
+        Err(Fault::UnknownHandle)
+    ));
+    let closed = || {
+        facts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fact| matches!(fact, Fact::Closed { .. }))
+            .count()
+    };
+    assert_eq!(closed(), 0);
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 1);
+    assert!(matches!(spawn(), Err(Fault::Capacity)));
+    fs::remove_file(tools.path().join("fail")).unwrap();
+    bench.supervisor.reap();
+    bench.supervisor.reap();
+    assert_eq!(closed(), 1);
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    let replacement = spawn().unwrap().handle.unwrap();
+    bench.supervisor.close(&replacement, ws.path()).unwrap();
+}
+
 fn a_cold_turn_reports_its_measurements() {
     let bench = setup(
         Limits::default(),
@@ -4987,7 +5088,11 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 62] = [
+    let scenarios: [(&str, fn()); 63] = [
+        (
+            "failed_close_holds_capacity_until_reap",
+            failed_close_holds_capacity_until_reap,
+        ),
         (
             "a_bundle_is_applied_in_order_before_the_prompt",
             a_bundle_is_applied_in_order_before_the_prompt,

@@ -1834,7 +1834,8 @@ fn config_check_reports_a_candidate_file() {
 
 #[test]
 fn config_check_reports_telemetry_export() {
-    let (dir, path) = config_fixture("[telemetry]\nexport = \"otlp\"\n");
+    let (dir, path) =
+        config_fixture("[telemetry]\nexport = \"otlp\"\nendpoint = \"http://127.0.0.1:4318\"\n");
     let empty = tempfile::tempdir().unwrap();
     let search = OsString::from(empty.path().as_os_str());
     let file = path.to_str().unwrap();
@@ -1850,6 +1851,34 @@ fn config_check_reports_telemetry_export() {
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(stdout.contains("Telemetry export: otlp"), "{stdout}");
     drop(dir);
+}
+
+#[test]
+fn config_and_startup_reject_the_same_private_endpoint_without_echoing_it() {
+    let (dir, path) =
+        config_fixture("[telemetry]\nexport = \"otlp\"\nendpoint = \"private-value\"\n");
+    let file = path.to_str().unwrap();
+    let output = run_config(&["--json", "config", "check", "--file", file], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(
+        report["error"],
+        "telemetry.endpoint: must be an http URL on a loopback address"
+    );
+    assert!(output.stderr.is_empty());
+    let config_dir = dir.path().join("acporter");
+    fs::create_dir(&config_dir).unwrap();
+    fs::copy(path, config_dir.join("config.toml")).unwrap();
+    let startup = run_config(
+        &["daemon"],
+        &[("XDG_CONFIG_HOME", &dir.path().to_owned().into_os_string())],
+    );
+    assert_eq!(startup.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&startup.stderr).trim(),
+        format!("acporter: {}", report["error"].as_str().unwrap())
+    );
 }
 
 #[test]

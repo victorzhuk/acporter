@@ -93,7 +93,7 @@ fn nested_worker_cannot_spawn_while_the_parent_can() {
     fs::write(
         &config,
         serde_json::json!({"mcpServers": {"acporter": {
-            "command": env!("CARGO_BIN_EXE_acporter"),
+            "command": support::tested_exe(),
             "args": ["stdio-bridge"],
         }}})
         .to_string(),
@@ -145,7 +145,7 @@ fn droid_shaped_child_cannot_spawn_or_control_while_the_parent_can() {
         &config,
         serde_json::json!({"mcpServers": {"acporter": {
             "type": "stdio",
-            "command": env!("CARGO_BIN_EXE_acporter"),
+            "command": support::tested_exe(),
             "args": ["stdio-bridge"],
             "disabled": false,
         }}})
@@ -218,7 +218,7 @@ fn agy_shaped_child_cannot_spawn_while_the_parent_can() {
     fs::write(
         &config,
         serde_json::json!({"mcpServers": {"acporter": {
-            "command": env!("CARGO_BIN_EXE_acporter"),
+            "command": support::tested_exe(),
             "args": ["stdio-bridge"],
         }}})
         .to_string(),
@@ -291,7 +291,7 @@ fn dsh_shaped_child_cannot_spawn_while_the_parent_can() {
         &config,
         format!(
             "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '{}'\n        args:\n          - stdio-bridge\n",
-            env!("CARGO_BIN_EXE_acporter")
+            support::tested_exe().display()
         ),
     )
     .expect("host registration written");
@@ -374,7 +374,7 @@ sources = [\"dsh\"]
         &config,
         serde_json::json!({"mcpServers": {"acporter": {
             "type": "stdio",
-            "command": env!("CARGO_BIN_EXE_acporter"),
+            "command": support::tested_exe(),
             "args": ["stdio-bridge", "--fleet", "review"],
             "disabled": false,
         }}})
@@ -464,7 +464,7 @@ fn host_setup_keeps_source_launch_settings() {
     fs::write(
         &mcp,
         serde_json::json!({"mcpServers": {"acporter": {
-            "command": env!("CARGO_BIN_EXE_acporter"),
+            "command": support::tested_exe(),
             "args": ["stdio-bridge"],
         }}})
         .to_string(),
@@ -494,7 +494,7 @@ fn host_setup_keeps_source_launch_settings() {
         &factory,
         serde_json::json!({"mcpServers": {"acporter": {
             "type": "stdio",
-            "command": env!("CARGO_BIN_EXE_acporter"),
+            "command": support::tested_exe(),
             "args": ["stdio-bridge"],
             "disabled": false,
         }}})
@@ -556,7 +556,7 @@ fn host_setup_keeps_source_launch_settings() {
         dsh_profile.join("cordis.patch.yml"),
         format!(
             "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '{}'\n        args:\n          - stdio-bridge\n",
-            env!("CARGO_BIN_EXE_acporter")
+            support::tested_exe().display()
         ),
     )
     .expect("the dsh registration is written");
@@ -584,7 +584,7 @@ fn host_setup_keeps_source_launch_settings() {
             "mcp",
             "add",
             "acporter",
-            env!("CARGO_BIN_EXE_acporter"),
+            support::tested_exe().to_str().unwrap(),
             "stdio-bridge",
         ])
         .env("HOME", agy_home.path())

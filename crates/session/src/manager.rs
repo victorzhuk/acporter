@@ -165,23 +165,31 @@ fn set_nonblocking(pipe: &(impl Read + AsRawFd)) -> io::Result<()> {
     Ok(())
 }
 
+const OUTPUT_CAP: usize = 4 * 1024 * 1024;
+
 fn drain(pipe: impl Read + AsRawFd, deadline: Instant) -> io::Result<String> {
     set_nonblocking(&pipe)?;
     let mut pipe = pipe;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "tool output deadline exceeded",
+            ));
+        }
         match pipe.read(&mut chunk) {
             Ok(0) => return Ok(String::from_utf8_lossy(&buffer).into_owned()),
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Ok(n) if buffer.len() + n <= OUTPUT_CAP => buffer.extend_from_slice(&chunk[..n]),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "systemctl output exceeds 4 MiB",
+                ));
+            }
             Err(source) if source.kind() == ErrorKind::Interrupted => {}
             Err(source) if source.kind() == ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        ErrorKind::TimedOut,
-                        "the tool output did not end before its deadline",
-                    ));
-                }
                 thread::sleep(
                     POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
                 );
@@ -633,6 +641,16 @@ mod tests {
             unit_path_value(Path::new("/tmp/a\"b\\c")),
             "\"/tmp/a\\\"b\\\\c\""
         );
+    }
+
+    #[test]
+    fn output_is_bounded_even_while_reads_keep_succeeding() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len((OUTPUT_CAP + 1) as u64).unwrap();
+        let err = drain(file.try_clone().unwrap(), Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        let err = drain(file, Instant::now() + Duration::from_secs(2)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 
     #[test]

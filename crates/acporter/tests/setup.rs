@@ -69,7 +69,7 @@ fn base_env(command: &mut Command, home: &Path) {
 /// One `acporter setup` child over the base environment. Extra pairs
 /// override the base ones, so a scenario can pin `PI_CODING_AGENT_DIR`.
 fn run(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(EXE);
+    let mut command = Command::new(support::tested_exe());
     command.args(args);
     base_env(&mut command, home);
     for (name, value) in env {
@@ -2076,6 +2076,7 @@ fn droid_verify_reports_the_registration_without_writing() {
     );
     let cwd = base.path().join("proj/sub");
     fs::create_dir_all(&cwd).expect("working directory");
+    fs::create_dir(cwd.join(".git")).expect("fixture repository boundary");
     let bin = write_fake(
         home.path(),
         "droid",
@@ -2096,7 +2097,7 @@ fn droid_verify_reports_the_registration_without_writing() {
     assert_eq!(
         json(&output)["destination"],
         json!(destination.to_string_lossy().into_owned()),
-        "an ancestor applied without a Git root"
+        "a layer above the fixture repository applied"
     );
 
     let home = tempfile::tempdir().expect("temporary home");

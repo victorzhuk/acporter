@@ -6,7 +6,6 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -86,12 +85,6 @@ fn histogram_of(histograms: &Value, name: &str) -> (u64, f64) {
 fn release_report() {
     require_prerequisites();
     let exe = release_exe();
-    let fixture_peer = Path::new(env!("CARGO_BIN_EXE_acporter")).with_file_name("acp_peer");
-    let release_peer = exe.with_file_name("acp_peer");
-    if !release_peer.is_file() {
-        fs::copy(&fixture_peer, &release_peer)
-            .expect("the peer fixture is copied beside the release binary");
-    }
     let bytes = fs::metadata(&exe).expect("the release binary exists").len();
 
     let version = Command::new(&exe)

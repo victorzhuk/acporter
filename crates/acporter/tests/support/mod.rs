@@ -91,7 +91,7 @@ impl Daemon {
         runtime: Option<&Path>,
         extra_toml: &str,
     ) -> Daemon {
-        let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+        let exe = tested_exe();
         Self::launch_exe(&exe, env_names, env, args, prefix, runtime, extra_toml)
     }
 
@@ -113,7 +113,7 @@ impl Daemon {
                 (dir.path().to_path_buf(), Some(dir))
             }
         };
-        let peer = exe.with_file_name("acp_peer");
+        let peer = Path::new(env!("CARGO_BIN_EXE_acporter")).with_file_name("acp_peer");
         assert!(
             peer.is_file(),
             "the peer fixture is missing at {}; build the workspace first",
@@ -187,7 +187,7 @@ impl Daemon {
     /// with: its runtime directory, config path, session bus, fixture token,
     /// and the launch-time extra pairs. Stdio is left to the caller.
     pub fn command(&self, args: &[&str]) -> Command {
-        let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+        let exe = tested_exe();
         let mut command = Command::new(&exe);
         command.args(args);
         apply_env(&mut command, &self.runtime, true, &self.env);
@@ -860,7 +860,7 @@ fn parked_id() -> String {
 }
 
 fn run_parked_unit(name: &str, properties: &[&str]) {
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+    let exe = tested_exe();
     let mut command = Command::new("systemd-run");
     command
         .args(["--user", "--quiet"])
@@ -1778,6 +1778,12 @@ pub fn raw_client(daemon: &Daemon) -> Client {
     let (line, reply) = frame_line_of(&mut client, AWAIT);
     assert_eq!(reply["ok"]["revision"], 1, "the hello reply: {line}");
     client
+}
+
+pub fn tested_exe() -> PathBuf {
+    std::env::var_os("ACP_RELEASE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_acporter")))
 }
 
 /// The stripped musl release binary; missing means the build commands of the
