@@ -345,6 +345,15 @@ impl Shared {
                 deadline: Instant::now() + CLAIM_TTL,
             }),
         );
+        // The announcement's busy window ends under the registry lock, the
+        // lock the claim and adoption decisions read: once the entry is
+        // live, a second claim of the handle takes the status probe and a
+        // send or close takes the adoption path.
+        for op in lock(&connection.ops).values() {
+            if op.announced.get().is_some_and(|announced| announced == handle) {
+                op.registered.store(true, Ordering::Release);
+            }
+        }
         true
     }
 
@@ -452,6 +461,11 @@ struct Op {
     /// claim of that handle on this connection stays busy while the spawn
     /// still runs.
     announced: OnceLock<String>,
+    /// Set under the registry lock when the spawn result registers. Ends
+    /// the announcement's busy window: a later claim, send or close of the
+    /// live handle probes the registered session instead of answering
+    /// busy.
+    registered: AtomicBool,
 }
 
 enum Kind {
@@ -489,7 +503,18 @@ impl Op {
             abort: AtomicBool::new(false),
             action: Mutex::new(None),
             announced: OnceLock::new(),
+            registered: AtomicBool::new(false),
         }
+    }
+
+    /// True while this op announced `handle` and the spawn has not
+    /// registered its result yet: the registry holds no entry in that
+    /// window, so claims and handle-taking calls of the handle stay busy.
+    fn pending_announcement(&self, handle: &str) -> bool {
+        self.announced
+            .get()
+            .is_some_and(|announced| announced == handle)
+            && !self.registered.load(Ordering::Acquire)
     }
 
     /// The class the operation's frames count under.
@@ -1159,6 +1184,14 @@ impl Connection {
             let _ = self.write(&ipc::error(Some(id), code, text), Class::Unclassified);
             return;
         }
+        // A kill reaches `open` as a `Kind::Close` but tears the session
+        // down and runs no turn, so the window is decided by the request
+        // kind: only a send, a close by handle, or a message by worker id
+        // meets it.
+        let check_busy_window = matches!(
+            &request,
+            Request::Send { .. } | Request::Close { .. } | Request::Message { .. }
+        );
         let (kind, workspace, handle, key, source) = match request {
             Request::Agents { fleet } => {
                 let reply = match fleet.as_deref() {
@@ -1283,7 +1316,9 @@ impl Connection {
                     }
                 };
                 let workspace = cwd.map(PathBuf::from).unwrap_or_default();
-                let Some(op) = self.open(id, Kind::Observe, workspace, None, None, None) else {
+                let Some(op) = self
+                    .open(id, Kind::Observe, workspace, None, None, None, false)
+                else {
                     self.shared.collector.unsubscribe(subscriber);
                     return;
                 };
@@ -1458,7 +1493,9 @@ impl Connection {
                 )
             }
         };
-        let Some(op) = self.open(id, kind, workspace, key, source, handle.as_deref()) else {
+        let Some(op) = self
+            .open(id, kind, workspace, key, source, handle.as_deref(), check_busy_window)
+        else {
             return;
         };
         let connection = Arc::clone(self);
@@ -1474,6 +1511,7 @@ impl Connection {
         key: Option<String>,
         source: Option<String>,
         handle: Option<&str>,
+        check_busy_window: bool,
     ) -> Option<Arc<Op>> {
         // A refused observe counts like every other observation reply.
         let refusal_class = if matches!(kind, Kind::Observe) {
@@ -1500,6 +1538,22 @@ impl Connection {
         // reclaimed from its new owner. Adoption stays inside the workspace
         // that owns the session.
         let op = Arc::new(Op::new(kind, workspace, key, source));
+        // A send or a close of a handle this connection's unfinished spawn
+        // announced would adopt nothing: the registry gets its entry only
+        // when the spawn registers, so the reaper could reclaim the session
+        // mid-call. Same fault and window as `claim`. A kill is exempt: it
+        // tears the session down and runs no turn.
+        let busy_window = check_busy_window
+            && matches!(&op.kind, Kind::Send { .. } | Kind::Close { .. })
+            && handle.is_some_and(|handle| {
+                let announced =
+                    lock(&self.ops).values().any(|other| other.pending_announcement(handle));
+                announced && !lock(&self.shared.unclaimed).entries.contains_key(handle)
+            });
+        if busy_window {
+            let _ = self.write(&fault_frame(id, &Fault::Busy), op.class());
+            return None;
+        }
         if let Some(handle) = handle
             && !self.shared.adopt(handle, &op.workspace)
         {
@@ -1524,9 +1578,7 @@ impl Connection {
         }
         // Read alone: no path holds the operation lock while it takes the
         // registry lock.
-        let announced = lock(&self.ops)
-            .values()
-            .any(|op| op.announced.get().is_some_and(|announced| announced == handle));
+        let announced = lock(&self.ops).values().any(|op| op.pending_announcement(handle));
         // Held across the status probe so the reaper cannot reclaim the
         // session between the probe and the removal. A tombstone means the
         // reaper won: the session is in teardown and stays unclaimed.

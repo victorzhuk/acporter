@@ -477,8 +477,7 @@ pub(crate) fn agent_state(agent: &Value) -> &'static str {
     }
 }
 
-/// One agent catalog row; `STATE` ranks disabled over unavailable over
-/// read-only over enabled.
+/// One agent catalog row for the agents table.
 fn agent_row(agent: &Value) -> [String; 4] {
     let state = agent_state(agent);
     let bindings = agent

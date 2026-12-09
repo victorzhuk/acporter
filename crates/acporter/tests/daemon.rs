@@ -2450,36 +2450,40 @@ fn raw_claim(client: &mut Client, ws: &Path, handle: &str) {
     assert!(reply.get("ok").is_some(), "the claim failed: {reply}");
 }
 
-/// Counts the update frames of one operation on its own connection and
-/// returns them with the terminal frame and the number of foreign ids.
-fn count_updates(mut client: Client, id: u64) -> thread::JoinHandle<(usize, usize, Value)> {
+/// Counts the frames of one operation on its own connection: the request
+/// id decides first, so a foreign frame of any kind counts as foreign and
+/// never as this operation's traffic. Returns the updates, the session
+/// announcements of the operation, the foreign count, and the terminal.
+fn count_updates(mut client: Client, id: u64) -> thread::JoinHandle<(usize, usize, usize, Value)> {
     thread::spawn(move || {
         let end = Instant::now() + CALL;
         let mut updates = 0usize;
+        let mut announcements = 0usize;
         let mut foreign = 0usize;
         let terminal;
         loop {
             let now = Instant::now();
             assert!(now < end, "operation {id} never finished");
             let frame = frame_of(&mut client, end - now);
+            if frame["id"].as_u64() != Some(id) {
+                foreign += 1;
+                continue;
+            }
             if frame.get("update").is_some() {
                 updates += 1;
                 continue;
             }
             if frame.get("session").is_some() {
+                announcements += 1;
                 continue;
             }
             if frame.get("permission").is_some() || frame.get("action").is_some() {
                 continue;
             }
-            if frame["id"].as_u64() != Some(id) {
-                foreign += 1;
-                continue;
-            }
             terminal = frame;
             break;
         }
-        (updates, foreign, terminal)
+        (updates, announcements, foreign, terminal)
     })
 }
 
@@ -2550,10 +2554,20 @@ fn operations_are_correlated_per_connection() {
     raw_spawn(&mut b, ws.path(), "flood 200", 9);
     let drained_a = count_updates(a, 7);
     let drained_b = count_updates(b, 9);
-    let (updates_a, foreign_a, terminal_a) = drained_a.join().expect("the reader of a ends");
-    let (updates_b, foreign_b, terminal_b) = drained_b.join().expect("the reader of b ends");
+    let (updates_a, announcements_a, foreign_a, terminal_a) =
+        drained_a.join().expect("the reader of a ends");
+    let (updates_b, announcements_b, foreign_b, terminal_b) =
+        drained_b.join().expect("the reader of b ends");
     assert_eq!(updates_a, 200);
     assert_eq!(updates_b, 200);
+    assert_eq!(
+        announcements_a, 1,
+        "connection a sees exactly one announcement of its own spawn"
+    );
+    assert_eq!(
+        announcements_b, 1,
+        "connection b sees exactly one announcement of its own spawn"
+    );
     assert_eq!(foreign_a + foreign_b, 0);
     assert_eq!(terminal_a["ok"]["stopReason"], "end_turn");
     assert_eq!(terminal_b["ok"]["stopReason"], "end_turn");
@@ -3356,20 +3370,38 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
     }
 
     // Progress frames keep their exact shape during a streamed turn: the
-    // terminal reply id aside, every frame is one id and one update.
+    // announcement precedes the first progress frame, no frame carries
+    // both, and the terminal reply id aside every frame is one id and one
+    // update.
     let mut raw = raw_client(&daemon);
     raw_spawn(&mut raw, ws.path(), "notify", 9);
     let mut updates = Vec::new();
+    let mut announced = false;
     let end = Instant::now() + CALL;
     loop {
         let remaining = end
             .checked_duration_since(Instant::now())
             .expect("the streamed spawn never finished");
         let (_, frame) = frame_line_of(&mut raw, remaining);
+        assert!(
+            !(frame.get("session").is_some() && frame.get("update").is_some()),
+            "one frame carries the announcement and an update: {frame}"
+        );
         if frame.get("session").is_some() {
+            assert_eq!(
+                frame["id"].as_u64(),
+                Some(9),
+                "the announcement names its own spawn: {frame}"
+            );
+            assert!(!announced, "the spawn announced twice: {frame}");
+            announced = true;
             continue;
         }
         if frame.get("update").is_some() {
+            assert!(
+                announced,
+                "a progress frame arrived before the announcement: {frame}"
+            );
             let text = serde_json::to_string(&frame).expect("the frame serializes");
             for key in ["turnTelemetry", "spawnMs", "firstUpdateMs", "usageSource"] {
                 assert!(!text.contains(key), "{key} rode a progress frame: {text}");
@@ -3391,6 +3423,10 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
             break;
         }
     }
+    assert!(
+        announced,
+        "the streamed spawn announced no early handle"
+    );
     assert!(
         !updates.is_empty(),
         "the notify turn streamed no progress frames"
@@ -3801,6 +3837,96 @@ fn early_handle_an_unanswered_interrupt_leaves_no_session() {
 
 #[test]
 #[ignore]
+fn early_handle_guards_the_unregistered_window_and_the_second_claim() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let client = crate_client_of(&daemon);
+    assert!(client.early_handle(), "the daemon must advertise the handle");
+
+    let op = spawn_op(&client, &cwd, "await-cancel");
+    let (handle, worker, ..) = expect_started(&op, CALL);
+
+    // The spawn still runs and the registry holds no entry: a send and a
+    // close of the announced handle would adopt nothing, so they stay busy
+    // instead of racing the reaper. The prompt never finishes alone, so
+    // the window is deterministic.
+    let (send_code, _) = expect_fault(client.call(
+        Request::Send {
+            cwd: cwd.clone(),
+            handle: handle.clone(),
+            prompt: "echo".to_owned(),
+        },
+        CALL,
+    ));
+    assert_eq!(send_code, "busy");
+    let (close_code, _) = expect_fault(client.call(
+        Request::Close {
+            cwd: cwd.clone(),
+            handle: handle.clone(),
+        },
+        CALL,
+    ));
+    assert_eq!(close_code, "busy");
+    let (message_code, _) = expect_fault(client.call(
+        Request::Message {
+            cwd: Some(cwd.clone()),
+            worker,
+            prompt: "echo".to_owned(),
+        },
+        CALL,
+    ));
+    assert_eq!(message_code, "busy");
+
+    // An answered interrupt registers the spawn result: the claim window
+    // opens and the announced handle takes its normal paths again.
+    assert_eq!(
+        client
+            .call(Request::Interrupt { cwd: None, worker }, CALL)
+            .expect("the interrupt succeeds"),
+        json!({})
+    );
+    let reply = ok_reply_of(expect_terminal(&op, CALL));
+    assert_eq!(reply["handle"], json!(handle));
+    assert_eq!(reply["stopReason"], "cancelled");
+
+    assert_eq!(
+        client.claim(&cwd, &handle).expect("the claim succeeds"),
+        json!({})
+    );
+    let sent = client
+        .call(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+                prompt: "slow 100".to_owned(),
+            },
+            TURN,
+        )
+        .expect("the send works after the claim");
+    assert_eq!(sent["stopReason"], "end_turn");
+
+    // A second claim of the live handle probes status instead of
+    // answering busy again.
+    assert_eq!(
+        client.claim(&cwd, &handle).expect("the second claim succeeds"),
+        json!({})
+    );
+
+    client
+        .call(
+            Request::Close {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+            },
+            CALL,
+        )
+        .expect("the close succeeds");
+    assert_eq!(refused_status(&client, &cwd, &handle), "unknown_handle");
+}
+
+#[test]
+#[ignore]
 fn early_handle_round_trips_every_operation_through_the_crate() {
     let daemon = Daemon::start(&[], &[], &[]);
     let ws = private_dir();
@@ -3841,6 +3967,34 @@ fn early_handle_round_trips_every_operation_through_the_crate() {
             cwd: Some(cwd.clone()),
         })
         .expect("the daemon accepts the observe");
+    // The observe subscription attaches asynchronously, so a warm-up send
+    // proves the stream is live before the turn the assertions target:
+    // facts emitted before the attach never reach it.
+    let warmup = client
+        .call(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle_a.clone(),
+                prompt: "slow 100".to_owned(),
+            },
+            TURN,
+        )
+        .expect("the warm-up send succeeds");
+    assert_eq!(warmup["stopReason"], "end_turn");
+    let live = Instant::now() + CALL;
+    loop {
+        let remaining = live.saturating_duration_since(Instant::now());
+        assert!(
+            remaining > Duration::ZERO,
+            "the observation stream never delivered anything"
+        );
+        match observer.next(remaining) {
+            Ok(Some(Frame::Observation(_))) => break,
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(failure) => panic!("the observation stream failed early: {failure}"),
+        }
+    }
     let triggered = client
         .call(
             Request::Send {
@@ -3852,9 +4006,28 @@ fn early_handle_round_trips_every_operation_through_the_crate() {
         )
         .expect("the trigger send succeeds");
     assert_eq!(triggered["stopReason"], "end_turn");
-    match observer.next(CALL) {
-        Ok(Some(Frame::Observation(_))) => {}
-        other => panic!("expected a turn observation, got {other:?}"),
+    // The observe bus can interleave facts of later turns: read until the
+    // turn_ended observation of the trigger send's turn, the third turn of
+    // worker_a, arrives.
+    let end = Instant::now() + CALL;
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        assert!(
+            remaining > Duration::ZERO,
+            "the turn_ended observation of the trigger send never arrived"
+        );
+        match observer.next(remaining) {
+            Ok(Some(Frame::Observation(value)))
+                if value["kind"] == "turn_ended"
+                    && value["worker"] == json!(worker_a)
+                    && value["turn"] == json!(3) =>
+            {
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(failure) => panic!("the observation stream failed early: {failure}"),
+        }
     }
 
     // An answered interrupt ends the send with the peer's stop reason.

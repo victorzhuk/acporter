@@ -250,10 +250,54 @@ impl Shared {
     }
 }
 
+/// The turn cancel deadline, shared with the supervisor's `Control`: the
+/// grace arms when the cancel notification is on the wire, so the worker
+/// keeps its full grace from the frame it actually reads.
+#[derive(Clone, Default)]
+pub(crate) struct CancelClock(Arc<Mutex<Option<Instant>>>);
+
+impl CancelClock {
+    fn arm(&self, grace: Duration) {
+        let mut deadline = self.0.lock().unwrap();
+        let candidate = Instant::now() + grace;
+        *deadline = Some(match *deadline {
+            Some(held) => held.min(candidate),
+            None => candidate,
+        });
+    }
+
+    pub(crate) fn armed(&self) -> Option<Instant> {
+        *self.0.lock().unwrap()
+    }
+
+    pub(crate) fn reset(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+/// The cancel ordering state of the current turn.
+#[derive(Default)]
+struct CancelGate {
+    /// The current turn's prompt frame is on the wire; later cancels
+    /// write straight away.
+    written: bool,
+    /// A cancel that arrived before the prompt frame; the prompt
+    /// exchange writes it right after the frame and arms its grace there.
+    pending: Option<PendingCancel>,
+}
+
+struct PendingCancel {
+    session_id: String,
+    grace: Duration,
+    clock: CancelClock,
+}
+
 pub struct Agent {
     shared: Arc<Shared>,
     stdin: Mutex<Option<ChildStdin>>,
     frames: Mutex<()>,
+    /// Orders the turn cancel against the current turn's prompt frame.
+    cancel_gate: Mutex<CancelGate>,
     desynced: AtomicBool,
     rx: Mutex<Receiver<Event>>,
     next_id: AtomicU64,
@@ -293,6 +337,7 @@ impl Agent {
             shared,
             stdin: Mutex::new(Some(stdin)),
             frames: Mutex::new(()),
+            cancel_gate: Mutex::new(CancelGate::default()),
             desynced: AtomicBool::new(false),
             rx: Mutex::new(receiver),
             next_id: AtomicU64::new(1),
@@ -507,7 +552,50 @@ impl Agent {
         }
     }
 
-    pub fn cancel(&self, session_id: &str) {
+    /// Asks the worker to cancel `session_id`. An interrupt that arrives
+    /// before the current turn's prompt frame is held until the frame is
+    /// on the wire, so the worker never reads the cancellation first; the
+    /// grace arms at the write either way.
+    pub(crate) fn cancel(&self, session_id: &str, grace: Duration, clock: &CancelClock) {
+        let direct = {
+            let mut gate = self.cancel_gate.lock().unwrap();
+            if gate.written {
+                true
+            } else {
+                match &mut gate.pending {
+                    Some(held) => held.grace = held.grace.min(grace),
+                    None => {
+                        gate.pending = Some(PendingCancel {
+                            session_id: session_id.to_owned(),
+                            grace,
+                            clock: clock.clone(),
+                        });
+                    }
+                }
+                false
+            }
+        };
+        if direct {
+            self.write_cancel(session_id);
+            clock.arm(grace);
+        }
+    }
+
+    /// The close path's notification: written at once, without the gate.
+    /// The session is already marked for teardown and the input closes
+    /// right after, so a held notification would never leave.
+    pub(crate) fn cancel_unordered(&self, session_id: &str) {
+        self.write_cancel(session_id);
+    }
+
+    /// A new turn starts with no prompt frame on the wire and no held
+    /// cancel: leftovers from the previous turn must not route a new
+    /// interrupt or leak onto the next frame.
+    pub(crate) fn reset_cancel_gate(&self) {
+        *self.cancel_gate.lock().unwrap() = CancelGate::default();
+    }
+
+    fn write_cancel(&self, session_id: &str) {
         let _ = self.write_message(
             &json!({
                 "jsonrpc": "2.0",
@@ -711,6 +799,18 @@ impl Agent {
         self.drain(&rx, sink, deadline, cancelled)?;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.write_message(&request, deadline, cancelled)?;
+        // The prompt frame is on the wire: an interrupt held ahead of it
+        // goes out now, right after the frame, and its grace starts here.
+        if method == "session/prompt" {
+            let mut gate = self.cancel_gate.lock().unwrap();
+            gate.written = true;
+            let held = gate.pending.take();
+            drop(gate);
+            if let Some(held) = held {
+                self.write_cancel(&held.session_id);
+                held.clock.arm(held.grace);
+            }
+        }
         // Events that queued while the request was being written predate
         // it: the worker had not received the request, so nothing it sent
         // in that window belongs to this call.
@@ -1335,6 +1435,85 @@ mod tests {
         assert_eq!(returned.chars().count(), 128);
         assert!(returned.chars().all(|character| !character.is_control()));
         assert!(returned.starts_with("é"));
+    }
+
+    #[test]
+    fn cancel_before_the_prompt_frame_reaches_the_worker_after_it() {
+        use std::process::{Command, Stdio};
+        use std::thread;
+
+        // The unit test binary sits in the profile's deps directory; the
+        // crate's fixture binary sits in the profile directory above it.
+        let exe = std::env::current_exe().expect("unit test binary path");
+        let peer = exe
+            .ancestors()
+            .nth(2)
+            .expect("profile directory")
+            .join("acp_peer");
+        assert!(
+            peer.is_file(),
+            "the acp_peer fixture binary is missing at {}",
+            peer.display()
+        );
+        let home = tempfile::tempdir().expect("peer home tempdir");
+        let mut command = Command::new(&peer);
+        command
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("ACP_PEER_HOME", home.path())
+            .env("ACP_PEER_TOKEN", "t");
+        let mut child = command.spawn().expect("spawn acp_peer");
+        let agent = Arc::new(
+            Agent::from_child(&mut child, crate::observe::discard_transfers())
+                .expect("agent over the peer pipes"),
+        );
+        let timeout = Duration::from_secs(10);
+        agent.initialize(timeout, &|| false).expect("initialize");
+        let session_id = agent
+            .new_session(home.path(), timeout, &|| false)
+            .expect("session/new");
+        let clock = CancelClock::default();
+        // The interrupt registers while no prompt frame is on the wire, so
+        // the gate must hold it instead of writing.
+        agent.cancel(&session_id, Duration::from_secs(1), &clock);
+        assert!(
+            agent.cancel_gate.lock().unwrap().pending.is_some(),
+            "a cancel ahead of the prompt frame must be held"
+        );
+        assert!(
+            clock.armed().is_none(),
+            "a held cancel must not arm its grace"
+        );
+        // The fixture answers `cancelled` only from inside its prompt
+        // handler, after it has read the prompt request; a cancellation
+        // that reached it first would land outside that handler, be
+        // ignored, and leave the prompt to a timeout instead.
+        let turn = thread::spawn({
+            let agent = Arc::clone(&agent);
+            let session_id = session_id.clone();
+            move || {
+                agent
+                    .prompt(
+                        &session_id,
+                        "await-cancel",
+                        &mut PassSink,
+                        timeout,
+                        &|| false,
+                    )
+                    .expect("prompt answers cancelled")
+            }
+        })
+        .join()
+        .expect("prompt thread");
+        assert_eq!(turn, "cancelled");
+        assert!(
+            clock.armed().is_some(),
+            "the grace arms when the notification is written"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

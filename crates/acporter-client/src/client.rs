@@ -1614,25 +1614,32 @@ mod tests {
             assert_eq!(request["op"], "spawn", "{request}");
             let id = request["id"].as_u64().expect("the request id");
             assert_eq!(id, 1);
-            let stream = reader.get_mut();
-            for _ in 0..256 {
+            {
+                let stream = reader.get_mut();
+                let update = "{\"id\":1,\"update\":{\"kind\":\"thought\",\"text\":\"u\"}}\n";
+                // One update more than the cap: its drop proves the queue
+                // is at UPDATE_QUEUE_CAP when the session frame arrives.
+                for _ in 0..UPDATE_QUEUE_CAP + 1 {
+                    stream.write_all(update.as_bytes()).unwrap();
+                }
                 stream
                     .write_all(
-                        "{\"id\":1,\"update\":{\"kind\":\"thought\",\"text\":\"u\"}}\n".as_bytes(),
+                        "{\"id\":1,\"session\":{\"handle\":\"h1\",\"worker\":1,\"source\":\"peer\",\"agent\":null}}\n"
+                            .as_bytes(),
+                    )
+                    .unwrap();
+                stream
+                    .write_all(
+                        "{\"id\":1,\"ok\":{\"handle\":\"h1\",\"stopReason\":\"end_turn\",\"answer\":\"\"}}\n"
+                            .as_bytes(),
                     )
                     .unwrap();
             }
-            stream
-                .write_all(
-                    "{\"id\":1,\"session\":{\"handle\":\"h1\",\"worker\":1,\"source\":\"peer\",\"agent\":null}}\n"
-                        .as_bytes(),
-                )
-                .unwrap();
-            stream
-                .write_all(
-                    "{\"id\":1,\"ok\":{\"handle\":\"h1\",\"stopReason\":\"end_turn\",\"answer\":\"\"}}\n"
-                        .as_bytes(),
-                )
+            let second = next_request(reader);
+            assert_eq!(second["op"], "status", "{second}");
+            reader
+                .get_mut()
+                .write_all(format!("{{\"id\":{},\"ok\":{{}}}}\n", second["id"]).as_bytes())
                 .unwrap();
         });
         let client = Client::from_stream(mine, TIMEOUT).expect("the handshake succeeds");
@@ -1646,21 +1653,28 @@ mod tests {
                 prompt: "echo".to_owned(),
             })
             .expect("the spawn goes out");
-        for i in 0..256 {
-            match op.next(CALL).expect("the update arrives") {
+        let parked = client.request(status_request()).expect("the status goes out");
+        // The status reply is routed after every frame of the spawn, so
+        // once it arrives the spawn queue is final: the test reads no
+        // update while the queue fills, which makes the cap reached at
+        // the session frame deterministic.
+        parked.next(TIMEOUT).expect("the status reply arrives");
+        for i in 0..UPDATE_QUEUE_CAP {
+            match op.next(TIMEOUT).expect("the update arrives") {
                 Some(Frame::Update(_)) => {}
                 other => panic!("expected update {} first, got {other:?}", i + 1),
             }
         }
-        match op.next(CALL).expect("the session frame arrives") {
+        match op.next(TIMEOUT).expect("the session frame arrives") {
             Some(Frame::Started { .. }) => {}
-            other => panic!("expected the session frame, got {other:?}"),
+            other => panic!("expected the session frame after the full queue, got {other:?}"),
         }
-        match op.next(CALL).expect("the terminal frame arrives") {
+        match op.next(TIMEOUT).expect("the terminal frame arrives") {
             Some(Frame::Ok(_)) => {}
             other => panic!("expected the ok reply, got {other:?}"),
         }
         drop(op);
+        drop(parked);
         drop(client);
         handle.join().unwrap();
     }

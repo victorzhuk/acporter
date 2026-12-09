@@ -88,6 +88,7 @@ const INSTRUCTIONS: &str = "Each tool call delegates one turn to a local ACP sou
 
 const TIMEOUT_MESSAGE: &str = "the daemon did not answer in time";
 const CLOSED_MESSAGE: &str = "the daemon closed the connection";
+const INVALID_CATALOG_MESSAGE: &str = "the daemon catalog answer has an unexpected shape";
 
 /// The MCP surface: tool order and schemas are part of the contract.
 struct Tool {
@@ -1181,6 +1182,19 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             &McpError::invalid_params(format!("requestState is not valid for {}", tool.name)),
         );
     }
+    // The catalog call carries only the fleet scope, so it answers
+    // without a workspace; every other tool resolves the site first.
+    if tool.name == "acp_agents" {
+        return simple_call(
+            server,
+            id,
+            modern,
+            Request::Agents {
+                fleet: server.fleet.clone(),
+            },
+            Some(agents_result),
+        );
+    }
     let site = match &server.workspace {
         Ok(dir) => Site {
             text: dir.to_string_lossy().into_owned(),
@@ -1271,15 +1285,6 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
                     .map(str::to_owned),
             },
             None,
-        ),
-        ("acp_agents", None) => simple_call(
-            server,
-            id,
-            modern,
-            Request::Agents {
-                fleet: server.fleet.clone(),
-            },
-            Some(agents_result),
         ),
         _ => unreachable!("validated tool and request state"),
     }
@@ -1394,7 +1399,7 @@ fn simple_call(
     id: &Value,
     modern: bool,
     request: Request,
-    shape: Option<fn(&Value) -> Value>,
+    shape: Option<fn(&Value) -> Option<Value>>,
 ) {
     let client = match connected(server) {
         Ok(client) => client,
@@ -1403,7 +1408,20 @@ fn simple_call(
     match client.call(request, client::CALL) {
         Ok(ok) => {
             let shaped = match shape {
-                Some(shape) => shape(&ok),
+                // A shaper that rejects the daemon reply leaks none of
+                // it: the failure message is a fixed string.
+                Some(shape) => match shape(&ok) {
+                    Some(shaped) => shaped,
+                    None => {
+                        return tool_failure(
+                            server,
+                            id,
+                            modern,
+                            "invalid_catalog",
+                            INVALID_CATALOG_MESSAGE,
+                        );
+                    }
+                },
                 None => ok,
             };
             tool_success(server, id, modern, &shaped)
@@ -1423,21 +1441,17 @@ fn simple_call(
     }
 }
 
-fn agents_result(catalog: &Value) -> Value {
-    let Some(agents) = catalog.get("agents").and_then(Value::as_array) else {
-        return catalog.clone();
-    };
-    let Some(sources) = catalog.get("sources").and_then(Value::as_array) else {
-        return catalog.clone();
-    };
+fn agents_result(catalog: &Value) -> Option<Value> {
+    let agents = catalog.get("agents").and_then(Value::as_array)?;
+    let sources = catalog.get("sources").and_then(Value::as_array)?;
     let agents = agents
         .iter()
         .map(|agent| {
             json!({
-                "name": agent.get("name"),
-                "description": agent.get("description"),
+                "name": agent.get("name").and_then(Value::as_str),
+                "description": agent.get("description").and_then(Value::as_str),
                 "state": crate::cli::agent_state(agent),
-                "readOnly": agent.get("readOnly"),
+                "readOnly": agent.get("readOnly").and_then(Value::as_bool),
                 "bindings": agent
                     .get("binds")
                     .and_then(Value::as_array)
@@ -1456,7 +1470,10 @@ fn agents_result(catalog: &Value) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    json!({ "agents": agents, "sources": sources })
+    let sources = sources.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    // Only typed public scalars cross the projection; a reply of an
+    // unexpected shape crosses as nothing.
+    Some(json!({ "agents": agents, "sources": sources }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3003,7 +3020,7 @@ mod tests {
             ],
             "sources": ["peer", "codex"],
         });
-        let result = agents_result(&catalog);
+        let result = agents_result(&catalog).expect("the catalog projects");
         assert_eq!(
             result,
             json!({
@@ -3045,8 +3062,75 @@ mod tests {
             assert!(!text.contains(key), "`{key}` leaked: {text}");
         }
 
-        let passthrough = json!({"agents": "not-an-array"});
-        assert_eq!(agents_result(&passthrough), passthrough);
+        assert!(agents_result(&json!({"agents": "not-an-array"})).is_none());
+        assert!(agents_result(&json!({"agents": [], "sources": "not-an-array"})).is_none());
+        assert!(agents_result(&json!({"sources": ["peer"]})).is_none());
+    }
+
+    #[test]
+    fn agents_result_copies_typed_scalars_only() {
+        let catalog = json!({
+            "agents": [{
+                "name": {"z-mark": "m1"},
+                "description": {"z-mark": "m2"},
+                "readOnly": {"z-mark": "m3"},
+                "state": "z-state",
+                "eligible": false,
+            }],
+            "sources": ["peer", {"z-mark": "m4"}, 7],
+        });
+        let result = agents_result(&catalog).expect("the catalog projects");
+        assert_eq!(
+            result,
+            json!({
+                "agents": [{
+                    "name": null,
+                    "description": null,
+                    "state": "unavailable",
+                    "readOnly": null,
+                    "bindings": [],
+                }],
+                "sources": ["peer"],
+            })
+        );
+        let text = serde_json::to_string(&result).expect("the result is valid JSON");
+        for marker in ["z-mark", "m1", "m2", "m3", "m4", "z-state"] {
+            assert!(!text.contains(marker), "`{marker}` leaked: {text}");
+        }
+    }
+
+    #[test]
+    fn agents_result_keeps_string_binding_sources_only() {
+        let catalog = json!({
+            "agents": [{
+                "name": "alpha",
+                "description": "First.",
+                "binds": [
+                    {"source": "peer"},
+                    {"source": {"z-mark": "m"}},
+                    {"body": "/tmp/alpha-body.md"},
+                ],
+            }],
+            "sources": ["peer"],
+        });
+        let result = agents_result(&catalog).expect("the catalog projects");
+        assert_eq!(
+            result,
+            json!({
+                "agents": [{
+                    "name": "alpha",
+                    "description": "First.",
+                    "state": "enabled",
+                    "readOnly": null,
+                    "bindings": ["peer"],
+                }],
+                "sources": ["peer"],
+            })
+        );
+        let text = serde_json::to_string(&result).expect("the result is valid JSON");
+        for marker in ["z-mark", "body", "/tmp"] {
+            assert!(!text.contains(marker), "`{marker}` leaked: {text}");
+        }
     }
 
     #[test]

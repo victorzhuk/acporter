@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::acp::{
-    AcpError, Agent, Decision, Permission, SessionStarted, TurnSink, TurnUsage, Update,
+    AcpError, Agent, CancelClock, Decision, Permission, SessionStarted, TurnSink, TurnUsage, Update,
     set_nonblocking,
 };
 use crate::body;
@@ -411,8 +411,12 @@ struct Control {
     acp_session: Mutex<Option<String>>,
     waiter: Mutex<Option<Child>>,
     closing: AtomicBool,
-    /// Deadline by which a requested turn cancel must have produced an answer.
-    cancel: Mutex<Option<Instant>>,
+    /// Set when a turn cancel is accepted, before its notification is
+    /// written, so mid-turn refusals and outcomes see the cancel at once.
+    cancel_requested: AtomicBool,
+    /// Deadline by which a requested turn cancel must have produced an
+    /// answer, armed when the cancel notification is on the wire.
+    cancel: CancelClock,
     overflow: AtomicBool,
     worker: WorkerId,
     /// Whether the worker runs the read-only mount. Its permission requests are refused.
@@ -434,11 +438,13 @@ struct Control {
 
 impl Control {
     fn cancel_requested(&self) -> bool {
-        self.closing.load(Ordering::Acquire) || lock(&self.cancel).is_some()
+        self.closing.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire)
     }
 
     fn cancel_deadline_passed(&self) -> bool {
-        lock(&self.cancel).is_some_and(|deadline| Instant::now() >= deadline)
+        self.cancel
+            .armed()
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// The counter of the current turn: 1-based per worker, 0 before the
@@ -447,25 +453,20 @@ impl Control {
         self.turn.load(Ordering::Acquire)
     }
 
-    /// Sets the cancel deadline and returns the ACP session id for the
-    /// worker notification. Callers hold the session phase lock across this
-    /// so a cancel binds to exactly the turn that is current.
-    fn begin_cancel(&self, grace: Duration) -> Option<String> {
-        let session_id = lock(&self.acp_session).clone();
-        let mut cancel = lock(&self.cancel);
-        let deadline = Instant::now() + grace;
-        *cancel = Some(match *cancel {
-            Some(existing) => existing.min(deadline),
-            None => deadline,
-        });
-        session_id
+    /// Marks the turn cancel accepted and returns the ACP session id for
+    /// the worker notification. Callers hold the session phase lock across
+    /// this so a cancel binds to exactly the turn that is current; the
+    /// deadline arms only when the notification is on the wire.
+    fn begin_cancel(&self) -> Option<String> {
+        self.cancel_requested.store(true, Ordering::Release);
+        lock(&self.acp_session).clone()
     }
 
     /// Asks the running turn to end: the worker keeps `grace` to answer its
     /// prompt before the turn ends cancelled without an answer.
     fn request_cancel(&self, grace: Duration) {
-        if let Some(session_id) = self.begin_cancel(grace) {
-            self.agent.cancel(&session_id);
+        if let Some(session_id) = self.begin_cancel() {
+            self.agent.cancel(&session_id, grace, &self.cancel);
         }
     }
 
@@ -474,7 +475,12 @@ impl Control {
     /// into this one and no new cancel is erased.
     fn begin_turn(&self) {
         self.turn.fetch_add(1, Ordering::AcqRel);
-        *lock(&self.cancel) = None;
+        self.cancel_requested.store(false, Ordering::Release);
+        self.cancel.reset();
+        // A new turn starts with no prompt frame on the wire: a cancel
+        // that raced the previous turn's teardown must not slip past this
+        // turn's prompt.
+        self.agent.reset_cancel_gate();
         self.overflow.store(false, Ordering::Release);
         *lock(&self.began) = Some(Instant::now());
         self.first_answer.store(false, Ordering::Release);
@@ -1630,7 +1636,8 @@ impl Supervisor {
             acp_session: Mutex::new(None),
             waiter: Mutex::new(Some(child)),
             closing: AtomicBool::new(false),
-            cancel: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            cancel: CancelClock::default(),
             overflow: AtomicBool::new(false),
             worker,
             turn,
@@ -1923,10 +1930,10 @@ impl Supervisor {
                 .get(handle)
                 .filter(|session| session.workspace == workspace)
                 .ok_or(Fault::UnknownHandle)?;
-            // The Busy verdict, the token identity and the deadline land in
-            // one section so a cancel binds to exactly the turn that is
-            // current: admission shares this lock, so a token cancel can
-            // neither be erased by the next turn's reset nor spill onto it.
+            // The Busy verdict and the token identity land in one section
+            // so a cancel binds to exactly the turn that is current:
+            // admission shares this lock, so a token cancel can neither be
+            // erased by the next turn's reset nor spill onto it.
             let phase = lock(&session.phase);
             if !matches!(&*phase, Phase::Busy) {
                 return Ok(());
@@ -1940,14 +1947,15 @@ impl Supervisor {
             let Some(control) = lock(&session.control).clone() else {
                 return Ok(());
             };
-            let session_id = control.begin_cancel(self.limits.close_grace);
+            let session_id = control.begin_cancel();
             (control, session_id)
         };
         // The worker notification takes the frame and stdin locks and can
         // block up to its write budget, so it runs outside every supervisor
-        // lock.
+        // lock. A notification that raced the prompt frame waits for it:
+        // the worker must read the prompt before the cancellation.
         if let Some(session_id) = session_id {
-            control.agent.cancel(&session_id);
+            control.agent.cancel(&session_id, self.limits.close_grace, &control.cancel);
         }
         Ok(())
     }
@@ -2309,7 +2317,7 @@ impl Supervisor {
             control.closing.store(true, Ordering::Release);
             let session_id = lock(&control.acp_session).clone();
             if let Some(session_id) = session_id {
-                control.agent.cancel(&session_id);
+                control.agent.cancel_unordered(&session_id);
             }
             control.agent.close_input();
             control.agent.wait_end(self.limits.close_grace);

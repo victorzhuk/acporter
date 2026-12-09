@@ -22,13 +22,43 @@
 //!
 //! While the spawn still runs, a claim of its announced handle answers
 //! `busy`. That answer applies to a claim on the connection that
-//! announced the handle. The terminal spawn reply opens the window: a
-//! claim succeeds inside the 5 second deadline after that reply.
-//!
-//! [`Decision`] and [`Permission`] come from this crate.
+//! announced the handle. The 5 second claim deadline starts when the
+//! daemon registers the spawn result, before it writes the terminal
+//! reply. A controller claims promptly after the reply arrives.
 
 pub mod client;
 pub mod endpoint;
 pub mod ipc;
 
+/// A consumer names this crate alone for the permission types:
+/// [`Decision`] and [`Permission`] answer one permission request.
+///
+/// ```
+/// use acporter_client::ipc;
+/// use acporter_client::{Decision, Permission};
+/// use serde_json::json;
+///
+/// let frame = json!({
+///     "id": 7,
+///     "permission": {
+///         "action": "ab",
+///         "toolCallId": "call_2",
+///         "title": "Run tests",
+///         "options": [
+///             {"id": "allow", "name": "Allow", "kind": "allow_once"},
+///             {"id": "reject", "name": "Reject", "kind": "reject_once"},
+///         ],
+///         "expiresInMs": 300000,
+///     },
+/// });
+/// let (action, request, _) =
+///     ipc::parse_permission(&frame).expect("the frame parses");
+/// let answer: Decision = request.decline();
+/// let Decision::Select(option) = answer else {
+///     panic!("the decline answers with a select");
+/// };
+/// assert_eq!(option, "reject");
+/// let reply = ipc::decision_frame(7, &action, &Decision::Select(option));
+/// assert!(reply.contains("\"decision\":{\"option\":\"reject\"}"));
+/// ```
 pub use session::acp::{Decision, Permission};

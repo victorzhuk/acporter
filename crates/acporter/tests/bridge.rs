@@ -75,6 +75,25 @@ impl Bridge {
         Bridge::spawn_process(command)
     }
 
+    /// A bridge whose workspace the shell removes before it execs the
+    /// bridge, so the startup read of the working directory fails on
+    /// every run.
+    fn start_in_removed(daemon: &Daemon, workspace: &Path) -> Bridge {
+        let command = daemon.command(&["stdio-bridge"]);
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "rmdir -- \"$1\" || exit 97; shift; exec \"$@\"", "sh"]);
+        sh.arg(workspace);
+        sh.arg(command.get_program());
+        sh.args(command.get_args());
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => sh.env(key, value),
+                None => sh.env_remove(key),
+            };
+        }
+        Bridge::start_flags(sh, workspace, &[])
+    }
+
     fn spawn_process(mut command: Command) -> Bridge {
         command
             .stdin(Stdio::piped())
@@ -1512,6 +1531,73 @@ fn silent_runtime() -> (tempfile::TempDir, Arc<AtomicBool>, thread::JoinHandle<(
     (dir, stop, server)
 }
 
+/// Answers one connection: the hello frame gets `hello`, every later
+/// frame gets the next entry of `answers`, repeating the last entry
+/// once the queue drains.
+fn serve_catalog(stream: UnixStream, hello: String, answers: Arc<Mutex<VecDeque<Value>>>) {
+    let mut writer = stream
+        .try_clone()
+        .expect("the catalog connection is duplicated");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let frame: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        let reply = if frame.get("op").and_then(Value::as_str) == Some("hello") {
+            hello.clone()
+        } else {
+            let mut queue = answers.lock().expect("the answer queue locks");
+            let answer = queue
+                .pop_front()
+                .or_else(|| queue.back().cloned())
+                .unwrap_or(Value::Null);
+            json!({
+                "id": frame.get("id").cloned().unwrap_or(json!(0)),
+                "ok": answer,
+            })
+            .to_string()
+        };
+        writeln!(writer, "{reply}").expect("the catalog reply is written");
+        line.clear();
+    }
+}
+
+/// A private runtime directory whose socket answers the hello with
+/// `hello` and every later frame with the next entry of `answers`,
+/// repeating the last one, until `stop` flips. The caller stops the
+/// server thread before the directory drops.
+fn catalog_runtime(
+    hello: String,
+    answers: Vec<Value>,
+) -> (tempfile::TempDir, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let dir = private_dir();
+    let listener =
+        UnixListener::bind(dir.path().join("acporter.sock")).expect("the catalog socket binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the socket turns nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let answers = Arc::new(Mutex::new(VecDeque::from(answers)));
+    let server = thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                // One thread per connection: a client that stays
+                // connected must not block the stop check.
+                Ok((stream, _)) => {
+                    let hello = hello.clone();
+                    let answers = Arc::clone(&answers);
+                    thread::spawn(move || serve_catalog(stream, hello, answers));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (dir, stop, server)
+}
+
 /// The sorted key set of one session entry.
 fn session_keys(session: &Value) -> Vec<&str> {
     let mut keys: Vec<&str> = session
@@ -2078,6 +2164,185 @@ fn acp_agents_answers_the_catalog_and_refuses_request_state() {
     assert!(text.contains("unknown_fleet"), "{text}");
 }
 
+/// A catalog without a `sources` array fails the tool with
+/// `invalid_catalog` and the reply carries no content of the payload;
+/// nested objects in the copied fields project as null without
+/// leaking.
+#[ignore]
+#[test]
+fn acp_agents_fails_closed_on_an_unexpected_catalog() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let marked = json!({
+        "agents": [{
+            "name": {"z-catalog": "m1"},
+            "description": "z-description",
+            "readOnly": {"z-flag": "m2"},
+            "binds": [{"source": {"z-source": "m3"}, "body": "z-body"}],
+        }],
+    });
+    let nested = json!({
+        "agents": [{
+            "name": {"z-catalog": "m1"},
+            "description": {"z-desc": "m4"},
+            "readOnly": {"z-flag": "m2"},
+            "binds": [{"source": {"z-source": "m3"}, "body": "z-body"}],
+        }],
+        "sources": ["peer", {"z-peer": "m5"}],
+    });
+    let (runtime, stop, server) = catalog_runtime(
+        "{\"ok\":{\"revision\":1,\"build\":\"fixture\",\"spawnAgent\":true,\"fleets\":true}}"
+            .to_owned(),
+        vec![marked, nested],
+    );
+    let bridge = Bridge::start_on(&daemon, runtime.path(), ws.path());
+
+    let failed = bridge.request(
+        "a1",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    assert_eq!(
+        failed["result"]["structuredContent"]["code"], "invalid_catalog",
+        "{failed}"
+    );
+    assert_eq!(
+        failed["result"]["structuredContent"]["message"],
+        "the daemon catalog answer has an unexpected shape",
+        "{failed}"
+    );
+    assert!(
+        failed["result"]["structuredContent"].get("agents").is_none(),
+        "{failed}"
+    );
+    let text = serde_json::to_string(&failed).expect("the reply is valid JSON");
+    for marker in [
+        "z-catalog",
+        "z-description",
+        "z-flag",
+        "z-source",
+        "z-body",
+        "agents",
+    ] {
+        assert!(!text.contains(marker), "`{marker}` leaked: {text}");
+    }
+
+    let projected = bridge.request(
+        "a2",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+    assert_eq!(projected["result"]["isError"], false, "{projected}");
+    assert_eq!(
+        projected["result"]["structuredContent"],
+        json!({
+            "agents": [{
+                "name": null,
+                "description": null,
+                "state": "enabled",
+                "readOnly": null,
+                "bindings": [],
+            }],
+            "sources": ["peer"],
+        }),
+        "{projected}"
+    );
+    let text = serde_json::to_string(&projected).expect("the reply is valid JSON");
+    for marker in ["z-catalog", "z-desc", "z-flag", "z-source", "z-body", "z-peer"] {
+        assert!(!text.contains(marker), "`{marker}` leaked: {text}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().expect("the catalog server stops");
+}
+
+/// A daemon that cannot be reached fails the catalog call with
+/// `daemon_unavailable`, and the reply carries no catalog.
+#[ignore]
+#[test]
+fn acp_agents_unreachable_daemon_fails_without_a_catalog() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let runtime = private_dir();
+    let bridge = Bridge::start_on(&daemon, runtime.path(), ws.path());
+
+    let agents = bridge.request(
+        "a",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+
+    assert_eq!(agents["result"]["isError"], true, "{agents}");
+    assert_eq!(
+        agents["result"]["structuredContent"]["code"], "daemon_unavailable",
+        "{agents}"
+    );
+    assert!(
+        agents["result"]["structuredContent"].get("agents").is_none(),
+        "{agents}"
+    );
+    let text = agents["result"]["content"][0]["text"]
+        .as_str()
+        .expect("the failure text");
+    assert!(!text.contains("agents"), "{text}");
+}
+
+/// The catalog tool answers while the working directory of the bridge
+/// is gone: the listing still carries `acp_agents`, the call answers
+/// the catalog, and a directory tool answers `invalid_workspace`.
+#[ignore]
+#[test]
+fn acp_agents_answers_without_a_workspace_directory() {
+    require_prerequisites();
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = ws.path().join("gone");
+    fs::create_dir(&cwd).expect("the workspace directory is created");
+    let bridge = Bridge::start_in_removed(&daemon, &cwd);
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("the tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("the name"))
+        .collect();
+    assert_eq!(
+        names,
+        ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+    );
+
+    let agents = bridge.request(
+        "a",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+    assert_eq!(agents["result"]["isError"], false, "{agents}");
+    assert_eq!(
+        agents["result"]["structuredContent"]["agents"],
+        json!([]),
+        "{agents}"
+    );
+    assert!(
+        agents["result"]["structuredContent"]["sources"].is_array(),
+        "{agents}"
+    );
+
+    let status = bridge.request(
+        "s",
+        "tools/call",
+        call("acp_status", json!({}), modern_meta(false)),
+    );
+    assert_eq!(status["result"]["isError"], true, "{status}");
+    assert_eq!(
+        status["result"]["structuredContent"]["code"], "invalid_workspace",
+        "{status}"
+    );
+}
+
 /// Without eligible agents the description stays at the base and keeps
 /// the sources line; no agent line or omission line appears.
 #[ignore]
@@ -2208,8 +2473,9 @@ fn discovery_deadline_does_not_block_other_requests() {
 }
 
 /// A `--fleet` bridge lists only the agents and sources of its fleet,
-/// and every spawn carries the scope: outside sources are refused as
-/// `not_in_fleet`, inside agents run.
+/// the catalog tool answers the scoped projection, and every spawn
+/// carries the scope: outside sources are refused as `not_in_fleet`,
+/// inside agents run.
 #[ignore]
 #[test]
 fn a_fleet_bridge_lists_only_its_fleet() {
@@ -2254,6 +2520,27 @@ fn a_fleet_bridge_lists_only_its_fleet() {
     );
     assert!(description.ends_with("\nSources: peer"), "{description}");
     assert!(!description.contains("sleeper"), "{description}");
+
+    let agents = bridge.request(
+        "a",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+    assert_eq!(agents["result"]["isError"], false, "{agents}");
+    assert_eq!(
+        agents["result"]["structuredContent"],
+        json!({
+            "agents": [{
+                "name": "probe",
+                "description": "Probes bundles",
+                "state": "enabled",
+                "readOnly": false,
+                "bindings": ["peer"],
+            }],
+            "sources": ["peer"],
+        }),
+        "{agents}"
+    );
 
     let outside = bridge.request(
         "p1",
