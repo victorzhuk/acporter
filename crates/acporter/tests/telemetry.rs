@@ -76,7 +76,10 @@ fn terminal_of(client: &mut Client, id: u64, deadline: Duration) -> Value {
         if frame["id"].as_u64() != Some(id) {
             continue;
         }
-        if frame.get("update").is_some() || frame.get("permission").is_some() {
+        if frame.get("update").is_some()
+            || frame.get("session").is_some()
+            || frame.get("permission").is_some()
+        {
             continue;
         }
         // Decision acknowledgements answer with a bare ok; only a fault or
@@ -991,6 +994,9 @@ fn run_traffic_instrument(label: &str) {
         if frame.get("observation").is_some() || frame["id"].as_u64() != Some(1) {
             continue;
         }
+        if frame.get("session").is_some() {
+            continue;
+        }
         if frame.get("update").is_some() {
             continue;
         }
@@ -1537,6 +1543,9 @@ fn mixed_connection_counts_only_the_turn() {
         if frame["id"].as_u64() == Some(2) {
             out_bytes += line.len() as u64 + 1;
             out_frames += 1;
+            if frame.get("session").is_some() {
+                continue;
+            }
             if frame.get("update").is_none() {
                 assert!(frame.get("ok").is_some(), "the spawn failed: {frame}");
                 break;

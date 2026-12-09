@@ -28,7 +28,7 @@
 
 ## 6. Verification
 
-- [ ] 6.1 Run `timeout 900s make test`. Verify it passes.
-- [ ] 6.2 Run the daemon scenarios behind the disposable manager with `timeout 900`. Verify the early handle scenarios pass.
-- [ ] 6.3 Run the two bridge scenarios `legacy_handshake_lists_tools_and_calls` and `acp_agents_answers_the_catalog_and_refuses_request_state` behind the disposable manager with `timeout 900`. Verify both pass.
-- [ ] 6.4 Run `openspec validate add-controller-integration-surface --type change --strict --no-interactive`. Verify the change is valid.
+- [x] 6.1 Run `timeout 900s make test`. Verify it passes.
+- [x] 6.2 Run the daemon scenarios behind the disposable manager with `timeout 900`. Verify the early handle scenarios pass.
+- [x] 6.3 Run the two bridge scenarios `legacy_handshake_lists_tools_and_calls` and `acp_agents_answers_the_catalog_and_refuses_request_state` behind the disposable manager with `timeout 900`. Verify both pass.
+- [x] 6.4 Run `openspec validate add-controller-integration-surface --type change --strict --no-interactive`. Verify the change is valid.

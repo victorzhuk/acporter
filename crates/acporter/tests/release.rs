@@ -172,6 +172,7 @@ fn release_report() {
             assert!(now < end, "the cold spawn {index} never answered");
             let (_, reply) = frame_line_of(&mut work, end - now);
             if reply.get("observation").is_some()
+                || reply.get("session").is_some()
                 || reply.get("update").is_some()
                 || reply["id"].as_u64() != Some(index)
             {

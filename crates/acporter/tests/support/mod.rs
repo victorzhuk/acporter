@@ -430,7 +430,7 @@ impl Client {
     }
 
     /// Adds a fresh `"id"`, writes the request, and returns the answer with
-    /// that id. Progress, permission and decision frames are skipped; a
+    /// that id. Session, progress, permission and decision frames are skipped; a
     /// spawn answer is claimed before it is returned, because the daemon
     /// reclaims an unclaimed session within seconds.
     pub fn call(&mut self, mut request: Value, deadline: Duration) -> Reply {
@@ -458,6 +458,7 @@ impl Client {
                         continue;
                     };
                     if value.get("update").is_some()
+                        || value.get("session").is_some()
                         || value.get("permission").is_some()
                         || value.get("action").is_some()
                         || value.get("observation").is_some()
@@ -517,6 +518,7 @@ impl Client {
                         continue;
                     };
                     if value.get("update").is_some()
+                        || value.get("session").is_some()
                         || value.get("permission").is_some()
                         || value.get("observation").is_some()
                     {

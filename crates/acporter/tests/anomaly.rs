@@ -76,7 +76,10 @@ fn terminal_of(client: &mut Client, id: u64, deadline: Duration) -> Value {
         if frame["id"].as_u64() != Some(id) {
             continue;
         }
-        if frame.get("update").is_some() || frame.get("permission").is_some() {
+        if frame.get("update").is_some()
+            || frame.get("session").is_some()
+            || frame.get("permission").is_some()
+        {
             continue;
         }
         let ended = frame.get("error").is_some()

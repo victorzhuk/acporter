@@ -2275,7 +2275,7 @@ fn frame_of(client: &mut Client, deadline: Duration) -> Value {
     serde_json::from_str(&line).expect("the frame parses")
 }
 
-/// Reads through progress frames until the terminal frame of `id`.
+/// Reads through session and progress frames until the terminal frame of `id`.
 fn terminal_of(client: &mut Client, id: u64, deadline: Duration) -> Value {
     let end = Instant::now() + deadline;
     loop {
@@ -2288,7 +2288,10 @@ fn terminal_of(client: &mut Client, id: u64, deadline: Duration) -> Value {
         if frame["id"].as_u64() != Some(id) {
             continue;
         }
-        if frame.get("update").is_some() || frame.get("permission").is_some() {
+        if frame.get("update").is_some()
+            || frame.get("session").is_some()
+            || frame.get("permission").is_some()
+        {
             continue;
         }
         return frame;
@@ -2461,6 +2464,9 @@ fn count_updates(mut client: Client, id: u64) -> thread::JoinHandle<(usize, usiz
             let frame = frame_of(&mut client, end - now);
             if frame.get("update").is_some() {
                 updates += 1;
+                continue;
+            }
+            if frame.get("session").is_some() {
                 continue;
             }
             if frame.get("permission").is_some() || frame.get("action").is_some() {
@@ -3360,6 +3366,9 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
             .checked_duration_since(Instant::now())
             .expect("the streamed spawn never finished");
         let (_, frame) = frame_line_of(&mut raw, remaining);
+        if frame.get("session").is_some() {
+            continue;
+        }
         if frame.get("update").is_some() {
             let text = serde_json::to_string(&frame).expect("the frame serializes");
             for key in ["turnTelemetry", "spawnMs", "firstUpdateMs", "usageSource"] {

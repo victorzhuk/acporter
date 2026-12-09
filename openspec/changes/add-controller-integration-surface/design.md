@@ -37,6 +37,8 @@ The client routes the `session` key to `Frame::Started`. Only `Update` and `Obse
 
 The daemon records the handle in `Op.announced` from `IpcSink::started`, then writes the frame. The hello reply advertises the capability.
 
+The raw socket harness of the integration tests reads the socket without the crate. Its reply search skips `session` frames. A scenario that reads a stream accepts the announcement before it reads progress frames or the reply.
+
 ### The claim window
 
 A spawn result becomes claimable when the first turn ends and the daemon registers it. `claim` answers `busy` when the registry holds no entry for the handle and an operation on the same connection announced it. The registry check stays the final decision under the registry lock. The announced lookup never holds the connection's operation lock while it takes the registry lock, which is the order every other path keeps. A claim from another connection keeps the status probe answer. The registry entry keeps its 5 second deadline from the terminal reply.
@@ -60,6 +62,7 @@ The `drive` loop of `mcp.rs` joins its ignore arm. The CLI and the swarm mirror 
 ## Risks / Trade-offs
 
 - A consumer that matches `Frame` exhaustively breaks at compile time when the crate gains `Started`. The crate is new, so no consumer exists.
+- A raw socket reader that takes the first frame of a spawn as the reply reads the announcement instead. The binary and the session bridge speak through the crate modules. Only the test harness reads raw frames, and it skips the announcement.
 - A controller that claims during the first turn receives `busy` and must claim again after the terminal reply, inside the 5 second window.
 - A worker that answers an interrupt inside the close grace keeps its session after a cancelled first turn. The controller then owns a live session it did not see complete.
 - CI does not run the daemon scenarios. A regression in the daemon path surfaces only in the host run.

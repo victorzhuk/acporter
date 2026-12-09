@@ -252,6 +252,9 @@ fn run_board_traffic(label: &str, all: bool) {
         if frame.get("observation").is_some() || frame["id"].as_u64() != Some(1) {
             continue;
         }
+        if frame.get("session").is_some() {
+            continue;
+        }
         if frame.get("update").is_some() {
             continue;
         }
