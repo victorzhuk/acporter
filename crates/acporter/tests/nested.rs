@@ -107,7 +107,7 @@ fn nested_worker_cannot_spawn_while_the_parent_can() {
 
     let mut client = daemon.client();
     let reply = ok_of(client.call(spawn(ws.path(), "peer", "bridge"), CALL));
-    assert_eq!(reply["answer"], "bridge:4:nested_spawn");
+    assert_eq!(reply["answer"], "bridge:5:nested_spawn");
     let worker = handle_of(reply);
 
     let listed = ok_of(client.call(status(ws.path()), CALL));
@@ -167,7 +167,7 @@ fn droid_shaped_child_cannot_spawn_or_control_while_the_parent_can() {
     let fields: Vec<&str> = answer.split('|').collect();
     assert_eq!(fields.len(), 5, "the controls answer is complete: {answer}");
     assert_eq!(
-        fields[0], "controls:bridge:4:nested_spawn",
+        fields[0], "controls:bridge:5:nested_spawn",
         "the bridge child keeps its spawn refusal: {answer}"
     );
     let worker: u64 = fields[1]
@@ -239,7 +239,7 @@ fn agy_shaped_child_cannot_spawn_while_the_parent_can() {
     let fields: Vec<&str> = answer.split('|').collect();
     assert_eq!(fields.len(), 5, "the controls answer is complete: {answer}");
     assert_eq!(
-        fields[0], "controls:bridge:4:nested_spawn",
+        fields[0], "controls:bridge:5:nested_spawn",
         "the agy-shaped bridge child keeps its spawn refusal: {answer}"
     );
     let worker: u64 = fields[1]
@@ -310,7 +310,7 @@ fn dsh_shaped_child_cannot_spawn_while_the_parent_can() {
     let fields: Vec<&str> = answer.split('|').collect();
     assert_eq!(fields.len(), 5, "the controls answer is complete: {answer}");
     assert_eq!(
-        fields[0], "controls:bridge:4:nested_spawn",
+        fields[0], "controls:bridge:5:nested_spawn",
         "the dsh-shaped bridge child keeps its spawn refusal: {answer}"
     );
     let worker: u64 = fields[1]
@@ -396,7 +396,7 @@ sources = [\"dsh\"]
     let fields: Vec<&str> = answer.split('|').collect();
     assert_eq!(fields.len(), 5, "the controls answer is complete: {answer}");
     assert_eq!(
-        fields[0], "controls:bridge:4:nested_spawn",
+        fields[0], "controls:bridge:5:nested_spawn",
         "the fleet-scoped bridge child keeps its nested refusal: {answer}"
     );
     let worker: u64 = fields[1]
