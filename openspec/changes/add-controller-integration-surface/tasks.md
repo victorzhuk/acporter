@@ -17,10 +17,10 @@
 
 ## 4. The contracts
 
-- [ ] 4.1 Pin the early handle contracts in `crates/acporter/tests/daemon.rs` through the public crate. Verify with prompt `await-cancel`: `Started` arrives first, status reports `busy`, a claim answers `busy`, a cancel ends the operation with `cancelled`, and status no longer lists the handle.
-- [ ] 4.2 Verify with prompt `slow 1500`: `Started` precedes the terminal `Ok`, both carry one handle, a claim after the reply succeeds, and `send` then `close` work.
-- [ ] 4.3 Verify an interrupt by the early worker id during the first turn. A worker that answers leaves the session idle and `kill` stops it. A worker that does not answer ends the operation with `cancelled` and leaves no handle.
-- [ ] 4.4 Verify a round trip of `agents`, `spawn`, `send`, `close`, `status`, `observe`, `cancel`, `interrupt`, `kill`, and `claim` through the crate.
+- [x] 4.1 Pin the early handle contracts in `crates/acporter/tests/daemon.rs` through the public crate. Verify with prompt `await-cancel`: `Started` arrives first, status reports `busy`, a claim answers `busy`, a cancel ends the operation with `cancelled`, and status no longer lists the handle.
+- [x] 4.2 Verify with prompt `slow 1500`: `Started` precedes the terminal `Ok`, both carry one handle, a claim after the reply succeeds, and `send` then `close` work.
+- [x] 4.3 Verify an interrupt by the early worker id during the first turn. A worker that answers leaves the session idle and `kill` stops it. A worker that does not answer ends the operation with `cancelled` and leaves no handle.
+- [x] 4.4 Verify a round trip of `agents`, `spawn`, `send`, `close`, `status`, `observe`, `cancel`, `interrupt`, `kill`, and `claim` through the crate.
 
 ## 5. Documentation
 

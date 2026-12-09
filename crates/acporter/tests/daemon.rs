@@ -10,6 +10,8 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use acporter_client::client::{CallError, Client as IpcClient, Frame, Op};
+use acporter_client::ipc::Request;
 use serde_json::{Value, json};
 
 use support::{
@@ -21,6 +23,9 @@ use support::{
 };
 
 const CALL: Duration = Duration::from_secs(20);
+
+/// The budget of one turn: the spawn handshake plus a slow prompt.
+const TURN: Duration = Duration::from_secs(30);
 
 fn handle_of(spawned: Value) -> String {
     spawned["handle"]
@@ -3528,4 +3533,369 @@ fn a_restricted_fleet_catalog_lists_bindings_without_values() {
         !log.contains("never-written.md"),
         "the daemon touched the missing body: {log}"
     );
+}
+
+// The early handle contracts, driven through the public `acporter_client`
+// crate against the real daemon. Each scenario owns one daemon and one
+// workspace and runs serially behind the manager.
+
+/// A client past the hello handshake, as a controller library holds it.
+fn crate_client_of(daemon: &Daemon) -> IpcClient {
+    IpcClient::connect(&daemon.socket, CALL).expect("the daemon accepts the crate client")
+}
+
+fn cwd_of(workspace: &Path) -> String {
+    workspace.to_string_lossy().to_string()
+}
+
+/// Spawns the peer source through the crate and returns the operation.
+fn spawn_op(client: &IpcClient, cwd: &str, prompt: &str) -> Op {
+    client
+        .request(Request::Spawn {
+            cwd: cwd.to_owned(),
+            source: Some("peer".to_owned()),
+            role: None,
+            agent: None,
+            fleet: None,
+            prompt: prompt.to_owned(),
+        })
+        .expect("the daemon accepts the spawn")
+}
+
+/// The first frame of a spawn: the session announcement.
+fn expect_started(
+    op: &Op,
+    budget: Duration,
+) -> (String, u64, String, Option<String>, Option<String>) {
+    match op.next(budget) {
+        Ok(Some(Frame::Started {
+            handle,
+            worker,
+            source,
+            agent,
+            model,
+        })) => (handle, worker, source, agent, model),
+        other => panic!("expected a session frame first, got {other:?}"),
+    }
+}
+
+/// Reads frames until the terminal one and refuses a second announcement.
+fn expect_terminal(op: &Op, budget: Duration) -> Frame {
+    let end = Instant::now() + budget;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        assert!(left > Duration::ZERO, "the terminal frame never arrived");
+        match op.next(left) {
+            Ok(Some(Frame::Started { handle, .. })) => {
+                panic!("a second session frame announced {handle}")
+            }
+            Ok(Some(frame)) => match frame {
+                Frame::Ok(_) | Frame::Error { .. } => return frame,
+                _ => {}
+            },
+            Ok(None) => {}
+            Err(failure) => panic!("the operation failed early: {failure}"),
+        }
+    }
+}
+
+fn ok_reply_of(frame: Frame) -> Value {
+    match frame {
+        Frame::Ok(reply) => reply,
+        other => panic!("expected the ok reply, got {other:?}"),
+    }
+}
+
+fn fault_code_of(frame: Frame) -> String {
+    match frame {
+        Frame::Error { code, .. } => code,
+        other => panic!("expected the fault frame, got {other:?}"),
+    }
+}
+
+/// The fault of a refused call: code and message.
+fn expect_fault<T: std::fmt::Debug>(result: Result<T, CallError>) -> (String, String) {
+    match result {
+        Err(CallError::Fault { code, message }) => (code, message),
+        other => panic!("expected a fault reply, got {other:?}"),
+    }
+}
+
+/// The one status row of a handle.
+fn status_row(client: &IpcClient, cwd: &str, handle: &str) -> Value {
+    match client.call(
+        Request::Status {
+            cwd: cwd.to_owned(),
+            handle: Some(handle.to_owned()),
+        },
+        CALL,
+    ) {
+        Ok(value) => value["sessions"][0].clone(),
+        Err(error) => panic!("the status of {handle} failed: {error}"),
+    }
+}
+
+/// The fault code of a refused status call.
+fn refused_status(client: &IpcClient, cwd: &str, handle: &str) -> String {
+    expect_fault(client.call(
+        Request::Status {
+            cwd: cwd.to_owned(),
+            handle: Some(handle.to_owned()),
+        },
+        CALL,
+    ))
+    .0
+}
+
+/// Waits until the turn of the handle runs, so a bound interrupt cannot
+/// land before the admission.
+fn wait_turn_busy(client: &IpcClient, cwd: &str, handle: &str) {
+    assert!(
+        wait_until(CALL, || matches!(
+            client.call(
+                Request::Status {
+                    cwd: cwd.to_owned(),
+                    handle: Some(handle.to_owned()),
+                },
+                Duration::from_secs(2),
+            ),
+            Ok(value) if value["sessions"][0]["state"] == "busy"
+        )),
+        "the turn of {handle} never ran"
+    );
+}
+
+#[test]
+#[ignore]
+fn early_handle_arrives_first_and_a_claim_is_busy_until_cancel() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let client = crate_client_of(&daemon);
+    assert!(client.early_handle(), "the daemon must advertise the handle");
+
+    let op = spawn_op(&client, &cwd, "await-cancel");
+    let (handle, _worker, source, agent, model) = expect_started(&op, CALL);
+    assert_eq!(source, "peer");
+    assert_eq!(agent, None);
+
+    let row = status_row(&client, &cwd, &handle);
+    assert_eq!(row["state"], "busy");
+    assert_eq!(row["source"], "peer");
+    assert!(row["agent"].is_null());
+    assert_eq!(row["model"], json!(model));
+
+    let (code, message) = expect_fault(client.claim(&cwd, &handle));
+    assert_eq!(code, "busy");
+    assert_eq!(message, "the session is running a turn");
+
+    assert!(op.cancel().is_ok(), "the daemon accepts the cancel");
+    assert_eq!(fault_code_of(expect_terminal(&op, CALL)), "cancelled");
+    assert_eq!(refused_status(&client, &cwd, &handle), "unknown_handle");
+}
+
+#[test]
+#[ignore]
+fn early_handle_matches_the_spawn_reply_and_claims_after_it() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let client = crate_client_of(&daemon);
+
+    let op = spawn_op(&client, &cwd, "slow 1500");
+    let (handle, ..) = expect_started(&op, TURN);
+
+    let reply = ok_reply_of(expect_terminal(&op, TURN));
+    assert_eq!(reply["handle"], json!(handle));
+    assert_eq!(reply["stopReason"], "end_turn");
+
+    assert_eq!(client.claim(&cwd, &handle).expect("the claim succeeds"), json!({}));
+
+    let sent = client
+        .call(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+                prompt: "slow 100".to_owned(),
+            },
+            TURN,
+        )
+        .expect("the send succeeds");
+    assert_eq!(sent["stopReason"], "end_turn");
+
+    let closed = client
+        .call(
+            Request::Close {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+            },
+            CALL,
+        )
+        .expect("the close succeeds");
+    assert_eq!(closed, json!({}));
+    assert_eq!(refused_status(&client, &cwd, &handle), "unknown_handle");
+}
+
+#[test]
+#[ignore]
+fn early_handle_an_answered_interrupt_leaves_an_idle_session() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let client = crate_client_of(&daemon);
+
+    let op = spawn_op(&client, &cwd, "await-cancel");
+    let (handle, worker, ..) = expect_started(&op, CALL);
+
+    assert_eq!(
+        client
+            .call(Request::Interrupt { cwd: None, worker }, CALL)
+            .expect("the interrupt succeeds"),
+        json!({})
+    );
+
+    let reply = ok_reply_of(expect_terminal(&op, CALL));
+    assert_eq!(reply["handle"], json!(handle));
+    assert_eq!(reply["stopReason"], "cancelled");
+
+    assert_eq!(status_row(&client, &cwd, &handle)["state"], "idle");
+
+    client
+        .call(Request::Kill { cwd: None, worker }, CALL)
+        .expect("the kill succeeds");
+    assert_eq!(refused_status(&client, &cwd, &handle), "unknown_handle");
+}
+
+#[test]
+#[ignore]
+fn early_handle_an_unanswered_interrupt_leaves_no_session() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let client = crate_client_of(&daemon);
+
+    let op = spawn_op(&client, &cwd, "slow 5000");
+    let (handle, worker, ..) = expect_started(&op, TURN);
+
+    assert_eq!(
+        client
+            .call(Request::Interrupt { cwd: None, worker }, CALL)
+            .expect("the interrupt succeeds"),
+        json!({})
+    );
+
+    assert_eq!(fault_code_of(expect_terminal(&op, CALL)), "cancelled");
+    let (kill_code, _) = expect_fault(client.call(Request::Kill { cwd: None, worker }, CALL));
+    assert_eq!(kill_code, "unknown_worker");
+    assert_eq!(refused_status(&client, &cwd, &handle), "unknown_handle");
+}
+
+#[test]
+#[ignore]
+fn early_handle_round_trips_every_operation_through_the_crate() {
+    let daemon = Daemon::start(&[], &[], &[]);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let client = crate_client_of(&daemon);
+
+    let catalog = client
+        .call(Request::Agents { fleet: None }, CALL)
+        .expect("the catalog answers");
+    assert!(catalog["agents"].is_array(), "the catalog lists agents: {catalog}");
+    assert!(catalog["sources"].is_array(), "the catalog lists sources: {catalog}");
+
+    // Spawn A: the full lifecycle of an announced session.
+    let op_a = spawn_op(&client, &cwd, "slow 300");
+    let (handle_a, worker_a, ..) = expect_started(&op_a, TURN);
+    let reply_a = ok_reply_of(expect_terminal(&op_a, TURN));
+    assert_eq!(reply_a["handle"], json!(handle_a));
+    assert_eq!(status_row(&client, &cwd, &handle_a)["state"], "idle");
+    assert_eq!(
+        client.claim(&cwd, &handle_a).expect("the claim succeeds"),
+        json!({})
+    );
+    let sent = client
+        .call(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle_a.clone(),
+                prompt: "slow 100".to_owned(),
+            },
+            TURN,
+        )
+        .expect("the send succeeds");
+    assert_eq!(sent["stopReason"], "end_turn");
+
+    // The observe operation streams the turn observation of one send.
+    let observer = client
+        .request(Request::Observe {
+            cwd: Some(cwd.clone()),
+        })
+        .expect("the daemon accepts the observe");
+    let triggered = client
+        .call(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle_a.clone(),
+                prompt: "slow 300".to_owned(),
+            },
+            TURN,
+        )
+        .expect("the trigger send succeeds");
+    assert_eq!(triggered["stopReason"], "end_turn");
+    match observer.next(CALL) {
+        Ok(Some(Frame::Observation(_))) => {}
+        other => panic!("expected a turn observation, got {other:?}"),
+    }
+
+    // An answered interrupt ends the send with the peer's stop reason.
+    let send_op = client
+        .request(Request::Send {
+            cwd: cwd.clone(),
+            handle: handle_a.clone(),
+            prompt: "await-cancel".to_owned(),
+        })
+        .expect("the daemon accepts the send");
+    wait_turn_busy(&client, &cwd, &handle_a);
+    assert_eq!(
+        client
+            .call(Request::Interrupt { cwd: None, worker: worker_a }, CALL)
+            .expect("the interrupt succeeds"),
+        json!({})
+    );
+    assert_eq!(
+        ok_reply_of(expect_terminal(&send_op, CALL))["stopReason"],
+        "cancelled"
+    );
+    assert_eq!(status_row(&client, &cwd, &handle_a)["state"], "idle");
+
+    assert_eq!(
+        client
+            .call(
+                Request::Close {
+                    cwd: cwd.clone(),
+                    handle: handle_a.clone(),
+                },
+                CALL,
+            )
+            .expect("the close succeeds"),
+        json!({})
+    );
+    assert_eq!(refused_status(&client, &cwd, &handle_a), "unknown_handle");
+
+    // Spawn B: a kill during the first turn ends the spawn cancelled.
+    let op_b = spawn_op(&client, &cwd, "await-cancel");
+    let (handle_b, worker_b, ..) = expect_started(&op_b, TURN);
+    client
+        .call(Request::Kill { cwd: None, worker: worker_b }, CALL)
+        .expect("the kill succeeds");
+    assert_eq!(fault_code_of(expect_terminal(&op_b, CALL)), "cancelled");
+    assert_eq!(refused_status(&client, &cwd, &handle_b), "unknown_handle");
+
+    // Spawn C: the controller cancels the spawning operation itself.
+    let op_c = spawn_op(&client, &cwd, "await-cancel");
+    let (handle_c, ..) = expect_started(&op_c, TURN);
+    assert!(op_c.cancel().is_ok(), "the daemon accepts the cancel");
+    assert_eq!(fault_code_of(expect_terminal(&op_c, CALL)), "cancelled");
+    assert_eq!(refused_status(&client, &cwd, &handle_c), "unknown_handle");
 }
