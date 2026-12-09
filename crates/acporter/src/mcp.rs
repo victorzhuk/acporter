@@ -1759,7 +1759,12 @@ fn drive(
             // A decision acceptance is bookkeeping; a rejection means the
             // daemon no longer holds the action and has declined or will
             // decline at its deadline, so nothing is granted either way.
-            Frame::Accepted(_) | Frame::Rejected { .. } | Frame::Observation(_) => {}
+            // A session frame only announces a spawn; its terminal reply
+            // carries the handle.
+            Frame::Started { .. }
+                | Frame::Accepted(_)
+                | Frame::Rejected { .. }
+                | Frame::Observation(_) => {}
             Frame::Ok(value) => return Drive::Ok(value),
             Frame::Error { code, message } => return Drive::Fault { code, message },
         }

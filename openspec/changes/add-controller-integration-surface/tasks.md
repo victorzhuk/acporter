@@ -7,9 +7,9 @@
 
 ## 2. The early handle
 
-- [ ] 2.1 Add `TurnSink::started` and `SessionStarted` to `crates/session/src/acp.rs`. Call it in `Supervisor::spawn` after the phase turns Busy and before `run_turn`. Verify the first-turn failure paths still release the session.
-- [ ] 2.2 Add `session_frame` and the `earlyHandle` key to `ipc.rs`. Add `Frame::Started`, its routing, and `Client::early_handle` to `client.rs`. Verify the wire shape, `Started` before `Ok` on a fake daemon, a full queue that keeps `Started`, and the exact-true capability with unit tests.
-- [ ] 2.3 Add `Op.announced`, `IpcSink::started`, the `busy` claim answer, and the capability in `daemon.rs`. Update every `Frame` match the compiler lists. Verify CLI output does not change.
+- [x] 2.1 Add `TurnSink::started` and `SessionStarted` to `crates/session/src/acp.rs`. Call it in `Supervisor::spawn` after the phase turns Busy and before `run_turn`. Verify the first-turn failure paths still release the session.
+- [x] 2.2 Add `session_frame` and the `earlyHandle` key to `ipc.rs`. Add `Frame::Started`, its routing, and `Client::early_handle` to `client.rs`. Verify the wire shape, `Started` before `Ok` on a fake daemon, a full queue that keeps `Started`, and the exact-true capability with unit tests.
+- [x] 2.3 Add `Op.announced`, `IpcSink::started`, the `busy` claim answer, and the capability in `daemon.rs`. Update every `Frame` match the compiler lists. Verify CLI output does not change.
 
 ## 3. The agent catalog tool
 

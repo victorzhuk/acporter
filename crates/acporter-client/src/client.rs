@@ -106,6 +106,14 @@ pub enum Frame {
     // Typed contract; the MCP bridge ignores the payload.
     #[allow(dead_code)]
     Observation(Value),
+    /// The session identity a spawn announces before its first turn runs.
+    Started {
+        handle: String,
+        worker: u64,
+        source: String,
+        agent: Option<String>,
+        model: Option<String>,
+    },
     Permission {
         action: String,
         request: Permission,
@@ -211,6 +219,8 @@ pub struct Client {
     spawn_agent: bool,
     // True only when the daemon's hello announced `fleets: true`.
     fleets: bool,
+    // True only when the daemon's hello announced `earlyHandle: true`.
+    early_handle: bool,
 }
 
 /// The parsed hello reply.
@@ -220,6 +230,7 @@ struct Hello {
     worker_control: bool,
     spawn_agent: bool,
     fleets: bool,
+    early_handle: bool,
 }
 
 /// The refusal text for an agent spawn or catalog listing against a daemon
@@ -347,6 +358,8 @@ impl Client {
         let spawn_agent = ok.get("spawnAgent") == Some(&Value::Bool(true));
         // Fleet-scoped catalog and spawn requests follow the same pattern.
         let fleets = ok.get("fleets") == Some(&Value::Bool(true));
+        // The early session announcement follows the same pattern.
+        let early_handle = ok.get("earlyHandle") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
             Some(build) if !build.is_empty() => Ok(Hello {
                 build: build.to_owned(),
@@ -354,6 +367,7 @@ impl Client {
                 worker_control,
                 spawn_agent,
                 fleets,
+                early_handle,
             }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -387,6 +401,7 @@ impl Client {
             worker_control: hello.worker_control,
             spawn_agent: hello.spawn_agent,
             fleets: hello.fleets,
+            early_handle: hello.early_handle,
         })
     }
 
@@ -399,6 +414,11 @@ impl Client {
     /// so the board may send worker-addressed control operations.
     pub fn worker_control(&self) -> bool {
         self.worker_control
+    }
+
+    /// True only when the hello of the daemon announced `earlyHandle: true`.
+    pub fn early_handle(&self) -> bool {
+        self.early_handle
     }
 
     /// False once the connection failed or the client dropped.
@@ -831,6 +851,23 @@ fn route(inner: &Inner, line: &str) {
     }
     if let Some(observation) = value.get("observation") {
         deliver(inner, id, Frame::Observation(observation.clone()));
+        return;
+    }
+    if value.get("session").is_some() {
+        match ipc::parse_session(&value) {
+            Some((handle, worker, source, agent, model)) => deliver(
+                inner,
+                id,
+                Frame::Started {
+                    handle,
+                    worker,
+                    source,
+                    agent,
+                    model,
+                },
+            ),
+            None => inner.fail_all(),
+        }
         return;
     }
     if value.get("permission").is_some() {
@@ -1463,6 +1500,167 @@ mod tests {
             Some(frame) => assert!(matches!(frame, crate::client::Frame::Ok(_))),
             other => panic!("expected the ok reply, got {other:?}"),
         }
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_spawn_announces_its_session_before_the_terminal_frame() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(
+            theirs,
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"spawnRole\":true,\"earlyHandle\":true}}}}\n",
+                ipc::REVISION
+            ),
+            |reader| {
+                let request = next_request(reader);
+                assert_eq!(request["op"], "spawn", "{request}");
+                let id = request["id"].as_u64().expect("the request id");
+                assert_eq!(id, 1);
+                let stream = reader.get_mut();
+                stream
+                    .write_all(
+                        "{\"id\":1,\"session\":{\"handle\":\"h1\",\"worker\":1,\"source\":\"peer\",\"agent\":null}}\n"
+                            .as_bytes(),
+                    )
+                    .unwrap();
+                stream
+                    .write_all(
+                        "{\"id\":1,\"ok\":{\"handle\":\"h1\",\"stopReason\":\"end_turn\",\"answer\":\"\"}}\n"
+                            .as_bytes(),
+                    )
+                    .unwrap();
+            },
+        );
+        let client = Client::from_stream(mine, TIMEOUT).expect("the handshake succeeds");
+        assert!(client.early_handle(), "the daemon announces earlyHandle");
+        let op = client
+            .request(Request::Spawn {
+                cwd: "/ws".to_owned(),
+                source: Some("peer".to_owned()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "echo".to_owned(),
+            })
+            .expect("the spawn goes out");
+        match op.next(CALL).expect("the session frame arrives") {
+            Some(Frame::Started {
+                handle,
+                worker,
+                source,
+                agent,
+                model,
+            }) => {
+                assert_eq!(handle, "h1");
+                assert_eq!(worker, 1);
+                assert_eq!(source, "peer");
+                assert_eq!(agent, None);
+                assert_eq!(model, None);
+            }
+            other => panic!("expected the session frame first, got {other:?}"),
+        }
+        match op.next(CALL).expect("the terminal frame arrives") {
+            Some(frame) => assert!(matches!(frame, Frame::Ok(_))),
+            other => panic!("expected the ok reply, got {other:?}"),
+        }
+        drop(op);
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn early_handle_capability_only_a_true_boolean() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(
+            theirs,
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"earlyHandle\":true}}}}\n",
+                ipc::REVISION
+            ),
+            |_| {},
+        );
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        assert!(client.early_handle());
+        drop(client);
+        handle.join().unwrap();
+
+        for hello in [
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"earlyHandle\":\"true\"}}}}\n",
+                ipc::REVISION
+            ),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"earlyHandle\":1}}}}\n",
+                ipc::REVISION
+            ),
+            plain_hello(),
+        ] {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let handle = peer_hello(theirs, hello, |_| {});
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            assert!(!client.early_handle());
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_session_frame_survives_a_full_update_queue() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer(theirs, |reader| {
+            let request = next_request(reader);
+            assert_eq!(request["op"], "spawn", "{request}");
+            let id = request["id"].as_u64().expect("the request id");
+            assert_eq!(id, 1);
+            let stream = reader.get_mut();
+            for _ in 0..256 {
+                stream
+                    .write_all(
+                        "{\"id\":1,\"update\":{\"kind\":\"thought\",\"text\":\"u\"}}\n".as_bytes(),
+                    )
+                    .unwrap();
+            }
+            stream
+                .write_all(
+                    "{\"id\":1,\"session\":{\"handle\":\"h1\",\"worker\":1,\"source\":\"peer\",\"agent\":null}}\n"
+                        .as_bytes(),
+                )
+                .unwrap();
+            stream
+                .write_all(
+                    "{\"id\":1,\"ok\":{\"handle\":\"h1\",\"stopReason\":\"end_turn\",\"answer\":\"\"}}\n"
+                        .as_bytes(),
+                )
+                .unwrap();
+        });
+        let client = Client::from_stream(mine, TIMEOUT).expect("the handshake succeeds");
+        let op = client
+            .request(Request::Spawn {
+                cwd: "/ws".to_owned(),
+                source: Some("peer".to_owned()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "echo".to_owned(),
+            })
+            .expect("the spawn goes out");
+        for i in 0..256 {
+            match op.next(CALL).expect("the update arrives") {
+                Some(Frame::Update(_)) => {}
+                other => panic!("expected update {} first, got {other:?}", i + 1),
+            }
+        }
+        match op.next(CALL).expect("the session frame arrives") {
+            Some(Frame::Started { .. }) => {}
+            other => panic!("expected the session frame, got {other:?}"),
+        }
+        match op.next(CALL).expect("the terminal frame arrives") {
+            Some(Frame::Ok(_)) => {}
+            other => panic!("expected the ok reply, got {other:?}"),
+        }
+        drop(op);
         drop(client);
         handle.join().unwrap();
     }

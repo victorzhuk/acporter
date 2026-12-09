@@ -90,7 +90,20 @@ pub enum Decision {
     Cancel,
 }
 
+/// The identity of a new session, announced after the worker session
+/// exists and before the first turn runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionStarted<'a> {
+    pub handle: &'a str,
+    pub worker: u64,
+    pub source: &'a str,
+    pub agent: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
 pub trait TurnSink {
+    #[allow(unused_variables)]
+    fn started(&mut self, session: &SessionStarted) {}
     #[allow(unused_variables)]
     fn update(&mut self, update: Update) {}
     #[allow(unused_variables)]

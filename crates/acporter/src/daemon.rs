@@ -12,12 +12,12 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use session::acp::{Decision, Permission, TurnSink, Update};
+use session::acp::{Decision, Permission, SessionStarted, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
 use session::registry::{Binding, Fleet, Pick, Registry};
@@ -448,6 +448,10 @@ struct Op {
     token: Arc<TurnToken>,
     abort: AtomicBool,
     action: Mutex<Option<Pending>>,
+    /// The handle a spawn announced before its first turn, set once; a
+    /// claim of that handle on this connection stays busy while the spawn
+    /// still runs.
+    announced: OnceLock<String>,
 }
 
 enum Kind {
@@ -484,6 +488,7 @@ impl Op {
             token: Arc::new(TurnToken::new()),
             abort: AtomicBool::new(false),
             action: Mutex::new(None),
+            announced: OnceLock::new(),
         }
     }
 
@@ -567,7 +572,7 @@ impl Connection {
                 Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
                     if self
                         .write(
-                            &ipc::hello_reply(ipc::REVISION, true, true, true, true),
+                            &ipc::hello_reply(ipc::REVISION, true, true, true, true, true),
                             Class::Handshake,
                         )
                         .is_err()
@@ -1517,6 +1522,11 @@ impl Connection {
         if self.duplicate(id, Class::Unclassified) {
             return;
         }
+        // Read alone: no path holds the operation lock while it takes the
+        // registry lock.
+        let announced = lock(&self.ops)
+            .values()
+            .any(|op| op.announced.get().is_some_and(|announced| announced == handle));
         // Held across the status probe so the reaper cannot reclaim the
         // session between the probe and the removal. A tombstone means the
         // reaper won: the session is in teardown and stays unclaimed.
@@ -1526,12 +1536,16 @@ impl Connection {
             let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), class);
             return;
         }
-        let reply = match self.shared.supervisor.status(Path::new(cwd), Some(handle)) {
-            Ok(_) => {
-                registry.entries.remove(handle);
-                ipc::ok(id, json!({}))
+        let reply = if announced && !registry.entries.contains_key(handle) {
+            fault_frame(id, &Fault::Busy)
+        } else {
+            match self.shared.supervisor.status(Path::new(cwd), Some(handle)) {
+                Ok(_) => {
+                    registry.entries.remove(handle);
+                    ipc::ok(id, json!({}))
+                }
+                Err(fault) => fault_frame(id, &fault),
             }
-            Err(fault) => fault_frame(id, &fault),
         };
         drop(registry);
         let _ = self.write(&reply, class);
@@ -2030,6 +2044,14 @@ struct IpcSink {
 }
 
 impl TurnSink for IpcSink {
+    fn started(&mut self, session: &SessionStarted) {
+        // The record precedes the write so a claim racing the frame finds
+        // the announcement.
+        let _ = self.op.announced.set(session.handle.to_owned());
+        let frame = ipc::session_frame(self.id, session);
+        let _ = self.connection.write(&frame, self.op.class());
+    }
+
     fn update(&mut self, update: Update) {
         if let Some(frame) = ipc::update(self.id, &update) {
             let _ = self.connection.write(&frame, self.op.class());

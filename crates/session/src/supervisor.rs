@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::acp::{
-    AcpError, Agent, Decision, Permission, TurnSink, TurnUsage, Update, set_nonblocking,
+    AcpError, Agent, Decision, Permission, SessionStarted, TurnSink, TurnUsage, Update,
+    set_nonblocking,
 };
 use crate::body;
 use crate::launch::{self, LaunchError};
@@ -1741,6 +1742,13 @@ impl Supervisor {
             turn: control.turn(),
             warm: false,
             prompt_bytes: prompt.len() as u64,
+        });
+        sink.started(&SessionStarted {
+            handle: &handle,
+            worker,
+            source: &session.source,
+            agent: session.agent.as_deref(),
+            model: session.model.get().map(String::as_str),
         });
         match self.run_turn(&control, prompt, sink, &abort, ready_ms) {
             Ok(done) => {

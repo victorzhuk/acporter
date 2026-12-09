@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use session::acp::{Decision, Permission, PermissionOption, Update};
+use session::acp::{Decision, Permission, PermissionOption, SessionStarted, Update};
 use session::supervisor::{TurnTelemetry, UsageSource};
 
 pub const MAX_FRAME: usize = 1 << 20;
@@ -578,18 +578,21 @@ pub fn hello(versions: &[u64]) -> String {
     line(&json!({ "op": "hello", "versions": versions }))
 }
 
-/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…,"spawnAgent":…,"fleets":…}}`
+/// `{"ok":{"revision":…,"build":…,"spawnRole":…,"workerControl":…,"spawnAgent":…,"fleets":…,"earlyHandle":…}}`
 /// for a shared IPC revision; `spawnRole` is present only when the daemon
 /// selects roles, `workerControl` only when the daemon resolves
 /// worker-addressed control operations, `spawnAgent` only when the daemon
-/// serves the agent catalog and agent spawns, and `fleets` only when the
-/// daemon answers fleet-scoped catalog and spawn requests.
+/// serves the agent catalog and agent spawns, `fleets` only when the
+/// daemon answers fleet-scoped catalog and spawn requests, and
+/// `earlyHandle` only when the daemon announces each spawn's session
+/// before its first turn.
 pub fn hello_reply(
     revision: u64,
     spawn_role: bool,
     worker_control: bool,
     spawn_agent: bool,
     fleets: bool,
+    early_handle: bool,
 ) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
@@ -603,6 +606,9 @@ pub fn hello_reply(
     }
     if fleets {
         ok["fleets"] = json!(true);
+    }
+    if early_handle {
+        ok["earlyHandle"] = json!(true);
     }
     line(&json!({ "ok": ok }))
 }
@@ -1054,9 +1060,47 @@ pub fn parse_permission(frame: &Value) -> Option<(String, Permission, Duration)>
     ))
 }
 
+/// The announced session of a `session` frame: handle, worker, source and
+/// the optional agent and model names. `agent` and `model` are strings,
+/// absent or `null`; any other shape is `None`.
+pub fn parse_session(
+    frame: &Value,
+) -> Option<(String, u64, String, Option<String>, Option<String>)> {
+    let session = frame.get("session")?.as_object()?;
+    let named = |key: &str| match session.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(name)) => Some(Some(name.clone())),
+        _ => None,
+    };
+    Some((
+        session.get("handle")?.as_str()?.to_owned(),
+        session.get("worker")?.as_u64()?,
+        session.get("source")?.as_str()?.to_owned(),
+        named("agent")?,
+        named("model")?,
+    ))
+}
+
 /// `{"id":N,"observation":…}` plus newline: one telemetry stream event.
 pub fn observation(id: u64, value: &Value) -> String {
     format!("{{\"id\":{id},\"observation\":{value}}}\n")
+}
+
+/// `{"id":N,"session":{"handle":…,"worker":…,"source":…,"agent":…,"model":…}}`
+/// plus newline: the identity one spawn announces before its first turn
+/// runs. `agent` is the catalog agent name or `null`; `model` appears only
+/// when the spawn confirmed one.
+pub fn session_frame(id: u64, session: &SessionStarted) -> String {
+    let mut announced = json!({
+        "handle": session.handle,
+        "worker": session.worker,
+        "source": session.source,
+        "agent": session.agent,
+    });
+    if let Some(model) = session.model {
+        announced["model"] = Value::String(model.to_owned());
+    }
+    line(&json!({ "id": id, "session": announced }))
 }
 
 /// `{"id":N,"ok":…}` plus newline
@@ -2093,21 +2137,68 @@ mod tests {
         assert_eq!(parsed(&hello(&[1])), json!({"op":"hello","versions":[1]}));
         assert!(hello(&[1]).ends_with('\n'));
         assert_eq!(
-            parsed(&hello_reply(REVISION, true, true, true, true)),
-            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true,"spawnAgent":true,"fleets":true}})
+            parsed(&hello_reply(REVISION, true, true, true, true, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true,"spawnAgent":true,"fleets":true,"earlyHandle":true}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, false, false, false, false)),
+            parsed(&hello_reply(REVISION, false, false, false, false, false)),
             json!({"ok":{"revision":1,"build":BUILD}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, true, true, false, false)),
+            parsed(&hello_reply(REVISION, true, true, false, false, false)),
             json!({"ok":{"revision":1,"build":BUILD,"spawnRole":true,"workerControl":true}})
         );
         assert_eq!(
-            parsed(&hello_reply(REVISION, false, false, false, true)),
-            json!({"ok":{"revision":1,"build":BUILD,"fleets":true}})
+            parsed(&hello_reply(REVISION, false, false, false, true, true)),
+            json!({"ok":{"revision":1,"build":BUILD,"fleets":true,"earlyHandle":true}})
         );
+    }
+
+    #[test]
+    fn session_frame_matches_the_wire() {
+        let plain = session::acp::SessionStarted {
+            handle: "h1",
+            worker: 3,
+            source: "peer",
+            agent: None,
+            model: None,
+        };
+        assert_eq!(
+            session_frame(7, &plain),
+            "{\"id\":7,\"session\":{\"handle\":\"h1\",\"worker\":3,\"source\":\"peer\",\"agent\":null}}\n"
+        );
+        assert_eq!(
+            parse_session(&parsed(&session_frame(7, &plain))),
+            Some(("h1".to_owned(), 3, "peer".to_owned(), None, None))
+        );
+        let named = session::acp::SessionStarted {
+            handle: "h1",
+            worker: 3,
+            source: "peer",
+            agent: Some("probe"),
+            model: Some("m"),
+        };
+        assert_eq!(
+            session_frame(7, &named),
+            "{\"id\":7,\"session\":{\"handle\":\"h1\",\"worker\":3,\"source\":\"peer\",\"agent\":\"probe\",\"model\":\"m\"}}\n"
+        );
+        assert_eq!(
+            parse_session(&parsed(&session_frame(7, &named))),
+            Some((
+                "h1".to_owned(),
+                3,
+                "peer".to_owned(),
+                Some("probe".to_owned()),
+                Some("m".to_owned())
+            ))
+        );
+        for frame in [
+            json!({"id":7,"session":{"handle":"h1","worker":"3","source":"peer","agent":null}}),
+            json!({"id":7,"session":{"worker":3,"source":"peer","agent":null}}),
+            json!({"id":7,"session":{"handle":"h1","worker":3,"source":"peer","agent":3}}),
+        ] {
+            assert_eq!(parse_session(&frame), None, "frame {frame}");
+        }
     }
 
     #[test]
