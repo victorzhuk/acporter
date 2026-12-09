@@ -42,5 +42,5 @@ The daemon SHALL advertise `earlyHandle` in the hello reply. The client SHALL re
 
 #### Scenario: The started frame survives a slow reader
 
-- **WHEN** the operation queue of a spawn holds more updates than its cap when the `Started` frame arrives
+- **WHEN** the operation queue of a spawn holds its cap of updates when the `Started` frame arrives
 - **THEN** the client still delivers the `Started` frame

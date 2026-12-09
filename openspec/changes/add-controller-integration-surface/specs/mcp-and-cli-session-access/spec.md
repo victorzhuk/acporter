@@ -4,7 +4,7 @@
 
 ### Requirement: Request and handle ownership
 
-The daemon SHALL apply request ID uniqueness to every new operation and serialize disconnect reclamation with handle adoption. The daemon SHALL answer a claim with `busy` while the spawn that announced the handle still runs on that connection.
+The daemon SHALL apply request ID uniqueness to every new operation and serialize disconnect reclamation with handle adoption. The daemon SHALL answer a claim, a send, or a close with `busy` while the spawn that announced the handle still runs on that connection. A kill of that worker SHALL succeed.
 
 #### Scenario: A pending ID is reused
 
@@ -31,6 +31,21 @@ The daemon SHALL apply request ID uniqueness to every new operation and serializ
 - **WHEN** the spawn that announced the handle delivered its terminal result
 - **THEN** a claim inside the claim deadline succeeds
 
+#### Scenario: Send during the first turn
+
+- **WHEN** a send or a close names a handle that a spawn on the same connection announced and whose first turn still runs
+- **THEN** the call receives `busy` and the session stays with the spawning operation
+
+#### Scenario: A repeated claim
+
+- **WHEN** a connection claims a live handle twice after the terminal spawn result
+- **THEN** both claims succeed
+
+#### Scenario: Kill during the first turn
+
+- **WHEN** a kill names the worker of a spawn whose first turn still runs
+- **THEN** the kill succeeds and the operation ends with `cancelled`
+
 ## ADDED Requirements
 
 ### Requirement: Early session frame
@@ -54,7 +69,7 @@ A daemon that advertises `earlyHandle` SHALL write one `session` frame per spawn
 
 ### Requirement: Agent catalog tool
 
-The bridge SHALL expose `acp_agents` without arguments and refuse `requestState` for it. A catalog-backed tool list SHALL carry it after the base session tools and mark it read-only. The fallback list SHALL stay the base session tools.
+The bridge SHALL expose `acp_agents` without arguments and refuse `requestState` for it. A catalog-backed tool list SHALL carry it after the base session tools and mark it read-only. The fallback list SHALL stay the base session tools. The call SHALL NOT depend on the workspace directory of the bridge.
 
 #### Scenario: Catalog-backed list carries the catalog tool
 
@@ -66,9 +81,14 @@ The bridge SHALL expose `acp_agents` without arguments and refuse `requestState`
 - **WHEN** the daemon cannot answer the catalog request
 - **THEN** the tool list carries no `acp_agents`
 
+#### Scenario: Catalog without a workspace directory
+
+- **WHEN** a host calls `acp_agents` on a bridge whose workspace directory no longer exists
+- **THEN** the call answers the catalog and a tool that needs the workspace answers `invalid_workspace`
+
 ### Requirement: Agent catalog tool result
 
-The tool SHALL answer with the daemon catalog of the fleet scope of the bridge: per agent `name`, `description`, `state`, `readOnly`, and the source names of its bindings, plus the permitted `sources`. It SHALL omit body paths, `env` names, and selected values. `state` SHALL be `disabled`, `unavailable`, `read-only`, or `enabled`, ranked as `acporter agents` ranks them.
+The tool SHALL answer with the daemon catalog of the fleet scope of the bridge: per agent `name`, `description`, `state`, `readOnly`, and the source names of its bindings, plus the permitted `sources`. It SHALL omit body paths, `env` names, and selected values. `state` SHALL be `disabled`, `unavailable`, `read-only`, or `enabled`, ranked as `acporter agents` ranks them. A catalog of an unexpected shape SHALL fail with `invalid_catalog`.
 
 #### Scenario: Scoped catalog answer
 
@@ -89,3 +109,8 @@ The tool SHALL answer with the daemon catalog of the fleet scope of the bridge: 
 
 - **WHEN** the daemon cannot answer the catalog request
 - **THEN** the call fails as a tool failure with `daemon_unavailable` or `daemon_timeout` and returns no catalog
+
+#### Scenario: Unexpected catalog shape
+
+- **WHEN** the daemon answers the catalog request with a catalog whose `agents` or `sources` is missing or is not an array
+- **THEN** the call fails as a tool failure with `invalid_catalog` and returns no catalog
