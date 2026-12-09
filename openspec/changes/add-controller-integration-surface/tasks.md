@@ -3,7 +3,7 @@
 ## 1. The client crate
 
 - [ ] 1.1 Move `ipc.rs`, `client.rs`, and `endpoint.rs` into `crates/acporter-client/src/`. Add `lib.rs` and `Cargo.toml` as the design states. Make the six `pub(crate)` items `pub`. Verify the workspace compiles and the module unit tests still run.
-- [ ] 1.2 Point the binary crate at the crate: drop the three `mod` lines, add the root import and the path dependency. Refresh `Cargo.lock` with one unlocked `cargo check -p acporter-client`. Verify the lock diff is one package block and `make test` passes unchanged.
+- [ ] 1.2 Point the binary crate at the crate: drop the three `mod` lines, add the root import and the path dependency. Refresh `Cargo.lock` with one unlocked `cargo check -p acporter-client`. Verify the lock diff is one package block and one dependency line, `make test` passes unchanged, and `make properties` lists the property tests.
 
 ## 2. The early handle
 
@@ -30,4 +30,5 @@
 
 - [ ] 6.1 Run `timeout 900s make test`. Verify it passes.
 - [ ] 6.2 Run the daemon scenarios behind the disposable manager with `timeout 900`. Verify the early handle scenarios pass.
-- [ ] 6.3 Run `openspec validate add-controller-integration-surface --type change --strict --no-interactive`. Verify the change is valid.
+- [ ] 6.3 Run the two bridge scenarios `legacy_handshake_lists_tools_and_calls` and `acp_agents_answers_the_catalog_and_refuses_request_state` behind the disposable manager with `timeout 900`. Verify both pass.
+- [ ] 6.4 Run `openspec validate add-controller-integration-surface --type change --strict --no-interactive`. Verify the change is valid.

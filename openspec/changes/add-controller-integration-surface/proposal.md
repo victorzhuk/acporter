@@ -25,7 +25,7 @@
 ## Impact
 
 - Builds on the agent catalog and controller fleets already in the main specs.
-- New code lives in `crates/acporter-client/`. The change also touches `crates/acporter` (`Cargo.toml`, `main.rs`, `daemon.rs`, `mcp.rs`, `cli.rs`, `tests/daemon.rs`), `crates/session` (`acp.rs`, `supervisor.rs`), `Cargo.toml`, `Cargo.lock`, `README.md`, and `docs/agents.md`.
+- New code lives in `crates/acporter-client/`. The change also touches `crates/acporter` (`Cargo.toml`, `main.rs`, `daemon.rs`, `mcp.rs`, `cli.rs`, `tests/daemon.rs`, `tests/bridge.rs`, `tests/support/mod.rs`), `crates/session` (`acp.rs`, `supervisor.rs`), `Cargo.toml`, `Cargo.lock`, `Makefile`, `README.md`, and `docs/agents.md`.
 - The IPC revision stays `1`. The client requires an exact revision match, and every addition is gated by a hello capability.
 - CLI output, the fallback tool list, and the telemetry bridge do not change.
 - The crate stays unpublished. `wflower` consumes it as a git dependency pinned to a revision.
