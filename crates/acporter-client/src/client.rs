@@ -258,7 +258,7 @@ impl Client {
     /// recompute the stream timeout from the remaining time before every
     /// syscall. Reply parsing and error categories are the ones of
     /// `from_stream`.
-    pub(crate) fn connect_bounded(
+    pub fn connect_bounded(
         socket: &Path,
         deadline: Instant,
     ) -> Result<Client, ConnectError> {
@@ -532,7 +532,7 @@ impl Client {
     /// the stream timeout from the remaining time on every syscall. The
     /// capability gate refuses an unsupported catalog listing or fleet
     /// scope before any write.
-    pub(crate) fn call_bounded(
+    pub fn call_bounded(
         &self,
         request: Request,
         deadline: Instant,

@@ -21,9 +21,8 @@ use serde_json::{Value, json};
 /// The peer argument that looks hostile and must reach the source verbatim.
 pub const PEER_ARG: &str = "one arg with spaces; $(rm -rf /tmp/x) `echo hi` *";
 
-/// The daemon's frame bound, mirrored from `ipc::MAX_FRAME` in the binary
-/// crate, which integration tests cannot reach.
-pub const MAX_FRAME: usize = 1 << 20;
+/// The daemon's frame bound.
+pub const MAX_FRAME: usize = acporter_client::ipc::MAX_FRAME;
 
 const AWAIT: Duration = Duration::from_secs(30);
 

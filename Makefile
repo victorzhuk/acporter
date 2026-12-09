@@ -22,7 +22,7 @@ test: ## Default workspace tests
 	$(CARGO) test --locked -j $(JOBS) --workspace -- --test-threads=2
 
 properties: ## Ephyra property tests
-	$(CARGO) test --locked -j $(JOBS) -p acporter --bin acporter -- properties --test-threads=2
+	$(CARGO) test --locked -j $(JOBS) --workspace -- properties --test-threads=2
 
 install: build ## Binary to ~/.local/bin, user unit, daemon restarted
 	install -Dm0755 $(BIN) $(HOME)/.local/bin/acporter

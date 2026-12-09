@@ -25,12 +25,12 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 /// `{"id":N,"ok":…}` daemon reply wrapper, the JSON-RPC members and
 /// result envelope of the modern telemetry bridge, and a normal numeric
 /// JSON-RPC id.
-pub(crate) const PAGE_RESERVE: usize = 512;
+pub const PAGE_RESERVE: usize = 512;
 
 /// The page cost of one serialized fragment: its compact JSON bytes
 /// plus one byte per quote or backslash for the escaped MCP text copy
 /// and one separator byte.
-pub(crate) fn page_bytes(compact: &str) -> usize {
+pub fn page_bytes(compact: &str) -> usize {
     compact.len()
         + 1
         + compact
@@ -44,13 +44,13 @@ pub(crate) fn page_bytes(compact: &str) -> usize {
 /// its escaped text copy: the escaped copy of any page is at most its
 /// compact length again, so half of the frame minus the reserve bounds
 /// every accounted fragment.
-pub(crate) fn page_budget() -> usize {
+pub fn page_budget() -> usize {
     MAX_FRAME.saturating_sub(PAGE_RESERVE) / 2
 }
 
 /// The shared window rule of the events parse and the daemon's default
 /// `to`: the window must not be inverted and spans at most 24 hours.
-pub(crate) fn window_error(from: u64, to: u64) -> Option<&'static str> {
+pub fn window_error(from: u64, to: u64) -> Option<&'static str> {
     if to < from {
         return Some("to must not precede from");
     }

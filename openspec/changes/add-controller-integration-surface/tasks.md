@@ -2,8 +2,8 @@
 
 ## 1. The client crate
 
-- [ ] 1.1 Move `ipc.rs`, `client.rs`, and `endpoint.rs` into `crates/acporter-client/src/`. Add `lib.rs` and `Cargo.toml` as the design states. Make the six `pub(crate)` items `pub`. Verify the workspace compiles and the module unit tests still run.
-- [ ] 1.2 Point the binary crate at the crate: drop the three `mod` lines, add the root import and the path dependency. Refresh `Cargo.lock` with one unlocked `cargo check -p acporter-client`. Verify the lock diff is one package block and one dependency line, `make test` passes unchanged, and `make properties` lists the property tests.
+- [x] 1.1 Move `ipc.rs`, `client.rs`, and `endpoint.rs` into `crates/acporter-client/src/`. Add `lib.rs` and `Cargo.toml` as the design states. Make the six `pub(crate)` items `pub`. Verify the workspace compiles and the module unit tests still run.
+- [x] 1.2 Point the binary crate at the crate: drop the three `mod` lines, add the root import and the path dependency. Refresh `Cargo.lock` with one unlocked `cargo check -p acporter-client`. Verify the lock diff is one package block and one dependency line, `make test` passes unchanged, and `make properties` lists the property tests.
 
 ## 2. The early handle
 

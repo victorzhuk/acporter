@@ -1,19 +1,17 @@
 mod analyst;
 mod board;
 mod cli;
-mod client;
 mod config;
 mod daemon;
-mod endpoint;
 mod gate;
 mod help;
 mod install;
-mod ipc;
 mod mcp;
 mod setup;
 mod swarm;
 mod telemetry;
 mod telemetry_bridge;
+use acporter_client::{client, endpoint, ipc};
 
 use std::{env, ffi::OsString, process::ExitCode};
 
