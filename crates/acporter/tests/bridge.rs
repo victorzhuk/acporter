@@ -338,7 +338,10 @@ fn legacy_handshake_lists_tools_and_calls() {
         .iter()
         .map(|tool| tool["name"].as_str().expect("the name"))
         .collect();
-    assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+    assert_eq!(
+        names,
+        ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+    );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
@@ -1943,6 +1946,136 @@ fn tools_list_advertises_eligible_agents_and_safe_sources() {
         !description.contains(ws.path().to_str().expect("the workspace path")),
         "a path leaked: {description}"
     );
+}
+
+/// The catalog tool answers with the daemon catalog: five listed tools,
+/// one read-only call, the five projection keys per row, state and
+/// binding sources only, no `requestState`, and an unknown fleet
+/// surfaces the daemon's fault.
+#[ignore]
+#[test]
+fn acp_agents_answers_the_catalog_and_refuses_request_state() {
+    require_prerequisites();
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(runtime.path()),
+        agent_catalog_extra(),
+    );
+    daemon.await_ready();
+    let ws = private_dir();
+    let bridge = Bridge::start(&daemon, ws.path());
+
+    let init = bridge.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
+    assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "acporter");
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let listed = bridge.request("l", "tools/list", json!({"_meta": modern_meta(false)}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("the tools array");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("the name"))
+        .collect();
+    assert_eq!(
+        names,
+        ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+    );
+    assert_eq!(tools[4]["annotations"], json!({"readOnlyHint": true}));
+
+    let agents = bridge.request(
+        "a",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+    assert_eq!(agents["result"]["isError"], false, "{agents}");
+    let rows = agents["result"]["structuredContent"]["agents"]
+        .as_array()
+        .expect("the agents array");
+    for row in rows {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .expect("the agent row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["bindings", "description", "name", "readOnly", "state"]
+        );
+    }
+    let row_of = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == json!(name))
+            .expect("the agent row")
+    };
+    let probe = row_of("probe");
+    assert_eq!(probe["state"], "enabled");
+    assert_eq!(probe["bindings"], json!(["peer"]));
+    assert_eq!(row_of("sleeper")["state"], "disabled");
+    assert_eq!(row_of("sealed")["state"], "unavailable");
+    let sources = agents["result"]["structuredContent"]["sources"]
+        .as_array()
+        .expect("the sources array");
+    assert!(sources.contains(&json!("peer")), "{sources:?}");
+    let text = serde_json::to_string(&agents).expect("the reply is valid JSON");
+    for leak in [
+        "set", "body", "env", "value", "binds", "eligible", "z-probe", "Read-only",
+    ] {
+        assert!(!text.contains(leak), "`{leak}` leaked: {text}");
+    }
+
+    let refused = bridge.request(
+        "rs",
+        "tools/call",
+        json!({"name": "acp_agents", "arguments": {}, "requestState": "st"}),
+    );
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "requestState is not valid for acp_agents"
+    );
+
+    let ghost = Bridge::start_in(&daemon, ws.path(), &["--fleet", "ghost"]);
+    let init = ghost.request(
+        "i",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
+    ghost.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let faulted = ghost.request(
+        "g",
+        "tools/call",
+        call("acp_agents", json!({}), modern_meta(false)),
+    );
+    assert_eq!(faulted["result"]["isError"], true, "{faulted}");
+    assert_eq!(
+        faulted["result"]["structuredContent"]["code"],
+        "unknown_fleet",
+        "{faulted}"
+    );
+    let text = serde_json::to_string(&faulted["result"]).expect("the result is valid JSON");
+    assert!(text.contains("unknown_fleet"), "{text}");
 }
 
 /// Without eligible agents the description stays at the base and keeps

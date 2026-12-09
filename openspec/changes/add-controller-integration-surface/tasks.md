@@ -13,7 +13,7 @@
 
 ## 3. The agent catalog tool
 
-- [ ] 3.1 Add `AGENTS_TOOL`, its listing, dispatch, and projection to `mcp.rs`. Share the agent state rank with `cli.rs`. Verify a catalog-backed list of five tools with `readOnlyHint`, a fallback list of four, the bridge fleet on the wire, a result without `body`, `env`, `set`, or `value`, and `unknown_fleet` as a tool failure.
+- [x] 3.1 Add `AGENTS_TOOL`, its listing, dispatch, and projection to `mcp.rs`. Share the agent state rank with `cli.rs`. Verify a catalog-backed list of five tools with `readOnlyHint`, a fallback list of four, the bridge fleet on the wire, a result without `body`, `env`, `set`, or `value`, and `unknown_fleet` as a tool failure.
 
 ## 4. The contracts
 

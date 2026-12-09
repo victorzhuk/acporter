@@ -463,10 +463,10 @@ pub(crate) fn agents_table(value: &Value) -> String {
     table
 }
 
-/// One agent catalog row; `STATE` ranks disabled over unavailable over
-/// read-only over enabled.
-fn agent_row(agent: &Value) -> [String; 4] {
-    let state = if agent.get("disabled") == Some(&Value::Bool(true)) {
+/// The state of one agent catalog row: `disabled` outranks `unavailable`,
+/// which outranks `read-only`, which outranks `enabled`.
+pub(crate) fn agent_state(agent: &Value) -> &'static str {
+    if agent.get("disabled") == Some(&Value::Bool(true)) {
         "disabled"
     } else if agent.get("eligible") == Some(&Value::Bool(false)) {
         "unavailable"
@@ -474,7 +474,13 @@ fn agent_row(agent: &Value) -> [String; 4] {
         "read-only"
     } else {
         "enabled"
-    };
+    }
+}
+
+/// One agent catalog row; `STATE` ranks disabled over unavailable over
+/// read-only over enabled.
+fn agent_row(agent: &Value) -> [String; 4] {
+    let state = agent_state(agent);
     let bindings = agent
         .get("binds")
         .and_then(Value::as_array)

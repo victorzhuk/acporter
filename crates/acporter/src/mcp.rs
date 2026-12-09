@@ -134,16 +134,28 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+const AGENTS_TOOL: Tool = Tool {
+    name: "acp_agents",
+    title: "ACP agent catalog",
+    description: "List the agents this workspace may use with name, description, state, readOnly and binding sources.",
+    fields: &[],
+    required: &[],
+    read_only: true,
+};
+
 fn find_tool(name: &str) -> Option<&'static Tool> {
-    TOOLS.iter().find(|tool| tool.name == name)
+    TOOLS.iter()
+        .chain(std::iter::once(&AGENTS_TOOL))
+        .find(|tool| tool.name == name)
 }
 
 fn tools_value() -> Value {
     Value::Array(TOOLS.iter().map(tool_entry).collect())
 }
 
-/// The static tool list with the spawn description substituted.
-fn tools_with_spawn(description: &str) -> Value {
+/// The static tool list with the spawn description substituted. A
+/// catalog-backed listing appends the read-only agents tool.
+fn tools_with_spawn(description: &str, catalog: bool) -> Value {
     let mut tools = tools_value();
     let entry = tools
         .as_array_mut()
@@ -152,6 +164,12 @@ fn tools_with_spawn(description: &str) -> Value {
         .find(|entry| entry["name"] == "acp_spawn");
     if let Some(entry) = entry {
         entry["description"] = Value::String(description.to_owned());
+    }
+    if catalog {
+        tools
+            .as_array_mut()
+            .expect("the tool list is an array")
+            .push(tool_entry(&AGENTS_TOOL));
     }
     tools
 }
@@ -1108,13 +1126,13 @@ fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
         )
     });
     match listing {
-        Some(Ok(catalog)) => Ok(tools_with_spawn(&spawn_description(Some(&catalog)))),
+        Some(Ok(catalog)) => Ok(tools_with_spawn(&spawn_description(Some(&catalog)), true)),
         Some(Err(CallError::Fault { code, message })) if server.fleet.is_some() => Err(McpError {
             code: -32603,
             message: format!("{code}: {message}"),
             data: Some(json!({"code": code})),
         }),
-        _ => Ok(tools_with_spawn(&spawn_description(None))),
+        _ => Ok(tools_with_spawn(&spawn_description(None), false)),
     }
 }
 
@@ -1154,7 +1172,9 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             &McpError::invalid_params("requestState must be a string"),
         );
     }
-    if matches!(tool.name, "acp_close" | "acp_status") && params.get("requestState").is_some() {
+    if matches!(tool.name, "acp_close" | "acp_status" | "acp_agents")
+        && params.get("requestState").is_some()
+    {
         return tool_error(
             server,
             id,
@@ -1237,6 +1257,7 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
                 cwd: site.text.clone(),
                 handle: arguments["handle"].as_str().expect("validated").to_owned(),
             },
+            None,
         ),
         ("acp_status", None) => simple_call(
             server,
@@ -1249,6 +1270,16 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             },
+            None,
+        ),
+        ("acp_agents", None) => simple_call(
+            server,
+            id,
+            modern,
+            Request::Agents {
+                fleet: server.fleet.clone(),
+            },
+            Some(agents_result),
         ),
         _ => unreachable!("validated tool and request state"),
     }
@@ -1358,13 +1389,25 @@ pub(crate) fn envelope(
     result
 }
 
-fn simple_call(server: &Arc<Server>, id: &Value, modern: bool, request: Request) {
+fn simple_call(
+    server: &Arc<Server>,
+    id: &Value,
+    modern: bool,
+    request: Request,
+    shape: Option<fn(&Value) -> Value>,
+) {
     let client = match connected(server) {
         Ok(client) => client,
         Err(message) => return tool_failure(server, id, modern, "daemon_unavailable", &message),
     };
     match client.call(request, client::CALL) {
-        Ok(ok) => tool_success(server, id, modern, &ok),
+        Ok(ok) => {
+            let shaped = match shape {
+                Some(shape) => shape(&ok),
+                None => ok,
+            };
+            tool_success(server, id, modern, &shaped)
+        }
         Err(CallError::Fault { code, message }) => {
             tool_failure(server, id, modern, &code, &message)
         }
@@ -1378,6 +1421,42 @@ fn simple_call(server: &Arc<Server>, id: &Value, modern: bool, request: Request)
             tool_failure(server, id, modern, "daemon_unavailable", &error.to_string())
         }
     }
+}
+
+fn agents_result(catalog: &Value) -> Value {
+    let Some(agents) = catalog.get("agents").and_then(Value::as_array) else {
+        return catalog.clone();
+    };
+    let Some(sources) = catalog.get("sources").and_then(Value::as_array) else {
+        return catalog.clone();
+    };
+    let agents = agents
+        .iter()
+        .map(|agent| {
+            json!({
+                "name": agent.get("name"),
+                "description": agent.get("description"),
+                "state": crate::cli::agent_state(agent),
+                "readOnly": agent.get("readOnly"),
+                "bindings": agent
+                    .get("binds")
+                    .and_then(Value::as_array)
+                    .map(|binds| {
+                        binds
+                            .iter()
+                            .filter_map(|binding| {
+                                binding
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "agents": agents, "sources": sources })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2813,6 +2892,196 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_backed_list_carries_the_read_only_agents_tool() {
+        let listed = tools_with_spawn("d", true);
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(
+            names,
+            ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+        );
+        let agents = listed
+            .as_array()
+            .expect("the tools array")
+            .last()
+            .expect("the agents tool");
+        assert_eq!(agents["annotations"], json!({"readOnlyHint": true}));
+        assert_eq!(agents["inputSchema"]["properties"], json!({}));
+        assert_eq!(agents["inputSchema"]["required"], json!([]));
+        assert_eq!(agents["inputSchema"]["additionalProperties"], false);
+
+        let listed = tools_with_spawn("d", false);
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+
+        let catalog = json!({
+            "agents": [catalog_agent("probe", "Probes bundles", true)],
+            "sources": ["peer"],
+        });
+        let (socket, dir, peer) = agents_peer(None, move |id| crate::ipc::ok(id, catalog));
+        let server = test_server_at(socket, None);
+        let listed = discovered_tools(&server).expect("the catalog-backed listing");
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(
+            names,
+            ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+        );
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+
+        let listed = discovered_tools(&test_server()).expect("the fallback listing");
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(names, ["acp_spawn", "acp_send", "acp_close", "acp_status"]);
+    }
+
+    #[test]
+    fn acp_agents_asks_the_daemon_for_the_bridge_fleet() {
+        let catalog = json!({"agents": [], "sources": []});
+        let (socket, dir, peer) = agents_peer(Some("review"), move |id| crate::ipc::ok(id, catalog));
+        let server = test_server_at(socket, Some("review".to_owned()));
+        tool_call(
+            &server,
+            &json!("f"),
+            &json!({"name": "acp_agents", "arguments": {}}),
+        );
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+
+        let (socket, dir, peer) = agents_peer(
+            None,
+            |id| crate::ipc::ok(id, json!({"agents": [], "sources": []})),
+        );
+        let server = test_server_at(socket, None);
+        tool_call(
+            &server,
+            &json!("u"),
+            &json!({"name": "acp_agents", "arguments": {}}),
+        );
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn agents_result_keeps_binding_keys_out_and_ranks_states() {
+        let catalog = json!({
+            "agents": [
+                {
+                    "name": "alpha",
+                    "description": "First.",
+                    "disabled": true,
+                    "readOnly": false,
+                    "eligible": true,
+                    "binds": [{
+                        "source": "codex",
+                        "set": [{"id": "role", "value": "v"}],
+                        "body": "/tmp/alpha-body.md",
+                        "env": ["ALPHA_ENV"],
+                    }],
+                },
+                {"name": "beta", "description": "Second.", "eligible": false},
+                {"name": "gamma", "description": "Third.", "readOnly": true},
+                {"name": "delta", "description": "Fourth."},
+            ],
+            "sources": ["peer", "codex"],
+        });
+        let result = agents_result(&catalog);
+        assert_eq!(
+            result,
+            json!({
+                "agents": [
+                    {
+                        "name": "alpha",
+                        "description": "First.",
+                        "state": "disabled",
+                        "readOnly": false,
+                        "bindings": ["codex"],
+                    },
+                    {
+                        "name": "beta",
+                        "description": "Second.",
+                        "state": "unavailable",
+                        "readOnly": null,
+                        "bindings": [],
+                    },
+                    {
+                        "name": "gamma",
+                        "description": "Third.",
+                        "state": "read-only",
+                        "readOnly": true,
+                        "bindings": [],
+                    },
+                    {
+                        "name": "delta",
+                        "description": "Fourth.",
+                        "state": "enabled",
+                        "readOnly": null,
+                        "bindings": [],
+                    },
+                ],
+                "sources": ["peer", "codex"],
+            })
+        );
+        let text = serde_json::to_string(&result).expect("the result is valid JSON");
+        for key in ["set", "body", "env", "value", "binds", "eligible"] {
+            assert!(!text.contains(key), "`{key}` leaked: {text}");
+        }
+
+        let passthrough = json!({"agents": "not-an-array"});
+        assert_eq!(agents_result(&passthrough), passthrough);
+    }
+
+    #[test]
+    fn acp_agents_takes_no_arguments() {
+        let agents = find_tool("acp_agents").expect("the agents tool exists");
+        validate_arguments(agents, &Map::new()).expect("the catalog tool takes no arguments");
+        let error = validate_arguments(
+            agents,
+            &json!({"source": "peer"})
+                .as_object()
+                .expect("object")
+                .clone(),
+        )
+        .expect_err("any argument is unknown");
+        assert_eq!(error, "acp_agents: unknown argument `source`");
+    }
+
+    #[test]
+    fn acp_agents_survives_a_daemon_fault() {
+        let (socket, dir, peer) = agents_peer(None, |id| {
+            crate::ipc::error(Some(id), "unknown_fleet", "the fleet ghost is unknown")
+        });
+        let server = test_server_at(socket, None);
+        // `Server` writes to stdout, so the fault reply shape is asserted
+        // by the bridge scenario with the ghost fleet.
+        tool_call(
+            &server,
+            &json!("x"),
+            &json!({"name": "acp_agents", "arguments": {}}),
+        );
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
     fn labels_disambiguate_only_duplicates() {
         let distinct = labels(&[
             option("allow", "Allow", "allow_once"),
@@ -3390,6 +3659,74 @@ mod tests {
                         .as_bytes(),
                 )
                 .expect("the fault reply");
+            let mut junk = [0u8; 1024];
+            loop {
+                match (&stream).read(&mut junk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        (path, dir, peer)
+    }
+
+    /// A daemon peer over a throwaway socket that reads the client hello,
+    /// advertises catalog support (and fleet support when a fleet is
+    /// expected), asserts the one `agents` frame against `fleet`, answers
+    /// with `answer` and keeps the connection open until the caller drops
+    /// the client. Returns the socket path, the retained directory and
+    /// the peer thread so the test can join it.
+    fn agents_peer(
+        fleet: Option<&'static str>,
+        answer: impl FnOnce(u64) -> String + Send + 'static,
+    ) -> (PathBuf, tempfile::TempDir, thread::JoinHandle<()>) {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let dir = tempfile::tempdir().expect("the temp directory");
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).expect("the listener binds");
+        let peer = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(TIMEOUT))
+                .expect("the read timeout");
+            let mut line = Vec::new();
+            BufReader::new(&stream)
+                .read_until(b'\n', &mut line)
+                .expect("the client hello arrives");
+            let hello: Value = serde_json::from_slice(&line).expect("the client hello parses");
+            assert_eq!(hello["op"], "hello", "the peer reads the hello first");
+            let mut reply = json!({
+                "revision": crate::ipc::REVISION,
+                "build": "test",
+                "spawnAgent": true,
+            });
+            if fleet.is_some() {
+                reply["fleets"] = json!(true);
+            }
+            stream
+                .set_write_timeout(Some(TIMEOUT))
+                .expect("the write timeout");
+            stream
+                .write_all(format!("{{\"ok\":{reply}}}\n").as_bytes())
+                .expect("the hello reply");
+            let mut line = Vec::new();
+            BufReader::new(&stream)
+                .read_until(b'\n', &mut line)
+                .expect("the agents request arrives");
+            let frame: Value = serde_json::from_slice(&line).expect("the request frame parses");
+            assert_eq!(frame["op"], "agents", "the bridge asks for the catalog");
+            match fleet {
+                Some(name) => {
+                    assert_eq!(frame["fleet"], json!(name), "the bridge scopes the fleet")
+                }
+                None => assert!(frame.get("fleet").is_none(), "the bare bridge sends no fleet"),
+            }
+            let id = frame["id"].as_u64().expect("the operation id");
+            stream
+                .write_all(answer(id).as_bytes())
+                .expect("the agents reply");
             let mut junk = [0u8; 1024];
             loop {
                 match (&stream).read(&mut junk) {
