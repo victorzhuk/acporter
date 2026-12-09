@@ -192,6 +192,8 @@ Register the host to launch `acporter stdio-bridge --fleet review`. See [Registe
 
 On each `tools/list` request, the bridge asks for that fleet's catalog. The `acp_spawn` description advertises only agents and sources from that catalog. An unknown fleet returns a discovery error with `error.data.code` set to `unknown_fleet`. If the daemon is unreachable or lacks fleet support, discovery lists only the four base tools without catalog entries. The bridge does not cache the fallback, retry unscoped, or let a spawn escape the fleet.
 
+A catalog answer also lists the read-only `acp_agents` tool. It takes no arguments. Its result has `agents` rows with `name`, `description`, `state`, `readOnly`, and `bindings`, plus the permitted `sources`. `state` is `disabled`, `unavailable`, `read-only`, or `enabled`. Without a catalog, the fallback list stays at the four base tools.
+
 MCP discovery omits both binding keys: it shows neither body paths nor `env` names. `acp_spawn` does not accept `body` or `env` arguments.
 
 Fleets limit the registration that selects them. They do not restrict other callers running as the same user.

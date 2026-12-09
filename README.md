@@ -79,7 +79,7 @@ acporter --json send "$handle" "list its public API"
 acporter --json close "$handle"
 ```
 
-Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, `omp`, and `droid`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, dsh, and droid. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools.
+Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, `omp`, and `droid`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, dsh, and droid. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools. When the daemon answers the catalog, a host registration also lists the read-only `acp_agents` catalog tool.
 
 For content-free analyst reads, use `acporter telemetry`, `acporter history`, and `acporter events`. Register the separate read-only MCP server with `acporter setup codex --telemetry`. See [Telemetry access](docs/telemetry-access.md) for scopes, filters, paging, privacy, and other hosts.
 

@@ -24,7 +24,7 @@
 
 ## 5. Documentation
 
-- [ ] 5.1 Document `acp_agents` in `README.md` and `docs/agents.md`. Document the claim window and the `session` frame in the crate rustdoc. Verify every statement against the code of this change.
+- [x] 5.1 Document `acp_agents` in `README.md` and `docs/agents.md`. Document the claim window and the `session` frame in the crate rustdoc. Verify every statement against the code of this change.
 
 ## 6. Verification
 
