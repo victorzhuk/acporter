@@ -105,7 +105,7 @@ The source repository SHALL provide configuration and telemetry analysis skills.
 - **WHEN** a proposed `read_only = true` agent has an unqualified binding
 - **THEN** the procedure removes that binding rather than treating its name, prompt, or control RPC as confinement
 - **AND** agy `Default` or `Plan` and droid `normal` or `spec` are not qualification evidence
-- **AND** only an independently proven trusted Codex `Read-only` bundle can initially qualify
+- **AND** only an independently proven trusted Codex `Read-only` bundle can initially qualify, requiring `{ id = "mode", name = "Read-only" }`, admitting allowlisted `model`, `reasoning_effort`, `fast-mode`, and a trusted `body` when covered by live qualification proof, and disqualifying nonempty `env` or unlisted controls
 - **AND** a verified read-only workspace mount and refusal-preserving provider controls are required for every such launch
 - **AND** an agent or alias with no qualified binding is omitted and reported
 
@@ -115,6 +115,13 @@ The source repository SHALL provide configuration and telemetry analysis skills.
 - **THEN** the binding is not advertised or run as read-only until requalified
 - **AND** raw `--role` is not a qualified catalog agent
 - **AND** the policy protects the named workspace contents, not external paths, provider bookkeeping, or a malicious same-user operator
+
+#### Scenario: Qualification evidence is incomplete
+
+- **WHEN** a required stage is absent or the installed source profile or versions differ from the qualification record
+- **THEN** the operator withholds the expanded row pending qualification on that profile and build
+- **AND** a specifically unsupported append permits a bodyless row only after the bodyless proof passes
+- **AND** a missing or untrusted configured body follows normal binding failure handling
 
 #### Scenario: Missing role and alias
 

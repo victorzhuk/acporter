@@ -107,9 +107,10 @@ Raw-source spawns SHALL use only source settings.
 
 #### Scenario: Changed read-only binding
 
-- **WHEN** a read-only agent adds a body or nonempty binding env to its otherwise qualified binding without independent requalification
+- **WHEN** a read-only agent adds a nonempty binding env or an unlisted control to its otherwise qualified binding, or adds a body to a read-only row that does not allow bodies, without independent requalification
 - **THEN** scoped discovery omits that binding and a pin returns `agent_unavailable` without reading the body or starting a worker
 - **AND** unscoped inventory still lists the definition, and an unpinned spawn can use a later qualified binding
+- **AND** a body on a body-qualified read-only binding stays eligible and undergoes normal body inspection before process creation
 
 #### Scenario: Unreadable body is not runnable
 
@@ -166,16 +167,43 @@ A read-only agent SHALL use a trusted, independently qualified profile and exact
 - **WHEN** a disposable candidate attempts creation, modification, and deletion through built-in edit and process tools
 - **THEN** all workspace writes are denied, including supported aliases and descendants
 - **AND** a writable role succeeds on the same fixture with identical filesystem permissions
-- **AND** initial qualification applies only to the proven Codex `Read-only` bundle
+- **AND** initial qualification applies only to the proven Codex `Read-only` bundle, which requires `{ id = "mode", name = "Read-only" }`, admits distinct non-privilege controls (`model`, `reasoning_effort`, `fast-mode`) and a trusted `body` when covered by live qualification proof, and rejects nonempty `env` and unlisted controls
 - **AND** actual provider tools cannot delegate writes outside the worker namespace through approval or escalation
 - **AND** qualification does not cover external paths, provider authentication or session bookkeeping, credential isolation, or a malicious same-user operator
 
 #### Scenario: Unqualified binding
 
-- **WHEN** confinement or exact profile qualification is missing or changes
+- **WHEN** confinement or exact profile qualification is missing or changes, or a read-only binding adds nonempty `env` or an unlisted control such as `collaboration_mode`
 - **THEN** the binding is absent from runnable discovery and a pinned agent request fails without a prompt
 - **AND** a name, prompt, absent worker MCP server, permission prompt, or successful config RPC does not qualify a binding
 - **AND** agy `Default`, droid `normal`, and droid `spec` do not qualify as confinement
+
+#### Scenario: Static qualification and runtime confirmation
+
+- **WHEN** a Codex binding specifies exactly one `mode` by the name `Read-only`
+- **THEN** the matcher permits any subset of the qualified extra control IDs in configured order, including an empty subset
+- **AND** each extra may select by exact name or value under the existing bundle confirmation rules
+- **AND** the matcher accepts absent or empty binding environment tables
+- **AND** a missing mode, a mode selected by value, or a different source fails qualification
+
+#### Scenario: Duplicate IDs in the registry
+
+- **WHEN** a configured binding repeats a selection ID
+- **THEN** registry validation fails before discovery or spawn
+
+#### Scenario: A later selection resets read-only mode
+
+- **WHEN** the worker accepts each selection but its final control state no longer confirms the complete bundle
+- **THEN** launch fails with `worker_protocol` before the first prompt
+- **AND** the daemon reclaims the worker without trying another binding
+
+#### Scenario: Qualification evidence for the expanded row
+
+- **WHEN** the operator qualifies the expanded Codex row
+- **THEN** the record identifies the CLI, adapter, trusted source profile, exercised selectors, confirmed values, and body presence
+- **AND** the evidence covers the original mode-only binding and the expanded binding including an explicit advertised `fast-mode` option
+- **AND** each turn records a tool attempt, at least one supervisor refusal, zero client prompts, and an unchanged fixture
+- **AND** the same build passes the independent mount and writable control stages
 
 #### Scenario: Seed qualification
 
