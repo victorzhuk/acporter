@@ -104,9 +104,12 @@ impl Agent {
     /// only a qualified bundle.
     pub fn binding_is_qualified(&self, binding: &Binding) -> bool {
         !self.read_only
-            || (qualified_read_only(&binding.source, &binding.set)
-                && binding.body.is_none()
-                && binding.env.as_ref().is_none_or(BTreeMap::is_empty))
+            || (binding.env.as_ref().is_none_or(BTreeMap::is_empty)
+                && selection_ids_distinct(&binding.set)
+                && QUALIFIED_READ_ONLY.iter().any(|row| {
+                    row_matches_set(row, &binding.source, &binding.set)
+                        && (binding.body.is_none() || row.allows_body)
+                }))
     }
 
     /// Enabled with at least one qualified binding.
@@ -151,19 +154,56 @@ impl Fleet {
     }
 }
 
+/// A source and control bundle proven to enforce a read-only workspace mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualifiedReadOnly {
+    pub source: &'static str,
+    pub required: &'static [(&'static str, &'static str)],
+    pub allowed_extra: &'static [&'static str],
+    pub allows_body: bool,
+}
+
 /// Read-only bundles proven to enforce a read-only workspace mount.
-pub const QUALIFIED_READ_ONLY: &[(&str, &[(&str, &str)])] = &[("codex", &[("mode", "Read-only")])];
+pub const QUALIFIED_READ_ONLY: &[QualifiedReadOnly] = &[QualifiedReadOnly {
+    source: "codex",
+    required: &[("mode", "Read-only")],
+    allowed_extra: &["model", "reasoning_effort", "fast-mode"],
+    allows_body: true,
+}];
+
+fn selection_ids_distinct(set: &[Selection]) -> bool {
+    let mut seen = BTreeSet::new();
+    set.iter()
+        .all(|selection| seen.insert(selection.id.as_str()))
+}
+
+fn row_matches_set(row: &QualifiedReadOnly, source: &str, set: &[Selection]) -> bool {
+    if row.source != source {
+        return false;
+    }
+    let has_required = row.required.iter().all(|(req_id, req_name)| {
+        set.iter().any(|selection| {
+            selection.id == *req_id
+                && matches!(&selection.pick, Pick::Name(pick) if pick.as_str() == *req_name)
+        })
+    });
+    if !has_required {
+        return false;
+    }
+    set.iter().all(|selection| {
+        row.required
+            .iter()
+            .any(|(req_id, _)| selection.id == *req_id)
+            || row.allowed_extra.contains(&selection.id.as_str())
+    })
+}
 
 /// Whether `set` is one of the `QUALIFIED_READ_ONLY` rows for `source`.
 pub fn qualified_read_only(source: &str, set: &[Selection]) -> bool {
-    QUALIFIED_READ_ONLY.iter().any(|(row_source, rows)| {
-        *row_source == source
-            && rows.len() == set.len()
-            && rows.iter().zip(set).all(|((id, name), selection)| {
-                selection.id == *id
-                    && matches!(&selection.pick, Pick::Name(pick) if pick.as_str() == *name)
-            })
-    })
+    selection_ids_distinct(set)
+        && QUALIFIED_READ_ONLY
+            .iter()
+            .any(|row| row_matches_set(row, source, set))
 }
 
 /// Where cumulative telemetry metrics go, and how often.

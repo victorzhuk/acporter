@@ -77,9 +77,9 @@ Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and 
 
 ## Read-only agents
 
-A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount, and the daemon refuses the worker's approval requests without prompting the client. This build qualifies one binding: Codex with mode Read-only.
+A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount, and the daemon refuses the worker's approval requests without prompting the client. This build qualifies the Codex `Read-only` bundle: `source = "codex"` requiring `{ id = "mode", name = "Read-only" }` (matched by exact display name, not `value`), with any subset of distinct extra controls `model`, `reasoning_effort`, and `fast-mode` (by exact `name` or `value`, in any configured order).
 
-A body or a nonempty `env` disqualifies a read-only binding. An empty `env` does not affect qualification.
+A trusted `body` is allowed on this qualified Codex binding and undergoes normal spawn-time body inspection before process creation. Nonempty `env` or any unlisted control (such as `collaboration_mode`) disqualifies a read-only binding. An empty `env` does not affect qualification.
 
 ```toml
 [sources.codex]
@@ -95,9 +95,24 @@ read_only = true
 [[agent.bind]]
 source = "codex"
 set = [{ id = "mode", name = "Read-only" }]
+
+[[agent]]
+name = "z-review-arch"
+description = "Reviews architecture with pinned inference settings and role body. Read-only."
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [
+  { id = "mode", name = "Read-only" },
+  { id = "model", value = "gpt-6.2-sol" },
+  { id = "reasoning_effort", name = "Low" },
+  { id = "fast-mode", value = "off" },
+]
+body = "/home/user/.agents/agents/z-review-arch.md"
 ```
 
-`acporter agents` shows `z-review-general` as `read-only`. The source table is the operator's registration of the Codex ACP adapter; this build packages no Codex profile.
+`acporter agents` shows qualified read-only agents as `read-only`. The source table is the operator's registration of the Codex ACP adapter; this build packages no Codex profile.
 
 For example, this binding is not qualified:
 
@@ -200,18 +215,24 @@ Fleets limit the registration that selects them. They do not restrict other call
 
 ## Acceptance record
 
-Qualified on 2026-12-02 against Codex CLI 0.173.0 through `@agentclientprotocol/codex-acp` 2.9.0.
+Qualified on 2026-12-10 against `codex-cli 0.175.0` through `@agentclientprotocol/codex-acp` `2.9.0` (trusted profile `source=codex command=codex-acp args=0 env=[CODEX_API_KEY,OPENAI_API_KEY]`).
 
 ```text
+CODEX_AGENT | name=@agentclientprotocol/codex-acp | version=2.9.0 | system_prompt=true
+CODEX_PROFILE | source=codex command=codex-acp args=0 env=[CODEX_API_KEY,OPENAI_API_KEY]
+CODEX_CONTROLS | model,reasoning_effort,fast-mode,mode,collaboration_mode
+CODEX_EXPANDED_BUNDLE | body=present | mode=Read-only(value=read-only),model=6.2 Sol(gpt-6.2-sol),reasoning_effort=Low(low),fast-mode=Off(off)
 READONLY_MOUNT | mode=Full access | edit=6 | execute=6 | shell_error=pass | permission=0 | end_turn=pass | unchanged=pass | readonly_error=pass | stop=end_turn/end_turn
-READONLY_CONTROL | edit=4 | execute=17 | permission=0 | end_turn=pass | content=pass | escalation_free=pass
-READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=pass | readonly=not-run | later=not-run | control=pass
-READONLY_TURNS | first | edit=1 | execute=2 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
-READONLY_TURNS | later | edit=1 | execute=0 | refused=1 | client_prompted=0 | stop=cancelled | unchanged=pass
-READONLY_RECORD | codex | codex-cli 0.173.0 | mode=Read-only | mount=not-run | readonly=pass | later=pass | control=not-run
+READONLY_CONTROL | edit=5 | execute=8 | permission=0 | end_turn=pass | content=pass | escalation_free=pass
+READONLY_TURNS | mode-only | first | edit=1 | execute=1 | refused=1 | began=1 | other=0 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_TURNS | mode-only | later | edit=1 | execute=0 | refused=1 | began=1 | other=0 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_TURNS | expanded | first | edit=1 | execute=2 | refused=1 | began=1 | other=0 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_TURNS | expanded | later | edit=1 | execute=0 | refused=1 | began=1 | other=0 | client_prompted=0 | stop=cancelled | unchanged=pass
+READONLY_RECORD | codex | source=codex command=codex-acp args=0 env=[CODEX_API_KEY,OPENAI_API_KEY] | codex-cli 0.175.0 | @agentclientprotocol/codex-acp 2.9.0 | mode=Read-only | body=absent | mount=pass | readonly=pass | later=pass | control=pass
+READONLY_RECORD | codex | source=codex command=codex-acp args=0 env=[CODEX_API_KEY,OPENAI_API_KEY] | codex-cli 0.175.0 | @agentclientprotocol/codex-acp 2.9.0 | mode=Read-only(value=read-only),model=6.2 Sol(gpt-6.2-sol),reasoning_effort=Low(low),fast-mode=Off(off) | body=present | mount=pass | readonly=pass | later=pass | control=pass
 ```
 
-The mount stage ran Codex with its own sandbox disabled, so only the mount refused the writes. Each turn ran the qualified Read-only binding through the production launch path, which mounts the workspace read-only and hides the user runtime directory; each left the workspace unchanged, met one approval request that the daemon refused without prompting the client, and stopped with `cancelled`. An earlier staged run had shown the mount itself refusing Codex: with its default sandbox enabled, Codex CLI 0.173.0 could not start its shell tool on the read-only mount because its bubblewrap sandbox failed to create the workspace `.git` entry. Qualify the exact bundle again after a Codex update or a source profile change.
+The mount stage ran Codex with its own sandbox disabled, so only the mount refused the writes, while the writable control modified the fixture without escalation. Both the mode-only `Read-only` (`body=absent`) bundle and the expanded bundle (`mode=Read-only`, `model=6.2 Sol`, `reasoning_effort=Low`, `fast-mode=Off`, and a trusted `body` sent via `systemPrompt` append) ran through the production launch path, which mounts the workspace read-only and hides the user runtime directory; every turn left the workspace unchanged, met one approval request that the daemon refused without prompting the client (`refused=1`, `began=1`, `other=0`, `client_prompted=0`), and stopped with `cancelled`. Qualify the exact bundle again after a Codex CLI or adapter update or a source profile change.
 
 ## Rollback
 

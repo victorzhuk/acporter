@@ -2562,15 +2562,61 @@ mod tests {
 
     #[test]
     fn catalog_marks_the_qualified_read_only_binding_eligible() {
+        let allows_body = session::registry::QUALIFIED_READ_ONLY
+            .iter()
+            .find(|row| row.source == "codex")
+            .expect("codex qualified row")
+            .allows_body;
         let registry = registry_from(
             "[sources.codex]\ncommand = \"codex-acp\"\n\
+             [fleets.review]\nagents = [\"reviewer\", \"expanded\", \"bad-collab\", \"bad-value\", \"bad-env\"]\nsources = [\"codex\"]\n\
              [[agent]]\nname = \"reviewer\"\ndescription = \"Sealed\"\nread_only = true\n\
              [[agent.bind]]\nsource = \"codex\"\n\
-             [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n",
+             [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n\
+             [[agent]]\nname = \"expanded\"\ndescription = \"Expanded\"\nread_only = true\n\
+             [[agent.bind]]\nsource = \"codex\"\nbody = \"/roles/reviewer.md\"\n\
+             set = [\n  { id = \"mode\", name = \"Read-only\" },\n  { id = \"model\", value = \"gpt-5\" },\n  { id = \"reasoning_effort\", name = \"High\" },\n  { id = \"fast-mode\", value = \"on\" },\n]\n\
+             [[agent]]\nname = \"bad-collab\"\ndescription = \"Collab\"\nread_only = true\n\
+             [[agent.bind]]\nsource = \"codex\"\n\
+             set = [{ id = \"mode\", name = \"Read-only\" }, { id = \"collaboration_mode\", name = \"Plan\" }]\n\
+             [[agent]]\nname = \"bad-value\"\ndescription = \"Value\"\nread_only = true\n\
+             [[agent.bind]]\nsource = \"codex\"\n\
+             set = [{ id = \"mode\", value = \"Read-only\" }]\n\
+             [[agent]]\nname = \"bad-env\"\ndescription = \"Env\"\nread_only = true\n\
+             [[agent.bind]]\nsource = \"codex\"\n\
+             set = [{ id = \"mode\", name = \"Read-only\" }]\n\
+             [agent.bind.env]\nEXTRA = \"1\"\n",
         );
-        let catalog = catalog(&registry, None);
-        assert_eq!(catalog["agents"][0]["readOnly"], json!(true));
-        assert_eq!(catalog["agents"][0]["eligible"], json!(true));
+        let unscoped = catalog(&registry, None);
+        let rows = unscoped["agents"].as_array().expect("agent rows");
+        let row = |name: &str| {
+            rows.iter()
+                .find(|entry| entry["name"] == name)
+                .expect("unscoped agent row")
+        };
+        assert_eq!(row("reviewer")["readOnly"], json!(true));
+        assert_eq!(row("reviewer")["eligible"], json!(true));
+        assert_eq!(row("expanded")["readOnly"], json!(true));
+        assert_eq!(row("expanded")["eligible"], json!(allows_body));
+        for bad in ["bad-collab", "bad-value", "bad-env"] {
+            assert_eq!(row(bad)["readOnly"], json!(true));
+            assert_eq!(row(bad)["eligible"], json!(false), "{bad}");
+        }
+
+        let fleet = registry.fleet("review").expect("review fleet");
+        let scoped = catalog(&registry, Some(fleet));
+        let names: Vec<&str> = scoped["agents"]
+            .as_array()
+            .expect("scoped rows")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("agent name"))
+            .collect();
+        let expected: Vec<&str> = if allows_body {
+            vec!["expanded", "reviewer"]
+        } else {
+            vec!["reviewer"]
+        };
+        assert_eq!(names, expected);
     }
 
     /// The reply payload in the units of the guard and of `read_frame`:

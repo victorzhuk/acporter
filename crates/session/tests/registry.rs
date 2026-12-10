@@ -9,8 +9,8 @@ use std::{
 };
 
 use session::registry::{
-    Agent, Binding, Detector, Export, Fleet, Invalid, Pick, QUALIFIED_READ_ONLY, Registry,
-    RegistryError, Selection, Source, Telemetry, Untrusted, qualified_read_only,
+    Agent, Binding, Detector, Export, Fleet, Invalid, Pick, QUALIFIED_READ_ONLY, QualifiedReadOnly,
+    Registry, RegistryError, Selection, Source, Telemetry, Untrusted, qualified_read_only,
 };
 use support::{owner_of, registry_path};
 
@@ -1369,26 +1369,72 @@ fn the_read_only_table_qualifies_only_its_rows() {
         id: "mode".to_owned(),
         pick: Pick::Name("Read-only".to_owned()),
     };
+    let model_value = Selection {
+        id: "model".to_owned(),
+        pick: Pick::Value("gpt-5".to_owned()),
+    };
+    let model_name = Selection {
+        id: "model".to_owned(),
+        pick: Pick::Name("GPT-5".to_owned()),
+    };
+    let effort_name = Selection {
+        id: "reasoning_effort".to_owned(),
+        pick: Pick::Name("High".to_owned()),
+    };
+    let effort_value = Selection {
+        id: "reasoning_effort".to_owned(),
+        pick: Pick::Value("high".to_owned()),
+    };
+    let fast_mode_value = Selection {
+        id: "fast-mode".to_owned(),
+        pick: Pick::Value("on".to_owned()),
+    };
     assert!(qualified_read_only("codex", std::slice::from_ref(&mode)));
+    assert!(qualified_read_only(
+        "codex",
+        &[mode.clone(), effort_name.clone()]
+    ));
+    assert!(qualified_read_only(
+        "codex",
+        &[model_value.clone(), mode.clone()]
+    ));
+    assert!(qualified_read_only(
+        "codex",
+        &[
+            mode.clone(),
+            model_name.clone(),
+            effort_value.clone(),
+            fast_mode_value.clone(),
+        ]
+    ));
+
     let role = Selection {
         id: "role".to_owned(),
         pick: Pick::Name("Architect".to_owned()),
     };
-    assert!(!qualified_read_only("codex", std::slice::from_ref(&role)));
-    assert!(!qualified_read_only("peer", std::slice::from_ref(&mode)));
-    assert!(!qualified_read_only("peer", &[]));
-    let effort = Selection {
-        id: "reasoning_effort".to_owned(),
-        pick: Pick::Name("High".to_owned()),
+    let collab = Selection {
+        id: "collaboration_mode".to_owned(),
+        pick: Pick::Name("Plan".to_owned()),
     };
-    assert!(!qualified_read_only("codex", &[mode.clone(), effort]));
+    assert!(!qualified_read_only("codex", std::slice::from_ref(&role)));
+    assert!(!qualified_read_only("codex", &[mode.clone(), role]));
+    assert!(!qualified_read_only("codex", &[mode.clone(), collab]));
     assert!(!qualified_read_only(
         "codex",
-        &[Selection {
-            id: "mode".to_owned(),
-            pick: Pick::Value("Read-only".to_owned()),
-        }]
+        &[model_value.clone(), effort_name]
     ));
+    assert!(!qualified_read_only("codex", &[]));
+    assert!(!qualified_read_only("peer", std::slice::from_ref(&mode)));
+    assert!(!qualified_read_only("peer", &[]));
+    let mode_value = Selection {
+        id: "mode".to_owned(),
+        pick: Pick::Value("Read-only".to_owned()),
+    };
+    assert!(!qualified_read_only(
+        "codex",
+        std::slice::from_ref(&mode_value)
+    ));
+    assert!(!qualified_read_only("codex", &[mode_value, model_value]));
     assert!(!qualified_read_only(
         "codex",
         &[Selection {
@@ -1396,6 +1442,28 @@ fn the_read_only_table_qualifies_only_its_rows() {
             pick: Pick::Name("Auto review".to_owned()),
         }]
     ));
+    assert!(!qualified_read_only("codex", &[mode.clone(), mode.clone()]));
+    assert!(!qualified_read_only(
+        "codex",
+        &[
+            mode.clone(),
+            Selection {
+                id: "model".to_owned(),
+                pick: Pick::Value("a".to_owned()),
+            },
+            Selection {
+                id: "model".to_owned(),
+                pick: Pick::Value("b".to_owned()),
+            },
+        ]
+    ));
+
+    let reason = invalid(
+        "[[agent]]\nname = \"reviewer\"\ndescription = \"Reviews.\"\nread_only = true\n\n[[agent.bind]]\nsource = \"codex\"\nset = [{ id = \"mode\", name = \"Read-only\" }, { id = \"model\", value = \"a\" }, { id = \"model\", value = \"b\" }]\n",
+    );
+    let (subject, expected) = shape_of(&reason);
+    assert_eq!(subject, "agent `reviewer`: bind `codex`: `set` id");
+    assert_eq!(expected, SELECTION_ID_SHAPE);
 
     let binding = Binding {
         source: "peer".to_owned(),
@@ -1415,7 +1483,7 @@ fn the_read_only_table_qualifies_only_its_rows() {
     let sealed = Agent {
         binds: vec![Binding {
             source: "codex".to_owned(),
-            set: vec![mode],
+            set: vec![mode, model_name, effort_value, fast_mode_value],
             body: None,
             env: None,
         }],
@@ -1440,6 +1508,11 @@ fn the_read_only_table_qualifies_only_its_rows() {
 
 #[test]
 fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
+    let allows_body = QUALIFIED_READ_ONLY
+        .iter()
+        .find(|row| row.source == "codex")
+        .expect("codex qualified row")
+        .allows_body;
     let qualified = Binding {
         source: "codex".to_owned(),
         set: vec![Selection {
@@ -1447,6 +1520,29 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
             pick: Pick::Name("Read-only".to_owned()),
         }],
         body: None,
+        env: None,
+    };
+    let expanded = Binding {
+        source: "codex".to_owned(),
+        set: vec![
+            Selection {
+                id: "mode".to_owned(),
+                pick: Pick::Name("Read-only".to_owned()),
+            },
+            Selection {
+                id: "model".to_owned(),
+                pick: Pick::Value("gpt-5".to_owned()),
+            },
+            Selection {
+                id: "reasoning_effort".to_owned(),
+                pick: Pick::Name("High".to_owned()),
+            },
+            Selection {
+                id: "fast-mode".to_owned(),
+                pick: Pick::Value("on".to_owned()),
+            },
+        ],
+        body: Some("/roles/reviewer.md".to_owned()),
         env: None,
     };
     let read_only = Agent {
@@ -1463,7 +1559,9 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         body: Some("/roles/reviewer.md".to_owned()),
         ..qualified.clone()
     };
-    assert!(!read_only.binding_is_qualified(&with_body));
+    assert_eq!(read_only.binding_is_qualified(&with_body), allows_body);
+    assert_eq!(read_only.binding_is_qualified(&expanded), allows_body);
+
     let with_env = Binding {
         env: Some(BTreeMap::from([(
             "REVIEW_TOKEN".to_owned(),
@@ -1478,11 +1576,47 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         ..qualified.clone()
     };
     assert!(!read_only.binding_is_qualified(&with_both));
+    let with_collab = Binding {
+        set: vec![
+            Selection {
+                id: "mode".to_owned(),
+                pick: Pick::Name("Read-only".to_owned()),
+            },
+            Selection {
+                id: "collaboration_mode".to_owned(),
+                pick: Pick::Name("Plan".to_owned()),
+            },
+        ],
+        ..qualified.clone()
+    };
+    assert!(!read_only.binding_is_qualified(&with_collab));
+    let with_collab_and_body = Binding {
+        body: Some("/roles/reviewer.md".to_owned()),
+        ..with_collab.clone()
+    };
+    assert!(!read_only.binding_is_qualified(&with_collab_and_body));
+
     let empty_env = Binding {
         env: Some(BTreeMap::new()),
         ..qualified.clone()
     };
     assert!(read_only.binding_is_qualified(&empty_env));
+    let empty_env_with_body = Binding {
+        env: Some(BTreeMap::new()),
+        body: Some("/roles/reviewer.md".to_owned()),
+        ..qualified.clone()
+    };
+    assert_eq!(
+        read_only.binding_is_qualified(&empty_env_with_body),
+        allows_body
+    );
+
+    let peer_with_body = Binding {
+        source: "peer".to_owned(),
+        body: Some("/roles/reviewer.md".to_owned()),
+        ..qualified.clone()
+    };
+    assert!(!read_only.binding_is_qualified(&peer_with_body));
 
     let writable = Agent {
         read_only: false,
@@ -1490,22 +1624,30 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
     };
     assert!(writable.binding_is_qualified(&with_body));
     assert!(writable.binding_is_qualified(&with_env));
+    assert!(writable.binding_is_qualified(&with_collab));
 
-    let changed = Agent {
-        binds: vec![with_body.clone()],
-        ..read_only.clone()
-    };
-    assert!(!changed.eligible());
-    let mixed = Agent {
-        binds: vec![with_body.clone(), qualified],
-        ..read_only.clone()
-    };
-    assert!(mixed.eligible());
+    for bad in [with_env, with_collab] {
+        let changed = Agent {
+            binds: vec![bad.clone()],
+            ..read_only.clone()
+        };
+        assert!(!changed.eligible());
+        let mixed = Agent {
+            binds: vec![bad, qualified.clone()],
+            ..read_only.clone()
+        };
+        assert!(mixed.eligible());
+    }
 }
 
 #[test]
 fn the_read_only_table_holds_the_proven_bundles() {
-    let expected: &[(&str, &[(&str, &str)])] = &[("codex", &[("mode", "Read-only")])];
+    let expected: &[QualifiedReadOnly] = &[QualifiedReadOnly {
+        source: "codex",
+        required: &[("mode", "Read-only")],
+        allowed_extra: &["model", "reasoning_effort", "fast-mode"],
+        allows_body: true,
+    }];
     assert_eq!(QUALIFIED_READ_ONLY, expected);
 }
 
@@ -1568,4 +1710,31 @@ set = [{ id = "mode", name = "Read-only" }]
     assert!(agent.read_only);
     assert!(agent.binding_is_qualified(&agent.binds[0]));
     assert!(agent.eligible());
+
+    let (_, registry) = user(
+        r#"[sources.codex]
+command = "codex-acp"
+args = []
+env = ["CODEX_API_KEY", "OPENAI_API_KEY"]
+
+[[agent]]
+name = "z-review-arch"
+description = "Reviews architecture. Read-only."
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [
+  { id = "mode", name = "Read-only" },
+  { id = "model", value = "gpt-5" },
+  { id = "reasoning_effort", name = "High" },
+  { id = "fast-mode", value = "on" },
+]
+body = "/roles/z-review-arch.md"
+"#,
+    );
+    let arch = registry.agent("z-review-arch").unwrap();
+    assert!(arch.read_only);
+    assert!(arch.binding_is_qualified(&arch.binds[0]));
+    assert!(arch.eligible());
 }

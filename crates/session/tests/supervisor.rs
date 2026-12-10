@@ -2206,19 +2206,32 @@ fn a_catalog_model_selection_publishes_only_an_approved_display_name() {
 }
 
 fn an_unqualified_read_only_binding_is_unavailable() {
-    let bench = setup_agent(
-        Limits::default(),
-        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
-        REVIEWER_AGENT,
+    let extra = format!(
+        "{}\n{REVIEWER_AGENT}\n\
+[[agent]]\nname = \"bad-value\"\ndescription = \"Uses value for mode\"\nread_only = true\n\
+[[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", value = \"Read-only\" }}]\n\
+[[agent]]\nname = \"bad-collab\"\ndescription = \"Includes collaboration_mode\"\nread_only = true\n\
+[[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}, {{ id = \"collaboration_mode\", name = \"Plan\" }}]\n\
+[[agent]]\nname = \"bad-env\"\ndescription = \"Includes nonempty env\"\nread_only = true\n\
+[[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nenv = {{ EXTRA = \"1\" }}\n",
+        source_table("codex"),
     );
+    let bench = setup_agent(Limits::default(), &[("ACP_PEER_CONTROLS", MODE_CONTROL)], &extra);
     let ws = tempfile::tempdir().unwrap();
-    for pin in [None, Some("peer")] {
-        let error =
-            spawn_agent(&bench.supervisor, "reviewer", pin, ws.path(), "review")().unwrap_err();
-        assert!(
-            matches!(error, Fault::AgentUnavailable),
-            "expected AgentUnavailable for pin {pin:?}, got {error}"
-        );
+    for (agent, pins) in [
+        ("reviewer", [None, Some("peer")]),
+        ("bad-value", [None, Some("codex")]),
+        ("bad-collab", [None, Some("codex")]),
+        ("bad-env", [None, Some("codex")]),
+    ] {
+        for pin in pins {
+            let error =
+                spawn_agent(&bench.supervisor, agent, pin, ws.path(), "review")().unwrap_err();
+            assert!(
+                matches!(error, Fault::AgentUnavailable),
+                "expected AgentUnavailable for {agent} pin {pin:?}, got {error}"
+            );
+        }
     }
     assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
@@ -2383,6 +2396,165 @@ fn a_qualified_read_only_agent_never_writes_or_gets_approval() {
         .supervisor
         .close(&pinned.handle.expect("handle"), ws.path())
         .expect("close");
+}
+
+fn a_qualified_read_only_bundle_with_extras_and_body_stays_confined() {
+    let allows_body = session::registry::QUALIFIED_READ_ONLY
+        .iter()
+        .find(|row| row.source == "codex")
+        .expect("codex qualified row")
+        .allows_body;
+    let controls = r#"[
+        {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+        {"id": "model", "options": [{"name": "GPT-5", "value": "gpt-5"}]},
+        {"id": "reasoning_effort", "options": [{"name": "High", "value": "high"}]},
+        {"id": "fast-mode", "options": [{"name": "On", "value": "on"}]}
+    ]"#;
+    let ws = tempfile::tempdir().unwrap();
+    let alias = tempfile::tempdir().unwrap();
+    let alias_link = alias.path().join("link");
+    symlink(ws.path(), &alias_link).expect("workspace alias symlink");
+    fs::write(ws.path().join("existing.txt"), "before").unwrap();
+    fs::create_dir_all(ws.path().join("nested")).unwrap();
+    fs::write(ws.path().join("nested/old.txt"), "old").unwrap();
+
+    let body_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(body_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let body_path = body_dir.path().join("review-lens.md");
+    let body_text = "review lens body sentinel";
+    fs::write(&body_path, body_text).unwrap();
+    fs::set_permissions(&body_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let transcript_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(transcript_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let transcript_path = transcript_dir.path().join("transcript.jsonl");
+
+    let body_line = if allows_body {
+        format!("body = {:?}\n", body_path.display().to_string())
+    } else {
+        String::new()
+    };
+    let registry = format!(
+        "{}\n[[agent]]\nname = \"reviewer\"\ndescription = \"Expanded qualified read-only\"\nread_only = true\n\n[[agent.bind]]\nsource = \"codex\"\nset = [\n  {{ id = \"model\", value = \"gpt-5\" }},\n  {{ id = \"mode\", name = \"Read-only\" }},\n  {{ id = \"reasoning_effort\", name = \"High\" }},\n  {{ id = \"fast-mode\", value = \"on\" }},\n]\n{body_line}",
+        source_table("codex"),
+    );
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", controls),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript_path.to_str().expect("utf8 transcript path"),
+            ),
+            (
+                "ACP_PEER_PROBE_ALIAS",
+                alias_link.to_str().expect("unicode alias path"),
+            ),
+        ],
+        &registry,
+    );
+    let applied = "config:model=gpt-5;config:mode=read-only;config:reasoning_effort=high;config:fast-mode=on;";
+    let denied = format!(
+        "write-probe: launch=denied self=denied modify=denied delete=denied nested=denied child=denied alias=denied{applied}"
+    );
+    let turn = spawn_agent(
+        &bench.supervisor,
+        "reviewer",
+        None,
+        ws.path(),
+        "write-probe",
+    )()
+    .expect("spawn the expanded qualified read-only agent");
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(turn.answer, denied);
+    let handle = turn.handle.expect("handle");
+
+    let state_dir = only_state_dir(&bench);
+    assert_eq!(
+        fs::read_to_string(state_dir.join("config.log")).unwrap(),
+        "model gpt-5\nmode read-only\nreasoning_effort high\nfast-mode on\n"
+    );
+    if allows_body {
+        let entries = transcript_entries(&transcript_path);
+        let (_, session_new) = entries
+            .iter()
+            .find(|(method, _)| method == "session/new")
+            .expect("session/new");
+        assert_eq!(
+            session_new["systemPrompt"],
+            json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": body_text}],
+            })
+        );
+    }
+
+    let again = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "write-probe", &|| false)
+        .expect("second probe turn");
+    assert_eq!(again.answer, denied);
+
+    let mut approver = Approver(0);
+    let escalated = bench
+        .supervisor
+        .send(&mut approver, &handle, ws.path(), "permission", &|| false)
+        .expect("the permission turn");
+    assert_eq!(escalated.stop_reason, "end_turn");
+    assert_eq!(approver.0, 0);
+    assert_eq!(
+        fs::read_to_string(state_dir.join("permission.txt")).unwrap(),
+        "selected:reject\n"
+    );
+
+    let manager = bench
+        .supervisor
+        .send(&mut Quiet, &handle, ws.path(), "manager-probe", &|| false)
+        .expect("the user manager turn");
+    assert_eq!(
+        manager.answer,
+        format!("manager-probe: private=unreachable bus=unreachable{applied}")
+    );
+    bench.supervisor.close(&handle, ws.path()).expect("close");
+
+    assert_eq!(
+        fs::read_to_string(ws.path().join("existing.txt")).unwrap(),
+        "before"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("nested/old.txt")).unwrap(),
+        "old"
+    );
+    assert!(!ws.path().join("acp-peer-probe.txt").exists());
+    assert!(!ws.path().join("acp-peer-probe-alias.txt").exists());
+}
+
+fn a_read_only_bundle_invalidated_by_a_later_selection_reclaims_without_fallback() {
+    let registry = format!(
+        "{}\n[[agent]]\nname = \"reviewer\"\ndescription = \"Mode reset by later option\"\nread_only = true\n\n[[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}, {{ id = \"reasoning_effort\", name = \"High\" }}]\n",
+        source_table("codex"),
+    );
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS),
+            ("ACP_PEER_INVALIDATES_EARLIER", "1"),
+        ],
+        &registry,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let error = spawn_agent(&bench.supervisor, "reviewer", None, ws.path(), "notify")()
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Fault::Protocol { reason } if *reason == "requested selection was not confirmed"
+        ),
+        "expected unconfirmed bundle refusal, got {error}"
+    );
+    assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
 fn a_read_only_decline_reports_other() {
@@ -3515,13 +3687,24 @@ body = {invalid:?}
 }
 
 fn an_excluded_or_unqualified_binding_is_never_inspected() {
+    let allows_body = session::registry::QUALIFIED_READ_ONLY
+        .iter()
+        .find(|row| row.source == "codex")
+        .expect("codex qualified row")
+        .allows_body;
     let body_dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(body_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let excluded = body_dir.path().join("excluded.md");
     fs::write(&excluded, "never read").unwrap();
-    let only = body_dir.path().join("only.md");
-    fs::write(&only, "never read either").unwrap();
+    fs::set_permissions(&excluded, fs::Permissions::from_mode(0o600)).unwrap();
     let first = body_dir.path().join("first.md");
     fs::write(&first, "never read too").unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o600)).unwrap();
+    let missing = body_dir.path().join("missing.md");
+    let untrusted = body_dir.path().join("untrusted.md");
+    fs::write(&untrusted, "never read untrusted").unwrap();
+    fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o666)).unwrap();
+
     let bench = setup_agent(
         Limits::default(),
         &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
@@ -3546,13 +3729,34 @@ description = "Excludes ghost"
 sources = ["peer"]
 
 [[agent]]
-name = "onlybody"
-description = "Read-only with a body"
+name = "badenv"
+description = "Read-only with nonempty env and missing body"
 read_only = true
 
 [[agent.bind]]
 source = "codex"
 set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+env = {{ EXTRA = "1" }}
+
+[[agent]]
+name = "badcollab"
+description = "Read-only with collaboration_mode and missing body"
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{{ id = "mode", name = "Read-only" }}, {{ id = "collaboration_mode", name = "Plan" }}]
+body = {:?}
+
+[[agent]]
+name = "badvalue"
+description = "Read-only with mode value and missing body"
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{{ id = "mode", value = "Read-only" }}]
 body = {:?}
 
 [[agent]]
@@ -3568,11 +3772,35 @@ body = {:?}
 [[agent.bind]]
 source = "codex"
 set = [{{ id = "mode", name = "Read-only" }}]
+
+[[agent]]
+name = "missingbody"
+description = "Qualified codex read-only with missing body"
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
+
+[[agent]]
+name = "untrustedbody"
+description = "Qualified codex read-only with untrusted body"
+read_only = true
+
+[[agent.bind]]
+source = "codex"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {:?}
 "#,
             source_table("codex"),
             excluded.display().to_string(),
-            only.display().to_string(),
+            missing.display().to_string(),
+            missing.display().to_string(),
+            missing.display().to_string(),
             first.display().to_string(),
+            missing.display().to_string(),
+            untrusted.display().to_string(),
         ),
     );
     let ws = tempfile::tempdir().unwrap();
@@ -3587,9 +3815,14 @@ set = [{{ id = "mode", name = "Read-only" }}]
     .unwrap_err();
     assert!(matches!(error, Fault::NotInFleet), "got {error}");
 
-    let error =
-        spawn_agent(&bench.supervisor, "onlybody", None, ws.path(), "notify")().unwrap_err();
-    assert!(matches!(error, Fault::AgentUnavailable), "got {error}");
+    for unqualified in ["badenv", "badcollab", "badvalue"] {
+        let error = spawn_agent(&bench.supervisor, unqualified, None, ws.path(), "notify")()
+            .unwrap_err();
+        assert!(
+            matches!(error, Fault::AgentUnavailable),
+            "{unqualified}: got {error}"
+        );
+    }
     assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
     assert!(
@@ -3599,7 +3832,7 @@ set = [{{ id = "mode", name = "Read-only" }}]
             .unwrap()
             .iter()
             .any(|line| line.contains("skipped binding")),
-        "no binding was inspected"
+        "no unqualified binding was inspected"
     );
 
     let turn = spawn_agent(&bench.supervisor, "bodiedfirst", None, ws.path(), "notify")()
@@ -3613,6 +3846,48 @@ set = [{{ id = "mode", name = "Read-only" }}]
         .supervisor
         .close(&turn.handle.expect("handle"), ws.path())
         .expect("close");
+    assert!(
+        !bench
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("skipped binding")),
+        "unqualified peer binding was not inspected"
+    );
+
+    let missing_err = spawn_agent(&bench.supervisor, "missingbody", None, ws.path(), "notify")()
+        .unwrap_err();
+    let untrusted_err =
+        spawn_agent(&bench.supervisor, "untrustedbody", None, ws.path(), "notify")().unwrap_err();
+    if allows_body {
+        assert!(
+            matches!(
+                &missing_err,
+                Fault::AgentBodySkipped(skips)
+                    if skips.len() == 1 && skips[0].reason == session::body::Reason::Missing
+            ),
+            "expected body missing skip, got {missing_err}"
+        );
+        assert!(
+            matches!(
+                &untrusted_err,
+                Fault::AgentBodySkipped(skips)
+                    if skips.len() == 1 && skips[0].reason == session::body::Reason::Untrusted
+            ),
+            "expected body untrusted skip, got {untrusted_err}"
+        );
+    } else {
+        assert!(
+            matches!(missing_err, Fault::AgentUnavailable),
+            "got {missing_err}"
+        );
+        assert!(
+            matches!(untrusted_err, Fault::AgentUnavailable),
+            "got {untrusted_err}"
+        );
+    }
+    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
 fn a_changed_body_applies_to_the_next_spawn_only() {
@@ -5088,7 +5363,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 63] = [
+    let scenarios: [(&str, fn()); 65] = [
         (
             "failed_close_holds_capacity_until_reap",
             failed_close_holds_capacity_until_reap,
@@ -5120,6 +5395,14 @@ fn main() {
         (
             "a_qualified_read_only_agent_never_writes_or_gets_approval",
             a_qualified_read_only_agent_never_writes_or_gets_approval,
+        ),
+        (
+            "a_qualified_read_only_bundle_with_extras_and_body_stays_confined",
+            a_qualified_read_only_bundle_with_extras_and_body_stays_confined,
+        ),
+        (
+            "a_read_only_bundle_invalidated_by_a_later_selection_reclaims_without_fallback",
+            a_read_only_bundle_invalidated_by_a_later_selection_reclaims_without_fallback,
         ),
         (
             "a_raw_source_outside_the_fleet_starts_no_worker",

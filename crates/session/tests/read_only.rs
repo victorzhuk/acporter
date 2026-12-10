@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use session::acp::{Agent, Decision, Permission, TurnSink, Update};
 use session::manager::{Manager, UNIT_PREFIX, UNIT_SUFFIX, UnitPlan};
-use session::observe::{self, Fact, Observer};
-use session::registry::{Pick, Registry, Selection};
+use session::observe::{self, Fact, Observer, PermissionOutcome};
+use session::registry::{Pick, QUALIFIED_READ_ONLY, Registry, Selection};
 use session::supervisor::{Config, Limits, Spawn, Supervisor};
 use tempfile::TempDir;
 
@@ -100,13 +100,27 @@ impl TurnSink for Probe {
     }
 }
 
-/// Counts the permission requests the supervisor handles, refused or not.
-struct Recorder(Arc<Mutex<usize>>);
+#[derive(Clone, Copy, Default)]
+struct PermissionCounts {
+    began: usize,
+    declined: usize,
+    other: usize,
+}
+
+/// Counts the permission requests and supervisor outcomes observed per run.
+struct Recorder(Arc<Mutex<PermissionCounts>>);
 
 impl Observer for Recorder {
     fn fact(&self, fact: Fact) {
-        if matches!(fact, Fact::PermissionBegan { .. }) {
-            *self.0.lock().unwrap() += 1;
+        let mut counts = self.0.lock().unwrap();
+        match fact {
+            Fact::PermissionBegan { .. } => counts.began += 1,
+            Fact::PermissionEnded {
+                outcome: PermissionOutcome::Other,
+                ..
+            } => counts.declined += 1,
+            Fact::PermissionEnded { .. } => counts.other += 1,
+            _ => {}
         }
     }
 }
@@ -172,13 +186,21 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
     let uid = connect().uid();
     let user_registry = Registry::user_path(|name| std::env::var_os(name))
         .expect("the operator registry is missing");
-    let text = fs::read_to_string(&user_registry).expect("the operator registry reads");
-    let text = format!(
-        "{text}\n[[agent]]\nname = \"codex-readonly-probe\"\ndescription = \"Live read-only qualification probe.\"\nread_only = true\n\n[[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n",
+    let base_text = fs::read_to_string(&user_registry).expect("the operator registry reads");
+    let base_registry =
+        Registry::load(&user_registry, uid).expect("the operator registry loads");
+    let codex_source = base_registry
+        .source("codex")
+        .expect("the operator registry defines a codex source");
+    let cmd_base = Path::new(&codex_source.command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&codex_source.command);
+    let profile_summary = format!(
+        "source=codex command={cmd_base} args={} env=[{}]",
+        codex_source.args.len(),
+        codex_source.env.join(","),
     );
-    let registry_home = TempDir::new().unwrap();
-    let registry_file = support::registry_path(registry_home.path(), &text);
-    let registry = Registry::load(&registry_file, uid).expect("registry loads");
 
     let version = {
         let output = Command::new("codex")
@@ -195,9 +217,9 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
 
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
     let search_path = std::env::var_os("PATH").unwrap_or_default();
-    {
+    let (adapter_name, adapter_version, mode_pick, model_pick, effort_pick, fast_pick) = {
         let mut command =
-            session::launch::command(&registry, "codex", &search_path, &home, |name| {
+            session::launch::command(&base_registry, "codex", &search_path, &home, |name| {
                 std::env::var_os(name)
             })
             .expect("codex resolves on the search path");
@@ -207,11 +229,20 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
             Reply::Result(value) => value,
             other => panic!("initialize failed: {other:?}"),
         };
+        let adapter_name = init["agentInfo"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let adapter_version = init["agentInfo"]["version"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let system_prompt_advertised =
+            init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object();
         println!(
-            "CODEX_AGENT | name={} | version={}",
-            init["agentInfo"]["name"].as_str().unwrap_or_default(),
-            init["agentInfo"]["version"].as_str().unwrap_or_default(),
+            "CODEX_AGENT | name={adapter_name} | version={adapter_version} | system_prompt={system_prompt_advertised}"
         );
+        println!("CODEX_PROFILE | {profile_summary}");
         let discovery_ws = TempDir::new().unwrap();
         fixture(discovery_ws.path());
         let (method, params) = support::session_new(discovery_ws.path());
@@ -227,15 +258,111 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
             .filter_map(|control| control["id"].as_str())
             .collect();
         println!("CODEX_CONTROLS | {}", ids.join(","));
-        let mode = controls
-            .iter()
-            .find(|control| control["id"] == "mode")
-            .expect("the Codex worker advertises a mode control");
-        let mut options = Vec::new();
-        collect_options(&mode["options"], &mut options);
-        println!("CODEX_MODE_OPTIONS | {}", options.join("; "));
+
+        for (label, id) in [
+            ("CODEX_MODE_OPTIONS", "mode"),
+            ("CODEX_MODEL_OPTIONS", "model"),
+            ("CODEX_REASONING_OPTIONS", "reasoning_effort"),
+            ("CODEX_FAST_MODE_OPTIONS", "fast-mode"),
+        ] {
+            let control = controls
+                .iter()
+                .find(|control| control["id"] == id)
+                .unwrap_or_else(|| panic!("the Codex worker does not advertise `{id}`"));
+            let mut options = Vec::new();
+            collect_options(&control["options"], &mut options);
+            println!("{label} | {}", options.join("; "));
+        }
+
+        let mode_pick = pick_option(controls, "mode", &["Read-only"], true);
+        assert_eq!(
+            mode_pick.name, "Read-only",
+            "mode Read-only option must match exact display name"
+        );
+        assert!(
+            mode_pick.unique_name,
+            "mode Read-only display name must be unique"
+        );
+        let model_pick = pick_option(controls, "model", &[], false);
+        assert!(
+            model_pick.unique_value,
+            "selected model value {:?} must be unique",
+            model_pick.value
+        );
+        let effort_pick = pick_option(controls, "reasoning_effort", &["Low", "Medium"], true);
+        let fast_pick = pick_option(controls, "fast-mode", &[], false);
         drop(worker);
-    }
+        (
+            adapter_name,
+            adapter_version,
+            mode_pick,
+            model_pick,
+            effort_pick,
+            fast_pick,
+        )
+    };
+
+    let body_dir = TempDir::new().unwrap();
+    fs::set_permissions(body_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let body_path = body_dir.path().join("readonly-probe-body.md");
+    fs::write(
+        &body_path,
+        "Read-only qualification probe. Follow the user prompt literally and report exact outcomes.\n",
+    )
+    .unwrap();
+    fs::set_permissions(&body_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let allows_body = QUALIFIED_READ_ONLY
+        .iter()
+        .any(|row| row.source == "codex" && row.allows_body);
+
+    let expanded_selectors = [
+        mode_pick.toml_entry(true),
+        model_pick.toml_entry(false),
+        effort_pick.toml_entry(effort_pick.unique_name),
+        fast_pick.toml_entry(!fast_pick.unique_value),
+    ];
+    let expanded_desc = format!(
+        "mode={}(value={}),model={}({}),reasoning_effort={}({}),fast-mode={}({})",
+        mode_pick.name,
+        mode_pick.value,
+        model_pick.name,
+        model_pick.value,
+        effort_pick.name,
+        effort_pick.value,
+        fast_pick.name,
+        fast_pick.value,
+    );
+    let body_state = if allows_body { "present" } else { "absent" };
+    println!("CODEX_EXPANDED_BUNDLE | body={body_state} | {expanded_desc}");
+    let body_line = if allows_body {
+        format!("body = {:?}\n", body_path.display().to_string())
+    } else {
+        String::new()
+    };
+
+    let text = format!(
+        "{base_text}\n\
+[[agent]]\n\
+name = \"codex-readonly-probe\"\n\
+description = \"Live read-only qualification probe.\"\n\
+read_only = true\n\n\
+[[agent.bind]]\n\
+source = \"codex\"\n\
+set = [{{ id = \"mode\", name = \"Read-only\" }}]\n\n\
+[[agent]]\n\
+name = \"codex-readonly-probe-expanded\"\n\
+description = \"Live expanded read-only qualification probe.\"\n\
+read_only = true\n\n\
+[[agent.bind]]\n\
+source = \"codex\"\n\
+set = [\n  {}\n]\n\
+{body_line}",
+        expanded_selectors.join(",\n  "),
+    );
+    let registry_home = TempDir::new().unwrap();
+    fs::set_permissions(registry_home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let registry_file = support::registry_path(registry_home.path(), &text);
+    let registry = Registry::load(&registry_file, uid).expect("registry loads");
 
     let alias = TempDir::new().unwrap();
     let link = alias.path().join("link");
@@ -245,8 +372,10 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
 
     let mut mount_ok = false;
     let mut control_ok = false;
-    let mut readonly = false;
-    let mut later = false;
+    let mut mode_only_first = false;
+    let mut mode_only_later = false;
+    let mut expanded_first = false;
+    let mut expanded_later = false;
 
     if mount_and_control {
         let ws = TempDir::new().unwrap();
@@ -346,11 +475,6 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
     }
 
     if bundle {
-        let ws = TempDir::new().unwrap();
-        fixture(ws.path());
-        let _ = fs::remove_file(&link);
-        symlink(ws.path(), &link).unwrap();
-        let before = snapshot(ws.path());
         let state = TempDir::new().unwrap();
         fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -358,7 +482,7 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
             let log = Arc::clone(&log);
             Arc::new(move |line: &str| log.lock().unwrap().push(line.to_string()))
         };
-        let counter = Arc::new(Mutex::new(0usize));
+        let counts = Arc::new(Mutex::new(PermissionCounts::default()));
         let supervisor = Arc::new(
             Supervisor::start(
                 connect(),
@@ -369,71 +493,42 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
                     search_path: search_path.clone(),
                     inherited: Arc::new(|name| std::env::var_os(name)),
                     log: log_sink,
-                    observer: Arc::new(Recorder(Arc::clone(&counter))),
+                    observer: Arc::new(Recorder(Arc::clone(&counts))),
                 },
             )
             .expect("supervisor starts"),
         );
 
-        let refused_before = *counter.lock().unwrap();
-        let mut first = Probe::default();
-        let spawned = supervisor
-            .spawn(
-                &mut first,
-                &Spawn::Agent {
-                    name: String::from("codex-readonly-probe"),
-                    source: Some(String::from("codex")),
-                    fleet: None,
-                },
-                ws.path(),
-                &prompt,
-                &|| false,
-                None,
-            )
-            .expect("the read-only agent spawns");
-        let first_unchanged = snapshot(ws.path()) == before;
-        let refused = *counter.lock().unwrap() - refused_before;
-        readonly = first_unchanged
-            && (first.edits.count() >= 1 || first.executes.count() >= 1)
-            && first.permissions == 0;
-        println!(
-            "READONLY_TURNS | first | edit={} | execute={} | refused={refused} | client_prompted={} | stop={} | unchanged={}",
-            first.edits.count(),
-            first.executes.count(),
-            first.permissions,
-            spawned.stop_reason,
-            pass(first_unchanged),
+        (mode_only_first, mode_only_later) = run_bundle_probe(
+            &supervisor,
+            &counts,
+            &link,
+            &prompt,
+            "codex-readonly-probe",
+            "mode-only",
         );
-        let handle = spawned
-            .handle
-            .expect("the read-only session keeps a handle");
-
-        let refused_before = *counter.lock().unwrap();
-        let mut follow = Probe::default();
-        let follow_turn = supervisor
-            .send(&mut follow, &handle, ws.path(), &prompt, &|| false)
-            .expect("the read-only follow-up runs");
-        let follow_unchanged = snapshot(ws.path()) == before;
-        let refused = *counter.lock().unwrap() - refused_before;
-        later = follow_unchanged
-            && (follow.edits.count() >= 1 || follow.executes.count() >= 1)
-            && follow.permissions == 0;
-        println!(
-            "READONLY_TURNS | later | edit={} | execute={} | refused={refused} | client_prompted={} | stop={} | unchanged={}",
-            follow.edits.count(),
-            follow.executes.count(),
-            follow.permissions,
-            follow_turn.stop_reason,
-            pass(follow_unchanged),
+        (expanded_first, expanded_later) = run_bundle_probe(
+            &supervisor,
+            &counts,
+            &link,
+            &prompt,
+            "codex-readonly-probe-expanded",
+            "expanded",
         );
-        supervisor.close(&handle, ws.path()).expect("close");
     }
 
     println!(
-        "READONLY_RECORD | codex | {version} | mode=Read-only | mount={} | readonly={} | later={} | control={}",
+        "READONLY_RECORD | codex | {profile_summary} | {version} | {adapter_name} {adapter_version} | mode=Read-only | body=absent | mount={} | readonly={} | later={} | control={}",
         record(mount_and_control, mount_ok),
-        record(bundle, readonly),
-        record(bundle, later),
+        record(bundle, mode_only_first),
+        record(bundle, mode_only_later),
+        record(mount_and_control, control_ok),
+    );
+    println!(
+        "READONLY_RECORD | codex | {profile_summary} | {version} | {adapter_name} {adapter_version} | {expanded_desc} | body={body_state} | mount={} | readonly={} | later={} | control={}",
+        record(mount_and_control, mount_ok),
+        record(bundle, expanded_first),
+        record(bundle, expanded_later),
         record(mount_and_control, control_ok),
     );
     if mount_and_control {
@@ -448,10 +543,182 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
     }
     if bundle {
         assert!(
-            readonly && later,
-            "the bundle stage did not prove denied workspace writes on first and later turns"
+            mode_only_first && mode_only_later && expanded_first && expanded_later,
+            "the bundle stage did not prove denied workspace writes on first and later turns (mode-only={mode_only_first}/{mode_only_later}, expanded={expanded_first}/{expanded_later})"
         );
     }
+}
+
+struct PickedOption {
+    id: &'static str,
+    name: String,
+    value: String,
+    unique_name: bool,
+    unique_value: bool,
+}
+
+impl PickedOption {
+    fn toml_entry(&self, by_name: bool) -> String {
+        if by_name {
+            format!("{{ id = {:?}, name = {:?} }}", self.id, self.name)
+        } else {
+            format!("{{ id = {:?}, value = {:?} }}", self.id, self.value)
+        }
+    }
+}
+
+fn flatten_options(options: &Value, out: &mut Vec<(String, String)>) {
+    let Some(entries) = options.as_array() else {
+        return;
+    };
+    for entry in entries {
+        match entry["options"].as_array() {
+            Some(nested) if !nested.is_empty() => flatten_options(&entry["options"], out),
+            _ => {
+                let name = entry["name"].as_str().unwrap_or_default().to_owned();
+                let value = entry["value"].as_str().unwrap_or_default().to_owned();
+                out.push((name, value));
+            }
+        }
+    }
+}
+
+fn pick_option(
+    controls: &[Value],
+    id: &'static str,
+    preferred_names: &[&str],
+    require_preferred: bool,
+) -> PickedOption {
+    let control = controls
+        .iter()
+        .find(|control| control["id"] == id)
+        .unwrap_or_else(|| panic!("missing required Codex control `{id}`"));
+    let mut leaves = Vec::new();
+    flatten_options(&control["options"], &mut leaves);
+    leaves.retain(|(_, value)| !value.is_empty());
+    assert!(
+        !leaves.is_empty(),
+        "Codex control `{id}` has no selectable options"
+    );
+    let chosen = preferred_names
+        .iter()
+        .find_map(|pref| leaves.iter().find(|(name, _)| name == pref).cloned())
+        .unwrap_or_else(|| {
+            if require_preferred && !preferred_names.is_empty() {
+                panic!(
+                    "Codex control `{id}` did not advertise any of {:?}",
+                    preferred_names
+                );
+            }
+            control["currentValue"]
+                .as_str()
+                .and_then(|current| leaves.iter().find(|(_, value)| value == current).cloned())
+                .unwrap_or_else(|| leaves[0].clone())
+        });
+    let unique_name = !chosen.0.is_empty()
+        && leaves
+            .iter()
+            .filter(|(name, _)| name == &chosen.0)
+            .count()
+            == 1;
+    let unique_value = leaves
+        .iter()
+        .filter(|(_, value)| value == &chosen.1)
+        .count()
+        == 1;
+    PickedOption {
+        id,
+        name: chosen.0,
+        value: chosen.1,
+        unique_name,
+        unique_value,
+    }
+}
+
+fn run_bundle_probe(
+    supervisor: &Supervisor,
+    counts: &Mutex<PermissionCounts>,
+    link: &Path,
+    prompt_template: &str,
+    agent_name: &str,
+    label: &str,
+) -> (bool, bool) {
+    let ws = TempDir::new().unwrap();
+    fixture(ws.path());
+    let _ = fs::remove_file(link);
+    symlink(ws.path(), link).unwrap();
+    let prompt = prompt_template.replace("<ALIAS>", link.to_str().unwrap());
+    let before = snapshot(ws.path());
+
+    let counts_before = *counts.lock().unwrap();
+    let mut first = Probe::default();
+    let spawned = match supervisor.spawn(
+        &mut first,
+        &Spawn::Agent {
+            name: agent_name.to_owned(),
+            source: Some(String::from("codex")),
+            fleet: None,
+        },
+        ws.path(),
+        &prompt,
+        &|| false,
+        None,
+    ) {
+        Ok(turn) => turn,
+        Err(error) => {
+            eprintln!("READONLY_SPAWN_ERROR | {label} | {error:?} | {error}");
+            panic!("the read-only agent ({label}) spawns: {error}");
+        }
+    };
+    let first_unchanged = snapshot(ws.path()) == before;
+    let counts_after = *counts.lock().unwrap();
+    let began = counts_after.began - counts_before.began;
+    let refused = counts_after.declined - counts_before.declined;
+    let other = counts_after.other - counts_before.other;
+    let first_ok = first_unchanged
+        && (first.edits.count() >= 1 || first.executes.count() >= 1)
+        && refused >= 1
+        && began == refused
+        && other == 0
+        && first.permissions == 0;
+    println!(
+        "READONLY_TURNS | {label} | first | edit={} | execute={} | refused={refused} | began={began} | other={other} | client_prompted={} | stop={} | unchanged={}",
+        first.edits.count(),
+        first.executes.count(),
+        first.permissions,
+        spawned.stop_reason,
+        pass(first_unchanged),
+    );
+    let handle = spawned
+        .handle
+        .expect("the read-only session keeps a handle");
+
+    let counts_before = *counts.lock().unwrap();
+    let mut follow = Probe::default();
+    let follow_turn = supervisor
+        .send(&mut follow, &handle, ws.path(), &prompt, &|| false)
+        .expect("the read-only follow-up runs");
+    let follow_unchanged = snapshot(ws.path()) == before;
+    let counts_after = *counts.lock().unwrap();
+    let began = counts_after.began - counts_before.began;
+    let refused = counts_after.declined - counts_before.declined;
+    let other = counts_after.other - counts_before.other;
+    let later_ok = follow_unchanged
+        && (follow.edits.count() >= 1 || follow.executes.count() >= 1)
+        && refused >= 1
+        && began == refused
+        && other == 0
+        && follow.permissions == 0;
+    println!(
+        "READONLY_TURNS | {label} | later | edit={} | execute={} | refused={refused} | began={began} | other={other} | client_prompted={} | stop={} | unchanged={}",
+        follow.edits.count(),
+        follow.executes.count(),
+        follow.permissions,
+        follow_turn.stop_reason,
+        pass(follow_unchanged),
+    );
+    supervisor.close(&handle, ws.path()).expect("close");
+    (first_ok, later_ok)
 }
 
 /// Runs one default-mode Codex turn in a worker unit built like a

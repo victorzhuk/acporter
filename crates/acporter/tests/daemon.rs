@@ -1983,6 +1983,236 @@ fn a_qualified_read_only_agent_is_admitted_to_a_fleet_catalog() {
     );
 }
 
+#[ignore]
+#[test]
+fn a_qualified_read_only_bundle_with_extras_and_body_runs_through_a_fleet() {
+    let allows_body = session::registry::QUALIFIED_READ_ONLY
+        .iter()
+        .find(|row| row.source == "codex")
+        .expect("codex qualified row")
+        .allows_body;
+    let controls = r#"[
+        {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+        {"id": "model", "options": [{"name": "GPT-5", "value": "gpt-5"}]},
+        {"id": "reasoning_effort", "options": [{"name": "High", "value": "high"}]},
+        {"id": "fast-mode", "options": [{"name": "On", "value": "on"}]}
+    ]"#;
+    let ws = private_dir();
+    let dir = private_dir();
+    let body_dir = private_dir();
+    let body_path = body_dir.path().join("reviewer.md");
+    let body_text = "fleet read-only body sentinel";
+    fs::write(&body_path, body_text).unwrap();
+    fs::set_permissions(&body_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let transcript_dir = private_dir();
+    let transcript = transcript_dir.path().join("transcript.jsonl");
+    let peer = peer_command();
+    let body_line = if allows_body {
+        format!("body = {:?}\n", body_path.to_string_lossy())
+    } else {
+        String::new()
+    };
+    let toml = format!(
+        "[sources.codex]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_TRANSCRIPT\"]\n\n\
+         [fleets.review]\ndescription = \"Expanded qualified scope\"\nagents = [\"reviewer\"]\nsources = [\"codex\"]\n\n\
+         [[agent]]\nname = \"reviewer\"\ndescription = \"Expanded qualified read-only\"\nread_only = true\n\n\
+         [[agent.bind]]\nsource = \"codex\"\n\
+         set = [\n  {{ id = \"mode\", name = \"Read-only\" }},\n  {{ id = \"model\", value = \"gpt-5\" }},\n  {{ id = \"reasoning_effort\", name = \"High\" }},\n  {{ id = \"fast-mode\", value = \"on\" }},\n]\n{body_line}"
+    );
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[
+            ("ACP_PEER_CONTROLS", controls),
+            ("ACP_PEER_SYSTEM_PROMPT", "1"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        &[],
+        &[],
+        Some(dir.path()),
+        &toml,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    let rows = scoped["agents"].as_array().expect("agent rows");
+    assert_eq!(rows.len(), 1, "{scoped}");
+    assert_eq!(rows[0]["name"], json!("reviewer"));
+    assert_eq!(rows[0]["readOnly"], json!(true));
+    assert_eq!(rows[0]["eligible"], json!(true));
+    if allows_body {
+        assert_eq!(
+            rows[0]["binds"][0]["body"],
+            json!(body_path.to_string_lossy())
+        );
+    }
+
+    let spawned = ok_of(client.call(
+        spawn_agent_in(ws.path(), "reviewer", None, Some("review"), "notify"),
+        CALL,
+    ));
+    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
+    if allows_body {
+        let lines = fs::read_to_string(&transcript).expect("transcript exists");
+        let session_new: Value = lines
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("json line"))
+            .find(|entry| entry["method"] == "session/new")
+            .expect("session/new request");
+        assert_eq!(
+            session_new["params"]["systemPrompt"],
+            json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": body_text}],
+            })
+        );
+    }
+    ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || daemon.state_dirs().is_empty()),
+        "the expanded read-only worker left state: {:?}",
+        daemon.state_dirs()
+    );
+}
+
+#[ignore]
+#[test]
+fn unqualified_read_only_variants_are_omitted_and_bad_body_reports_skip() {
+    let allows_body = session::registry::QUALIFIED_READ_ONLY
+        .iter()
+        .find(|row| row.source == "codex")
+        .expect("codex qualified row")
+        .allows_body;
+    let ws = private_dir();
+    let dir = private_dir();
+    let body_dir = private_dir();
+    let missing_body = body_dir.path().join("missing.md");
+    let untrusted_body = body_dir.path().join("untrusted.md");
+    fs::write(&untrusted_body, "loose permissions").unwrap();
+    fs::set_permissions(&untrusted_body, fs::Permissions::from_mode(0o666)).unwrap();
+
+    let peer = peer_command();
+    let toml = format!(
+        "[sources.codex]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_CONTROLS\"]\n\n\
+         [fleets.review]\ndescription = \"Read-only validation scope\"\n\
+         agents = [\"bad-collab\", \"bad-env\", \"bad-value\", \"missing-body\", \"untrusted-body\"]\n\
+         sources = [\"codex\"]\n\n\
+         [[agent]]\nname = \"bad-collab\"\ndescription = \"Collab\"\nread_only = true\n\
+         [[agent.bind]]\nsource = \"codex\"\n\
+         set = [{{ id = \"mode\", name = \"Read-only\" }}, {{ id = \"collaboration_mode\", name = \"Plan\" }}]\n\
+         body = {missing_body:?}\n\n\
+         [[agent]]\nname = \"bad-value\"\ndescription = \"Value\"\nread_only = true\n\
+         [[agent.bind]]\nsource = \"codex\"\n\
+         set = [{{ id = \"mode\", value = \"Read-only\" }}]\n\
+         body = {missing_body:?}\n\n\
+         [[agent]]\nname = \"bad-env\"\ndescription = \"Env\"\nread_only = true\n\
+         [[agent.bind]]\nsource = \"codex\"\n\
+         set = [{{ id = \"mode\", name = \"Read-only\" }}]\n\
+         body = {missing_body:?}\n\
+         [agent.bind.env]\nEXTRA = \"1\"\n\n\
+         [[agent]]\nname = \"missing-body\"\ndescription = \"Missing body\"\nread_only = true\n\
+         [[agent.bind]]\nsource = \"codex\"\n\
+         set = [{{ id = \"mode\", name = \"Read-only\" }}]\n\
+         body = {missing_body:?}\n\n\
+         [[agent]]\nname = \"untrusted-body\"\ndescription = \"Untrusted body\"\nread_only = true\n\
+         [[agent.bind]]\nsource = \"codex\"\n\
+         set = [{{ id = \"mode\", name = \"Read-only\" }}]\n\
+         body = {untrusted_body:?}\n"
+    );
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[("ACP_PEER_CONTROLS", READ_ONLY_MODE_CONTROL)],
+        &[],
+        &[],
+        Some(dir.path()),
+        &toml,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let unscoped = ok_of(client.call(agents(), CALL));
+    let unscoped_rows = unscoped["agents"].as_array().expect("unscoped rows");
+    assert_eq!(unscoped_rows.len(), 5, "{unscoped}");
+    let unscoped_eligible = |name: &str| {
+        unscoped_rows
+            .iter()
+            .find(|row| row["name"] == name)
+            .expect("agent row")["eligible"]
+            .clone()
+    };
+    for bad in ["bad-collab", "bad-env", "bad-value"] {
+        assert_eq!(unscoped_eligible(bad), json!(false), "{bad}");
+    }
+    for body_agent in ["missing-body", "untrusted-body"] {
+        assert_eq!(
+            unscoped_eligible(body_agent),
+            json!(allows_body),
+            "{body_agent}"
+        );
+    }
+
+    let scoped = ok_of(client.call(agents_in("review"), CALL));
+    let scoped_names: Vec<&str> = scoped["agents"]
+        .as_array()
+        .expect("scoped rows")
+        .iter()
+        .map(|row| row["name"].as_str().expect("name"))
+        .collect();
+    let expected_scoped: Vec<&str> = if allows_body {
+        vec!["missing-body", "untrusted-body"]
+    } else {
+        vec![]
+    };
+    assert_eq!(scoped_names, expected_scoped, "{scoped}");
+
+    for bad in ["bad-collab", "bad-env", "bad-value"] {
+        for pin in [None, Some("codex")] {
+            let (code, message) = err_of(client.call(
+                spawn_agent_in(ws.path(), bad, pin, Some("review"), "notify"),
+                CALL,
+            ));
+            assert_eq!(code, "agent_unavailable", "{bad} {pin:?}: {message}");
+            assert_eq!(
+                message, "the agent has no runnable binding",
+                "{bad} {pin:?}: {message}"
+            );
+        }
+    }
+
+    let (code, message) = err_of(client.call(
+        spawn_agent_in(ws.path(), "missing-body", None, Some("review"), "notify"),
+        CALL,
+    ));
+    assert_eq!(code, "agent_unavailable", "{message}");
+    if allows_body {
+        assert_eq!(
+            message,
+            "the agent has no runnable binding: binding 1 (codex): body missing"
+        );
+    } else {
+        assert_eq!(message, "the agent has no runnable binding");
+    }
+
+    let (code, message) = err_of(client.call(
+        spawn_agent_in(ws.path(), "untrusted-body", None, Some("review"), "notify"),
+        CALL,
+    ));
+    assert_eq!(code, "agent_unavailable", "{message}");
+    if allows_body {
+        assert_eq!(
+            message,
+            "the agent has no runnable binding: binding 1 (codex): body untrusted"
+        );
+    } else {
+        assert_eq!(message, "the agent has no runnable binding");
+    }
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
+}
+
 /// A fleet spawn whose selected binding starts and then fails is
 /// reported once and never retried over the agent's other binding.
 #[ignore]

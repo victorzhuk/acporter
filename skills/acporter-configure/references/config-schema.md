@@ -54,7 +54,7 @@ Each `env` name matches `[A-Za-z_][A-Za-z0-9_]{0,63}`. Each value has 1 to 256 c
 
 Offline and CLI catalog JSON show the `body` path and an ASCII-sorted list of `env` names when configured. An explicit `env = {}` appears as an empty list. Omitted keys do not appear. Body contents, environment values, and source arguments do not appear in offline check output. MCP discovery omits both binding keys.
 
-A read-only binding cannot include `body` or nonempty `env`. An empty `env` does not affect qualification. Follow [read-only qualification](../SKILL.md#read-only-qualification) before offering the binding. Neither schema validation nor an executable check proves confinement.
+A read-only binding requires a qualified bundle (currently `source = "codex"` with `{ id = "mode", name = "Read-only" }` and optional distinct `model`, `reasoning_effort`, and `fast-mode`), which also permits a trusted `body` (subject to normal spawn-time body inspection). Nonempty `env` or any unlisted control (such as `collaboration_mode`) disqualifies a read-only binding; an empty `env` does not affect qualification. Follow [read-only qualification](../SKILL.md#read-only-qualification) before offering the binding. Neither schema validation nor an executable check proves confinement.
 
 ## Fleets
 

@@ -105,7 +105,9 @@ Verify recovery separately from the failed rollout. Check daemon activity, the r
 
 ## Read-only qualification
 
-For `read_only = true`, retain only independently qualified, trusted bindings. Initially only Codex with the exact confirmed `Read-only` bundle can qualify. The registry shape alone does not establish qualification. Verify the exact installed build and source profile. The recorded acceptance in the repository's `docs/agents.md` covers Codex CLI 0.173.0 and `@agentclientprotocol/codex-acp` 2.9.0. That record does not qualify 0.174.0.
+For `read_only = true`, retain only independently qualified, trusted bindings. Initially only the proven Codex `Read-only` bundle qualifies: `source = "codex"` requiring `{ id = "mode", name = "Read-only" }` (by exact display name, not `value`), admitting any subset of distinct extra controls `model`, `reasoning_effort`, and `fast-mode` (by exact `name` or `value`, in any configured order), and permitting a trusted `body` (`allows_body = true`, where missing or untrusted configured bodies follow normal binding failure handling). Nonempty `env` and unlisted controls (such as `collaboration_mode`) disqualify a read-only binding; an empty `env` does not.
+
+The registry shape alone does not establish qualification. Verify the exact installed build and source profile. The recorded acceptance in the repository's `docs/agents.md` covers `codex-cli 0.175.0`, `@agentclientprotocol/codex-acp 2.9.0`, and trusted source profile `source=codex command=codex-acp args=0 env=[CODEX_API_KEY,OPENAI_API_KEY]`. Incomplete stage evidence or a version or profile mismatch withholds qualification pending requalification.
 
 For every launch, require a verified read-only bind mount of the canonical workspace and its descendants. Place it in the worker process tree's mount namespace. Require the daemon to refuse worker approval requests. Require provider controls that exclude write delegation or escalation. Qualification must cover provider edit and process tools. A label, a prompt, or a successful control RPC does not prove confinement. Neither agy `Default` or `Plan` nor droid `normal` or `spec` qualifies.
 
