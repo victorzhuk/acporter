@@ -25,7 +25,7 @@ Ask at most five questions per round and use at most three rounds. Cover these c
 | Write policy | Writable or read-only per role. Apply [read-only qualification](#read-only-qualification). |
 | Controls and exclusions | Model, reasoning, and other selections. Record denied sources, omitted roles, and aliases. |
 
-Use the [recorded controls](#recorded-controls) only as a starting point. For the standard seed, use the [writable-role seed](#writable-role-seed).
+Use the [recorded controls](#recorded-controls) only as a starting point. For the standard seed, use the [concise core seed](#concise-core-seed).
 
 ### 3. Record originals and prepare changes
 
@@ -115,62 +115,93 @@ Remove unqualified bindings. Omit and report each agent or alias with no qualifi
 
 ## Recorded controls
 
-Recorded 2026-11-29. These are advertised options from that date, not universal guarantees. Reconfirm selections on the installed source.
+Recorded 2026-12-10 for `codex` and `fx-worker`; older rows recorded 2026-11-29. These are advertised options from those checks, not universal guarantees. Reconfirm selections on the installed source.
 
 | Source | Controls and recorded options |
 | --- | --- |
 | dsh | `role`: `standard` and 25 `z-*` values. `model`: provider groups and `@meta` options `coder`, `architect`, `debugger`, `reviewer`, `designer`, `librarian`, `reviewer-code`, `reviewer-sec`, `code`. `reasoning_effort`: Minimal through Max. |
-| codex | `model`. `reasoning_effort`: Low, Medium, High, Xhigh, Max, Ultra. `fast-mode`. `mode`: Read-only, Workspace access, Auto review, Full access. `collaboration_mode`: Default, Plan. |
+| codex | `model`: `gpt-6.2-sol` (`6.2 Sol`), `gpt-6.2-astra` (`6.2 Astra`), and legacy models. `reasoning_effort`: `low` (`Low`), `medium` (`Medium`), `high` (`High`), `xhigh` (`Xhigh`), `max` (`Max`), `ultra` (`Ultra`). `fast-mode`: `off` (`Off`), `on` (`On`). `mode`: `Read-only` (`read-only`), `Workspace access` (`workspace-write`), `Auto review` (`agent`), `Full access` (`agent-full-access`). `collaboration_mode`: `Default`, `Plan`. |
+| fx-worker | `provider`: staged route (`zai`, `qwen`, etc.). `model`: `glm-5.3-flash`, `glm-5.4`, `deepseek-v4.1-flash-1017`. `effort`: `auto` (`default`), `low`, `high`, `max`. `mode`: `Auto` (`auto`), `Ask` (`ask`), `Full access` (`full-access`). |
 | agy | `model`: Gemini 4 Hydrogen, Gemini 3.8 Flash, Claude Sonnet 4.6 (Thinking), Claude Opus 4.6 (Thinking), GPT-OSS 120B (Medium). `thought_level`: Low, Medium, High, Extra. `mode`: Default, Accept edits, Auto, Plan. |
 | droid | `autonomy_level`: Auto (Off) `normal`, Spec `spec`, Auto Low `auto-low`, Auto Medium `auto-medium`, Auto High `auto-high`. Default: `auto-medium`. `model`: default `claude-opus-5-5`, including Opus 5.5, Sonnet 5.5, GPT-6.2 Sol, Gemini 4 Hydrogen. `reasoning_effort`: Low, Medium, High, Extra High, Max. |
 | omp | `mode`: Default, Plan. `model`. `thinking`: Off, Auto, low through max. |
 
-## Writable-role seed
+## Concise core seed
 
-Keep `[sources.dsh]` and `[sources.codex]` byte for byte. Preserve other source tables and local overrides. Use these 13 writable roles:
+Preserve `[sources.dsh]`, `[sources.codex]`, unrelated TOML, local overrides, `[telemetry]`, and the entire `# dsh-ctl:begin..end` block (`[sources.fx]`, `wf-*`, `[fleets.dsh-ctl]`) byte-for-byte.
 
-- `z-coder`, `z-debugger`, `z-docs`, `z-go-coder`, `z-qa-analyst`, `z-qa-debugger`, `z-qa-go-test-writer`
-- `z-qa-spec-writer`, `z-qa-test-writer`, `z-rust-coder`, `z-ts-coder`, `z-victor-voice-writer`, `z-writer`
+Retire the thirteen legacy stack-split `z-*` `[[agent]]` entries on `dsh` (`z-coder`, `z-debugger`, `z-docs`, `z-go-coder`, `z-qa-analyst`, `z-qa-debugger`, `z-qa-go-test-writer`, `z-qa-spec-writer`, `z-qa-test-writer`, `z-rust-coder`, `z-ts-coder`, `z-victor-voice-writer`, `z-writer`) from the catalog. Keep `[sources.dsh]` registered so raw `acporter spawn --role <z-role> dsh ...` launches stay available on demand.
 
-Read each description from the frontmatter of `~/.agents/agents/<NAME>.md`. Join continuation lines with one space. Skip and report a missing file or a description that cannot meet the schema. Do not recreate an absent role through an alias.
-
-Give each seeded role one binding: `source = "dsh"` with `set = [{ id = "role", value = "<NAME>" }]`.
-
-Omit and report the droid bindings for `z-coder`, `z-go-coder`, `z-rust-coder`, and `z-ts-coder`. In droid 1.28.0, `droid exec --output-format acp` lacks `systemPrompt` support and cannot pass the role prompt. Do not substitute bindings without `body`.
-
-Omit and report these 12 read-only roles until the installed build is qualified: `z-architect`, `z-market`, `z-qa-tester`, `z-researcher`, `z-review-arch`, `z-review-general`, `z-review-perf`, `z-review-qa`, `z-review-quality`, `z-review-sec`, `z-review-ux`, and `z-scout`. Omit and report `reviewer`, `plan-reviewer`, and `architect` when their targets are absent or unqualified.
-
-Set the two fleet source lists. Omit their agent lists:
+Add `[sources.fx-worker]` outside `# dsh-ctl:begin..end` pointing at the general launcher mode without `dsh-ctl` manifest coupling or `dshctl-handoff` output requirements:
 
 ```toml
-[fleets.droid]
-sources = ["dsh", "codex", "agy", "omp"]
-
-[fleets.codex]
-sources = ["dsh", "droid", "agy", "omp"]
+[sources.fx-worker]
+command = "/home/zhuk/Projects/own/agents/dsh/acp/fx-worker.py"
+args = ["--general"]
+state_env = "FX_HOME"
+env = []
 ```
 
-Apply only these registration changes. For the default homes, use the paths below. Check `FACTORY_HOME_OVERRIDE` and `CODEX_HOME` before choosing a destination. Resolve a relative `FACTORY_HOME_OVERRIDE` against the working directory. Apply profile rules from the repository's `docs/host-registration.md`.
+General `fx-worker` accepts only `zai` or `qwen` via `FX_WORKER_ROUTE`, validates an existing `0700` user-owned non-symlink `FX_HOME` distinct from `~/.fx`, stages only the selected provider in private worker settings, and exports only the selected route credential from `~/.config/dsh-ctl/credentials.json` (`0600`). An absent or unknown route, unsafe state, or missing/unsafe credential fails before exec. Verify outgoing wire payloads for `model` and explicit reasoning fields (including `enable_thinking: true` on `qwen` and explicit `low`/`high` `reasoning_effort` on `zai`) on each deployed pair.
 
-| Host | Exact edit |
-| --- | --- |
-| droid | Change only `mcpServers.acporter.args` in `~/.factory/mcp.json` to `["stdio-bridge", "--fleet", "droid"]`. Do not run `droid mcp add`. Verify that JSON outside `mcpServers.acporter` is unchanged. |
-| Codex | Change only `[mcp_servers.acporter]` `args` in `~/.codex/config.toml` to `["stdio-bridge", "--fleet", "codex"]`. Preserve the `env` table and `tool_timeout_sec = 1865`. |
+Seed these eight core agents:
 
-Leave agy, omp, and dsh registrations on the bare `stdio-bridge` launch. For this seed, run the two fleet checks from `$HOME`: `acporter setup droid --fleet droid --verify` and `acporter setup codex --fleet codex --verify`. Also verify the unchanged `omp` and `agy` registrations with `acporter setup omp --verify` and `acporter setup agy --verify`.
+| Agent | `read_only` | Source / Route | Selections (`set`) | Body & policy |
+| --- | --- | --- | --- | --- |
+| `review-arch` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-astra" }`, `{ id = "reasoning_effort", value = "high" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-arch.md` when `allows_body = true` |
+| `review-design` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-astra" }`, `{ id = "reasoning_effort", value = "medium" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-design.md` when `allows_body = true` |
+| `review-code` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-sol" }`, `{ id = "reasoning_effort", value = "high" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-code.md` when `allows_body = true` |
+| `review-common` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-sol" }`, `{ id = "reasoning_effort", value = "medium" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-common.md` when `allows_body = true` |
+| `coder` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "zai"`) | `provider = "zai"`, `model = "glm-5.3-flash"`, `effort = "high"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/coder.md` |
+| `debugger` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "qwen"`) | `provider = "qwen"`, `model = "deepseek-v4.1-flash-1017"`, `effort = "high"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/debugger.md` |
+| `architect` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "zai"`) | `provider = "zai"`, `model = "glm-5.4"`, `effort = "high"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/architect.md` (write access; body requests no edits) |
+| `scout` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "zai"`) | `provider = "zai"`, `model = "glm-5.3-flash"`, `effort = "low"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/scout.md` (write access; body requests no edits) |
+
+Before installing `codex` reviewers, verify exact advertised `model` and `reasoning_effort` selectors and live `Read-only` confinement against the installed `codex-acp` bundle per [read-only qualification](#read-only-qualification). When the qualified bundle has `allows_body = true`, each reviewer binding requires its trusted regular UTF-8 lens file (`<= 65,536` bytes, daemon-owned, non-group/other-writable on file and resolved parent). When `systemPrompt` append is unsupported (`allows_body = false`), omit `body` on `codex` bindings and pass the named lens in caller prompts. Do not make `architect` or `scout` `read_only = true` on `fx-worker`: `fx` exposes no qualified read-only mode, so all four `fx-worker` bindings use `mode = "full-access"` and `architect`/`scout` enforce read-only discipline by role body.
+
+Configure controller fleets so interactive hosts see only the eight core roles while `wf-*` and `[sources.fx]` stay isolated inside `[fleets.dsh-ctl]`:
+
+```toml
+[fleets.core]
+description = "Concise interactive core catalog."
+agents = ["review-arch", "review-design", "review-code", "review-common", "coder", "debugger", "architect", "scout"]
+sources = ["codex", "fx-worker", "dsh", "agy", "omp"]
+
+[fleets.droid]
+agents = ["review-arch", "review-design", "review-code", "review-common", "coder", "debugger", "architect", "scout"]
+sources = ["codex", "fx-worker", "dsh", "agy", "omp"]
+
+[fleets.codex]
+agents = ["coder", "debugger", "architect", "scout"]
+sources = ["fx-worker", "dsh", "droid", "agy", "omp"]
+```
+
+`[fleets.droid]` admits all eight core agents and `[sources.fx-worker]` without admitting `wf-*`, `[sources.fx]`, or self-recursive `droid`. `[fleets.codex]` admits exactly the four general workers and `[sources.fx-worker]` without admitting reviewers, `wf-*`, `[sources.fx]`, or self-recursive `codex`.
+
+Apply only these registration edits after checking `FACTORY_HOME_OVERRIDE`, `CODEX_HOME`, `DSH_HOME`, `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, and `docs/host-registration.md`:
+
+| Host | Exact edit | Verify command |
+| --- | --- | --- |
+| agy | Set `mcpServers.acporter.args` in `~/.gemini/config/mcp_config.json` to `["stdio-bridge", "--fleet", "core"]`. | `acporter setup agy --fleet core --verify` |
+| omp | Set `mcpServers.acporter.args` in `~/.omp/agent/mcp.json` to `["stdio-bridge", "--fleet", "core"]`. | `acporter setup omp --fleet core --verify` |
+| dsh (`acp`) | Set `mcp-acporter` `config.args` in `~/.dsh/profiles/acp/cordis.patch.yml` to `["stdio-bridge", "--fleet", "core"]`. | `acporter setup dsh --profile acp --fleet core --verify` |
+| droid | Keep `mcpServers.acporter.args` in `~/.factory/mcp.json` at `["stdio-bridge", "--fleet", "droid"]` without changing sibling JSON; do not run `droid mcp add`. | `acporter setup droid --fleet droid --verify` |
+| Codex | Keep `[mcp_servers.acporter]` `args` in `~/.codex/config.toml` at `["stdio-bridge", "--fleet", "codex"]`, preserving `env` and `tool_timeout_sec = 1865`. | `acporter setup codex --fleet codex --verify` |
+
+Update any host skill instructions (such as `agy`'s `dsh-swarm-subagents/SKILL.md`) within the same approved edit window and backup procedure so callers dispatch the concise core `agent` names instead of legacy `z-*` roles.
 
 ### Seed selection proof
 
-Run the probes from one disposable workspace. Use the approved installed registry from steps 9 and 10. Run the unscoped command once per seeded role with `role` set to the catalog name. This verifies that the unscoped launch selects dsh.
+Run serial probes with an outer deadline in one disposable workspace against the installed registry from steps 9 and 10. Run once per core agent:
 
 ```sh
-acporter --json spawn --agent "$role" 'Reply with the single word OK. Do not use tools.'
+acporter --json spawn --fleet core --agent "$agent" 'Reply with the single word OK. Do not use tools.'
 ```
 
-Require a successful ACP-confirmed launch with the configured selections for each probe. For each returned `handle`, use `acporter --json status "$handle"` from the same workspace. Require the expected `agent` and `source = "dsh"`. Record the dsh model as `not requested`. A `null` status model alone does not indicate refusal.
+Require ACP-confirmed selection completion before the prompt on all eight launches (`review-arch`, `review-design`, `review-code`, `review-common`, `coder`, `debugger`, `architect`, `scout`). Check `acporter --json agents --fleet core` for `readOnly` (`true` on the four `review-*` entries, `false` on the four general workers), and run `acporter --json status "$handle"` from the same workspace to verify expected `agent` and `source` (`codex` or `fx-worker`). A `null` status model is valid when authenticated ACP selection evidence confirmed the expected model. Close every returned handle with `acporter close "$handle"` on success, failure, or interruption.
 
-Close every returned handle with `acporter close "$handle"`, even on a mismatch. A complete seed has 13 successful dsh probes. Report the four omitted droid bindings, other omissions, and unverified selections.
+Compare exact source and agent inventories for `core`, `codex`, `droid`, and `dsh-ctl` via `acporter --json agents --fleet <name>`. Confirm `not_in_fleet` before starting a worker when spawning a reviewer on `--fleet codex` and when spawning a managed `wf-*` agent on `--fleet core`. Verify one raw `dsh` role launch (`acporter --json spawn --fleet core --role <name> dsh ...`) and close the handle.
 
-If a provider refuses a selection, report the refusal and the binding. Do not accept the failed rollout. Apply steps 11 and 12. After verified recovery, remove the refused binding in one corrected installation round, starting with a new private candidate and fresh approval. Omit and report any role or alias left without a valid binding. Repeat verification on the corrected rollout. If the corrected round fails, recover and report the blocker.
+Verify catalog dispatch from `agy` and `droid` (passing the named lens in the prompt on the bodyless reviewer path when applicable), and confirm `dsh-ctl` managed catalog and workflow launcher still select their recorded bindings. If a controller or analyst check is unavailable, report it as unverified; a CLI spawn or setup check is not equivalent controller evidence.
 
-To verify the droid controller path, call `acp_spawn` from a droid controller session with `agent = "z-coder"`. Use the same harmless prompt. Require a live `acp_telemetry` snapshot from an analyst host to show the selected agent before closing the session. If the controller or analyst check is unavailable, report it as unverified. A CLI spawn or setup check is not equivalent evidence.
+On any failure, close probe handles and restore only owned unchanged writes in reverse order per steps 11 and 12. Verify recovery separately without a blind second restart, and retain private backups through verified rollout or recovery and the agreed recovery window.
