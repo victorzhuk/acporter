@@ -1,5 +1,6 @@
 //! ACP v1 client over one worker's stdin and stdout.
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -99,6 +100,27 @@ pub struct SessionStarted<'a> {
     pub source: &'a str,
     pub agent: Option<&'a str>,
     pub model: Option<&'a str>,
+}
+
+/// One active control option of the worker's final session state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveOption {
+    pub control_id: String,
+    pub value: String,
+    pub name: Option<String>,
+}
+
+/// The startup selections a session opened with. Every slot stays `None`
+/// unless the final state names exactly one control of that id and one
+/// active option for it, or an applied selection whose value stayed
+/// current carries the name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupIdentity {
+    pub model: Option<ActiveOption>,
+    pub role: Option<ActiveOption>,
+    pub provider: Option<ActiveOption>,
+    pub effort: Option<ActiveOption>,
+    pub mode: Option<ActiveOption>,
 }
 
 pub trait TurnSink {
@@ -385,54 +407,56 @@ impl Agent {
 
     /// Opens the session and, when `role` is set, selects it from the
     /// advertised configuration and confirms the applied value before
-    /// returning; the caller must not prompt after a refusal. The model
-    /// half names the selection only when the confirming config id is
-    /// `model`.
+    /// returning; the caller must not prompt after a refusal. The
+    /// returned identity resolves every slot from the final control
+    /// state.
     pub fn new_session_with_role(
         &self,
         cwd: &Path,
         role: Option<&str>,
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(String, Option<String>), AcpError> {
+    ) -> Result<(String, StartupIdentity), AcpError> {
         self.reset_session_state();
         let deadline = Instant::now() + timeout;
         let params = json!({
             "cwd": cwd.to_string_lossy(),
             "mcpServers": [],
         });
-        let result = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
-        match result["sessionId"].as_str() {
-            Some(id) if !id.is_empty() => {
-                let mut model = None;
-                if let Some(role) = role {
-                    let (config, value) =
-                        advertised_role(&result, role).ok_or(AcpError::Protocol {
-                            reason: "requested role unavailable",
-                        })?;
-                    let params = json!({"sessionId": id, "configId": config, "value": value});
-                    let applied = self.exchange(
-                        "session/set_config_option",
-                        params,
-                        &mut PassSink,
-                        deadline.saturating_duration_since(Instant::now()),
-                        cancelled,
-                    )?;
-                    if !role_confirmed(&applied, config, value) {
-                        return Err(AcpError::Protocol {
-                            reason: "requested role was not confirmed",
-                        });
-                    }
-                    if config == "model" {
-                        model = Some(role.to_owned());
-                    }
-                }
-                Ok((id.to_string(), model))
-            }
-            _ => Err(AcpError::Protocol {
+        let mut state = self.exchange("session/new", params, &mut PassSink, timeout, cancelled)?;
+        let id = state["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(AcpError::Protocol {
                 reason: "session id",
-            }),
+            })?
+            .to_owned();
+        let mut explicit = BTreeMap::new();
+        if let Some(role) = role {
+            let (config, option, ambiguous) =
+                advertised_role(&state, role).ok_or(AcpError::Protocol {
+                    reason: "requested role unavailable",
+                })?;
+            let value = Value::String(option.value.clone());
+            let applied = [(config.clone(), value.clone())];
+            let params = json!({"sessionId": &id, "configId": &config, "value": value});
+            state = self.exchange(
+                "session/set_config_option",
+                params,
+                &mut PassSink,
+                deadline.saturating_duration_since(Instant::now()),
+                cancelled,
+            )?;
+            if !bundle_confirmed(&state, &applied) {
+                return Err(AcpError::Protocol {
+                    reason: "requested role was not confirmed",
+                });
+            }
+            if !ambiguous {
+                explicit.insert(config, option);
+            }
         }
+        Ok((id, resolve_startup_identity(&state, &explicit)))
     }
 
     /// Opens the session and applies `bundle` to the advertised controls in
@@ -440,6 +464,8 @@ impl Agent {
     /// selections share one startup deadline. `body` travels as one
     /// `systemPrompt` text block on the creation request itself; a
     /// worker rejection of that request reports its numeric code alone.
+    /// The returned identity resolves every slot from the final control
+    /// state.
     pub fn new_session_with_bundle(
         &self,
         cwd: &Path,
@@ -447,7 +473,7 @@ impl Agent {
         body: Option<&str>,
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(String, Option<String>), AcpError> {
+    ) -> Result<(String, StartupIdentity), AcpError> {
         self.reset_session_state();
         let deadline = Instant::now() + timeout;
         let mut params = json!({
@@ -459,8 +485,7 @@ impl Agent {
         }
         // Only a body-bearing session creation reports a worker rejection
         // by its numeric code; every later refusal keeps its own mapping.
-        let result = match self.exchange("session/new", params, &mut PassSink, timeout, cancelled)
-        {
+        let result = match self.exchange("session/new", params, &mut PassSink, timeout, cancelled) {
             Ok(result) => result,
             Err(AcpError::Rpc { code, .. }) if body.is_some() => {
                 return Err(AcpError::SessionRejected { code });
@@ -474,11 +499,11 @@ impl Agent {
         };
         let id = id.to_owned();
         let mut state = result;
-        let mut model = None;
+        let mut explicit: BTreeMap<String, ActiveOption> = BTreeMap::new();
         let mut applied: Vec<(String, Value)> = Vec::with_capacity(bundle.len());
         for selection in bundle {
             let matched = advertised_selection(&state, selection)?;
-            let value = Value::String(matched.value);
+            let value = Value::String(matched.value.clone());
             let params = json!({
                 "sessionId": &id,
                 "configId": selection.id,
@@ -491,9 +516,14 @@ impl Agent {
                 deadline.saturating_duration_since(Instant::now()),
                 cancelled,
             )?;
-            if selection.id == "model" {
-                model = matched.name;
-            }
+            explicit.insert(
+                selection.id.clone(),
+                ActiveOption {
+                    control_id: selection.id.clone(),
+                    value: matched.value,
+                    name: matched.name,
+                },
+            );
             applied.push((selection.id.clone(), value));
         }
         if !bundle_confirmed(&state, &applied) {
@@ -501,7 +531,7 @@ impl Agent {
                 reason: "requested selection was not confirmed",
             });
         }
-        Ok((id, model))
+        Ok((id, resolve_startup_identity(&state, &explicit)))
     }
 
     pub fn prompt(
@@ -1310,15 +1340,17 @@ mod tests {
             !session_capability(&json!({"session": {"systemPrompt": {}}}), 1, "systemPrompt"),
             "another capability root does not count"
         );
+        assert!(!session_capability(
+            &json!({"sessionCapabilities": {"systemPrompt": null}}),
+            1,
+            "systemPrompt"
+        ));
         assert!(
             !session_capability(
-                &json!({"sessionCapabilities": {"systemPrompt": null}}),
-                1,
+                &json!({"sessionCapabilities": {"systemPrompt": {}}}),
+                2,
                 "systemPrompt"
-            )
-        );
-        assert!(
-            !session_capability(&json!({"sessionCapabilities": {"systemPrompt": {}}}), 2, "systemPrompt"),
+            ),
             "an unimplemented version advertises nothing"
         );
     }
@@ -1495,13 +1527,9 @@ mod tests {
             let session_id = session_id.clone();
             move || {
                 agent
-                    .prompt(
-                        &session_id,
-                        "await-cancel",
-                        &mut PassSink,
-                        timeout,
-                        &|| false,
-                    )
+                    .prompt(&session_id, "await-cancel", &mut PassSink, timeout, &|| {
+                        false
+                    })
                     .expect("prompt answers cancelled")
             }
         })
@@ -1567,9 +1595,8 @@ fn usage_update(update: &Value) -> Option<TurnUsage> {
 fn cost_of(value: &Value) -> Option<Cost> {
     let currency = value.get("currency")?.as_str()?;
     let amount = value.get("amount")?.as_number()?.clone();
-    let valid = !currency.is_empty()
-        && currency.len() <= 64
-        && !currency.chars().any(char::is_control);
+    let valid =
+        !currency.is_empty() && currency.len() <= 64 && !currency.chars().any(char::is_control);
     valid.then_some(Cost {
         amount,
         currency: currency.to_owned(),
@@ -1595,16 +1622,6 @@ fn negotiated_version(result: &Value) -> Result<u64, AcpError> {
     Err(AcpError::ProtocolVersion {
         requested: PROTOCOL_VERSION,
         returned,
-    })
-}
-
-/// The reply confirms the selection only when the applied config
-/// reports the requested config id with the requested value current.
-fn role_confirmed(response: &Value, config: &str, value: &Value) -> bool {
-    response["configOptions"].as_array().is_some_and(|options| {
-        options
-            .iter()
-            .any(|option| option["id"] == *config && option["currentValue"] == *value)
     })
 }
 
@@ -1638,10 +1655,7 @@ fn advertised_selection(state: &Value, selection: &Selection) -> Result<Matched,
     let mut matching = control["options"]
         .as_array()
         .into_iter()
-        .flatten()
-        .flat_map(|option| {
-            std::iter::once(option).chain(option["options"].as_array().into_iter().flatten())
-        })
+        .flat_map(|options| leaf_options(options))
         .filter(|option| match &selection.pick {
             Pick::Name(name) => option["name"].as_str() == Some(name.as_str()),
             Pick::Value(value) => option["value"].as_str() == Some(value.as_str()),
@@ -1682,57 +1696,204 @@ fn bundle_confirmed(state: &Value, applied: &[(String, Value)]) -> bool {
     })
 }
 
-/// The advertised selection for `role`: the exact value in the `role`
-/// config options first, then the requested name among the `model`
-/// config options - the `@meta` group first, then exact flat model
-/// names as advertised. Only non-empty string values qualify; `mode`
-/// and `thought_level` options never qualify.
-fn advertised_role<'a>(session: &'a Value, role: &str) -> Option<(&'a str, &'a Value)> {
-    let controls = session["configOptions"].as_array()?;
-    for control in controls {
-        if control["id"] == "role" {
-            for option in control["options"].as_array().into_iter().flatten() {
-                if option["value"].as_str() == Some(role) {
-                    return Some(("role", &option["value"]));
-                }
-            }
-        }
+/// The advertised selection for `role`: the exact value among the
+/// `role` control's leaf options first - flat or grouped - then the
+/// requested name among the `model` control's leaf options, the
+/// `@meta` groups first and the flat entries after. The first valid
+/// option of the winning tier travels with the owning config id and a
+/// flag for whether that tier matched more than once: startup
+/// confirmation and refusal rules never change on ambiguity, but an
+/// ambiguous tier must not publish fallback provenance. Only non-empty
+/// string values qualify; `mode` and `thought_level` options never
+/// qualify.
+fn advertised_role(session: &Value, role: &str) -> Option<(String, ActiveOption, bool)> {
+    if role.is_empty() {
+        return None;
     }
-    let models = controls.iter().find(|control| control["id"] == "model")?;
-    let options = models["options"].as_array()?;
+    let controls = session["configOptions"].as_array()?;
     let named = |option: &Value| {
         option["name"].as_str() == Some(role)
             && option["value"]
                 .as_str()
                 .is_some_and(|value| !value.is_empty())
     };
-    for group in options.iter().filter(|group| group["group"] == "@meta") {
-        let Some(grouped) = group["options"].as_array() else {
-            continue;
-        };
-        if let Some(option) = grouped.iter().find(|option| named(option)) {
-            return Some(("model", &option["value"]));
-        }
-    }
-    let flat = options
+    let resolved = |control_id: &str, option: &Value| {
+        Some((
+            control_id.to_owned(),
+            ActiveOption {
+                control_id: control_id.to_owned(),
+                value: option["value"].as_str()?.to_owned(),
+                name: option["name"].as_str().map(str::to_owned),
+            },
+        ))
+    };
+    let mut role_values = controls
         .iter()
-        .find(|option| option.get("group").is_none() && named(option))?;
-    Some(("model", &flat["value"]))
+        .filter(|control| control["id"] == "role")
+        .filter_map(|control| control["options"].as_array())
+        .flat_map(|options| leaf_options(options))
+        .filter(|option| option["value"].as_str() == Some(role));
+    if let Some(option) = role_values.next() {
+        let ambiguous = role_values.next().is_some();
+        let (control_id, active) = resolved("role", option)?;
+        return Some((control_id, active, ambiguous));
+    }
+    let models = controls.iter().find(|control| control["id"] == "model")?;
+    let options = models["options"].as_array()?;
+    let mut meta = options
+        .iter()
+        .filter(|group| group["group"] == "@meta")
+        .filter_map(|group| group["options"].as_array())
+        .flatten()
+        .filter(|option| named(option));
+    if let Some(option) = meta.next() {
+        let ambiguous = meta.next().is_some();
+        let (control_id, active) = resolved("model", option)?;
+        return Some((control_id, active, ambiguous));
+    }
+    let mut flat = options
+        .iter()
+        .filter(|option| {
+            option.get("group").is_none() && option.get("options").is_none() && named(option)
+        });
+    let option = flat.next()?;
+    let ambiguous = flat.next().is_some();
+    let (control_id, active) = resolved("model", option)?;
+    Some((control_id, active, ambiguous))
+}
+
+/// The control ids every effort control may advertise under.
+const EFFORT_CONTROLS: [&str; 3] = ["effort", "reasoning_effort", "thought_level"];
+
+/// Resolves the startup identity from the final control state: every
+/// slot names the single control of its id with the one matching active
+/// option, and effort additionally accepts exactly one recognized
+/// control. Without advertised options, an applied selection whose
+/// value stayed current carries the slot.
+fn resolve_startup_identity(
+    state: &Value,
+    explicit: &BTreeMap<String, ActiveOption>,
+) -> StartupIdentity {
+    StartupIdentity {
+        model: resolve_control(state, "model", explicit),
+        role: resolve_control(state, "role", explicit),
+        provider: resolve_control(state, "provider", explicit),
+        effort: sole_control(state, &EFFORT_CONTROLS)
+            .and_then(|id| resolve_control(state, id, explicit)),
+        mode: resolve_control(state, "mode", explicit),
+    }
+}
+
+/// The one control whose id is in `ids`; any other count is `None`.
+fn sole_control<'a>(state: &'a Value, ids: &[&str]) -> Option<&'a str> {
+    let mut matching = state["configOptions"]
+        .as_array()?
+        .iter()
+        .filter_map(|control| control["id"].as_str().filter(|id| ids.contains(id)));
+    let id = matching.next()?;
+    matching.next().is_none().then_some(id)
+}
+
+/// The active option of `control_id` in `state`: exactly one control of
+/// the id, a non-empty current value, and either one leaf option
+/// matching the value or an applied selection whose value stayed
+/// current. Missing, ambiguous, or mistyped options leave `None`.
+fn resolve_control(
+    state: &Value,
+    control_id: &str,
+    explicit: &BTreeMap<String, ActiveOption>,
+) -> Option<ActiveOption> {
+    let controls = state["configOptions"].as_array()?;
+    let mut same_id = controls
+        .iter()
+        .filter(|control| control["id"].as_str() == Some(control_id));
+    let control = same_id.next()?;
+    if same_id.next().is_some() {
+        return None;
+    }
+    let current = control["currentValue"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    match control.get("options") {
+        Some(Value::Array(options)) => {
+            let mut matching =
+                leaf_options(options).filter(|option| option["value"].as_str() == Some(current));
+            let option = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            Some(ActiveOption {
+                control_id: control_id.to_owned(),
+                value: current.to_owned(),
+                name: option["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+            })
+        }
+        None | Some(Value::Null) => explicit
+            .get(control_id)
+            .filter(|applied| applied.value == current)
+            .cloned(),
+        Some(_) => None,
+    }
+}
+
+/// The leaf options of one control's option list: a group entry's
+/// children replace the entry, every other entry stays itself.
+fn leaf_options(options: &[Value]) -> impl Iterator<Item = &Value> {
+    options.iter().flat_map(|entry| {
+        entry["options"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(entry))
+    })
 }
 
 #[cfg(test)]
 mod role_tests {
     use super::*;
 
+    fn option(
+        control_id: &str,
+        value: &str,
+        name: Option<&str>,
+    ) -> Option<(String, ActiveOption, bool)> {
+        Some((
+            control_id.to_owned(),
+            ActiveOption {
+                control_id: control_id.to_owned(),
+                value: value.to_owned(),
+                name: name.map(str::to_owned),
+            },
+            false,
+        ))
+    }
+
+    fn ambiguous_option(
+        control_id: &str,
+        value: &str,
+        name: Option<&str>,
+    ) -> Option<(String, ActiveOption, bool)> {
+        let mut resolved = option(control_id, value, name)?;
+        resolved.2 = true;
+        Some(resolved)
+    }
+
     #[test]
-    fn verifies_the_confirmed_config_and_value() {
+    fn a_single_current_selection_confirms() {
         let response = json!({"configOptions":[{"id":"role","currentValue":"standard"}]});
-        assert!(!role_confirmed(&response, "role", &json!("z-architect")));
-        assert!(role_confirmed(&response, "role", &json!("standard")));
-        assert!(!role_confirmed(&json!({}), "role", &json!("standard")));
+        let applied = [("role".to_owned(), json!("standard"))];
+        assert!(bundle_confirmed(&response, &applied));
+        let changed = [("role".to_owned(), json!("z-architect"))];
+        assert!(!bundle_confirmed(&response, &changed));
+        assert!(!bundle_confirmed(&json!({}), &applied));
         let model = json!({"configOptions":[{"id":"model","currentValue":"opaque"}]});
-        assert!(role_confirmed(&model, "model", &json!("opaque")));
-        assert!(!role_confirmed(&model, "role", &json!("opaque")));
+        assert!(bundle_confirmed(
+            &model,
+            &[("model".to_owned(), json!("opaque"))]
+        ));
+        assert!(!bundle_confirmed(&model, &changed));
     }
 
     #[test]
@@ -1757,15 +1918,15 @@ mod role_tests {
         ]});
         assert_eq!(
             advertised_role(&session, "z-architect"),
-            Some(("role", &json!("z-architect")))
+            option("role", "z-architect", Some("Architect"))
         );
         assert_eq!(
             advertised_role(&session, "architect"),
-            Some(("model", &json!("opaque")))
+            option("model", "opaque", Some("architect"))
         );
         assert_eq!(
             advertised_role(&session, "Gemini 3.8 Flash"),
-            Some(("model", &json!("gemini-3.8-flash")))
+            option("model", "gemini-3.8-flash", Some("Gemini 3.8 Flash"))
         );
         assert_eq!(advertised_role(&session, "gemini-3.8-flash"), None);
         assert_eq!(advertised_role(&session, "Opaque Value"), None);
@@ -1777,6 +1938,290 @@ mod role_tests {
             {"id":"mode","currentValue":"agent-full-access"}
         ]});
         assert_eq!(advertised_role(&modes, "agent-full-access"), None);
+    }
+
+    #[test]
+    fn an_empty_role_resolves_nothing() {
+        let session = json!({"configOptions": [
+            {"id":"role","options":[{"value":"","name":"Empty"}]}
+        ]});
+        assert_eq!(advertised_role(&session, ""), None);
+    }
+
+    #[test]
+    fn a_grouped_role_value_resolves_from_the_role_control() {
+        let session = json!({"configOptions": [
+            {"id":"role","options":[
+                {"name":"Modes","options":[
+                    {"value":"z-architect","name":"Architect"},
+                    {"value":"standard","name":"Standard"}
+                ]}
+            ]},
+            {"id":"model","options":[
+                {"name":"Gemini 3.8 Flash","value":"gemini-3.8-flash"}
+            ]}
+        ]});
+        assert_eq!(
+            advertised_role(&session, "z-architect"),
+            option("role", "z-architect", Some("Architect"))
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_grouped_role_value_selects_its_first_leaf() {
+        let session = json!({"configOptions": [
+            {"id":"role","options":[
+                {"name":"Modes","options":[
+                    {"value":"z-architect","name":"First"},
+                    {"value":"z-architect","name":"Second"}
+                ]}
+            ]},
+            {"id":"model","options":[
+                {"group":"@meta","options":[
+                    {"name":"z-architect","value":"must-not-match"}
+                ]}
+            ]}
+        ]});
+        assert_eq!(
+            advertised_role(&session, "z-architect"),
+            ambiguous_option("role", "z-architect", Some("First")),
+            "the ambiguous tier selects its first leaf and never reaches the model tier"
+        );
+    }
+
+    #[test]
+    fn a_unique_meta_name_precedes_a_same_named_flat_model() {
+        let session = json!({"configOptions": [
+            {"id":"model","options":[
+                {"group":"@meta","options":[{"name":"architect","value":"meta"}]},
+                {"name":"architect","value":"flat"}
+            ]}
+        ]});
+        assert_eq!(
+            advertised_role(&session, "architect"),
+            option("model", "meta", Some("architect"))
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_meta_name_selects_without_falling_through() {
+        let session = json!({"configOptions": [
+            {"id":"model","options":[
+                {"group":"@meta","options":[{"name":"architect","value":"one"}]},
+                {"group":"@meta","options":[{"name":"architect","value":"two"}]},
+                {"name":"architect","value":"flat"}
+            ]}
+        ]});
+        assert_eq!(
+            advertised_role(&session, "architect"),
+            ambiguous_option("model", "one", Some("architect"))
+        );
+    }
+
+    #[test]
+    fn a_non_meta_grouped_leaf_is_not_a_flat_model_name() {
+        let session = json!({"configOptions": [
+            {"id":"model","options":[
+                {"group":"speed","options":[{"name":"architect","value":"slow"}]},
+                {"name":"Other","value":"other"}
+            ]}
+        ]});
+        assert_eq!(advertised_role(&session, "architect"), None);
+    }
+
+    #[test]
+    fn an_ambiguous_flat_name_selects_its_first_leaf() {
+        let session = json!({"configOptions": [
+            {"id":"model","options":[
+                {"name":"architect","value":"one"},
+                {"name":"architect","value":"two"}
+            ]}
+        ]});
+        assert_eq!(
+            advertised_role(&session, "architect"),
+            ambiguous_option("model", "one", Some("architect"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn option(control_id: &str, value: &str, name: Option<&str>) -> Option<ActiveOption> {
+        Some(ActiveOption {
+            control_id: control_id.to_owned(),
+            value: value.to_owned(),
+            name: name.map(str::to_owned),
+        })
+    }
+
+    fn explicit(id: &str, value: &str, name: Option<&str>) -> BTreeMap<String, ActiveOption> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            id.to_owned(),
+            ActiveOption {
+                control_id: id.to_owned(),
+                value: value.to_owned(),
+                name: name.map(str::to_owned),
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn defaults_resolve_from_the_final_state() {
+        let state = json!({"configOptions": [
+            {"id":"model","currentValue":"gemini-3.8-flash","options":[
+                {"name":"Gemini 3.8 Flash","value":"gemini-3.8-flash"},
+                {"name":"Other","value":"other"}
+            ]},
+            {"id":"mode","currentValue":"read-only","options":[
+                {"name":"Read-only","value":"read-only"}
+            ]}
+        ]});
+        let startup = resolve_startup_identity(&state, &BTreeMap::new());
+        assert_eq!(
+            startup.model,
+            option("model", "gemini-3.8-flash", Some("Gemini 3.8 Flash"))
+        );
+        assert_eq!(startup.mode, option("mode", "read-only", Some("Read-only")));
+        assert_eq!(startup.role, None);
+        assert_eq!(startup.provider, None);
+        assert_eq!(startup.effort, None);
+    }
+
+    #[test]
+    fn grouped_options_flatten_for_the_matching_leaf() {
+        let state = json!({"configOptions": [
+            {"id":"provider","currentValue":"a","options":[
+                {"group":"@meta","options":[
+                    {"name":"Alpha","value":"a"},
+                    {"name":"Beta","value":"b"}
+                ]},
+                {"name":"Flat","value":"f"}
+            ]}
+        ]});
+        let startup = resolve_startup_identity(&state, &BTreeMap::new());
+        assert_eq!(startup.provider, option("provider", "a", Some("Alpha")));
+    }
+
+    #[test]
+    fn a_current_value_matching_two_leaves_stays_unresolved() {
+        let state = json!({"configOptions": [
+            {"id":"model","currentValue":"same","options":[
+                {"name":"First","value":"same"},
+                {"name":"Second","value":"same"}
+            ]}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).model,
+            None
+        );
+    }
+
+    #[test]
+    fn a_duplicated_control_stays_unresolved() {
+        let state = json!({"configOptions": [
+            {"id":"model","currentValue":"a","options":[{"name":"A","value":"a"}]},
+            {"id":"model","currentValue":"a","options":[{"name":"A","value":"a"}]}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).model,
+            None
+        );
+    }
+
+    #[test]
+    fn an_empty_current_value_stays_unresolved() {
+        let state = json!({"configOptions": [
+            {"id":"model","currentValue":"","options":[{"name":"A","value":"a"}]}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).model,
+            None
+        );
+    }
+
+    #[test]
+    fn omitted_options_fall_back_to_the_applied_selection() {
+        let state = json!({"configOptions": [
+            {"id":"model","currentValue":"opaque"},
+            {"id":"role","currentValue":"standard"}
+        ]});
+        let startup = resolve_startup_identity(&state, &explicit("model", "opaque", Some("Fast")));
+        assert_eq!(startup.model, option("model", "opaque", Some("Fast")));
+        assert_eq!(startup.role, None, "no applied selection, no fallback");
+        let drifted = resolve_startup_identity(&state, &explicit("model", "other", Some("Fast")));
+        assert_eq!(drifted.model, None, "a moved value drops the fallback");
+    }
+
+    #[test]
+    fn a_null_options_field_falls_back_like_an_omitted_one() {
+        let state = json!({"configOptions": [
+            {"id":"mode","currentValue":"read-only","options": null}
+        ]});
+        let startup = resolve_startup_identity(&state, &explicit("mode", "read-only", None));
+        assert_eq!(startup.mode, option("mode", "read-only", None));
+    }
+
+    #[test]
+    fn a_mistyped_options_field_stays_unresolved() {
+        let state = json!({"configOptions": [
+            {"id":"model","currentValue":"a","options": {"name": "A", "value": "a"}}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).model,
+            None
+        );
+    }
+
+    #[test]
+    fn one_recognized_effort_control_resolves() {
+        let state = json!({"configOptions": [
+            {"id":"reasoning_effort","currentValue":"high","options":[
+                {"name":"High","value":"high"}
+            ]}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).effort,
+            option("reasoning_effort", "high", Some("High"))
+        );
+    }
+
+    #[test]
+    fn two_recognized_effort_controls_stay_unresolved() {
+        let state = json!({"configOptions": [
+            {"id":"effort","currentValue":"high","options":[{"name":"High","value":"high"}]},
+            {"id":"reasoning_effort","currentValue":"high","options":[{"name":"High","value":"high"}]}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).effort,
+            None
+        );
+    }
+
+    #[test]
+    fn a_duplicated_effort_control_id_stays_unresolved() {
+        let state = json!({"configOptions": [
+            {"id":"thought_level","currentValue":"high","options":[{"name":"High","value":"high"}]},
+            {"id":"thought_level","currentValue":"high","options":[{"name":"High","value":"high"}]}
+        ]});
+        assert_eq!(
+            resolve_startup_identity(&state, &BTreeMap::new()).effort,
+            None
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_control_id_never_resolves() {
+        let state = json!({"configOptions": [
+            {"id":"verbosity","currentValue":"high","options":[{"name":"High","value":"high"}]}
+        ]});
+        let startup = resolve_startup_identity(&state, &BTreeMap::new());
+        assert_eq!(startup.effort, None);
+        assert_eq!(startup.model, None);
+        assert_eq!(startup.mode, None);
     }
 }
 
@@ -1883,6 +2328,35 @@ mod selection_tests {
         ]}]});
         assert!(matches!(
             advertised_selection(&state, &named("mode", "Same")),
+            Err(AcpError::Protocol {
+                reason: "the selection is ambiguous"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_name_matching_a_group_and_its_child_selects_only_the_child() {
+        let state = json!({"configOptions": [{"id": "model", "options": [
+            {"name": "Gemini 3.8 Flash", "options": [
+                {"name": "Gemini 3.8 Flash", "value": "gemini-3-8-flash"}
+            ]}
+        ]}]});
+        assert_eq!(
+            advertised_selection(&state, &named("model", "Gemini 3.8 Flash"))
+                .unwrap()
+                .value,
+            "gemini-3-8-flash"
+        );
+    }
+
+    #[test]
+    fn a_name_across_two_groups_is_ambiguous() {
+        let state = json!({"configOptions": [{"id": "model", "options": [
+            {"group": "@meta", "options": [{"name": "Same", "value": "one"}]},
+            {"group": "other", "options": [{"name": "Same", "value": "two"}]}
+        ]}]});
+        assert!(matches!(
+            advertised_selection(&state, &named("model", "Same")),
             Err(AcpError::Protocol {
                 reason: "the selection is ambiguous"
             })

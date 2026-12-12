@@ -67,7 +67,7 @@ pub struct Source {
 
 /// How one config selection is advertised: an exact display name or an
 /// exact value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pick {
     Name(String),
     Value(String),

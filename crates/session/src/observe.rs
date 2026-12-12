@@ -118,6 +118,17 @@ pub enum PermissionOutcome {
     Other,
 }
 
+/// The approved identity labels one worker started with; every slot
+/// stays `None` until local approval confirms it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerIdentity {
+    pub model: Option<String>,
+    pub role: Option<String>,
+    pub provider: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+}
+
 /// One content-free fact about a supervised session. No fact carries a
 /// handle, a tool call id, a title, a prompt, an answer or stop reason
 /// text.
@@ -139,7 +150,8 @@ pub enum Fact {
     Ready {
         worker: WorkerId,
         elapsed: Duration,
-        model: Option<String>,
+        identity: WorkerIdentity,
+        read_only: bool,
     },
     TurnBegan {
         worker: WorkerId,

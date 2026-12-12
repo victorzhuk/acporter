@@ -687,9 +687,24 @@ fn board_live_workspace_and_all_views_keep_mcp_status_scoped() {
     pty.resize(120, 40);
     screen.resize(120, 40);
     let wide = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
+        let text = screen.text();
+        text.contains("ROLE") && text.contains(&format!("Worker {id_a}"))
+    });
+    assert!(
+        wide,
+        "the wide view adds identity columns and the split inspector: {}",
+        screen.text()
+    );
+    press(&pty, b"p");
+    let hidden = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
         screen.text().contains("MEM")
     });
-    assert!(wide, "the wide view returns: {}", screen.text());
+    assert!(
+        hidden,
+        "hiding the inspector widens the table: {}",
+        screen.text()
+    );
+    press(&pty, b"p");
     press(&pty, b"h");
     let history = wait_screen(&pty, &mut screen, Duration::from_secs(5), |text| {
         text.contains(&format!("History  {label_a}  all sources"))
@@ -871,7 +886,6 @@ fn board_live_restart_keeps_history_and_replaces_rows() {
     assert_no_handle(&mut screen, &pty, "the seeded view");
 
     press(&pty, b"\t");
-    press(&pty, b"\r");
     let detail = wait_screen(&pty, &mut screen, Duration::from_secs(5), |text| {
         text.contains("detector runtime")
             && text.contains("rule permission_deadline")
@@ -1039,13 +1053,15 @@ fn board_live_control_keys_drive_the_workspace_worker() {
     assert!(ready, "the workspace board connects: {}", screen.text());
     assert_no_handle(&mut screen, &pty, "the live view");
 
-    press(&pty, b"\r");
     let detail = wait_screen(&pty, &mut screen, Duration::from_secs(5), |text| {
         text.contains(&format!("Worker {id}"))
-            && text.contains("k kill  i interrupt  m message  Esc back  q quit")
     });
-    assert!(detail, "the control detail renders: {}", screen.text());
-    assert_no_handle(&mut screen, &pty, "the detail view");
+    assert!(
+        detail,
+        "the split inspector shows the selected worker: {}",
+        screen.text()
+    );
+    assert_no_handle(&mut screen, &pty, "the inspector view");
 
     press(&pty, b"m");
     let editor = wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
@@ -1117,7 +1133,7 @@ fn board_live_control_keys_drive_the_workspace_worker() {
         wait_screen(&pty, &mut screen, Duration::from_secs(3), |text| {
             !text.contains("Kill worker")
         }),
-        "a declined kill keeps the detail: {}",
+        "a declined kill keeps the row: {}",
         screen.text()
     );
     press(&pty, b"k");
@@ -1133,7 +1149,6 @@ fn board_live_control_keys_drive_the_workspace_worker() {
         text.contains("closed")
     });
     assert!(closed, "the kill notes its outcome: {}", screen.text());
-    press(&pty, b"\x1b");
     let gone = wait_board(&pty, &mut screen, Duration::from_secs(15), |screen| {
         numeric_rows(screen) == 0
     });
@@ -1156,5 +1171,108 @@ fn board_live_control_keys_drive_the_workspace_worker() {
             "the killed worker unit stops"
         );
     }
+    quit_restored(&mut pty);
+}
+
+/// P4: the state filter cycles the flat table; an empty table refuses the
+/// direct worker controls while the filter bar stays available, and the
+/// cycle restores the row and the inspector.
+#[ignore]
+#[test]
+fn board_live_state_filter_cycles_and_empty_table_refuses_controls() {
+    require_prerequisites();
+    let base = private_dir();
+    let a = base.path().join("a/proj");
+    fs::create_dir_all(&a).expect("workspace a is created");
+    let label_a = label_of(&a);
+    let daemon = Daemon::start(&[], &[], &[]);
+    let mut client = daemon.client();
+    let (handle, id, action) = waiting_worker(&daemon, &a, &mut client);
+
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+    let (mut pty, mut screen) = board_pty(&daemon, &exe, &a, &[]);
+    let ready = wait_board(&pty, &mut screen, Duration::from_secs(15), |screen| {
+        let text = screen.text();
+        text.contains(&format!("acporter board  {label_a}  connected"))
+            && row_of(screen, id).is_some_and(|row| row.contains("waiting"))
+    });
+    assert!(ready, "the workspace board connects: {}", screen.text());
+    assert_no_handle(&mut screen, &pty, "the live view");
+
+    press(&pty, b"f");
+    let active = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
+        let text = screen.text();
+        text.contains("filters") && row_of(screen, id).is_some()
+    });
+    assert!(
+        active,
+        "the waiting worker stays active: {}",
+        screen.text()
+    );
+    press(&pty, b"f");
+    let waiting = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
+        let text = screen.text();
+        text.contains("filters") && row_of(screen, id).is_some()
+    });
+    assert!(
+        waiting,
+        "the waiting filter keeps the permission wait: {}",
+        screen.text()
+    );
+
+    press(&pty, b"f");
+    let empty = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
+        let text = screen.text();
+        numeric_rows(screen) == 0 && !text.contains(&format!("Worker {id}"))
+    });
+    assert!(
+        empty,
+        "the busy filter empties the table and the inspector: {}",
+        screen.text()
+    );
+    for key in ["k", "i", "m"] {
+        press(&pty, key.as_bytes());
+        let refused = wait_board(&pty, &mut screen, Duration::from_secs(2), |screen| {
+            let text = screen.text();
+            !text.contains("Kill worker") && !text.contains("message: ")
+        });
+        assert!(
+            refused,
+            "the empty table refuses the {key} control: {}",
+            screen.text()
+        );
+    }
+
+    press(&pty, b"f");
+    let idle = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
+        let text = screen.text();
+        text.contains("filters") && numeric_rows(screen) == 0
+    });
+    assert!(
+        idle,
+        "the idle filter also empties the table: {}",
+        screen.text()
+    );
+    press(&pty, b"f");
+    let restored = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
+        let text = screen.text();
+        row_of(screen, id).is_some() && text.contains(&format!("Worker {id}"))
+    });
+    assert!(
+        restored,
+        "the cycle restores the row and the inspector: {}",
+        screen.text()
+    );
+
+    client.send_raw(format!("{}\n", decision(1, &action, None)).as_bytes());
+    ok_of(client.call(close(&a, &handle), CALL));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            snapshot_of(&mut client, Some(&a))["workers"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        }),
+        "the daemon drops the worker"
+    );
     quit_restored(&mut pty);
 }

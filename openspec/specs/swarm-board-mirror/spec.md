@@ -13,7 +13,8 @@ Expose brokered worker status and lifecycle to a local swarm viewer without expo
 #### Scenario: Initial roster
 
 - **WHEN** the sidecar probes a recognized swarm with live workers
-- **THEN** it receives a roster containing those workers, their controller labels, their confirmed model names, and one `acporter` owner label
+- **THEN** it receives a roster containing those workers, their controller labels, and one `acporter` owner label
+- **AND** each member's `model` contains its published model label, including an eligible advertised default, or an empty string
 
 #### Scenario: Live updates and resync
 
@@ -43,27 +44,32 @@ The mirror SHALL represent one local daemon with the owner label `acporter`. It 
 
 ### Requirement: Model attribution
 
-The mirror SHALL report each worker's explicitly confirmed model display name in the member `model` field only when a local approved model list permits that bounded, safe label. It SHALL use an empty string for unconfirmed or unapproved labels. Source confirmation alone SHALL NOT establish privacy. It SHALL NOT publish arbitrary tool names, model values, paths, or handles.
+The mirror SHALL project the daemon snapshot's `model` field under [Published worker identity](../native-telemetry/spec.md#requirement-published-worker-identity). The mirror SHALL recheck the structural limits, including the handle format, before it copies the label. The mirror SHALL use an empty string for a missing, null, malformed, or rejected field. The member shape SHALL remain unchanged.
 
 #### Scenario: Confirmed selection
 
-- **WHEN** a worker confirms a model display name approved by the local safe model list
-- **THEN** its member carries that name in `model`
+- **WHEN** the daemon publishes a locally approved, valid label for a worker's confirmed selection
+- **THEN** the roster carries the same label in that member's `model`
 
-#### Scenario: No confirmed selection
+#### Scenario: Advertised default
 
-- **WHEN** a worker has no confirmed model selection
-- **THEN** its member carries `""` in `model`
+- **WHEN** the daemon publishes a locally approved, valid label for a worker's advertised default
+- **THEN** the roster carries the same label in that member's `model`
 
 #### Scenario: Unapproved model
 
-- **WHEN** a worker confirms an unapproved path as a model label
-- **THEN** its member carries `""` in `model` and does not disclose the path
+- **WHEN** a worker supplies a model label that fails local approval, or a snapshot field fails structural validation
+- **THEN** full roster documents and watch updates use `""` in that member's `model` and omit the rejected label
 
 #### Scenario: Approved multiword model
 
-- **WHEN** a worker confirms a known multiword label on the local approved model list
-- **THEN** the mirror publishes the complete approved label
+- **WHEN** the daemon publishes the approved label `Gemini 3.8 Flash` for a worker
+- **THEN** the mirror publishes the complete label
+
+#### Scenario: No confirmed selection
+
+- **WHEN** the worker row has a missing or null `model` field
+- **THEN** its member carries `""` in `model`
 
 ### Requirement: Conversation setup
 
@@ -89,7 +95,7 @@ An anchor selects the local daemon. Do not copy anchors between machines.
 
 ### Requirement: Mirror privacy
 
-Mirror documents SHALL expose only lifecycle facts, source names, controller names, approved confirmed model display names, workspace labels, and display identifiers. They SHALL NOT expose session handles, paths, prompts, answers, or tool titles.
+Mirror documents SHALL expose only lifecycle facts, source names, controller names, model labels admitted by Model attribution, workspace labels, and display identifiers. They SHALL NOT expose session handles, paths, prompts, answers, or tool titles.
 
 #### Scenario: Turn and tool activity
 

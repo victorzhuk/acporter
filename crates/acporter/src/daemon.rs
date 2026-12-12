@@ -21,11 +21,15 @@ use session::acp::{Decision, Permission, SessionStarted, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
 use session::registry::{Binding, Fleet, Pick, Registry};
-use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, TurnTelemetry, TurnToken};
+use session::supervisor::{
+    Config, Fault, Limits, Spawn, Status, Supervisor, TurnTelemetry, TurnToken,
+};
 
 use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc::{self, FrameReader, Input, Request};
-use crate::telemetry::{self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal};
+use crate::telemetry::{
+    self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal,
+};
 
 /// Operations one connection may keep in flight.
 const MAX_IN_FLIGHT: usize = 64;
@@ -66,6 +70,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let endpoint =
         Endpoint::bind(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let history = history::History::spawn(history_dir, uid);
+    let approval = session::supervisor::IdentityApproval::from_registry(&registry);
     let collector = Collector::start(
         telemetry_settings,
         limits.clone(),
@@ -73,6 +78,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         known_sources.clone(),
         journal_dir,
         uid,
+        approval,
     )
     .map_err(|error| (1, format!("cannot start telemetry: {error}")))?;
     let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
@@ -153,9 +159,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             // the journal Stop flushes the queue and the pending gap.
             let mut drained = [0u8; 64];
             loop {
-                let read = unsafe {
-                    libc::read(polls[1].fd, drained.as_mut_ptr().cast(), drained.len())
-                };
+                let read =
+                    unsafe { libc::read(polls[1].fd, drained.as_mut_ptr().cast(), drained.len()) };
                 if read <= 0 {
                     break;
                 }
@@ -350,7 +355,11 @@ impl Shared {
         // live, a second claim of the handle takes the status probe and a
         // send or close takes the adoption path.
         for op in lock(&connection.ops).values() {
-            if op.announced.get().is_some_and(|announced| announced == handle) {
+            if op
+                .announced
+                .get()
+                .is_some_and(|announced| announced == handle)
+            {
                 op.registered.store(true, Ordering::Release);
             }
         }
@@ -1034,7 +1043,11 @@ impl Connection {
                 worker: request.worker,
                 kind: request.kind.as_deref(),
             };
-            let stored = match cursors.lock().expect("telemetry cursors").take(token, &binding) {
+            let stored = match cursors
+                .lock()
+                .expect("telemetry cursors")
+                .take(token, &binding)
+            {
                 Ok(stored) => stored,
                 Err(history::HistoryError::ForeignCursor) => {
                     let _ = self.write(
@@ -1316,8 +1329,7 @@ impl Connection {
                     }
                 };
                 let workspace = cwd.map(PathBuf::from).unwrap_or_default();
-                let Some(op) = self
-                    .open(id, Kind::Observe, workspace, None, None, None, false)
+                let Some(op) = self.open(id, Kind::Observe, workspace, None, None, None, false)
                 else {
                     self.shared.collector.unsubscribe(subscriber);
                     return;
@@ -1493,9 +1505,15 @@ impl Connection {
                 )
             }
         };
-        let Some(op) = self
-            .open(id, kind, workspace, key, source, handle.as_deref(), check_busy_window)
-        else {
+        let Some(op) = self.open(
+            id,
+            kind,
+            workspace,
+            key,
+            source,
+            handle.as_deref(),
+            check_busy_window,
+        ) else {
             return;
         };
         let connection = Arc::clone(self);
@@ -1546,8 +1564,9 @@ impl Connection {
         let busy_window = check_busy_window
             && matches!(&op.kind, Kind::Send { .. } | Kind::Close { .. })
             && handle.is_some_and(|handle| {
-                let announced =
-                    lock(&self.ops).values().any(|other| other.pending_announcement(handle));
+                let announced = lock(&self.ops)
+                    .values()
+                    .any(|other| other.pending_announcement(handle));
                 announced && !lock(&self.shared.unclaimed).entries.contains_key(handle)
             });
         if busy_window {
@@ -1578,7 +1597,9 @@ impl Connection {
         }
         // Read alone: no path holds the operation lock while it takes the
         // registry lock.
-        let announced = lock(&self.ops).values().any(|op| op.pending_announcement(handle));
+        let announced = lock(&self.ops)
+            .values()
+            .any(|op| op.pending_announcement(handle));
         // Held across the status probe so the reaper cannot reclaim the
         // session between the probe and the removal. A tombstone means the
         // reaper won: the session is in teardown and stays unclaimed.
@@ -1749,7 +1770,13 @@ impl Connection {
                     // A failed write closes the connection. Its disconnect sweep
                     // and explicit claims share the same ownership decision.
                     let _ = self.write(
-                        &ipc::turn_reply(id, Some(&handle), &stop_reason, &answer, telemetry.as_ref()),
+                        &ipc::turn_reply(
+                            id,
+                            Some(&handle),
+                            &stop_reason,
+                            &answer,
+                            telemetry.as_ref(),
+                        ),
                         op.class(),
                     );
                 }
@@ -2196,6 +2223,7 @@ mod tests {
             BTreeSet::new(),
             None,
             0,
+            session::supervisor::IdentityApproval::default(),
         )
         .expect("the collector starts");
         let (mut mine, theirs) = UnixStream::pair().expect("a socket pair opens");
@@ -2244,6 +2272,7 @@ mod tests {
             BTreeSet::new(),
             None,
             0,
+            session::supervisor::IdentityApproval::default(),
         )
         .expect("the collector starts");
         // Initial hello failures stay handshake, and every observation

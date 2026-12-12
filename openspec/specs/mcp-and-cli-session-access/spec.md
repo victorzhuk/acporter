@@ -8,7 +8,7 @@ CLI users and MCP hosts can submit turns, observe progress, and decide permissio
 
 ### Requirement: Public operations
 
-The CLI SHALL expose spawn, send, close, and status. MCP SHALL enforce input schemas for `acp_spawn`, `acp_send`, `acp_close`, and `acp_status`. Status SHALL report `model` as a confirmed name on the bounded safe local list or null. Legacy peers MAY omit it. Status SHALL add catalog `agent` or null. Spawn SHALL accept an agent or a source. No new handle fields SHALL appear. Other session results SHALL remain unchanged except `turnTelemetry`.
+The CLI SHALL expose spawn, send, close, and status. MCP SHALL enforce schemas for `acp_spawn`, `acp_send`, `acp_close`, and `acp_status`. Status SHALL report `model` per `native-telemetry`'s Published worker identity requirement. Legacy peers MAY omit `model`. Status SHALL report catalog `agent` or `null`. Spawn SHALL accept an agent or a source. The operations SHALL add no handle fields. Other session results SHALL remain unchanged except `turnTelemetry`.
 
 #### Scenario: First terminal result
 
@@ -27,13 +27,18 @@ The CLI SHALL expose spawn, send, close, and status. MCP SHALL enforce input sch
 
 #### Scenario: Confirmed model in status
 
-- **WHEN** a session confirmed a model selection whose display name is on the safe local approved model list
-- **THEN** `acp_status` and CLI status report that name
+- **WHEN** a session confirms a model selection with a valid, locally approved label
+- **THEN** `acp_status` and CLI status report the same published label as the worker snapshot row
+
+#### Scenario: Default model in status
+
+- **WHEN** a raw-source session uses an advertised default model with a valid, locally approved label
+- **THEN** `acp_status` and CLI status report that label and `agent: null`
 
 #### Scenario: Unapproved model in status
 
-- **WHEN** a confirmed model name is an unapproved path or no model is confirmed
-- **THEN** status reports `model` as null and does not disclose the name
+- **WHEN** the startup model is absent or every candidate fails local approval or label validation
+- **THEN** `acp_status` and CLI status report `model` as `null` and omit the rejected candidates from their output
 
 #### Scenario: Agent spawn
 

@@ -45,7 +45,9 @@ acporter status
 acporter board
 ```
 
-Use the full handle from the selected spawn result. Run `send` and `close` from the same directory as `spawn`. After the last session closes, terminal `status` shows `No sessions in this workspace.` The board is a live view; press `q` to quit.
+Use the full handle from the selected spawn result. Run `send` and `close` from the same directory as `spawn`. After the last session closes, terminal `status` shows `No sessions in this workspace.`
+
+`acporter board` follows the launch workspace. Use `acporter board --all` for every workspace on the daemon. The board shows live workers, findings, and broker traffic without session handles. Its inspector shows approved startup identity and per-worker measurements. Filter or sort the Workers table on Main, or select a worker to interrupt, close, or message it when controls are available. Press `q` to quit outside the message editor. See the [board guide](docs/live-board.md) for keys and terminal sizes.
 
 To select a role or model for a new session, pass the advertised role value or the exact model name. The source must confirm the selection before the first prompt:
 
@@ -99,7 +101,7 @@ From the parent agy conversation, call `acp_spawn` with source `agy`, role `Gemi
 acporter spawn --role 'Gemini 3.8 Flash' agy "<task>"
 ```
 
-The role selects the model, not its reasoning effort. `acp_status` and CLI status publish a model name only when the source confirms it and the local model list approves it. Keep the spawn handle for `acp_close`.
+This `--role` value selects the model and does not set reasoning effort. `acp_status` and CLI status publish only source-confirmed, locally approved model labels. `Gemini 3.8 Flash` has a legacy approval. Other labels require a matching local catalog binding. Keep the spawn handle for `acp_close`.
 
 In agy CLI 1.5.20, Alt+S invokes `/swarm board`, which rejects the `acporter` backend. Use the mirror directly to view the live roster and lifecycle feed:
 

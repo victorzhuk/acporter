@@ -360,7 +360,9 @@ fn member_from_row(row: &Value) -> Option<(String, Member)> {
         Member {
             phase,
             controller: row["controller"].as_str().map(str::to_owned),
-            model: session::supervisor::approved_model(row["model"].as_str())
+            model: row["model"]
+                .as_str()
+                .filter(|label| session::supervisor::valid_identity_label(label))
                 .unwrap_or_default()
                 .to_owned(),
             updated_at: String::new(),

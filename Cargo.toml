@@ -10,6 +10,6 @@ license = "Apache-2.0"
 
 [profile.release-musl]
 inherits = "release"
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 strip = "symbols"

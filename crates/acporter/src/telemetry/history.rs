@@ -42,6 +42,16 @@ pub(crate) enum Partition {
     Workspace(String),
 }
 
+/// The worker a finding cites: the daemon instance and the numeric id of
+/// the cited observation. Attribution follows the collector's own facts
+/// or the validated observation a detector cited, never detector
+/// evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerRef {
+    pub instance: String,
+    pub id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Finding {
     pub detector: String,
@@ -54,20 +64,29 @@ pub(crate) struct Finding {
     /// Controller of the cited observation.
     pub controller: Option<String>,
     pub evidence: BTreeMap<String, i64>,
+    /// Trusted worker attribution, `None` for legacy and scope-wide
+    /// findings.
+    pub worker_ref: Option<WorkerRef>,
 }
 
 impl Finding {
     fn to_record_json(&self) -> Value {
-        json!({
-            "v": VERSION,
-            "detector": self.detector,
-            "rule": self.rule,
-            "severity": self.severity,
-            "source": self.source,
-            "agent": self.agent,
-            "controller": self.controller,
-            "evidence": self.evidence,
-        })
+        let mut object = Map::new();
+        object.insert("v".into(), json!(VERSION));
+        object.insert("detector".into(), json!(self.detector));
+        object.insert("rule".into(), json!(self.rule));
+        object.insert("severity".into(), json!(self.severity));
+        object.insert("source".into(), json!(self.source));
+        object.insert("agent".into(), json!(self.agent));
+        object.insert("controller".into(), json!(self.controller));
+        object.insert("evidence".into(), json!(self.evidence));
+        if let Some(worker_ref) = &self.worker_ref {
+            object.insert(
+                "workerRef".into(),
+                json!({ "instance": worker_ref.instance, "id": worker_ref.id }),
+            );
+        }
+        Value::Object(object)
     }
 
     fn parse(value: &Value) -> Option<Finding> {
@@ -85,6 +104,24 @@ impl Finding {
                 evidence.insert(key.clone(), entry.as_i64()?);
             }
         }
+        let worker_ref = match object.get("workerRef") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let inner = value.as_object()?;
+                let instance = inner.get("instance").and_then(Value::as_str)?;
+                if instance.is_empty() || instance.chars().any(char::is_control) {
+                    return None;
+                }
+                let id = inner.get("id").and_then(Value::as_u64)?;
+                if id == 0 {
+                    return None;
+                }
+                Some(WorkerRef {
+                    instance: instance.to_owned(),
+                    id,
+                })
+            }
+        };
         Some(Finding {
             detector: object.get("detector").and_then(Value::as_str)?.to_owned(),
             rule: object.get("rule").and_then(Value::as_str)?.to_owned(),
@@ -106,6 +143,7 @@ impl Finding {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             evidence,
+            worker_ref,
         })
     }
 }
@@ -1064,6 +1102,7 @@ impl Writer {
                     ("records".into(), range.records as i64),
                     ("minutes".into(), range.to.saturating_sub(range.from) as i64),
                 ]),
+                worker_ref: None,
             };
             let line = format!("f {} {}", range.from * 60, finding.to_record_json());
             if let Err(error) = self.append(&range.partition, range.from / 60, &line) {
@@ -2646,6 +2685,7 @@ mod tests {
                 agent: Some("z-review-general".into()),
                 controller: Some("main".into()),
                 evidence: BTreeMap::from([("hits".into(), 3)]),
+                worker_ref: None,
             },
         }));
         drain(&history);
@@ -3413,6 +3453,7 @@ mod tests {
             agent: None,
             controller: None,
             evidence: BTreeMap::from([("records".into(), 1)]),
+            worker_ref: None,
         };
         let stale_finding = finding
             .to_record_json()
@@ -3785,6 +3826,49 @@ mod properties {
         report.assert_passed();
     }
 
+    #[test]
+    fn finding_worker_ref_round_trips_and_rejects_malformed() {
+        let hex = "a".repeat(32);
+        let finding = Finding {
+            detector: "runtime".into(),
+            rule: "unexpected_exit".into(),
+            severity: "warning",
+            source: Some("peer".into()),
+            agent: None,
+            controller: None,
+            evidence: BTreeMap::from([("worker".into(), 3)]),
+            worker_ref: Some(WorkerRef {
+                instance: hex.clone(),
+                id: 3,
+            }),
+        };
+        let json = finding.to_record_json();
+        assert_eq!(json["workerRef"], json!({"instance": hex, "id": 3}));
+        assert_eq!(Finding::parse(&json), Some(finding.clone()));
+        let mut bare = json.clone();
+        bare.as_object_mut().expect("the record is an object").remove("workerRef");
+        let mut unattributed = finding.clone();
+        unattributed.worker_ref = None;
+        assert_eq!(Finding::parse(&bare), Some(unattributed.clone()));
+        let mut nulled = bare.clone();
+        nulled["workerRef"] = Value::Null;
+        assert_eq!(Finding::parse(&nulled), Some(unattributed));
+        for (instance, id) in [("", 3u64), ("bad\ninstance", 3), (hex.as_str(), 0)] {
+            let mut broken = bare.clone();
+            broken["workerRef"] = json!({"instance": instance, "id": id});
+            assert!(
+                Finding::parse(&broken).is_none(),
+                "a malformed reference rejects the record: {instance}:{id}"
+            );
+        }
+        let mut missing_id = bare.clone();
+        missing_id["workerRef"] = json!({"instance": hex});
+        assert!(Finding::parse(&missing_id).is_none());
+        let mut string_ref = bare;
+        string_ref["workerRef"] = json!("worker 3");
+        assert!(Finding::parse(&string_ref).is_none());
+    }
+
     fn dense_finding(minute: u64, partition: Partition, tag: usize, size: usize) -> Record {
         Record::Finding {
             at: minute_time(minute) + Duration::from_secs(30),
@@ -3797,6 +3881,7 @@ mod properties {
                 agent: None,
                 controller: None,
                 evidence: BTreeMap::from([("hits".into(), tag as i64)]),
+                worker_ref: None,
             },
         }
     }
@@ -4234,6 +4319,7 @@ mod properties {
                 agent: None,
                 controller: None,
                 evidence: BTreeMap::new(),
+                worker_ref: None,
             },
         }));
         drain(&history);

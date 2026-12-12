@@ -474,6 +474,38 @@ fn wire_out_framed_bytes(path: &Path) -> u64 {
         .sum()
 }
 
+/// The `peer` fixture binary, for the second source a scenario defines.
+fn peer_command() -> String {
+    Path::new(env!("CARGO_BIN_EXE_acporter"))
+        .with_file_name("acp_peer")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Polls until the worker row whose label ends with `suffix` satisfies
+/// `condition`, then returns a clone of that row.
+fn settled_row(client: &mut Client, suffix: &str, condition: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = snapshot_of(client, None);
+        if let Some(row) = snap["workers"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| {
+                    row["label"]
+                        .as_str()
+                        .is_some_and(|key| key.ends_with(suffix))
+                })
+                .cloned()
+        }) {
+            if condition(&row) {
+                return row;
+            }
+        }
+        assert!(Instant::now() < end, "the {suffix} row never settled");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A scripted OTLP collector: every request head and body is recorded.
 struct FakeCollector {
     _listener: Arc<TcpListener>,
@@ -1243,7 +1275,7 @@ description = \"Selects an unapproved display label.\"
 
 [[agent.bind]]
 source = \"peer\"
-set = [{ id = \"role\", name = \"plan\" }, { id = \"model\", name = \"Hidden Path\" }]
+set = [{ id = \"role\", name = \"plan\" }, { id = \"model\", value = \"/opt/models/x\" }]
 ";
     let mut daemon = Daemon::launch_with_config(
         &["ACP_PEER_ROLES", "ACP_PEER_MODELS"],
@@ -1649,7 +1681,436 @@ fn model_publication_follows_the_local_allowlist() {
             row["controller"].is_null() || row["controller"].is_string(),
             "structured controller attribution: {row}"
         );
+        let uptime = row["uptimeMs"].as_u64().expect("a measured uptime");
+        assert!(uptime < 120_000, "the uptime is measured millis: {row}");
+        assert_eq!(row["turns"], json!(1), "the completed turn is counted: {row}");
+        let last = row["lastTurnMs"]
+            .as_u64()
+            .expect("a measured last turn");
+        assert!(last < 30_000, "the last turn keeps its elapsed millis: {row}");
+        assert!(
+            row["readOnly"].is_boolean(),
+            "the measured read-only flag publishes: {row}"
+        );
+        let traffic = &row["traffic"]["acp"];
+        assert!(
+            traffic["in"]["bytes"].as_u64().unwrap_or(0) > 0
+                && traffic["in"]["frames"].as_u64().unwrap_or(0) > 0,
+            "inbound acp frames are counted per worker: {row}"
+        );
+        assert!(
+            traffic["out"]["bytes"].as_u64().unwrap_or(0) > 0
+                && traffic["out"]["frames"].as_u64().unwrap_or(0) > 0,
+            "outbound acp frames are counted per worker: {row}"
+        );
+        assert!(
+            row["tools"].is_object(),
+            "the sparse tool counters stay per worker: {row}"
+        );
+        for slot in ["role", "provider", "effort", "mode"] {
+            assert!(
+                row[slot].is_null() || row[slot].is_string(),
+                "identity slots stay null or approved labels: {row}"
+            );
+        }
     }
+}
+
+#[ignore]
+#[test]
+fn two_interleaved_workers_match_independent_wire_counts() {
+    require_prerequisites();
+    let base = private_dir();
+    let a = base.path().join("ws-a");
+    let b = base.path().join("ws-b");
+    fs::create_dir(&a).expect("workspace a is created");
+    fs::create_dir(&b).expect("workspace b is created");
+    let wire_a = std::env::temp_dir().join(format!(
+        "acporter-telemetry-wire-{}-a.log",
+        std::process::id()
+    ));
+    let wire_b = std::env::temp_dir().join(format!(
+        "acporter-telemetry-wire-{}-b.log",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&wire_a);
+    let _ = fs::remove_file(&wire_b);
+    // A second peer-shaped source and one instrument agent per source: each
+    // binding releases its own `ACP_PEER_WIRE` literal, so each live worker
+    // owns an independent byte and frame instrument.
+    let peer = peer_command();
+    let controls = r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}]"#;
+    let second = format!(
+        "[sources.peer2]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_CONTROLS\"]\n\n[[agent]]\nname = \"wire-a\"\ndescription = \"Wire instrument a\"\n\n[[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nenv = {{ ACP_PEER_WIRE = {wire_a:?} }}\n\n[[agent]]\nname = \"wire-b\"\ndescription = \"Wire instrument b\"\n\n[[agent.bind]]\nsource = \"peer2\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nenv = {{ ACP_PEER_WIRE = {wire_b:?} }}\n"
+    );
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_CONTROLS"],
+        &[("ACP_PEER_CONTROLS", controls)],
+        &[],
+        &[],
+        Some(runtime.path()),
+        &second,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    // The workers alternate turns on one daemon: spawn, spawn, send, send.
+    let spawned_a = ok_of(client.call(spawn_agent(&a, "wire-a", None, "notify"), CALL));
+    let spawned_b = ok_of(client.call(spawn_agent(&b, "wire-b", None, "silent"), CALL));
+    let handle_a = spawned_a["handle"]
+        .as_str()
+        .expect("the a handle")
+        .to_owned();
+    let handle_b = spawned_b["handle"]
+        .as_str()
+        .expect("the b handle")
+        .to_owned();
+    ok_of(client.call(send(&a, &handle_a, "notify"), CALL));
+    ok_of(client.call(send(&b, &handle_b, "silent"), CALL));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snap = loop {
+        let snap = snapshot_of(&mut client, None);
+        let settled = snap["workers"].as_array().is_some_and(|rows| {
+            rows.len() == 2
+                && rows
+                    .iter()
+                    .all(|row| row["state"] == json!("idle") && row["turns"].as_u64() == Some(2))
+        });
+        if settled || Instant::now() >= deadline {
+            break snap;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let sums_a = wire_sums(&wire_a);
+    let sums_b = wire_sums(&wire_b);
+    assert_ne!(
+        (sums_a.2, sums_a.3),
+        (sums_b.2, sums_b.3),
+        "the two wire profiles must differ or cross-assignment is undetectable"
+    );
+    // No oversize payload runs here, so every counted inbound byte is a
+    // framed line: the per-worker frame counts stay within the framed bound.
+    assert_eq!(
+        wire_out_framed_bytes(&wire_a),
+        sums_a.2,
+        "worker a counts only framed outbound lines"
+    );
+    assert_eq!(
+        wire_out_framed_bytes(&wire_b),
+        sums_b.2,
+        "worker b counts only framed outbound lines"
+    );
+
+    let rows = snap["workers"].as_array().expect("snapshot workers");
+    assert_eq!(rows.len(), 2, "both workers listed: {snap}");
+    fn row_of<'a>(rows: &'a [Value], suffix: &str) -> &'a Value {
+        rows.iter()
+            .find(|row| {
+                row["label"]
+                    .as_str()
+                    .is_some_and(|key| key.ends_with(suffix))
+            })
+            .unwrap_or_else(|| panic!("the {suffix} worker row is listed"))
+    }
+    let row_a = row_of(rows, "ws-a");
+    let row_b = row_of(rows, "ws-b");
+    for (row, sums, label) in [(row_a, sums_a, "a"), (row_b, sums_b, "b")] {
+        assert_eq!(
+            row["traffic"]["acp"]["in"]["bytes"].as_u64(),
+            Some(sums.2),
+            "worker {label} inbound bytes match its own wire out"
+        );
+        assert_eq!(
+            row["traffic"]["acp"]["in"]["frames"].as_u64(),
+            Some(sums.3),
+            "worker {label} inbound frames match its own wire out"
+        );
+        assert_eq!(
+            row["traffic"]["acp"]["out"]["bytes"].as_u64(),
+            Some(sums.0),
+            "worker {label} outbound bytes match its own wire in"
+        );
+        assert_eq!(
+            row["traffic"]["acp"]["out"]["frames"].as_u64(),
+            Some(sums.1),
+            "worker {label} outbound frames match its own wire in"
+        );
+    }
+
+    // Scope isolation: a workspace scope lists only its worker with the
+    // same exact counters, and the top-level totals follow the scope.
+    let scoped_a = snapshot_of(&mut client, Some(&a));
+    let rows_a = scoped_a["workers"].as_array().expect("scoped workers");
+    assert_eq!(rows_a.len(), 1, "the a scope lists one worker: {scoped_a}");
+    assert_eq!(
+        row_of(rows_a, "ws-a")["traffic"]["acp"]["in"]["bytes"].as_u64(),
+        Some(sums_a.2),
+        "the scoped row keeps its own inbound bytes"
+    );
+    assert_eq!(
+        scoped_a["traffic"]["acp"]["in"]["bytes"].as_u64(),
+        Some(sums_a.2),
+        "the a scope totals only worker a"
+    );
+    assert_eq!(
+        scoped_a["traffic"]["acp"]["out"]["bytes"].as_u64(),
+        Some(sums_a.0),
+        "the a scope totals only worker a"
+    );
+    let scoped_b = snapshot_of(&mut client, Some(&b));
+    assert_eq!(
+        scoped_b["traffic"]["acp"]["in"]["bytes"].as_u64(),
+        Some(sums_b.2),
+        "the b scope totals only worker b"
+    );
+    assert_eq!(
+        snap["traffic"]["acp"]["in"]["bytes"].as_u64(),
+        Some(sums_a.2 + sums_b.2),
+        "the unscoped totals carry both workers"
+    );
+    assert_eq!(
+        snap["traffic"]["acp"]["in"]["frames"].as_u64(),
+        Some(sums_a.3 + sums_b.3),
+        "the unscoped frame totals carry both workers"
+    );
+    assert_eq!(
+        snap["traffic"]["acp"]["out"]["bytes"].as_u64(),
+        Some(sums_a.0 + sums_b.0),
+        "the unscoped totals carry both workers"
+    );
+
+    // Identity keys stay present even when unapproved: null is a value.
+    for row in [row_a, row_b] {
+        let map = row.as_object().expect("the row is an object");
+        for slot in ["role", "provider", "effort", "mode"] {
+            assert!(
+                map.contains_key(slot),
+                "the {slot} key is present even when null: {row}"
+            );
+            assert!(
+                row[slot].is_null() || row[slot].is_string(),
+                "the {slot} slot stays null or an approved label: {row}"
+            );
+        }
+        assert_eq!(
+            row["readOnly"],
+            json!(false),
+            "ordinary workers publish verified false: {row}"
+        );
+        assert_eq!(row["turns"], json!(2), "both terminal turns count: {row}");
+        assert!(
+            row["lastTurnMs"].as_u64().is_some_and(|ms| ms < 30_000),
+            "the last turn keeps a measured duration: {row}"
+        );
+        assert!(row["tools"].is_object(), "tool counters stay sparse: {row}");
+    }
+
+    // The uptime clock advances between two settled reads.
+    let was_a = row_a["uptimeMs"].as_u64().expect("a measured uptime");
+    let was_b = row_b["uptimeMs"].as_u64().expect("a measured uptime");
+    thread::sleep(Duration::from_millis(60));
+    let later = snapshot_of(&mut client, None);
+    let later_rows = later["workers"].as_array().expect("later workers");
+    for (suffix, was) in [("ws-a", was_a), ("ws-b", was_b)] {
+        let now = row_of(later_rows, suffix)["uptimeMs"]
+            .as_u64()
+            .expect("a later uptime");
+        assert!(
+            now > was,
+            "the uptime of {suffix} advances between reads: {was} -> {now}"
+        );
+    }
+    let _ = fs::remove_file(&wire_a);
+    let _ = fs::remove_file(&wire_b);
+}
+
+#[ignore]
+#[test]
+fn one_worker_tracks_starting_readiness_fault_and_success() {
+    require_prerequisites();
+    let base = private_dir();
+    let sealed = base.path().join("ws-sealed");
+    let plain = base.path().join("ws-plain");
+    fs::create_dir(&sealed).expect("workspace sealed is created");
+    fs::create_dir(&plain).expect("workspace plain is created");
+    // The qualified read-only bundle: the `codex` source key with the
+    // exact `mode` Name selection the registry provenance requires, over
+    // the same peer binary and the allowlisted fixture environment.
+    let peer = peer_command();
+    let sealed_agent = format!(
+        "[sources.codex]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_PROMPT_ERROR\", \"ACP_PEER_CONTROLS\"]\n\n[[agent]]\nname = \"sealed\"\ndescription = \"Verified read-only\"\nread_only = true\n\n[[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n"
+    );
+    let controls = r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}]"#;
+    let runtime = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_START_DELAY_MS", "ACP_PEER_PROMPT_ERROR", "ACP_PEER_CONTROLS"],
+        &[
+            ("ACP_PEER_START_DELAY_MS", "4000"),
+            ("ACP_PEER_PROMPT_ERROR", "-32000"),
+            ("ACP_PEER_CONTROLS", controls),
+        ],
+        &[],
+        &[],
+        Some(runtime.path()),
+        &sealed_agent,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    // An ordinary spawn publishes exactly false once verified ready.
+    ok_of(client.call(spawn(&plain, "peer", "notify"), CALL));
+    let row = settled_row(&mut client, "ws-plain", |row| row["state"] == json!("idle"));
+    let map = row.as_object().expect("the row is an object");
+    assert!(
+        map.contains_key("readOnly"),
+        "the readOnly key is present: {row}"
+    );
+    assert_eq!(
+        row["readOnly"],
+        json!(false),
+        "an ordinary worker is exactly false: {row}"
+    );
+    for slot in ["role", "provider", "effort", "mode"] {
+        assert!(map.contains_key(slot), "the {slot} key is present: {row}");
+    }
+    assert_eq!(row["turns"], json!(1), "the spawn prompt is one turn: {row}");
+
+    // The verified read-only agent holds its initialize, so the row is
+    // observable between starting and readiness.
+    let mut raw = raw_client(&daemon);
+    let mut frame = spawn_agent(&sealed, "sealed", None, "notify");
+    frame["id"] = json!(1);
+    raw.send_raw(format!("{frame}\n").as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let mut starting = None;
+    while Instant::now() < deadline {
+        let snap = snapshot_of(&mut client, None);
+        if let Some(row) = snap["workers"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| {
+                    row["label"]
+                        .as_str()
+                        .is_some_and(|key| key.ends_with("ws-sealed"))
+                })
+                .cloned()
+        }) {
+            if row["state"] == json!("starting") {
+                starting = Some(row);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let row = starting.expect("the starting row appears during the initialize delay");
+    let map = row.as_object().expect("the row is an object");
+    for slot in [
+        "readOnly",
+        "role",
+        "provider",
+        "effort",
+        "mode",
+        "lastTurnMs",
+        "tools",
+        "traffic",
+        "uptimeMs",
+    ] {
+        assert!(
+            map.contains_key(slot),
+            "the {slot} key exists while starting: {row}"
+        );
+    }
+    assert_eq!(
+        row["readOnly"],
+        Value::Null,
+        "a starting worker is not yet read-only: {row}"
+    );
+    assert_eq!(row["turns"], json!(0), "no turn ends before readiness: {row}");
+    assert_eq!(
+        row["lastTurnMs"],
+        Value::Null,
+        "no turn duration exists yet: {row}"
+    );
+    assert_eq!(row["tools"], json!({}), "tool counters start sparse: {row}");
+    assert!(
+        row["uptimeMs"].is_u64(),
+        "the uptime is measured while starting: {row}"
+    );
+    let traffic = &row["traffic"]["acp"];
+    for way in ["in", "out"] {
+        for slot in ["bytes", "frames"] {
+            assert!(
+                traffic[way][slot].is_u64(),
+                "starting traffic carries u64 counters: {row}"
+            );
+        }
+    }
+
+    // The session frame only announces the spawn; the terminal collector
+    // reads through it to the reply.
+    let reply = terminal_of(&mut raw, 1, Duration::from_secs(30));
+    let handle = reply["ok"]["handle"]
+        .as_str()
+        .expect("the handle")
+        .to_owned();
+    let row = settled_row(&mut client, "ws-sealed", |row| {
+        row["state"] == json!("idle") && row["turns"].as_u64() == Some(1)
+    });
+    assert_eq!(
+        row["readOnly"],
+        json!(true),
+        "the verified read-only agent is exactly true: {row}"
+    );
+
+    // A rejected prompt faults the turn, counts it, and keeps the worker.
+    let fault = match client.call(send(&sealed, &handle, "fail"), CALL) {
+        Reply::Err { code, message } => (code, message),
+        other => panic!("the rejected prompt must fail: {other:?}"),
+    };
+    assert!(
+        fault.1.contains("-32000"),
+        "the fault carries the peer's rejection code: {fault:?}"
+    );
+    let row = settled_row(&mut client, "ws-sealed", |row| {
+        row["state"] == json!("idle") && row["turns"].as_u64() == Some(2)
+    });
+    assert_eq!(
+        row["lastOutcome"],
+        json!("worker_error"),
+        "the faulted turn is the latest outcome: {row}"
+    );
+    assert!(
+        row["lastTurnMs"].as_u64().is_some_and(|ms| ms < 30_000),
+        "the faulted turn keeps a measured duration: {row}"
+    );
+    assert_eq!(
+        row["readOnly"],
+        json!(true),
+        "the worker survives the faulted turn: {row}"
+    );
+
+    // The next prompt succeeds on the same worker: the count reaches three
+    // and the latest outcome flips.
+    ok_of(client.call(send(&sealed, &handle, "notify"), CALL));
+    let row = settled_row(&mut client, "ws-sealed", |row| {
+        row["state"] == json!("idle") && row["turns"].as_u64() == Some(3)
+    });
+    assert_eq!(
+        row["lastOutcome"],
+        json!("end_turn"),
+        "the successful turn is the latest outcome: {row}"
+    );
+    assert!(
+        row["lastTurnMs"].as_u64().is_some_and(|ms| ms < 30_000),
+        "the successful turn keeps a measured duration: {row}"
+    );
+    let plain_row = settled_row(&mut client, "ws-plain", |row| row["state"] == json!("idle"));
+    assert_eq!(
+        plain_row["turns"],
+        json!(1),
+        "the plain worker keeps its own turn count"
+    );
 }
 
 #[ignore]
@@ -1749,12 +2210,12 @@ fn snapshot_scopes_split_workspaces_and_report_samples() {
     );
     assert_eq!(
         snap_all["sources"],
-        json!(["agy", "dsh", "omp", "peer"]),
+        json!(["agy", "droid", "dsh", "omp", "peer"]),
         "daemon sources: {snap_all}"
     );
     assert_eq!(
         snap_a["sources"],
-        json!(["agy", "dsh", "omp", "peer"]),
+        json!(["agy", "droid", "dsh", "omp", "peer"]),
         "workspace sources: {snap_a}"
     );
     assert_eq!(
@@ -3528,6 +3989,12 @@ fn payload_markers_never_reach_telemetry() {
             }
             for needle in needle_hits(&stream.1, &suffix_needles) {
                 offenders.push(format!("cli {what} {}: {needle}", stream.0));
+            }
+            if stream.1.contains("workerRef") {
+                offenders.push(format!(
+                    "cli {what} {}: an analyst output carries a worker reference",
+                    stream.0
+                ));
             }
             if has_hex64(&stream.1) {
                 offenders.push(format!("cli {what} {}: a 64-character hex run", stream.0));

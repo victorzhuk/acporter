@@ -8,7 +8,7 @@ Operators can observe broker workload during a run and compare workspace and sou
 
 ### Requirement: Always-on workload measurements
 
-The daemon SHALL collect live measurements from startup: worker state, turn and permission age, last ACP activity, outcomes, session slots, capacity rejections, backpressure, CPU, memory and effective limits. A snapshot worker's `model` SHALL be a bounded safe display label both confirmed by the source and approved by a local model list, or null. Structured null attribution SHALL remain distinct from the board's `unknown` display bucket. A worker row SHALL also include catalog `agent` or null.
+From startup, the daemon SHALL measure worker state, turn and permission age, last ACP activity and outcomes. It SHALL also measure slots, capacity rejections, backpressure, CPU, memory and effective limits. Snapshot worker rows SHALL use the published worker identity and per-worker counter contracts.
 
 #### Scenario: Unattended work
 
@@ -22,24 +22,24 @@ The daemon SHALL collect live measurements from startup: worker state, turn and 
 
 #### Scenario: Worker model in snapshot
 
-- **WHEN** the daemon reports a worker in a snapshot
-- **THEN** its row contains the confirmed, locally approved model display name in `model`, or `null` when unavailable
+- **WHEN** the daemon emits a worker row
+- **THEN** its `model` is the published label or null
 
 #### Scenario: Model publication policy
 
-- **WHEN** a known multiword model label and an unapproved path are confirmed by their sources
-- **THEN** the snapshot publishes the approved label and reports null for the path
-- **AND** it never publishes arbitrary tool names, model values, paths, or handles as model labels
+- **WHEN** a source reports an active model
+- **THEN** the daemon applies Published worker identity before exposing it
+- **AND** structured null attribution remains distinct from display placeholders
 
 #### Scenario: Worker agent in snapshot
 
-- **WHEN** the daemon reports a worker in a snapshot
-- **THEN** its row contains the selected agent name in `agent`, or `null` for a raw-source session
+- **WHEN** the daemon emits a worker row
+- **THEN** its `agent` is the selected catalog name or null for a raw spawn
 
 #### Scenario: Catalog model and agent attribution
 
 - **WHEN** a catalog bundle confirms a model and selects an agent
-- **THEN** the worker row uses the approved matched model display name or null and the catalog agent name
+- **THEN** the row includes the published model label or null and the selected catalog agent name
 - **AND** worker observations use the same agent identity without changing the swarm poster field
 
 ### Requirement: Broker traffic and turn timing
@@ -152,7 +152,7 @@ The daemon SHALL persist minute aggregates by canonical workspace, source, agent
 - **WHEN** telemetry projects observations for persistence, analyst output, detectors or OTLP
 - **THEN** a typed allowlist excludes prompts, answers, tool and permission arguments, credentials, configuration values, handles and raw errors
 - **AND** analyst JSON and text expose opaque workspace keys, approved labels and numeric measures without path suffixes
-- **AND** the existing private workspace index may retain canonical paths and display labels while local board behavior remains unchanged
+- **AND** the existing private workspace index may retain canonical paths and display labels to support local board workspace labels
 - **AND** finding attribution comes from the validated observation, not detector-supplied authority
 - **AND** OTLP excludes agent, controller, worker and workspace labels
 
@@ -160,7 +160,7 @@ The daemon SHALL persist minute aggregates by canonical workspace, source, agent
 
 - **WHEN** a worker has catalog identity and a confirmed model
 - **THEN** worker-scoped observations use the catalog `agent` or null and retain existing starting controller attribution
-- **AND** public model labels follow the board's local approved-label policy, including through catalog and swarm
+- **AND** public model labels follow the Published worker identity requirement, including through catalog and swarm
 - **AND** an approved multiword label is published while an unapproved path is null
 - **AND** structured null remains distinct from the board's `unknown` display bucket
 - **AND** roster member shape and the swarm message `agent` identifying its poster remain unchanged
@@ -314,3 +314,105 @@ A missing or null v1 cost SHALL preserve the retained value. Monetary and other 
 - **WHEN** a worker supplies a 65-byte currency string or an oversized metadata field
 - **THEN** the oversized currency invalidates the update and extra metadata is never copied into the result
 - **AND** a valid 64-byte currency fits the projection, and a malformed update alone never fails the turn
+
+### Requirement: Worker attribution in local history findings
+
+The collector SHALL retain an optional `workerRef` on new worker-attributed findings. It SHALL contain the daemon `instance` and numeric worker `id`.
+The collector SHALL derive attribution from its internal fact or the validated observation cited by a detector.
+Local history replies SHALL include this reference when present and count its serialized bytes in the page budget.
+The analyst history projection SHALL omit it. General and legacy findings SHALL remain readable without it.
+
+#### Scenario: Findings join to the same worker instance
+
+- **GIVEN** worker IDs can repeat after daemon restart
+- **WHEN** local history returns a worker-attributed finding from each daemon instance and a general or legacy finding
+- **THEN** only the finding with the selected worker's snapshot `instance` and row `id` qualifies for that worker's inspector
+- **AND** general and legacy findings remain available in the Main findings pane
+
+#### Scenario: Detector evidence cannot assign a worker
+
+- **WHEN** a detector cites a validated observation and returns a worker-like number in its evidence
+- **THEN** the collector derives `workerRef` only from the cited observation
+- **AND** the analyst projection omits `workerRef` and keeps the existing masked workspace
+
+### Requirement: Published worker identity
+
+Public projections SHALL use one local approval policy for `model`, `role`, `provider`, `effort`, and `mode`.
+The daemon SHALL publish only safe active labels approved for the exact source, ACP control ID, and name or value pick type.
+The existing exact model display name `Gemini 3.8 Flash` SHALL remain approved for compatibility.
+Snapshots SHALL retain version 1 and expose nullable identity fields.
+
+#### Scenario: Explicit selection falls back to an approved value
+
+- **WHEN** a catalog binding confirms a value pick and the active option has an unapproved display name
+- **THEN** snapshot and status model attribution use the independently approved value
+- **AND** a separately approved matching display name takes precedence when present
+- **AND** confirmation uses the active `currentValue` in the final reply
+- **AND** if the confirming reply omits options, the daemon uses the uniquely matched explicit option whose value it confirmed
+- **AND** missing or ambiguous label attribution does not alter the existing startup confirmation and refusal rules
+
+#### Scenario: Advertised default is resolved and locally approved
+
+- **WHEN** a raw session starts with one active model option matched by `currentValue` and the operator approved its name or value for that source
+- **THEN** the daemon projects the approved active label
+- **AND** controls without a unique advertised option for the nonempty string `currentValue` yield null
+- **AND** the daemon uses the final startup reply, which is `session/new` when no selections ran
+- **AND** `effort`, `reasoning_effort`, and `thought_level` qualify as effort controls
+- **AND** multiple recognized effort controls yield null for `effort`
+
+#### Scenario: Publication rejects unsafe or unapproved metadata
+
+- **WHEN** a source returns a path, control or bidi text, an oversized label, an opaque secret, or a session handle as a candidate
+- **THEN** an unsafe candidate or a candidate without local approval is excluded from all public identity fields
+- **AND** approval requires an exact local catalog pick for that source, control ID and pick type, except for the legacy model label
+- **AND** caller text and source advertisements alone confer no approval
+- **AND** each candidate must be nonempty and contain at most 128 Unicode scalars
+- **AND** candidates exclude leading and trailing whitespace, control and bidi formatting characters, non-space whitespace, and session handle format (64 lowercase hexadecimal digits)
+- **AND** candidates exclude slash, backslash, `..`, leading dot or tilde, and Windows drive prefixes
+
+#### Scenario: Catalog and raw identity use the resolved selection
+
+- **WHEN** one worker starts through a catalog and another confirms a raw `--role` selection
+- **THEN** the catalog worker includes its agent and null role
+- **AND** the raw worker includes null agent and its approved raw role or null
+- **AND** worker observations retain the catalog agent and original controller attribution
+
+#### Scenario: Read-only policy appears only at readiness
+
+- **WHEN** a starting worker has not completed readiness checks
+- **THEN** the snapshot reports null `readOnly`
+- **AND** after readiness the field is true for verified read-only policy and false for ordinary workers, independent of the mode label
+
+### Requirement: Per-worker snapshot counters
+
+Every live worker row SHALL expose monotonic `uptimeMs`, completed `turns`, nullable `lastTurnMs`, allowlisted `tools` and framed `traffic.acp`.
+Analyst snapshots SHALL preserve the approved identity and counters under existing workspace and error masking.
+The new fields SHALL stay out of minute records, journal events, detector observations and OTLP.
+Existing aggregate measurements and the Turn telemetry boundary SHALL continue to apply.
+
+#### Scenario: Counters follow one worker lifetime
+
+- **GIVEN** two workers in the same scope and a newly starting worker with no traffic or completed turns
+- **WHEN** one worker exchanges known startup and prompt frames and ends a successful and a faulted turn
+- **THEN** that worker reports its exact framed bytes and frames by direction, two completed turns and the last duration
+- **AND** the other worker and observer polling contribute zero to those counts
+- **AND** `traffic.acp.in` and `traffic.acp.out` each carry integer `bytes` and `frames` under the daemon's existing direction convention
+- **AND** `uptimeMs` measures monotonic elapsed milliseconds since starting
+- **AND** each turn end counts once, including fault and cancellation, and `lastTurnMs` measures the latest such turn
+- **AND** a replacement worker starts with zero traffic and turns, null `lastTurnMs`, and an empty tool map
+
+#### Scenario: Tool duplicates and progress do not inflate counts
+
+- **WHEN** a tracked tool emits progress, completion and duplicate completion across a minute boundary, then a later turn reuses its key
+- **THEN** the first turn increments its terminal kind and status once, and the later turn may count that key once again
+- **AND** only the active turn's nonzero tracked keys qualify
+- **AND** the worker counts only `completed` and `failed` statuses for `read`, `edit`, `execute`, `other`, and `unknown` kinds
+- **AND** `tools` exposes integer counts keyed by `kind.status` for those combinations
+- **AND** deduplication state stays within the supervisor's tool-key cap
+
+#### Scenario: Analyst and legacy snapshot compatibility
+
+- **WHEN** a new daemon emits a snapshot or a board reads an older version 1 snapshot
+- **THEN** the analyst snapshot preserves approved identity and numeric counters with existing workspace and error masking
+- **AND** a board treats absent newer fields as unavailable
+- **AND** neither snapshot exposes context usage, cost, handles or per-turn telemetry objects

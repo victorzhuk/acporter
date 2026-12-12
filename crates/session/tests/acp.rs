@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use session::acp::{
-    AcpError, Agent, Cost, Decision, PermissionOption, Prompted, TurnSink, TurnUsage, Update,
+    AcpError, Agent, Cost, Decision, PermissionOption, Prompted, StartupIdentity, TurnSink,
+    TurnUsage, Update,
 };
 use session::registry::{Pick, Selection};
 
@@ -817,11 +818,18 @@ fn an_advertised_meta_model_name_is_selected_before_prompting() {
 fn a_flat_model_name_selects_its_advertised_value_before_prompting() {
     let peer = start_with_pairs(&[("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3.8-flash")]);
     peer.agent.initialize(LIMIT, &|| false).expect("initialize");
-    let (session, model) = peer
+    let (session, startup) = peer
         .agent
         .new_session_with_role(peer.home(), Some("Gemini 3.8 Flash"), LIMIT, &|| false)
         .expect("the flat model is selected");
-    assert_eq!(model.as_deref(), Some("Gemini 3.8 Flash"));
+    assert_eq!(
+        startup.model.as_ref().map(|option| option.name.as_deref()),
+        Some(Some("Gemini 3.8 Flash"))
+    );
+    assert_eq!(
+        startup.model.as_ref().map(|option| option.value.as_str()),
+        Some("gemini-3.8-flash")
+    );
     assert_eq!(
         fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
         "model gemini-3.8-flash\n",
@@ -842,22 +850,29 @@ fn a_flat_model_name_selects_its_advertised_value_before_prompting() {
 fn a_confirmed_model_selection_reports_only_the_model_config() {
     let meta = start_with_pairs(&[("ACP_PEER_META_MODELS", "architect=opaque,fast=mini")]);
     meta.agent.initialize(LIMIT, &|| false).expect("initialize");
-    let (_, model) = meta
+    let (_, startup) = meta
         .agent
         .new_session_with_role(meta.home(), Some("fast"), LIMIT, &|| false)
         .expect("the meta model is selected");
-    assert_eq!(model.as_deref(), Some("fast"));
+    assert_eq!(
+        startup.model.as_ref().map(|option| option.name.as_deref()),
+        Some(Some("fast"))
+    );
 
     let roles = start_with_pairs(&[("ACP_PEER_ROLES", "z-architect,standard")]);
     roles
         .agent
         .initialize(LIMIT, &|| false)
         .expect("initialize");
-    let (_, model) = roles
+    let (_, startup) = roles
         .agent
         .new_session_with_role(roles.home(), Some("z-architect"), LIMIT, &|| false)
         .expect("the role is selected");
-    assert_eq!(model, None);
+    assert_eq!(startup.model, None);
+    assert_eq!(
+        startup.role.as_ref().map(|option| option.value.as_str()),
+        Some("z-architect")
+    );
 }
 
 #[test]
@@ -947,6 +962,96 @@ fn an_empty_advertised_value_never_qualifies() {
 }
 
 #[test]
+fn a_grouped_role_value_selects_and_publishes_the_leaf() {
+    let peer = start_with_pairs(&[(
+        "ACP_PEER_CONTROLS",
+        r#"[{"id": "role", "options": [
+            {"name": "Modes", "options": [
+                {"value": "z-architect", "name": "Architect"},
+                {"value": "standard", "name": "Standard"}
+            ]}
+        ]}]"#,
+    )]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (session, startup) = peer
+        .agent
+        .new_session_with_role(peer.home(), Some("z-architect"), LIMIT, &|| false)
+        .expect("the grouped role value is selected");
+    let role = startup
+        .role
+        .as_ref()
+        .expect("the grouped leaf publishes the role");
+    assert_eq!(role.control_id, "role");
+    assert_eq!(role.value, "z-architect");
+    assert_eq!(role.name.as_deref(), Some("Architect"));
+    assert_eq!(startup.model, None);
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "role z-architect\n"
+    );
+    assert!(
+        ends_turn(&peer, &session),
+        "the confirmed grouped role still turns"
+    );
+}
+
+#[test]
+fn an_ambiguous_grouped_role_value_still_selects_without_provenance() {
+    let peer = start_with_pairs(&[
+        (
+            "ACP_PEER_CONTROLS",
+            r#"[{"id": "role", "options": [
+            {"name": "Modes", "options": [
+                {"value": "z-architect", "name": "First"},
+                {"value": "z-architect", "name": "Second"}
+            ]}
+        ]}]"#,
+        ),
+        ("ACP_PEER_OMIT_OPTIONS", "1"),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (session, startup) = peer
+        .agent
+        .new_session_with_role(peer.home(), Some("z-architect"), LIMIT, &|| false)
+        .expect("the ambiguous tier still selects and confirms");
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "role z-architect\n",
+        "the first leaf of the ambiguous tier is selected"
+    );
+    assert_eq!(
+        startup.role, None,
+        "an ambiguous raw match publishes no fallback provenance"
+    );
+    assert!(
+        ends_turn(&peer, &session),
+        "the confirmed ambiguous selection still turns"
+    );
+}
+
+#[test]
+fn an_ambiguous_final_options_list_still_publishes_nothing() {
+    let peer = start_with_pairs(&[(
+        "ACP_PEER_CONTROLS",
+        r#"[{"id": "role", "options": [
+            {"name": "Modes", "options": [
+                {"value": "z-architect", "name": "First"},
+                {"value": "z-architect", "name": "Second"}
+            ]}
+        ]}]"#,
+    )]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (_, startup) = peer
+        .agent
+        .new_session_with_role(peer.home(), Some("z-architect"), LIMIT, &|| false)
+        .expect("the ambiguous tier still selects and confirms");
+    assert_eq!(
+        startup.role, None,
+        "an ambiguous final options list cannot prove the label"
+    );
+}
+
+#[test]
 fn plain_sessions_still_open_without_a_role() {
     let peer = start_with_pairs(&[
         ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3.8-flash"),
@@ -963,6 +1068,105 @@ fn plain_sessions_still_open_without_a_role() {
     assert_eq!(
         fs::read_to_string(peer.home().join("prompts.log")).expect("the prompt log"),
         format!("{session} 1\n")
+    );
+}
+
+#[test]
+fn a_launch_default_resolves_without_any_selection() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash"),
+        ("ACP_PEER_DEFAULTS", "model=gemini-3-8-flash"),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (session, startup) = peer
+        .agent
+        .new_session_with_role(peer.home(), None, LIMIT, &|| false)
+        .expect("the launch default resolves");
+    assert_eq!(
+        startup.model.as_ref().map(|option| option.name.as_deref()),
+        Some(Some("Gemini 3.8 Flash"))
+    );
+    assert_eq!(
+        startup.model.as_ref().map(|option| option.value.as_str()),
+        Some("gemini-3-8-flash")
+    );
+    assert_eq!(
+        startup.role.as_ref().map(|option| option.value.as_str()),
+        None,
+        "no other slot resolves without a selection"
+    );
+    assert!(
+        !peer.home().join("config.log").exists(),
+        "a launch default sends no config selection"
+    );
+    assert!(ends_turn(&peer, &session));
+}
+
+#[test]
+fn a_default_needs_one_unique_advertised_option() {
+    let peer = start_with_pairs(&[
+        (
+            "ACP_PEER_CONTROLS",
+            r#"[{"id": "model", "options": null},
+                {"id": "effort", "options": [
+                    {"name": "A", "value": "x"},
+                    {"name": "B", "value": "x"}
+                ]}]"#,
+        ),
+        ("ACP_PEER_DEFAULTS", "model=opaque,effort=x"),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (_, startup) = peer
+        .agent
+        .new_session_with_role(peer.home(), None, LIMIT, &|| false)
+        .expect("the session opens");
+    assert_eq!(
+        startup.model, None,
+        "a default without advertised options stays unresolved"
+    );
+    assert_eq!(
+        startup.effort, None,
+        "a default matching two advertised options stays unresolved"
+    );
+}
+
+#[test]
+fn an_option_less_confirmation_falls_back_to_the_applied_selection() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash"),
+        ("ACP_PEER_OMIT_OPTIONS", "1"),
+    ]);
+    peer.agent.initialize(LIMIT, &|| false).expect("initialize");
+    let (session, startup) = peer
+        .agent
+        .new_session_with_role(peer.home(), Some("Gemini 3.8 Flash"), LIMIT, &|| false)
+        .expect("the option-less reply still confirms");
+    let model = startup
+        .model
+        .as_ref()
+        .expect("the applied selection travels without options");
+    assert_eq!(model.control_id, "model");
+    assert_eq!(model.value, "gemini-3-8-flash");
+    assert_eq!(model.name.as_deref(), Some("Gemini 3.8 Flash"));
+    assert_eq!(startup.role, None);
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "model gemini-3-8-flash\n"
+    );
+    assert!(ends_turn(&peer, &session), "the confirmed selection turns");
+}
+
+#[test]
+fn an_option_less_stale_value_still_refuses() {
+    let peer = start_with_pairs(&[
+        ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash"),
+        ("ACP_PEER_OMIT_OPTIONS", "1"),
+        ("ACP_PEER_UNCONFIRMED", "1"),
+    ]);
+    assert_eq!(
+        refusal_reason(&peer, "Gemini 3.8 Flash"),
+        "requested role was not confirmed",
+        "a stale option-less value cannot fall back"
     );
 }
 
@@ -984,7 +1188,7 @@ fn mode_and_effort_bundle() -> Vec<Selection> {
     ]
 }
 
-fn open_bundle(peer: &Peer, bundle: &[Selection]) -> Result<(String, Option<String>), AcpError> {
+fn open_bundle(peer: &Peer, bundle: &[Selection]) -> Result<(String, StartupIdentity), AcpError> {
     peer.agent.initialize(LIMIT, &|| false).expect("initialize");
     peer.agent
         .new_session_with_bundle(peer.home(), bundle, None, LIMIT, &|| false)
@@ -993,9 +1197,9 @@ fn open_bundle(peer: &Peer, bundle: &[Selection]) -> Result<(String, Option<Stri
 #[test]
 fn a_bundle_applies_in_order_and_each_answer_reports_it() {
     let peer = start_with_pairs(&[("ACP_PEER_CONTROLS", MODE_AND_EFFORT_CONTROLS)]);
-    let (session, model) =
+    let (session, startup) =
         open_bundle(&peer, &mode_and_effort_bundle()).expect("the advertised bundle is applied");
-    assert_eq!(model, None, "a mode bundle publishes no model");
+    assert_eq!(startup.model, None, "a mode bundle publishes no model");
     assert_eq!(
         fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
         "mode read-only\nreasoning_effort high\n",
@@ -1036,6 +1240,47 @@ fn a_bundle_applies_in_order_and_each_answer_reports_it() {
             },
         ],
         "the answer reports the applied selections in order before the reply"
+    );
+}
+
+#[test]
+fn a_bundle_reports_applied_slots_and_the_untouched_default_from_the_final_reply() {
+    let peer = start_with_pairs(&[
+        (
+            "ACP_PEER_CONTROLS",
+            r#"[
+    {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]},
+    {"id": "reasoning_effort", "options": [{"name": "High", "value": "high"}]},
+    {"id": "model", "options": [
+        {"name": "Gemini 3.8 Flash", "value": "gemini-3-8-flash"},
+        {"name": "Other", "value": "other"}
+    ]}
+]"#,
+        ),
+        ("ACP_PEER_DEFAULTS", "model=gemini-3-8-flash"),
+    ]);
+    let (session, startup) =
+        open_bundle(&peer, &mode_and_effort_bundle()).expect("the bundle applies");
+    let mode = startup.mode.as_ref().expect("the applied mode stays active");
+    assert_eq!(mode.control_id, "mode");
+    assert_eq!(mode.value, "read-only");
+    let effort = startup
+        .effort
+        .as_ref()
+        .expect("the applied effort stays active");
+    assert_eq!(effort.control_id, "reasoning_effort");
+    assert_eq!(effort.value, "high");
+    let model = startup
+        .model
+        .as_ref()
+        .expect("the untouched default resolves from the final reply");
+    assert_eq!(model.control_id, "model");
+    assert_eq!(model.value, "gemini-3-8-flash");
+    assert_eq!(model.name.as_deref(), Some("Gemini 3.8 Flash"));
+    assert_eq!(startup.role, None);
+    assert!(
+        ends_turn(&peer, &session),
+        "the confirmed bundle still turns"
     );
 }
 
@@ -1084,6 +1329,95 @@ fn a_later_apply_invalidates_an_earlier_selection() {
     assert!(
         !peer.home().join("prompts.log").exists(),
         "an invalidated bundle prompts nothing"
+    );
+}
+
+#[test]
+fn a_grouped_catalog_pick_selects_and_publishes_its_leaf() {
+    let peer = start_with_pairs(&[(
+        "ACP_PEER_CONTROLS",
+        r#"[{"id": "model", "options": [
+            {"group": "@meta", "options": [
+                {"name": "architect", "value": "opaque"},
+                {"name": "fast", "value": "mini"}
+            ]}
+        ]}]"#,
+    )]);
+    let bundle = vec![Selection {
+        id: "model".to_owned(),
+        pick: Pick::Name("architect".to_owned()),
+    }];
+    let (session, startup) =
+        open_bundle(&peer, &bundle).expect("the grouped catalog pick applies");
+    let model = startup
+        .model
+        .as_ref()
+        .expect("the grouped leaf publishes the model");
+    assert_eq!(model.control_id, "model");
+    assert_eq!(model.value, "opaque");
+    assert_eq!(model.name.as_deref(), Some("architect"));
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "model opaque\n"
+    );
+    assert!(
+        ends_turn(&peer, &session),
+        "the confirmed grouped pick still turns"
+    );
+}
+
+#[test]
+fn a_catalog_name_matching_a_group_and_its_child_selects_the_child() {
+    let peer = start_with_pairs(&[(
+        "ACP_PEER_CONTROLS",
+        r#"[{"id": "model", "options": [
+            {"name": "Gemini 3.8 Flash", "options": [
+                {"name": "Gemini 3.8 Flash", "value": "gemini-3-8-flash"}
+            ]}
+        ]}]"#,
+    )]);
+    let bundle = vec![Selection {
+        id: "model".to_owned(),
+        pick: Pick::Name("Gemini 3.8 Flash".to_owned()),
+    }];
+    let (_, startup) = open_bundle(&peer, &bundle)
+        .expect("a group container is not a selectable option");
+    assert_eq!(
+        startup.model.as_ref().map(|option| option.value.as_str()),
+        Some("gemini-3-8-flash")
+    );
+    assert_eq!(
+        fs::read_to_string(peer.home().join("config.log")).expect("the config log"),
+        "model gemini-3-8-flash\n"
+    );
+}
+
+#[test]
+fn an_ambiguous_catalog_pick_is_refused_without_selection() {
+    let peer = start_with_pairs(&[(
+        "ACP_PEER_CONTROLS",
+        r#"[{"id": "model", "options": [
+            {"group": "@meta", "options": [{"name": "Same", "value": "one"}]},
+            {"group": "other", "options": [{"name": "Same", "value": "two"}]}
+        ]}]"#,
+    )]);
+    let bundle = vec![Selection {
+        id: "model".to_owned(),
+        pick: Pick::Name("Same".to_owned()),
+    }];
+    match open_bundle(&peer, &bundle) {
+        Err(AcpError::Protocol { reason }) => {
+            assert_eq!(reason, "the selection is ambiguous");
+        }
+        other => panic!("expected an ambiguous refusal, got {other:?}"),
+    }
+    assert!(
+        !peer.home().join("config.log").exists(),
+        "an ambiguous pick sends no config selection"
+    );
+    assert!(
+        !peer.home().join("prompts.log").exists(),
+        "an ambiguous pick prompts nothing"
     );
 }
 
@@ -1176,7 +1510,10 @@ fn initialize_requests_the_pinned_version() {
 fn capabilities_follow_the_worker() {
     let plain = Peer::start(true);
     assert!(!plain.agent.session_capability("systemPrompt"));
-    plain.agent.initialize(LIMIT, &|| false).expect("initialize");
+    plain
+        .agent
+        .initialize(LIMIT, &|| false)
+        .expect("initialize");
     assert!(
         !plain.agent.session_capability("systemPrompt"),
         "an unadvertised capability stays absent"
@@ -1207,11 +1544,7 @@ fn another_version_fails_before_session_new() {
         other => panic!("expected a version mismatch, got {other:?}"),
     }
     let entries = transcript_entries(&transcript);
-    assert_eq!(
-        entries.len(),
-        1,
-        "no session/new follows a version refusal"
-    );
+    assert_eq!(entries.len(), 1, "no session/new follows a version refusal");
     assert_eq!(entries[0]["method"], "initialize");
 }
 
@@ -1307,9 +1640,9 @@ fn a_rejected_body_reports_only_the_code() {
         ("ACP_PEER_LITERAL", LITERAL),
     ]);
     peer.agent.initialize(LIMIT, &|| false).expect("initialize");
-    let refused =
-        peer.agent
-            .new_session_with_bundle(peer.home(), &[], Some(BODY), LIMIT, &|| false);
+    let refused = peer
+        .agent
+        .new_session_with_bundle(peer.home(), &[], Some(BODY), LIMIT, &|| false);
     match refused {
         Err(error @ AcpError::SessionRejected { code }) => {
             assert_eq!(code, -32602);
@@ -1366,10 +1699,8 @@ fn bundle_refusals_keep_their_errors() {
     }
 }
 
-const ONE_USAGE_UPDATE: &str =
-    r#"[{"sessionUpdate": "usage_update", "used": 120, "size": 4096, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
-const PLAIN_USAGE_UPDATE: &str =
-    r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100}]"#;
+const ONE_USAGE_UPDATE: &str = r#"[{"sessionUpdate": "usage_update", "used": 120, "size": 4096, "cost": {"amount": 1.5, "currency": "USD"}}]"#;
+const PLAIN_USAGE_UPDATE: &str = r#"[{"sessionUpdate": "usage_update", "used": 10, "size": 100}]"#;
 
 #[test]
 fn usage_updates_supply_context_and_cost() {
@@ -1622,9 +1953,10 @@ fn a_full_width_currency_with_zero_counts_is_valid() {
 
 #[test]
 fn usage_alone_never_counts_as_activity() {
-    let peer = start_with_pairs(&[
-        ("ACP_PEER_USAGE", r#"[{"sessionUpdate": "usage_update", "used": 7, "size": 70}]"#),
-    ]);
+    let peer = start_with_pairs(&[(
+        "ACP_PEER_USAGE",
+        r#"[{"sessionUpdate": "usage_update", "used": 7, "size": 70}]"#,
+    )]);
     let session_id = peer.session();
     let mut sink = Record::default();
     prompt(&peer.agent, &session_id, "silent", &mut sink).expect("silent turn");
@@ -1647,8 +1979,7 @@ fn usage_alone_never_counts_as_activity() {
 fn a_new_session_starts_with_an_empty_cost_store() {
     const NULL_COST: &str =
         r#"[{"sessionUpdate": "usage_update", "used": 20, "size": 200, "cost": null}]"#;
-    const COSTED: &str =
-        r#"[{"sessionUpdate": "usage_update", "used": 30, "size": 300, "cost": {"amount": 3, "currency": "JPY"}}]"#;
+    const COSTED: &str = r#"[{"sessionUpdate": "usage_update", "used": 30, "size": 300, "cost": {"amount": 3, "currency": "JPY"}}]"#;
     let peer = start_with_pairs(&[
         ("ACP_PEER_USAGE", NULL_COST),
         ("ACP_PEER_USAGE_LATER", COSTED),
@@ -1705,18 +2036,16 @@ fn an_update_queued_midwrite_never_counts() {
     let session_id = peer.session();
     let mut sink = Record::default();
     let large = format!("junk {}", "x".repeat(256 * 1024));
-    let stop = prompt(&peer.agent, &session_id, &large, &mut sink)
-        .expect("the large turn completes");
+    let stop =
+        prompt(&peer.agent, &session_id, &large, &mut sink).expect("the large turn completes");
     assert_eq!(stop, "end_turn");
     let prompted = peer.agent.last_prompt();
     assert_eq!(
-        prompted.usage,
-        None,
+        prompted.usage, None,
         "an update that queued while the request was being written predates it",
     );
     assert_eq!(
-        prompted.first_update,
-        None,
+        prompted.first_update, None,
         "the dropped update is not turn activity either",
     );
 }

@@ -6,62 +6,87 @@ The board is a keyboard-only operator view of live workers, broker traffic, find
 
 Run `acporter board` for the canonical launch workspace or `acporter board --all` for every workspace served by your daemon. Stdout must be a terminal. The board can start, stay open, and exit while the daemon is offline. Quit and Ctrl-C exit with status `0`. Terminal errors exit with `1`, and invalid arguments exit with `2`.
 
+The minimum is 46 columns by 10 rows, or 52 by 10 with `--all`. Below that size the board displays a resize hint.
+
 For a current-workspace session summary, use `acporter status`. For machine-readable output, use `acporter --json status`. Run `acporter help board` for launch options and controls.
 
 ## Keys
 
-| Key | Main | Detail | History |
-|---|---|---|---|
-| `q`, Ctrl-C | Quit | Quit (`q` enters text in the prompt editor) | Quit |
-| Up, Down | Move in the focused list | | |
-| Tab, Shift-Tab | Switch between workers and findings | | |
-| Enter | Open selected worker, or toggle a controller header's fold | | |
-| `z` | Fold or unfold the controller of the current row | | |
-| `Z` | Fold all controllers, or unfold all | | |
-| `k`, then `y` | | Close the worker; any other key cancels | |
-| `i` | | Interrupt the worker's running turn | |
-| `m` | | Open the prompt editor; printable keys enter text, Enter sends one turn, Esc cancels, and Ctrl-C quits | |
-| `h` | Open newest history | Open newest history | Reload newest history |
-| Esc | | Back to Main (cancels a pending prompt) | Back to Main |
-| Page Up, Left | | | Older page |
-| Page Down, Right | | | Newest page |
-| `w` | | | Next workspace (`--all` only) |
-| `s` | | | Next source |
+| Key | Main, including the full-content inspector | History |
+|---|---|---|
+| `q`, Ctrl-C | Quit. In the message editor, `q` is text. | Quit |
+| Up, Down | Move in the focused list | |
+| Tab, Shift-Tab | Switch between Workers and Findings when the feed has selectable rows | |
+| Enter | Show the selected worker or finding in the inspector. On a controller header, toggle its fold. | |
+| `z`, `Z` | With Workers focused, toggle the current controller or fold/unfold all controllers | |
+| `p`, `v` | Toggle inspector visibility or switch its preferred placement | |
+| Page Up, Page Down | Scroll the inspector | Older page, newest page |
+| Left, Right | | Older page, newest page |
+| `w` | Next workspace filter (`--all` only) | Query the next workspace (`--all` only) |
+| `s` | Next source filter | Query the next source |
+| `f`, `o` | Cycle the state filter or toggle the sort order | |
+| `k`, then `y` | Confirm close for the selected worker | |
+| `i` | Interrupt the selected worker's running turn | |
+| `m` | Open the message editor for the selected worker | |
+| `h` | Open newest History | Request newest History |
+| Esc | Close the full-content inspector or cancel the message editor | Return to Main |
 
-Workspace and source filters cycle from All through the sorted choices.
+Workspace and source selectors cycle from All through the sorted choices. Workspace filters match keys, so workspaces with the same label remain distinct.
 
 ## Control
 
-Control keys answer only while the daemon advertises `workerControl` and a fresh snapshot is available; without `workerControl`, the detail footer shows `control unavailable: upgrade the daemon` and the keys do nothing. Disconnect discards pending detail actions, kill confirmations, editor buffers, and queued commands. A new hello does not restore controls until a fresh snapshot arrives; select the worker and request the action again. `k` asks `Kill worker <id>? y/N` in the footer, and only `y` sends. One control operation runs at a time; a second one is refused with a `control busy` note. A message turn's permission requests are declined automatically, shown as a note, and the turn's outcome lands as a `turn: <stop reason> — <answer>` note. Addressing is by the snapshot worker id; a worker of another workspace is refused with `unknown_worker`.
+Main controls require an advertised `workerControl` capability, a fresh snapshot, and a live worker row selected in Workers. They also work from the full-content inspector for that row. A controller header, an empty table, or Findings focus cannot target a worker. Without the capability, the Main footer reports `control unavailable: upgrade the daemon`.
+
+`k` asks `Kill worker <id>? y/N`. Only `y` confirms. `q` and Ctrl-C quit, and other keys cancel without running a Main shortcut. In the `m` editor, printable keys enter text, Backspace deletes, Enter submits a nonempty prompt, Esc cancels, and Ctrl-C quits.
+
+An action stays bound to its original worker when rows move. If a fresh snapshot no longer lists that worker, the board immediately dismisses the kill prompt or message editor for that worker and drops any unsent action for it.
+
+A malformed or refused snapshot leaves the last worker rows visible but disables controls until a valid snapshot arrives. It dismisses the kill prompt, discards editor text, and drops unsent actions. It does not cancel an operation already sent. Disconnect or daemon replacement discards pending actions and editor text. Reconnect alone does not restore controls.
+
+Only one control operation runs at a time. The board drops a second request and reports `control busy` if no other control note is showing. Message turns automatically decline permission requests. The Main footer prefixes control feedback with the worker's display ID (`w<id>`) and shows permission declines alongside the turn outcome, even with the inspector hidden. The Worker inspector only shows control notes for that worker. A workspace-scoped board cannot control a worker in another workspace.
 
 ## Views
 
-The header shows connection state, sample age, worker and slot counts, completed turns, turns in the trailing minute once enough data exists, and directional IPC and ACP traffic. Traffic shows bytes and, at 80 columns or more, frames. History, export, and detector degradation appear as text. On disconnect the board keeps the last worker rows and marks them stale; controls require a fresh snapshot after reconnect.
+The header shows connection state, sample age, worker and slot counts, completed turns, and a trailing-minute turn count once enough data exists. Directional IPC and ACP traffic use `B`, `KiB`, `MiB`, or `GiB`. Frame counts appear above 80 columns. History, export, and detector degradation appear as text. On disconnect, the last worker rows remain visible and marked stale.
 
-Full worker columns are ID, workspace (`--all` only), source, state, wait age, turn age, last activity, last outcome, CPU, and memory. Below 110 columns (126 with `--all`), the table drops CPU and memory. Below 66 columns (82 with `--all`), it also drops last activity and outcome. State and wait age stay visible. The minimum size is 46x10, or 52x10 with `--all`. Findings appear on Main at 14 rows or more.
+Workers keeps `ID`, `SOURCE`, `STATE`, and `WAIT` visible at the minimum width. With `--all`, it also keeps `WORKSPACE`. As the pane widens, it adds `ROLE` and `MODEL`, then `TURN`, `LAST`, and `OUTCOME`, then `CPU` and `MEM`. `ROLE` shows the catalog agent when present, otherwise the approved role. The selection highlights the whole row. State and severity labels remain readable without color.
 
-Worker detail includes timing, resource sample state, and the four traffic directions with frame counts. A worker that has left the view is marked no longer live. Missing values use `-`, and unavailable resource values use `n/a`. Finding detail shows UTC time, detector, rule, severity, source, workspace, and sorted numeric evidence.
+Main filters apply together before controller grouping. They do not change header totals, Findings, or History queries. `f` cycles All, Active, Waiting, Busy, and Idle. Active includes workers starting, busy, or waiting for permission. Busy and Idle exclude anyone waiting for permission. `o` switches from ascending display ID to priority: waiting, busy, starting, idle, then other states. Priority orders ties by most recent activity first, with unavailable activity last, then by ascending ID. Sorting applies within each controller group when grouped. The footer shows active filters and sort order.
+
+Findings on Main come from the latest 60-minute window in the launch scope. Main shows a list when space permits, or just the current finding when the pane is short. Tab can focus either layout once the feed is ready. If neither layout fits or the feed is empty, Tab skips Findings. An empty feed shows a one-line loading, empty, or unavailable status. The full list marks cached findings stale after a read failure or disconnect, and the compact pane prefixes the current finding with a stale marker.
+
+The inspector starts visible in Auto mode and follows the focused list. Auto prefers a right split at 100 columns (114 with `--all`), then a bottom split when at least 11 content rows remain between the header and footer. The bottom inspector takes seven of those rows. If neither split fits, the inspector stays hidden. `v` switches Auto to the opposite of the current split, or to Right if no split is showing. Further presses alternate Right and Bottom. `p` toggles visibility. Preferences survive terminal resize. An explicit split hides when it no longer fits and returns when it fits again.
+
+Enter on a row restores the preferred split if it fits. Otherwise it opens a temporary inspector in place of the Main lists. Esc closes it and keeps the selection. Page Up and Page Down scroll the inspector. A controller header or an empty list shows a neutral inspector.
+
+The Worker inspector shows startup identity, read-only status, uptime, turn and wait timing, resource samples, ACP bytes and frames, tool counts, matching findings, and control notes. Unavailable measurements use `n/a`, missing labels use `-`, and measured zero stays zero. Read-only `false` displays as `no`. A reported `null` last turn displays as `no turn yet`, distinct from an older daemon that does not report the field.
+
+The Finding inspector shows UTC time, detector, rule, severity, source, workspace, and numeric evidence. It also shows agent, controller, and `workerRef` when available. The Worker inspector only links findings whose `workerRef` matches both the current daemon instance and the worker's display ID.
 
 History shows completed turns and bytes for all four traffic directions. Each cell covers one UTC minute, oldest on the left. `·` means known zero activity. `░` means unavailable coverage, not zero. Blocks show the relative size of data within each series on the displayed page.
 
 ## Polling
 
-The board requests one snapshot per second and refreshes the newest history page every ten seconds. A page covers up to 60 minutes. Older pages use a cursor and do not refresh. With `--all`, selecting a workspace sends its key rather than its path. History cursors stay bound to the same workspace and source.
+The board requests snapshots every second and refreshes the Main findings feed every ten seconds. One feed refresh can span up to 16 pages of the same 60-minute window. If more pages remain, the full list marks the feed stale and reports that it was truncated.
 
-A filter or page change discards outstanding replies from the previous selection. If a cursor expires or belongs to a different scope or daemon instance, the board shows the unavailable interval and returns to the newest page. Reconnect delays are 500 ms, 1 s, 2 s, 4 s, and 5 s, then 5 s until the handshake succeeds.
+The newest History page also refreshes every ten seconds while open. A page covers up to 60 minutes. Older pages use a cursor and do not refresh. With `--all`, selecting a workspace in History sends its key rather than its path. History cursors stay bound to the same workspace and source.
+
+Changing a History filter or requesting another History page discards outstanding replies for the previous History selection. Neither those changes nor Main worker filters discard replies for the independent Main findings feed. If a History cursor expires or belongs to a different scope or daemon instance, the board shows the unavailable interval and returns to the newest page. Reconnect delays are 500 ms, 1 s, 2 s, 4 s, and 5 s, then 5 s until the handshake succeeds.
 
 ## Snapshot members
 
 - `workers[].workspace` names the worker's workspace key, or is null if unattributed.
 - `workers[].label` gives its workspace display label, or is null if unattributed.
 - `workers[].controller` names the parent host the spawning connection came from (`agy`, `codex`, `omp`, `dsh`, `pi`, `gemini`), resolved from `/proc` ancestry at accept time, or null when unattributed.
-- `workers[].model` gives a source-confirmed model display name approved by the local model list, or is null if unconfirmed or unapproved.
+- `workers[].model`, `role`, `provider`, `effort`, and `mode` give approved startup labels, or `null` when unavailable. Catalog spawns use `agent` for the catalog name and leave `role` null.
+- `workers[].readOnly` is null until ready. `uptimeMs`, `turns`, and `lastTurnMs` describe this worker's lifetime. `tools` counts completed and failed calls by kind, and `traffic.acp` counts bytes and frames in and out.
+- Older v1 daemons may omit the new worker fields. See [Native telemetry](native-telemetry.md#live-worker-snapshot) for their definitions and approval rules.
 - `workspaces` lists known keys and labels at daemon scope, sorted by key.
 - `sources` lists configured source names in sorted order at either scope.
 
 ## Grouping
 
-With two or more distinct controllers among the visible workers, the Main table groups rows under bold controller headers, sorted by name, with unattributed workers last under `unknown`. Each header shows its fold marker (`▾` open, `▸` folded) and member count; `z` toggles the current row's controller, `Z` folds or unfolds all at once, and Enter on a header toggles it. A folded controller keeps its header and count while hiding its member rows. The stored selection survives folds and snapshot refreshes; a selected worker inside a folded controller keeps the selection and parks the cursor on the header. With zero or one distinct controller the table renders flat with no headers, and the fold keys are no-ops.
+With two or more controller groups after filtering, the Main table shows bold controller headers, sorted by name, with unattributed workers last under `unknown`. Each header shows its fold marker (`▾` open, `▸` folded) and counts workers that match the filters, even when folded. `z` toggles the current controller, `Z` folds or unfolds all displayed groups, and Enter on a header toggles that group. Folding hides the group's worker rows. If the selected worker still matches the filters, folding parks the cursor on its header and unfolding restores the worker selection. A filtered-out worker does not park the cursor. With zero or one group after filtering, the table is flat and the fold keys do nothing.
 
 ## agy swarm mirror
 

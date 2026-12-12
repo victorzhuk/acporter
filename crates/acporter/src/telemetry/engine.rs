@@ -129,6 +129,8 @@ pub(crate) struct EngineFinding {
     pub agent: Option<String>,
     /// Controller of the cited observation.
     pub controller: Option<String>,
+    /// Worker of the cited observation; never detector evidence.
+    pub worker: Option<u64>,
     pub evidence: BTreeMap<String, i64>,
     pub at: SystemTime,
 }
@@ -204,6 +206,7 @@ struct Ref {
     source: Option<String>,
     agent: Option<String>,
     controller: Option<String>,
+    worker: Option<u64>,
 }
 
 /// The live state of one configured engine.
@@ -356,6 +359,7 @@ impl Engine {
                 source: frame["source"].as_str().map(str::to_owned),
                 agent: frame["agent"].as_str().map(str::to_owned),
                 controller: frame["controller"].as_str().map(str::to_owned),
+                worker: frame["worker"].as_u64().filter(|&id| id > 0),
             },
         );
         while state.refs.len() > REF_CAP {
@@ -822,6 +826,7 @@ impl Engine {
             key: known.key.clone(),
             agent: known.agent.clone(),
             controller: known.controller.clone(),
+            worker: known.worker,
             evidence,
             at: SystemTime::now(),
         };
@@ -1165,6 +1170,42 @@ mod tests {
         assert_eq!(finding.agent.as_deref(), Some("reviewer"));
         assert_eq!(finding.controller.as_deref(), Some("omp"));
         assert_eq!(finding.evidence["a"], 1);
+        assert_eq!(
+            finding.worker,
+            Some(1),
+            "the cited observation's worker follows the finding"
+        );
+    }
+
+    #[test]
+    fn references_capture_the_observed_worker_id_only() {
+        let (engine, _collected) = engine_with_findings();
+        ready(&engine);
+        deliver(&engine, 1, None);
+        assert_eq!(
+            lock(&engine.state)
+                .refs
+                .get(&1)
+                .expect("the delivered reference")
+                .worker,
+            Some(1)
+        );
+        for (seq, worker) in [(2u64, Value::Null), (3u64, json!(0))] {
+            let mut bare = observation(seq, None);
+            bare["worker"] = worker;
+            engine.publish(&bare);
+            let epoch = engine.epoch.load(Ordering::Relaxed);
+            let queue = lock(&engine.state).queue.clone().expect("the queue is set");
+            let mut state = lock(&engine.state);
+            while let Some(frame) = queue.try_pop() {
+                engine.register_delivery_locked(&mut state, epoch, &frame);
+            }
+            assert_eq!(
+                state.refs.get(&seq).expect("the delivered reference").worker,
+                None,
+                "only a positive observed worker id attributes: seq {seq}"
+            );
+        }
     }
 
     #[test]

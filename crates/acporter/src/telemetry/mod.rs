@@ -21,7 +21,7 @@ use session::observe::{
     WorkerId,
 };
 use session::registry::{Export, Telemetry};
-use session::supervisor::{Limits, Supervisor};
+use session::supervisor::{IdentityApproval, IdentitySlot, Limits, Supervisor};
 
 pub(crate) mod detect;
 pub(crate) mod engine;
@@ -328,7 +328,12 @@ type Detection = (
     Option<String>,
     Option<String>,
     Option<String>,
+    WorkerId,
 );
+
+/// Distinct terminal tool keys one turn tracks per worker before further
+/// calls lose their identity.
+const TURN_TOOL_KEYS: usize = 256;
 
 /// The slot of a permission decision: allow, reject, expiry, cancel, other.
 fn permission_index(outcome: PermissionOutcome) -> usize {
@@ -460,13 +465,26 @@ struct Worker {
     controller: Option<String>,
     model: Option<String>,
     agent: Option<String>,
+    role: Option<String>,
+    provider: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    read_only: Option<bool>,
     warm: bool,
     state: WorkerState,
     op: Operation,
+    started_at: Instant,
     began: Option<Instant>,
     permission_since: Option<Instant>,
     last_activity: Option<Instant>,
     last_outcome: Option<&'static str>,
+    turns: u64,
+    last_turn_ms: Option<u64>,
+    tools: BTreeMap<String, u64>,
+    active_turn: Option<u64>,
+    turn_tools: BTreeSet<u32>,
+    traffic_in: Traffic,
+    traffic_out: Traffic,
     resource: ResourceState,
 }
 
@@ -546,6 +564,7 @@ pub(crate) struct Collector {
     known_sources: BTreeSet<String>,
     engines: Arc<engine::Engines>,
     engine_findings: Mutex<Receiver<engine::EngineFinding>>,
+    approval: IdentityApproval,
 }
 
 pub(crate) fn export_endpoint(settings: &Telemetry) -> Result<Option<export::Endpoint>, String> {
@@ -561,7 +580,8 @@ impl Collector {
     /// Starts the collector. An `Otlp` export with an unusable endpoint is
     /// a configuration error; `Noop` starts no exporter thread. The journal
     /// lives beside the history under `<history dir>/journal`, or stays
-    /// unavailable without a state directory.
+    /// unavailable without a state directory. `approval` rechecks every
+    /// published identity label.
     pub(crate) fn start(
         settings: Telemetry,
         limits: Limits,
@@ -569,6 +589,7 @@ impl Collector {
         mut known_sources: BTreeSet<String>,
         journal_dir: Option<PathBuf>,
         uid: u32,
+        approval: IdentityApproval,
     ) -> Result<Arc<Collector>, String> {
         let endpoint = export_endpoint(&settings)?;
         let (findings, engine_findings) = sync_channel(engine::FINDING_QUEUE);
@@ -591,6 +612,7 @@ impl Collector {
             known_sources,
             engines,
             engine_findings: Mutex::new(engine_findings),
+            approval,
         });
         if let Some(endpoint) = endpoint {
             let exporter = Arc::clone(&collector);
@@ -823,6 +845,7 @@ impl Collector {
         agent: Option<String>,
         controller: Option<String>,
         detection: detect::Detection,
+        worker: WorkerId,
     ) {
         let record = history::Record::Finding {
             at: SystemTime::now(),
@@ -835,6 +858,10 @@ impl Collector {
                 agent,
                 controller,
                 evidence: detection.evidence,
+                worker_ref: Some(history::WorkerRef {
+                    instance: self.instance.clone(),
+                    id: worker,
+                }),
             },
         };
         self.submit_record(state, record);
@@ -858,6 +885,10 @@ impl Collector {
                     agent: finding.agent,
                     controller: finding.controller,
                     evidence: finding.evidence,
+                    worker_ref: finding.worker.map(|id| history::WorkerRef {
+                        instance: self.instance.clone(),
+                        id,
+                    }),
                 },
             };
             let mut state = lock(&self.state);
@@ -890,6 +921,7 @@ impl Collector {
                 agent: None,
                 controller: None,
                 evidence,
+                worker_ref: None,
             };
             let finding_ok = self.history.submit(history::Record::Finding {
                 at: SystemTime::now(),
@@ -1029,10 +1061,31 @@ impl Collector {
                     "state": worker.state.as_str(),
                     "model": worker.model,
                     "agent": worker.agent,
+                    "role": worker.role,
+                    "provider": worker.provider,
+                    "effort": worker.effort,
+                    "mode": worker.mode,
+                    "readOnly": worker.read_only,
                     "turnAgeMs": worker.began.map(|at| elapsed_ms(at.elapsed())),
                     "permissionWaitMs": worker.permission_since.map(|at| elapsed_ms(at.elapsed())),
                     "lastActivityMs": worker.last_activity.map(|at| elapsed_ms(at.elapsed())),
                     "lastOutcome": worker.last_outcome,
+                    "uptimeMs": elapsed_ms(worker.started_at.elapsed()),
+                    "turns": worker.turns,
+                    "lastTurnMs": worker.last_turn_ms,
+                    "tools": worker.tools,
+                    "traffic": {
+                        "acp": {
+                            "in": {
+                                "bytes": worker.traffic_in.bytes,
+                                "frames": worker.traffic_in.frames,
+                            },
+                            "out": {
+                                "bytes": worker.traffic_out.bytes,
+                                "frames": worker.traffic_out.frames,
+                            },
+                        },
+                    },
                     "resources": {
                         "memoryBytes": resources.memory,
                         "cpuUsec": resources.cpu,
@@ -1705,8 +1758,7 @@ fn bucket_body(
     if agent.is_none() && controller.is_none() {
         for (entry, amount) in traffic {
             let takes = if overflow {
-                entry.key == *key
-                    && redirected.contains(&(entry.key.clone(), entry.source.clone()))
+                entry.key == *key && redirected.contains(&(entry.key.clone(), entry.source.clone()))
             } else {
                 entry.key == *key && entry.source == *source
             };
@@ -1919,6 +1971,7 @@ fn mask_history_for_analyst(mut page: Value) -> Value {
     for finding in members_mut(object, "findings") {
         mask_key(finding, "workspace");
         mask_source(finding);
+        finding.remove("workerRef");
     }
     page
 }
@@ -1999,18 +2052,24 @@ pub(crate) fn analyst_workspace(key: &str) -> Value {
 
 /// One finding of a history reply with its workspace display label.
 pub(crate) fn finding_json(entry: &history::PageFinding, label: Option<&str>) -> Value {
-    json!({
-        "at": entry.at,
-        "detector": entry.finding.detector,
-        "rule": entry.finding.rule,
-        "severity": entry.finding.severity,
-        "source": entry.finding.source,
-        "agent": entry.finding.agent,
-        "controller": entry.finding.controller,
-        "workspace": entry.workspace,
-        "label": label,
-        "evidence": entry.finding.evidence,
-    })
+    let mut object = Map::new();
+    object.insert("at".into(), json!(entry.at));
+    object.insert("detector".into(), json!(entry.finding.detector));
+    object.insert("rule".into(), json!(entry.finding.rule));
+    object.insert("severity".into(), json!(entry.finding.severity));
+    object.insert("source".into(), json!(entry.finding.source));
+    object.insert("agent".into(), json!(entry.finding.agent));
+    object.insert("controller".into(), json!(entry.finding.controller));
+    object.insert("workspace".into(), json!(entry.workspace));
+    object.insert("label".into(), json!(label));
+    object.insert("evidence".into(), json!(entry.finding.evidence));
+    if let Some(worker_ref) = &entry.finding.worker_ref {
+        object.insert(
+            "workerRef".into(),
+            json!({ "instance": worker_ref.instance, "id": worker_ref.id }),
+        );
+    }
+    Value::Object(object)
 }
 
 /// The accounted bytes of the fixed reply members around the row and
@@ -2278,19 +2337,39 @@ impl Observer for Collector {
                             controller: controller.clone(),
                             model: None,
                             agent: agent.clone(),
+                            role: None,
+                            provider: None,
+                            effort: None,
+                            mode: None,
+                            read_only: None,
                             warm: false,
                             state: WorkerState::Starting,
                             op: Operation::Spawn,
+                            started_at: Instant::now(),
                             began: None,
                             permission_since: None,
                             last_activity: None,
                             last_outcome: None,
+                            turns: 0,
+                            last_turn_ms: None,
+                            tools: BTreeMap::new(),
+                            active_turn: None,
+                            turn_tools: BTreeSet::new(),
+                            traffic_in: Traffic::default(),
+                            traffic_out: Traffic::default(),
                             resource: ResourceState::default(),
                         },
                     );
-                    sample_update(&mut state, &key, &source, agent.as_deref(), controller.as_deref(), |group| {
-                        group.workers_started += 1;
-                    });
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
+                            group.workers_started += 1;
+                        },
+                    );
                     observation = Some((
                         observation_base(
                             "worker_started",
@@ -2307,7 +2386,8 @@ impl Observer for Collector {
                 Fact::Ready {
                     worker,
                     elapsed,
-                    model,
+                    identity,
+                    read_only,
                 } => {
                     let (key, source, agent, controller) = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
@@ -2323,10 +2403,18 @@ impl Observer for Collector {
                     );
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Idle;
-                        entry.model =
-                            model.filter(|name| {
-                                session::supervisor::approved_model(Some(name)).is_some()
-                            });
+                        let origin = source.as_deref().unwrap_or("");
+                        let approved = |slot: IdentitySlot, label: &Option<String>| {
+                            label
+                                .clone()
+                                .filter(|name| self.approval.allows_label(origin, slot, name))
+                        };
+                        entry.model = approved(IdentitySlot::Model, &identity.model);
+                        entry.role = approved(IdentitySlot::Role, &identity.role);
+                        entry.provider = approved(IdentitySlot::Provider, &identity.provider);
+                        entry.effort = approved(IdentitySlot::Effort, &identity.effort);
+                        entry.mode = approved(IdentitySlot::Mode, &identity.mode);
+                        entry.read_only = Some(read_only);
                     }
                     let mut value = observation_base(
                         "worker_ready",
@@ -2356,6 +2444,8 @@ impl Observer for Collector {
                         } else {
                             Operation::Spawn
                         };
+                        entry.active_turn = Some(turn);
+                        entry.turn_tools.clear();
                     }
                     state.loops.turn_began(worker);
                     sample_update(
@@ -2477,6 +2567,18 @@ impl Observer for Collector {
                     status,
                 } => {
                     let (workspace, source, agent, controller) = worker_context(&state, worker);
+                    if let Some(entry) = state.workers.get_mut(&worker) {
+                        if matches!(status, ToolStatus::Completed | ToolStatus::Failed)
+                            && key != 0
+                            && entry.active_turn == Some(turn)
+                            && entry.turn_tools.len() < TURN_TOOL_KEYS
+                            && entry.turn_tools.insert(key)
+                        {
+                            let name =
+                                format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                            *entry.tools.entry(name).or_default() += 1;
+                        }
+                    }
                     if status != ToolStatus::Pending {
                         if key == 0 {
                             sample_update(
@@ -2529,6 +2631,7 @@ impl Observer for Collector {
                             source.clone(),
                             agent.clone(),
                             controller.clone(),
+                            worker,
                         ));
                     }
                     observation = Some((value, workspace));
@@ -2591,6 +2694,10 @@ impl Observer for Collector {
                         entry.state = WorkerState::Idle;
                         entry.began = None;
                         entry.last_outcome = Some(outcome_name(outcome));
+                        entry.turns += 1;
+                        entry.last_turn_ms = Some(elapsed_ms(elapsed));
+                        entry.active_turn = None;
+                        entry.turn_tools.clear();
                     }
                     let mut value = observation_base(
                         "turn_ended",
@@ -2617,18 +2724,18 @@ impl Observer for Collector {
                     let (key, source, agent, controller) = state
                         .workers
                         .remove(&worker)
-                        .map(|entry| {
-                            (
-                                entry.key,
-                                entry.source,
-                                entry.agent,
-                                entry.controller,
-                            )
-                        })
+                        .map(|entry| (entry.key, entry.source, entry.agent, entry.controller))
                         .unwrap_or((None, None, None, None));
-                    sample_update(&mut state, &key, &source, agent.as_deref(), controller.as_deref(), |group| {
-                        group.workers_closed += 1;
-                    });
+                    sample_update(
+                        &mut state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        |group| {
+                            group.workers_closed += 1;
+                        },
+                    );
                     let mut value = observation_base(
                         "worker_closed",
                         key.as_deref(),
@@ -2651,6 +2758,7 @@ impl Observer for Collector {
                             source.clone(),
                             agent.clone(),
                             controller.clone(),
+                            worker,
                         ));
                     }
                     observation = Some((value, key));
@@ -2673,6 +2781,7 @@ impl Observer for Collector {
                         source.clone(),
                         agent.clone(),
                         controller.clone(),
+                        worker,
                     ));
                     let mut value = observation_base(
                         "deadline_expired",
@@ -2698,8 +2807,16 @@ impl Observer for Collector {
                 } => {
                     let context = state
                         .workers
-                        .get(&worker)
-                        .map(|entry| (entry.key.clone(), entry.source.clone(), entry.op));
+                        .get_mut(&worker)
+                        .map(|entry| {
+                            let slot = match direction {
+                                Direction::In => &mut entry.traffic_in,
+                                Direction::Out => &mut entry.traffic_out,
+                            };
+                            slot.bytes += bytes;
+                            slot.frames += frames;
+                            (entry.key.clone(), entry.source.clone(), entry.op)
+                        });
                     if let Some((key, source, op)) = context {
                         let way = match direction {
                             Direction::In => Way::In,
@@ -2723,15 +2840,8 @@ impl Observer for Collector {
                     }
                 }
             }
-            for (detection, key, source, agent, controller) in detections {
-                self.retain_finding(
-                    &mut state,
-                    &key,
-                    source,
-                    agent,
-                    controller,
-                    detection,
-                );
+            for (detection, key, source, agent, controller, worker) in detections {
+                self.retain_finding(&mut state, &key, source, agent, controller, detection, worker);
             }
         }
         if let Some((mut value, key)) = observation {
@@ -2745,7 +2855,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use session::observe::WorkerIdentity;
     use session::registry::Detector;
+    use session::supervisor::IdentityApproval;
 
     fn noop_collector() -> Arc<Collector> {
         let history = history::History::spawn(None, 0);
@@ -2756,6 +2868,7 @@ mod tests {
             BTreeSet::from(["peer".to_owned()]),
             None,
             0,
+            IdentityApproval::default(),
         )
         .expect("the collector starts")
     }
@@ -2890,7 +3003,8 @@ mod tests {
         collector.fact(Fact::Ready {
             worker: 1,
             elapsed: Duration::from_millis(500),
-            model: None,
+            identity: WorkerIdentity::default(),
+            read_only: false,
         });
         collector.fact(Fact::TurnBegan {
             worker: 1,
@@ -3166,6 +3280,7 @@ mod tests {
             BTreeSet::from(["edge agent".to_owned(), "bin/acp".to_owned()]),
             None,
             0,
+            IdentityApproval::default(),
         )
         .expect("the collector starts");
         let (_, receiver) = collector.subscribe(None).expect("the subscriber registers");
@@ -3375,6 +3490,756 @@ mod tests {
     }
 
     #[test]
+    fn worker_measurements_follow_one_lifetime_and_reset_on_close() {
+        let collector = noop_collector();
+        let (dir, _key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        let rows = |collector: &Collector| {
+            collector.snapshot(&scope)["workers"]
+                .as_array()
+                .cloned()
+                .expect("the workers are listed")
+        };
+        let row = |collector: &Collector, id: u64| {
+            rows(collector)
+                .into_iter()
+                .find(|row| row["id"] == json!(id))
+                .expect("the worker is listed")
+        };
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: None,
+        });
+        let first = row(&collector, 1);
+        assert_eq!(
+            first["readOnly"],
+            Value::Null,
+            "a starting worker is not read-only yet: {first}"
+        );
+        assert_eq!(first["turns"], json!(0));
+        assert_eq!(first["lastTurnMs"], Value::Null);
+        assert_eq!(first["tools"], json!({}));
+        assert_eq!(
+            first["traffic"],
+            json!({"acp": {"in": {"bytes": 0, "frames": 0}, "out": {"bytes": 0, "frames": 0}}}),
+            "a fresh worker carries no traffic: {first}"
+        );
+        assert!(first["uptimeMs"].is_u64(), "uptime starts monotonic: {first}");
+        thread::sleep(Duration::from_millis(5));
+        assert!(
+            row(&collector, 1)["uptimeMs"].as_u64() >= first["uptimeMs"].as_u64(),
+            "uptime never goes backwards"
+        );
+        assert!(
+            row(&collector, 1)["uptimeMs"].as_u64() >= Some(5),
+            "monotonic uptime crosses the slept floor"
+        );
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(10),
+            identity: WorkerIdentity::default(),
+            read_only: true,
+        });
+        assert_eq!(row(&collector, 1)["readOnly"], json!(true));
+        collector.fact(Fact::Transfer {
+            worker: 1,
+            direction: Direction::In,
+            bytes: 120,
+            frames: 2,
+        });
+        collector.fact(Fact::Transfer {
+            worker: 1,
+            direction: Direction::Out,
+            bytes: 30,
+            frames: 1,
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 1,
+            warm: false,
+            prompt_bytes: 0,
+        });
+        for (call, status, expected) in [
+            (5u32, ToolStatus::Completed, 1u64),
+            (5, ToolStatus::Completed, 1),
+            (6, ToolStatus::Pending, 1),
+            (0, ToolStatus::Failed, 1),
+        ] {
+            collector.fact(Fact::ToolCall {
+                worker: 1,
+                turn: 1,
+                key: call,
+                kind: ToolKind::Read,
+                status,
+            });
+            assert_eq!(
+                row(&collector, 1)["tools"]["read.completed"],
+                json!(expected),
+                "progress, zero keys and duplicates never count: key {call}"
+            );
+        }
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            turn: 1,
+            elapsed: Duration::from_millis(900),
+            permissions: Duration::ZERO,
+            outcome: Outcome::EndTurn,
+            answer_bytes: 0,
+        });
+        let ended = row(&collector, 1);
+        assert_eq!(ended["turns"], json!(1));
+        assert_eq!(ended["lastTurnMs"], json!(900));
+        assert_eq!(ended["tools"], json!({"read.completed": 1}));
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 9,
+            kind: ToolKind::Edit,
+            status: ToolStatus::Completed,
+        });
+        assert_eq!(
+            row(&collector, 1)["tools"].as_object().map(|tools| tools.len()),
+            Some(1),
+            "a late call lands after the turn closed and never counts"
+        );
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            turn: 2,
+            elapsed: Duration::from_millis(70),
+            permissions: Duration::ZERO,
+            outcome: Outcome::Failed,
+            answer_bytes: 0,
+        });
+        let faulted = row(&collector, 1);
+        assert_eq!(
+            faulted["turns"],
+            json!(2),
+            "success and fault both count as terminals: {faulted}"
+        );
+        assert_eq!(
+            faulted["lastTurnMs"],
+            json!(70),
+            "the latest terminal duration wins"
+        );
+        collector.fact(Fact::Starting {
+            worker: 2,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+            controller: None,
+            agent: None,
+        });
+        collector.fact(Fact::Transfer {
+            worker: 2,
+            direction: Direction::In,
+            bytes: 7,
+            frames: 1,
+        });
+        collector.fact(Fact::TurnEnded {
+            worker: 2,
+            turn: 1,
+            elapsed: Duration::from_millis(40),
+            permissions: Duration::ZERO,
+            outcome: Outcome::Cancelled,
+            answer_bytes: 0,
+        });
+        assert_eq!(rows(&collector).len(), 2, "both workers stay listed");
+        let one = row(&collector, 1);
+        let two = row(&collector, 2);
+        assert_eq!(one["turns"], json!(2));
+        assert_eq!(one["lastTurnMs"], json!(70));
+        assert_eq!(
+            one["traffic"],
+            json!({"acp": {"in": {"bytes": 120, "frames": 2}, "out": {"bytes": 30, "frames": 1}}}),
+        );
+        assert_eq!(two["turns"], json!(1));
+        assert_eq!(two["lastTurnMs"], json!(40), "workers keep their own counters");
+        assert_eq!(
+            two["traffic"],
+            json!({"acp": {"in": {"bytes": 7, "frames": 1}, "out": {"bytes": 0, "frames": 0}}}),
+            "frame counts stay per worker"
+        );
+        assert_eq!(two["readOnly"], Value::Null, "worker two never readied");
+        collector.fact(Fact::Closed {
+            worker: 1,
+            expected: true,
+            exit: session::observe::Exit::default(),
+        });
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: None,
+            agent: None,
+        });
+        let replacement = row(&collector, 1);
+        assert_eq!(replacement["turns"], json!(0), "a replacement starts fresh");
+        assert_eq!(replacement["lastTurnMs"], Value::Null);
+        assert_eq!(replacement["tools"], json!({}));
+        assert_eq!(
+            replacement["traffic"],
+            json!({"acp": {"in": {"bytes": 0, "frames": 0}, "out": {"bytes": 0, "frames": 0}}})
+        );
+        assert_eq!(row(&collector, 2)["turns"], json!(1), "worker two is untouched");
+    }
+
+    #[test]
+    fn turn_tools_dedupe_across_a_minute_rollover_and_reopen_per_turn() {
+        let collector = noop_collector();
+        let (dir, _key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("the path is canonical");
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: None,
+            agent: None,
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 1,
+            warm: false,
+            prompt_bytes: 0,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 7,
+            kind: ToolKind::Execute,
+            status: ToolStatus::Completed,
+        });
+        {
+            let mut state = lock(&collector.state);
+            let records = close_minute(&mut state, 60);
+            assert!(
+                records.iter().any(|record| matches!(
+                    record,
+                    history::Record::Minute {
+                        partition: history::Partition::Daemon,
+                        ..
+                    }
+                )),
+                "the rollover writes the daemon heartbeat minute ({} records)",
+                records.len()
+            );
+        }
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 7,
+            kind: ToolKind::Execute,
+            status: ToolStatus::Completed,
+        });
+        assert_eq!(
+            collector.snapshot(&scope)["workers"][0]["tools"],
+            json!({"execute.completed": 1}),
+            "the same turn keeps deduplicating across the rollover"
+        );
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            turn: 1,
+            elapsed: Duration::ZERO,
+            permissions: Duration::ZERO,
+            outcome: Outcome::EndTurn,
+            answer_bytes: 0,
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 2,
+            warm: true,
+            prompt_bytes: 0,
+        });
+        for key in 1..=TURN_TOOL_KEYS as u32 {
+            collector.fact(Fact::ToolCall {
+                worker: 1,
+                turn: 2,
+                key,
+                kind: ToolKind::Other,
+                status: ToolStatus::Failed,
+            });
+        }
+        let tools = collector.snapshot(&scope)["workers"][0]["tools"].clone();
+        assert_eq!(tools["other.failed"], json!(TURN_TOOL_KEYS as u64));
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 2,
+            key: TURN_TOOL_KEYS as u32 + 1,
+            kind: ToolKind::Other,
+            status: ToolStatus::Failed,
+        });
+        assert_eq!(
+            collector.snapshot(&scope)["workers"][0]["tools"]["other.failed"],
+            json!(TURN_TOOL_KEYS as u64),
+            "a turn tracks at most the capped distinct keys"
+        );
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            turn: 2,
+            elapsed: Duration::from_millis(1),
+            permissions: Duration::ZERO,
+            outcome: Outcome::Failed,
+            answer_bytes: 0,
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 3,
+            warm: true,
+            prompt_bytes: 0,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 3,
+            key: 1,
+            kind: ToolKind::Other,
+            status: ToolStatus::Completed,
+        });
+        let tools = collector.snapshot(&scope)["workers"][0]["tools"].clone();
+        assert_eq!(
+            tools["other.completed"],
+            json!(1),
+            "a new turn counts a reused key again: {tools}"
+        );
+        assert_eq!(tools["other.failed"], json!(TURN_TOOL_KEYS as u64));
+    }
+
+    #[test]
+    fn identity_slots_publish_only_approved_labels() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("the registry directory is created");
+        let path = dir.path().join("registry.toml");
+        std::fs::write(
+            &path,
+            concat!(
+                "[[agent]]\n",
+                "name = \"probe\"\n",
+                "description = \"Probes every slot.\"\n",
+                "\n",
+                "[[agent.bind]]\n",
+                "source = \"peer\"\n",
+                "set = [\n",
+                "  { id = \"model\", value = \"flash\" },\n",
+                "  { id = \"role\", name = \"plan\" },\n",
+                "  { id = \"provider\", name = \"zai\" },\n",
+                "  { id = \"effort\", name = \"high\" },\n",
+                "  { id = \"mode\", name = \"code\" },\n",
+                "]\n",
+                "\n",
+                "[sources.peer]\n",
+                "command = \"peer\"\n",
+            ),
+        )
+        .expect("the registry is written");
+        let registry = session::registry::Registry::load(
+            &path,
+            dir.path()
+                .metadata()
+                .expect("the registry directory is stated")
+                .uid(),
+        )
+        .expect("the registry loads");
+        let collector = Collector::start(
+            Telemetry::default(),
+            Limits::default(),
+            history::History::spawn(None, 0),
+            BTreeSet::from(["peer".to_owned()]),
+            None,
+            0,
+            IdentityApproval::from_registry(&registry),
+        )
+        .expect("the collector starts");
+        let (ws, _key) = workspace_dir();
+        let canonical = ws.path().canonicalize().expect("the path is canonical");
+        let scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: None,
+            agent: None,
+        });
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::ZERO,
+            identity: WorkerIdentity {
+                model: Some("flash".into()),
+                role: Some("plan".into()),
+                provider: Some("zai".into()),
+                effort: Some("high".into()),
+                mode: Some("code".into()),
+            },
+            read_only: false,
+        });
+        let row = collector.snapshot(&scope)["workers"][0].clone();
+        assert_eq!(row["model"], json!("flash"), "{row}");
+        assert_eq!(row["role"], json!("plan"));
+        assert_eq!(row["provider"], json!("zai"));
+        assert_eq!(row["effort"], json!("high"));
+        assert_eq!(row["mode"], json!("code"));
+        let handle = "a".repeat(64);
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::ZERO,
+            identity: WorkerIdentity {
+                model: Some("/opt/models/x".into()),
+                role: Some("other".into()),
+                provider: Some("../escape".into()),
+                effort: Some("secret effort".into()),
+                mode: Some(handle),
+            },
+            read_only: true,
+        });
+        let row = collector.snapshot(&scope)["workers"][0].clone();
+        assert_eq!(row["model"], Value::Null, "a path label never publishes: {row}");
+        assert_eq!(row["role"], Value::Null, "an unapproved label never publishes");
+        assert_eq!(row["provider"], Value::Null);
+        assert_eq!(row["effort"], Value::Null);
+        assert_eq!(row["mode"], Value::Null, "a handle never publishes");
+        assert_eq!(row["readOnly"], json!(true));
+    }
+
+    #[test]
+    fn the_analyst_projection_keeps_identity_and_counters_and_drops_worker_refs() {
+        let key = "00112233".repeat(4);
+        let snapshot = json!({
+            "scope": {"workspace": key, "label": "probe-parent/probe-ws"},
+            "workers": [{
+                "id": 3,
+                "workspace": key,
+                "label": "probe-parent/probe-ws",
+                "model": "Gemini 3.8 Flash",
+                "role": "plan",
+                "provider": "zai",
+                "effort": "high",
+                "mode": "code",
+                "readOnly": false,
+                "uptimeMs": 1200,
+                "turns": 4,
+                "lastTurnMs": 900,
+                "tools": {"read.completed": 2},
+                "traffic": {"acp": {"in": {"bytes": 10, "frames": 1},
+                                    "out": {"bytes": 2, "frames": 1}}},
+            }],
+            "workspaces": [],
+            "history": {"state": "ok", "retainedBytes": 1, "lastError": Value::Null},
+            "exporter": {"mode": "noop", "lastError": Value::Null},
+            "engines": [],
+        });
+        let safe = mask_snapshot_for_analyst(snapshot);
+        let row = &safe["workers"][0];
+        assert_eq!(row["model"], json!("Gemini 3.8 Flash"));
+        assert_eq!(row["role"], json!("plan"));
+        assert_eq!(row["provider"], json!("zai"));
+        assert_eq!(row["effort"], json!("high"));
+        assert_eq!(row["mode"], json!("code"));
+        assert_eq!(row["readOnly"], json!(false));
+        assert_eq!(row["uptimeMs"], json!(1200));
+        assert_eq!(row["turns"], json!(4));
+        assert_eq!(row["lastTurnMs"], json!(900));
+        assert_eq!(row["tools"], json!({"read.completed": 2}));
+        assert_eq!(row["traffic"]["acp"]["in"]["bytes"], json!(10));
+        assert_eq!(row["traffic"]["acp"]["out"]["frames"], json!(1));
+        assert_eq!(
+            row["label"],
+            json!("ws-00112233"),
+            "the workspace label still masks"
+        );
+        let page = json!({
+            "workspace": {"key": key, "label": "probe-parent/probe-ws"},
+            "rows": [],
+            "findings": [{
+                "detector": "runtime",
+                "rule": "unexpected_exit",
+                "severity": "warning",
+                "workspace": key,
+                "label": "probe-parent/probe-ws",
+                "workerRef": {"instance": "a".repeat(32), "id": 3},
+            }],
+        });
+        let safe = mask_history_for_analyst(page);
+        assert!(
+            safe["findings"][0].get("workerRef").is_none(),
+            "the analyst never sees worker refs: {safe}"
+        );
+    }
+
+    #[test]
+    fn a_finding_page_counts_its_worker_ref_bytes() {
+        let base = history::PageFinding {
+            finding: history::Finding {
+                detector: "watch".to_owned(),
+                rule: "saw_start".to_owned(),
+                severity: "info",
+                source: Some("peer".to_owned()),
+                agent: None,
+                controller: None,
+                evidence: BTreeMap::from([("seq".to_owned(), 1)]),
+                worker_ref: None,
+            },
+            at: 1,
+            workspace: Some("k".to_owned()),
+        };
+        let cited = history::PageFinding {
+            finding: history::Finding {
+                worker_ref: Some(history::WorkerRef {
+                    instance: "a".repeat(32),
+                    id: 5,
+                }),
+                ..base.finding.clone()
+            },
+            ..base.clone()
+        };
+        let without = crate::ipc::page_bytes(&finding_json(&base, None).to_string());
+        let with = crate::ipc::page_bytes(&finding_json(&cited, None).to_string());
+        assert_eq!(
+            finding_json(&cited, None)["workerRef"],
+            json!({"instance": "a".repeat(32), "id": 5}),
+        );
+        assert!(
+            finding_json(&base, None).get("workerRef").is_none(),
+            "an unattributed finding omits the member entirely"
+        );
+        assert!(
+            with > without,
+            "the page budget counts the worker reference: {with} <= {without}"
+        );
+
+        let (_dir, collector) = history_collector();
+        let instance = collector.history.instance().to_owned();
+        let base_minute = system_time_seconds(SystemTime::now()) / 60 - 120;
+        let first_query = || history::Query::First {
+            partition: history::Partition::Daemon,
+            source: None,
+            agent: None,
+            controller: None,
+            from: Some(base_minute),
+            to: Some(base_minute + 1),
+            limit: None,
+        };
+        let probe = collector
+            .history(first_query())
+            .expect("the probe page answers");
+        let probe_rows = probe["rows"].as_array().expect("the probe lists rows");
+        assert_eq!(
+            probe_rows.len(),
+            1,
+            "the probe keeps only its minute: {probe}"
+        );
+        let row_cost = crate::ipc::page_bytes(&probe_rows[0].to_string());
+        let budget = crate::ipc::page_budget();
+        let fixed = history_fixed_bytes(None, None, base_minute, base_minute + 1, &instance);
+        let ceiling = budget - fixed - row_cost;
+        let entry_cost = |entry: &history::PageFinding| {
+            crate::ipc::page_bytes(&finding_json(entry, None).to_string())
+        };
+        let cited_entry = history::PageFinding {
+            finding: history::Finding {
+                detector: "collector".to_owned(),
+                rule: "exit_probe".to_owned(),
+                severity: "warning",
+                source: None,
+                agent: None,
+                controller: None,
+                evidence: BTreeMap::from([("hits".to_owned(), 5)]),
+                worker_ref: Some(history::WorkerRef {
+                    instance: instance.clone(),
+                    id: 5,
+                }),
+            },
+            at: base_minute * 60 + 30,
+            workspace: None,
+        };
+        let mut plain_entry = cited_entry.clone();
+        plain_entry.finding.worker_ref = None;
+        plain_entry.finding.rule = "x".to_owned();
+        let cite_cost = entry_cost(&cited_entry);
+        assert!(
+            cite_cost <= ceiling,
+            "the citation fits a continuation page beside the row"
+        );
+        // Every repeated rule character adds exactly one accounted byte.
+        // The pad fills the page beside its row, so the minute stays dense
+        // and the citation is the first finding a page cannot take.
+        let target = ceiling;
+        plain_entry.finding.rule = format!("x{}", "x".repeat(target - entry_cost(&plain_entry)));
+        let plain_cost = entry_cost(&plain_entry);
+        assert!(
+            plain_cost <= ceiling && plain_cost + cite_cost > ceiling,
+            "the pad plants the citation on the page boundary: plain {plain_cost}, cite {cite_cost}, ceiling {ceiling}"
+        );
+        assert!(
+            plain_cost + cite_cost + row_cost > budget,
+            "the dense minute splits instead of deferring whole: plain {plain_cost}"
+        );
+        assert!(
+            collector.history.submit(history::Record::Finding {
+                at: UNIX_EPOCH + Duration::from_secs(plain_entry.at),
+                partition: history::Partition::Daemon,
+                finding: plain_entry.finding.clone(),
+            }),
+            "the plain record is accepted"
+        );
+        assert!(
+            collector.history.submit(history::Record::Finding {
+                at: UNIX_EPOCH + Duration::from_secs(cited_entry.at),
+                partition: history::Partition::Daemon,
+                finding: cited_entry.finding.clone(),
+            }),
+            "the cited record is accepted"
+        );
+
+        let first = collector.history(first_query()).expect("the page answers");
+        assert_eq!(
+            first["rows"].as_array().expect("the page lists rows").len(),
+            1,
+            "the boundary page carries its minute row"
+        );
+        let findings = first["findings"].as_array().expect("the page lists findings");
+        assert_eq!(
+            findings.len(),
+            1,
+            "the boundary page stops before the citation: {first}"
+        );
+        assert_eq!(findings[0]["rule"], json!(plain_entry.finding.rule));
+        assert!(
+            findings[0].get("workerRef").is_none(),
+            "the cited finding waits for the continuation: {first}"
+        );
+        let page_cost = fixed
+            + crate::ipc::page_bytes(&first["rows"][0].to_string())
+            + crate::ipc::page_bytes(&findings[0].to_string());
+        assert!(
+            page_cost <= budget,
+            "the emitted boundary page fits: {page_cost} <= {budget}"
+        );
+        assert!(first["cursor"].is_string(), "the citation continues: {first}");
+
+        let mut refs = 0;
+        let mut total = findings.len();
+        let mut pages = 1;
+        let mut token = first["cursor"].as_str().map(str::to_owned);
+        while let Some(cursor) = token {
+            let page = collector
+                .history(history::Query::Next {
+                    cursor,
+                    cwd_key: None,
+                    source: None,
+                    agent: None,
+                    controller: None,
+                })
+                .expect("the continuation answers");
+            let rows = page["rows"].as_array().expect("the continuation lists rows");
+            let carried = page["findings"]
+                .as_array()
+                .expect("the continuation lists findings");
+            let mut used = fixed;
+            for row in rows {
+                used += crate::ipc::page_bytes(&row.to_string());
+            }
+            for finding in carried {
+                used += crate::ipc::page_bytes(&finding.to_string());
+                if let Some(reference) = finding.get("workerRef") {
+                    refs += 1;
+                    assert_eq!(
+                        reference,
+                        &json!({"instance": instance, "id": 5}),
+                        "the reference survives the split: {finding}"
+                    );
+                    assert_eq!(carried.len(), 1, "the citation travels alone");
+                    assert_eq!(rows.len(), 1, "the split minute repeats its row");
+                }
+            }
+            assert!(
+                used <= budget,
+                "every continuation page fits: {used} <= {budget}"
+            );
+            total += carried.len();
+            pages += 1;
+            assert!(pages < 64, "the chain terminates");
+            token = page["cursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(
+            refs, 1,
+            "the reference appears exactly once across the chain"
+        );
+        assert_eq!(total, 2, "the split loses and duplicates nothing");
+    }
+
+    #[test]
+    fn collector_findings_attribute_the_cited_worker_not_detector_evidence() {
+        let script = concat!(
+            "printf '%s\\n' '{\"type\":\"ready\",\"version\":1}'; ",
+            "while read line; do case \"$line\" in ",
+            "*'\"worker\":5'*) seq=$(printf '%s' \"$line\" | ",
+            "sed -n 's/.*\"seq\":\\([0-9][0-9]*\\).*/\\1/p'); ",
+            "printf '%s\\n' \"{\\\"type\\\":\\\"finding\\\",\\\"seq\\\":$seq,",
+            "\\\"rule\\\":\\\"evidence_probe\\\",\\\"severity\\\":\\\"info\\\",",
+            "\\\"evidence\\\":{\\\"worker\\\":99}}\";; esac; done",
+        );
+        let telemetry = Telemetry {
+            detectors: vec![Detector {
+                name: "watch".to_owned(),
+                argv: ["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()].to_vec(),
+            }],
+            ..Telemetry::default()
+        };
+        let (_dir, collector) = history_collector_with(telemetry);
+        let (ws, key) = workspace_dir();
+        let canonical = ws.path().canonicalize().expect("the path is canonical");
+        let _scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        collector.fact(Fact::Starting {
+            worker: 5,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: None,
+            agent: None,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut probes = 0;
+        let finding = loop {
+            if probes < 40 {
+                probes += 1;
+                collector.fact(Fact::Busy { worker: 5 });
+            }
+            collector.collect_engine_findings();
+            let found = findings_of(&collector, &key)
+                .into_iter()
+                .find(|finding| finding["rule"] == json!("evidence_probe"));
+            if let Some(finding) = found {
+                break finding;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the engine finding never landed: {key}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(finding["detector"], json!("watch"));
+        assert_eq!(
+            finding["workerRef"],
+            json!({"instance": collector.instance, "id": 5}),
+            "attribution follows the cited observation: {finding}"
+        );
+        assert_eq!(
+            finding["evidence"]["worker"],
+            json!(99),
+            "detector evidence stays evidence only"
+        );
+        collector.engines.halt();
+    }
+
+    #[test]
     fn close_minute_keeps_the_heartbeat_and_labeled_unattributed_rows() {
         let mut state = State::default();
         let attributed = Aggregate {
@@ -3385,26 +4250,18 @@ mod tests {
             turns: 1,
             ..Aggregate::default()
         };
-        state
-            .minute_groups
-            .insert(
-                (
-                    Some("k".to_owned()),
-                    Some("peer".to_owned()),
-                    None,
-                    None,
-                    false,
-                ),
-                attributed,
-            );
         state.minute_groups.insert(
             (
-                None,
+                Some("k".to_owned()),
                 Some("peer".to_owned()),
                 None,
                 None,
                 false,
             ),
+            attributed,
+        );
+        state.minute_groups.insert(
+            (None, Some("peer".to_owned()), None, None, false),
             unattributed,
         );
         state.minute_traffic.insert(
@@ -3443,10 +4300,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(
-            heartbeats, 1,
-            "the minute keeps exactly one heartbeat"
-        );
+        assert_eq!(heartbeats, 1, "the minute keeps exactly one heartbeat");
         assert_eq!(
             labeled, 1,
             "the labeled unattributed bucket keeps its own daemon record"
@@ -3480,6 +4334,7 @@ mod tests {
             BTreeSet::from(["peer".to_owned()]),
             None,
             0,
+            IdentityApproval::default(),
         )
         .expect("the collector starts");
         (dir, collector)
@@ -3500,7 +4355,12 @@ mod tests {
             panic!("an existing directory resolves to a workspace");
         };
         assert!(
-            !collector.history.workspaces().lock().unwrap().contains_key(key),
+            !collector
+                .history
+                .workspaces()
+                .lock()
+                .unwrap()
+                .contains_key(key),
             "a pure read must not register the workspace"
         );
         assert!(
@@ -3522,7 +4382,12 @@ mod tests {
             limit: None,
         });
         assert!(
-            collector.history.workspaces().lock().unwrap().contains_key(key),
+            collector
+                .history
+                .workspaces()
+                .lock()
+                .unwrap()
+                .contains_key(key),
             "the native scope still registers the unknown workspace"
         );
         assert!(
@@ -3688,9 +4553,16 @@ mod tests {
         let key = Some("k".to_owned());
         for index in 0..65usize {
             let source = Some(format!("s{index}"));
-            minute_update(&mut state, &key, &source, Some("agent"), Some("main"), |g| {
-                g.turns += 1;
-            });
+            minute_update(
+                &mut state,
+                &key,
+                &source,
+                Some("agent"),
+                Some("main"),
+                |g| {
+                    g.turns += 1;
+                },
+            );
         }
         minute_update(
             &mut state,
@@ -3715,7 +4587,13 @@ mod tests {
         assert_eq!(
             state
                 .minute_groups
-                .get(&(key, Some("s0".into()), Some("agent".into()), Some("main".into()), false))
+                .get(&(
+                    key,
+                    Some("s0".into()),
+                    Some("agent".into()),
+                    Some("main".into()),
+                    false
+                ))
                 .map(|group| group.turns),
             Some(2),
             "a repeat stays in its own bucket"
@@ -3731,13 +4609,23 @@ mod tests {
                 |g| g.turns += 1,
             );
         }
-        assert_eq!(unattributed.coverage.labels, 0, "no accounting without a key");
+        assert_eq!(
+            unattributed.coverage.labels, 0,
+            "no accounting without a key"
+        );
         let mut sourced = State::default();
         let other = Some("w".to_owned());
         for index in 0..65usize {
-            minute_update(&mut sourced, &other, &Some(format!("src{index}")), None, None, |g| {
-                g.turns += 1;
-            });
+            minute_update(
+                &mut sourced,
+                &other,
+                &Some(format!("src{index}")),
+                None,
+                None,
+                |g| {
+                    g.turns += 1;
+                },
+            );
         }
         assert_eq!(sourced.minute_groups.len(), 64, "63 sources plus overflow");
         assert_eq!(sourced.coverage.labels, 2);
@@ -3835,12 +4723,15 @@ mod tests {
         let body = records
             .iter()
             .find_map(|record| match record {
-                history::Record::Minute { minute: _, partition, body }
-                    if matches!(partition, history::Partition::Workspace(_))
-                        && body.source.as_deref() == Some("peer")
-                        && body.agent.as_deref() == Some("z-review-general")
-                        && body.controller.as_deref() == Some("main")
-                        && !body.overflow =>
+                history::Record::Minute {
+                    minute: _,
+                    partition,
+                    body,
+                } if matches!(partition, history::Partition::Workspace(_))
+                    && body.source.as_deref() == Some("peer")
+                    && body.agent.as_deref() == Some("z-review-general")
+                    && body.controller.as_deref() == Some("main")
+                    && !body.overflow =>
                 {
                     Some(body.as_ref())
                 }
@@ -3878,7 +4769,14 @@ mod tests {
         let mut state = State::default();
         let key = Some("k".to_owned());
         for index in 0..63usize {
-            minute_update(&mut state, &key, &Some(format!("s{index}")), None, None, |_| {});
+            minute_update(
+                &mut state,
+                &key,
+                &Some(format!("s{index}")),
+                None,
+                None,
+                |_| {},
+            );
         }
         for source in ["sparse-a", "sparse-b"] {
             state.minute_traffic.insert(
@@ -3915,9 +4813,7 @@ mod tests {
         let mut sparse_records = 0;
         for record in &records {
             let history::Record::Minute {
-                partition,
-                body,
-                ..
+                partition, body, ..
             } = record
             else {
                 continue;
@@ -3975,7 +4871,11 @@ mod tests {
         collector.fact(Fact::Ready {
             worker: 1,
             elapsed: Duration::from_millis(10),
-            model: Some("Gemini 3.8 Flash".into()),
+            identity: WorkerIdentity {
+                model: Some("Gemini 3.8 Flash".into()),
+                ..WorkerIdentity::default()
+            },
+            read_only: false,
         });
         let scope = collector
             .scope(Some(canonical.to_str().expect("the path is utf-8")))
@@ -3987,11 +4887,18 @@ mod tests {
                 .expect("the worker is listed")["model"]
                 .clone()
         };
-        assert_eq!(model(&collector.snapshot(&scope)), json!("Gemini 3.8 Flash"));
+        assert_eq!(
+            model(&collector.snapshot(&scope)),
+            json!("Gemini 3.8 Flash")
+        );
         collector.fact(Fact::Ready {
             worker: 1,
             elapsed: Duration::from_millis(10),
-            model: Some("/opt/models/local.gguf".into()),
+            identity: WorkerIdentity {
+                model: Some("/opt/models/local.gguf".into()),
+                ..WorkerIdentity::default()
+            },
+            read_only: false,
         });
         assert_eq!(
             model(&collector.snapshot(&scope)),
@@ -4001,7 +4908,11 @@ mod tests {
         collector.fact(Fact::Ready {
             worker: 1,
             elapsed: Duration::from_millis(10),
-            model: Some("glm-5.3-flash".into()),
+            identity: WorkerIdentity {
+                model: Some("glm-5.3-flash".into()),
+                ..WorkerIdentity::default()
+            },
+            read_only: false,
         });
         assert_eq!(
             model(&collector.snapshot(&scope)),

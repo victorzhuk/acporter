@@ -1,6 +1,6 @@
 //! Workspace-bound sessions over supervised workers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::acp::{
-    AcpError, Agent, CancelClock, Decision, Permission, SessionStarted, TurnSink, TurnUsage, Update,
-    set_nonblocking,
+    AcpError, ActiveOption, Agent, CancelClock, Decision, Permission, SessionStarted,
+    StartupIdentity, TurnSink, TurnUsage, Update, set_nonblocking,
 };
 use crate::body;
 use crate::launch::{self, LaunchError};
@@ -24,10 +24,10 @@ use crate::manager::{
 };
 use crate::observe::{
     self, DeadlinePhase, Direction, Exit, Fact, Observer, Outcome, PermissionOutcome, ToolKind,
-    ToolStatus, WorkerId,
+    ToolStatus, WorkerId, WorkerIdentity,
 };
 use crate::random_hex;
-use crate::registry::{Fleet, Registry, RegistryError, Selection};
+use crate::registry::{Fleet, Pick, Registry, RegistryError, Selection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -122,14 +122,175 @@ pub const MAX_ANSWER: usize = 128 * 1024;
 
 const TOOL_CAP: usize = 256;
 
-/// The local allowlist of confirmed model display labels eligible for
-/// publication; source confirmation alone does not approve a label.
-const APPROVED_MODELS: [&str; 1] = ["Gemini 3.8 Flash"];
+/// Whether `text` is a structurally safe identity label: non-empty,
+/// bounded at 128 characters, without leading or trailing whitespace,
+/// free of control, bidi, and non-space whitespace characters, not a
+/// session handle, and not path-like.
+pub fn valid_identity_label(text: &str) -> bool {
+    if text.is_empty()
+        || text.chars().count() > 128
+        || text.starts_with(char::is_whitespace)
+        || text.ends_with(char::is_whitespace)
+    {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() == 64
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    if text.starts_with(['.', '~']) || text.contains(['/', '\\']) || text.contains("..") {
+        return false;
+    }
+    !text.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+            || (character.is_whitespace() && character != ' ')
+    })
+}
 
-/// The publication copy of a confirmed model selection; the swarm mirror
-/// applies the same predicate at its serialization boundary.
-pub fn approved_model(model: Option<&str>) -> Option<&str> {
-    model.filter(|name| APPROVED_MODELS.contains(name))
+/// The one historical allowlisted model label; catalogs prove every
+/// other label through their own bindings.
+pub const LEGACY_APPROVED_MODEL: &str = "Gemini 3.8 Flash";
+
+/// Which startup slot an approved label may fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySlot {
+    Model,
+    Role,
+    Provider,
+    Effort,
+    Mode,
+}
+
+impl IdentitySlot {
+    /// The control ids the slot may be advertised under.
+    fn control_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Model => &["model"],
+            Self::Role => &["role"],
+            Self::Provider => &["provider"],
+            Self::Effort => &["effort", "reasoning_effort", "thought_level"],
+            Self::Mode => &["mode"],
+        }
+    }
+}
+
+/// The local publication approval: the catalog bindings this daemon
+/// resolved itself. A label publishes only when the local registry
+/// proved it or the legacy allowance covers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityApproval {
+    picks: BTreeSet<(String, String, Pick)>,
+}
+
+impl IdentityApproval {
+    /// Indexes every catalog binding selection whose pick text is a
+    /// structurally valid identity label.
+    pub fn from_registry(registry: &Registry) -> Self {
+        let mut picks = BTreeSet::new();
+        for agent in registry.agents() {
+            for binding in &agent.binds {
+                for selection in &binding.set {
+                    let text = match &selection.pick {
+                        Pick::Name(text) | Pick::Value(text) => text,
+                    };
+                    if valid_identity_label(text) {
+                        picks.insert((
+                            binding.source.clone(),
+                            selection.id.clone(),
+                            selection.pick.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        Self { picks }
+    }
+
+    /// The approved label of one active option: an approved display name
+    /// wins over an approved value, and the legacy confirmed model keeps
+    /// its historical allowance.
+    pub fn approve_option(&self, source: &str, option: &ActiveOption) -> Option<String> {
+        if let Some(name) = option.name.as_deref()
+            && valid_identity_label(name)
+            && ((option.control_id == "model" && name == LEGACY_APPROVED_MODEL)
+                || self.picks.contains(&(
+                    source.to_owned(),
+                    option.control_id.clone(),
+                    Pick::Name(name.to_owned()),
+                )))
+        {
+            return Some(name.to_owned());
+        }
+        if valid_identity_label(&option.value)
+            && self.picks.contains(&(
+                source.to_owned(),
+                option.control_id.clone(),
+                Pick::Value(option.value.clone()),
+            ))
+        {
+            return Some(option.value.clone());
+        }
+        None
+    }
+
+    /// Approves one startup identity. A catalog agent never publishes a
+    /// role: its binding pinned every selection up front.
+    pub fn approve_startup(
+        &self,
+        source: &str,
+        startup: &StartupIdentity,
+        is_catalog_agent: bool,
+    ) -> WorkerIdentity {
+        let approve = |option: Option<&ActiveOption>| {
+            option.and_then(|option| self.approve_option(source, option))
+        };
+        WorkerIdentity {
+            model: approve(startup.model.as_ref()),
+            role: (!is_catalog_agent)
+                .then(|| approve(startup.role.as_ref()))
+                .flatten(),
+            provider: approve(startup.provider.as_ref()),
+            effort: approve(startup.effort.as_ref()),
+            mode: approve(startup.mode.as_ref()),
+        }
+    }
+
+    /// Whether `label` may fill `slot` for `source`; the collector
+    /// rechecks every published identity with this.
+    pub fn allows_label(&self, source: &str, slot: IdentitySlot, label: &str) -> bool {
+        if !valid_identity_label(label) {
+            return false;
+        }
+        if slot == IdentitySlot::Model && label == LEGACY_APPROVED_MODEL {
+            return true;
+        }
+        slot.control_ids().iter().any(|control_id| {
+            self.picks.contains(&(
+                source.to_owned(),
+                (*control_id).to_owned(),
+                Pick::Name(label.to_owned()),
+            )) || self.picks.contains(&(
+                source.to_owned(),
+                (*control_id).to_owned(),
+                Pick::Value(label.to_owned()),
+            ))
+        })
+    }
 }
 
 /// Which registration a spawn addresses: a raw source profile, or a named
@@ -617,6 +778,7 @@ impl TurnSink for Assembler<'_> {
 pub struct Supervisor {
     manager: Manager,
     registry: Registry,
+    identity_approval: IdentityApproval,
     limits: Limits,
     state_root: PathBuf,
     search_path: OsString,
@@ -790,8 +952,30 @@ fn sanitize_diagnostic(text: &str) -> String {
 fn is_shell_character(character: char) -> bool {
     matches!(
         character,
-        ' ' | '\t' | '\r' | '\n' | '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '\\'
-            | '"' | '\'' | '*' | '?' | '~' | '#' | '!' | '[' | ']' | '{' | '}'
+        ' ' | '\t'
+            | '\r'
+            | '\n'
+            | '|'
+            | '&'
+            | ';'
+            | '<'
+            | '>'
+            | '('
+            | ')'
+            | '$'
+            | '`'
+            | '\\'
+            | '"'
+            | '\''
+            | '*'
+            | '?'
+            | '~'
+            | '#'
+            | '!'
+            | '['
+            | ']'
+            | '{'
+            | '}'
     )
 }
 
@@ -926,9 +1110,7 @@ fn resources(cgroup_dir: &Path) -> (Option<u64>, Option<u64>) {
 /// move backwards between them.
 fn cpu_delta(admitted: Option<u64>, completion: Option<u64>) -> Option<u64> {
     match (admitted, completion) {
-        (Some(admitted), Some(completion)) if completion >= admitted => {
-            Some(completion - admitted)
-        }
+        (Some(admitted), Some(completion)) if completion >= admitted => Some(completion - admitted),
         _ => None,
     }
 }
@@ -1148,6 +1330,7 @@ impl Supervisor {
         ));
         Ok(Supervisor {
             manager,
+            identity_approval: IdentityApproval::from_registry(&registry),
             registry,
             limits,
             state_root,
@@ -1265,12 +1448,8 @@ impl Supervisor {
                         continue;
                     }
                     if !agent.binding_is_qualified(binding)
-                        || launch::resolvable(
-                            &self.registry,
-                            &binding.source,
-                            &self.search_path,
-                        )
-                        .is_err()
+                        || launch::resolvable(&self.registry, &binding.source, &self.search_path)
+                            .is_err()
                     {
                         continue;
                     }
@@ -1413,7 +1592,10 @@ impl Supervisor {
             let Some(value) = value else { continue };
             // Literals travel on the release pipe only; their names still
             // reach the gate so the payload keys are authorized there.
-            if !name.to_str().is_some_and(|text| literals.contains_key(text)) {
+            if !name
+                .to_str()
+                .is_some_and(|text| literals.contains_key(text))
+            {
                 env.push((name.to_os_string(), value.to_os_string()));
             }
             gate_argv.push(OsString::from("--env"));
@@ -1679,15 +1861,13 @@ impl Supervisor {
             });
         }
         let opened = if resolved.agent.is_some() {
-            control
-                .agent
-                .new_session_with_bundle(
-                    &workspace,
-                    &resolved.bundle,
-                    resolved.body.as_deref(),
-                    remaining(),
-                    &abort,
-                )
+            control.agent.new_session_with_bundle(
+                &workspace,
+                &resolved.bundle,
+                resolved.body.as_deref(),
+                remaining(),
+                &abort,
+            )
         } else {
             control.agent.new_session_with_role(
                 &workspace,
@@ -1699,10 +1879,14 @@ impl Supervisor {
         // Only the turn that started the worker carries its ready wait.
         let ready_ms;
         match opened {
-            Ok((session_id, model)) => {
+            Ok((session_id, startup)) => {
                 *lock(&control.acp_session) = Some(session_id);
-                let model = model.filter(|name| approved_model(Some(name.as_str())).is_some());
-                if let Some(name) = model.as_deref() {
+                let identity = self.identity_approval.approve_startup(
+                    &resolved.source,
+                    &startup,
+                    resolved.agent.is_some(),
+                );
+                if let Some(name) = identity.model.as_deref() {
                     let _ = session.model.set(name.to_owned());
                 }
                 let ready = launched.elapsed();
@@ -1710,7 +1894,8 @@ impl Supervisor {
                 self.observer.fact(Fact::Ready {
                     worker,
                     elapsed: ready,
-                    model,
+                    identity,
+                    read_only: resolved.read_only,
                 });
             }
             Err(error) => {
@@ -1955,7 +2140,9 @@ impl Supervisor {
         // lock. A notification that raced the prompt frame waits for it:
         // the worker must read the prompt before the cancellation.
         if let Some(session_id) = session_id {
-            control.agent.cancel(&session_id, self.limits.close_grace, &control.cancel);
+            control
+                .agent
+                .cancel(&session_id, self.limits.close_grace, &control.cancel);
         }
         Ok(())
     }
@@ -2154,9 +2341,7 @@ impl Supervisor {
                         first_update_ms: prompted
                             .first_update
                             .map(|elapsed| elapsed.as_millis() as u64),
-                        turn_ms: completed
-                            .saturating_duration_since(admitted)
-                            .as_millis() as u64,
+                        turn_ms: completed.saturating_duration_since(admitted).as_millis() as u64,
                         // The spawn turn keeps the cumulative counter; a
                         // later turn reports its own delta.
                         cpu_usec: match spawn_ms {

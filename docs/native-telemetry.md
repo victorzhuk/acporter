@@ -17,11 +17,28 @@ Use the same-user daemon socket after the normal handshake. These operator opera
 
 Live delivery allows 64 subscribers and 256 queued observations per subscriber. History and events share at most 256 active single-use cursors. A restart invalidates them.
 
+## Live worker snapshot
+
+Worker identity describes the active ACP startup options. Defaults count when the source reports them unambiguously. To publish `model`, `role`, `provider`, `effort`, or `mode`, the daemon requires a local catalog binding with the same source, control ID, and exact name or value. An approved display name takes precedence over an approved value. The legacy exception is the confirmed `model` name `Gemini 3.8 Flash`. Path-shaped and handle-shaped strings, control characters, and unsafe whitespace are rejected. Unconfirmed or unapproved labels are `null`. A catalog worker reports its catalog name in `agent` and leaves `role` null.
+
+| Worker field | Meaning |
+|---|---|
+| `readOnly` | Boolean when the worker is ready. `null` while starting. |
+| `uptimeMs` | Monotonic milliseconds since worker startup. |
+| `turns` | Number of ended turns for this worker, including faults and cancellations. A busy rejection is not a turn. |
+| `lastTurnMs` | Duration of the most recently ended turn in milliseconds, or `null` before any turn ends. |
+| `tools` | Sparse lifetime counts keyed by `<kind>.<status>`, such as `read.completed`. Kinds are `read`, `edit`, `execute`, `other`, and `unknown`. Statuses are `completed` and `failed`. Counts use at most 256 distinct tool calls per turn and do not double-count a call across minute boundaries. Calls without a usable ID do not count. |
+| `traffic.acp` | `in` and `out` each contain `bytes` and `frames` from the daemon's perspective, for this worker only. |
+
+Counters start at zero and disappear with the worker. A replacement starts fresh. These fields are additive on snapshot v1. Older daemons may omit them. An omitted measurement does not mean zero or `false`. Analyst snapshots retain the approved identity and worker measurements. Workspace labels and health errors remain masked. The new live worker fields do not extend minute records, journal events, detector observations, OTLP export, or `turnTelemetry`.
+
 ## Local history
 
 History lives in `$XDG_STATE_HOME/acporter/telemetry`, or `$HOME/.local/state/acporter/telemetry` if the XDG variable is unset. The daemon owns the directories (0700) and files (0600). A private workspace index maps stable workspace keys to canonical paths and display labels. The history segments use keys, not full workspace paths.
 
 Rotating segments store daemon starts, completed UTC minute aggregates, findings, and coverage gaps. A `data` row has measurements. A `zero` row has known coverage and no matching activity. A `gap` row reports unavailable coverage, such as downtime, storage loss, a truncated write, or an uncovered interval. A restart preserves complete records and marks incomplete tails as gaps. Retention is capped at 14 days and 64 MiB across segments. Storage failure degrades history without blocking turns.
+
+An operator `history` finding can include `workerRef: {"instance": "...", "id": 7}`. `id` is a positive worker display ID, not a session handle. Match it with the daemon instance, never by ID alone. Built-in worker findings carry the daemon's attribution. For an external detector, the reference comes from the observation it cites, not from its evidence. Older findings and findings without worker attribution omit `workerRef`. Analyst history from the CLI and read-only MCP omits it as well.
 
 The event journal is separate from minute history, under the `journal` subdirectory. It retains up to three days and 64 MiB. A snapshot reports journal health, retained bytes, the oldest retained time, drops and gaps. A gap can have an unknown loss count. Queue pressure, write errors or a truncated tail can leave event coverage incomplete. Event pages report gaps even when filters hide the gap rows.
 

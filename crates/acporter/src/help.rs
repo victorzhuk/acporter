@@ -187,19 +187,41 @@ Example:
 
 Needs a terminal. Without '--all' the board follows this
 directory; with it, every workspace the daemon serves. 'q' quits
-outside the editor, Ctrl-C quits from the editor, and Esc cancels
-the editor.
+outside the editor and the kill confirmation, Ctrl-C quits from
+anywhere, and Esc cancels the editor or a full-content
+inspector.
 
 Workers of two or more controllers group under foldable headers:
 Enter on a header toggles its fold, 'z' folds the controller of
 the current row, 'Z' folds or unfolds every controller at once.
 
+An inspector panel follows the row under the cursor: the selected
+worker's identity, timing, resources, per-worker traffic, tool
+counts and matching findings, or the selected finding's detail.
+It opens as a right pane when the terminal is wide enough, else
+as a bottom pane, else it stays hidden. 'p' hides or shows it,
+'v' flips its layout, PageUp and PageDown scroll it, and Enter on
+a row opens it full content when no split fits; Esc closes that
+again and keeps the selection.
+
+Main filters only the worker table: 'w' cycles the workspace
+('--all' only), 's' the source, 'f' the state, and 'o' toggles
+between id and priority order. The header counts, the findings
+feed and the History view ignore these filters. 'h' opens
+History; its 'w' and 's' pick what to query, PageUp fetches older
+pages, and Esc returns.
+
 Worker control needs the daemon's 'workerControl' capability and
-a fresh snapshot. A worker's detail view then answers: 'k' then
-'y' closes the worker (any other key cancels), 'i' interrupts
-its running turn, 'm' opens a prompt editor whose Enter sends
-one turn. A message turn's permission requests are declined with
-a visible note; approve turns over the CLI instead.
+a fresh snapshot. On a selected worker row: 'k' arms a kill
+prompt that a plain 'y' confirms and any other key cancels ('q'
+and Ctrl-C quit), 'i' interrupts its running turn, and 'm' opens
+a prompt editor that names its worker; Enter sends one turn, an
+empty prompt sends nothing. A refused or malformed snapshot
+disarms the unsent controls until a valid sample arrives, a
+control attempt while another is in flight is refused without
+losing its notes, and a message turn's permission requests are
+declined with a note naming the worker; approve turns over the
+CLI instead.
 
   --all  Follow every workspace, not only this directory.
 

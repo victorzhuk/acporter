@@ -20,12 +20,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use session::acp::{Cost, Decision, Permission, TurnSink, TurnUsage};
 use serde_json::json;
+use session::acp::{Cost, Decision, Permission, SessionStarted, TurnSink, TurnUsage};
 use session::manager::Manager;
-use session::observe::{self, DeadlinePhase, Exit, Fact, Outcome, PermissionOutcome, ToolKind, ToolStatus};
+use session::observe::{
+    self, DeadlinePhase, Exit, Fact, Outcome, PermissionOutcome, ToolKind, ToolStatus,
+};
 use session::registry::Registry;
-use session::supervisor::{Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, Turn, TurnToken, UsageSource};
+use session::supervisor::{
+    Config, Fault, Limits, MAX_ANSWER, Spawn, Supervisor, Turn, TurnToken, UsageSource,
+};
 use tempfile::TempDir;
 
 struct Quiet;
@@ -47,6 +51,32 @@ impl TurnSink for Approver {
     }
 }
 
+/// Records the `SessionStarted` report each spawn makes.
+#[derive(Default)]
+struct StartedSink {
+    sessions: Mutex<Vec<(Option<String>, Option<String>)>>,
+}
+
+impl TurnSink for StartedSink {
+    fn started(&mut self, session: &SessionStarted) {
+        self.sessions.lock().unwrap().push((
+            session.agent.map(str::to_owned),
+            session.model.map(str::to_owned),
+        ));
+    }
+}
+
+impl StartedSink {
+    fn models(&self) -> Vec<Option<String>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, model)| model.clone())
+            .collect()
+    }
+}
+
 fn token() -> Arc<TurnToken> {
     Arc::new(TurnToken::new())
 }
@@ -61,7 +91,7 @@ struct Bench {
 fn source_table(name: &str) -> String {
     let peer = PathBuf::from(env!("CARGO_BIN_EXE_acp_peer"));
     format!(
-        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\", \"ACP_PEER_PROMPT_ERROR\", \"ACP_PEER_STALL_AFTER_INIT\", \"ACP_PEER_USAGE\", \"ACP_PEER_USAGE_LATER\"]\n",
+        "[sources.{name}]\ncommand = {:?}\nargs = []\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_START_DELAY_MS\", \"ACP_PEER_META_MODELS\", \"ACP_PEER_MODELS\", \"ACP_PEER_ROLES\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_UNCONFIRMED\", \"ACP_PEER_DEFAULTS\", \"ACP_PEER_OMIT_OPTIONS\", \"ACP_PEER_CONFIG_DELAY_MS\", \"ACP_PEER_PROBE_ALIAS\", \"ACP_PEER_ROTATED_CONTROLS\", \"ACP_PEER_INVALIDATES_EARLIER\", \"ACP_PEER_SYSTEM_PROMPT\", \"ACP_PEER_VERSION\", \"ACP_PEER_INITIALIZE_ERROR\", \"ACP_PEER_SESSION_ERROR\", \"ACP_PEER_TRANSCRIPT\", \"ACP_PEER_PROMPT_ERROR\", \"ACP_PEER_STALL_AFTER_INIT\", \"ACP_PEER_USAGE\", \"ACP_PEER_USAGE_LATER\"]\n",
         peer.display(),
     )
 }
@@ -319,11 +349,9 @@ fn a_confirmed_but_unapproved_model_stays_unpublished() {
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].model, None);
     assert!(
-        !facts
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|fact| matches!(fact, Fact::Ready { model: Some(_), .. })),
+        !facts.lock().unwrap().iter().any(|fact| {
+            matches!(fact, Fact::Ready { identity, .. } if identity.model.is_some())
+        }),
         "no Ready fact may carry an unapproved model"
     );
 }
@@ -356,7 +384,7 @@ fn the_approved_multiword_model_publishes() {
     assert!(
         facts.lock().unwrap().iter().any(|fact| matches!(
             fact,
-            Fact::Ready { model: Some(model), .. } if model == "Gemini 3.8 Flash"
+            Fact::Ready { identity, .. } if identity.model.as_deref() == Some("Gemini 3.8 Flash")
         )),
         "expected Ready carrying the approved multiword label"
     );
@@ -1448,8 +1476,22 @@ const MODE_AND_EFFORT_CONTROLS: &str = r#"[
 const MODEL_CONTROLS: &str = r#"[
     {"id": "model", "options": [
         {"name": "Gemini 3.8 Flash", "value": "opaque"},
-        {"name": "Hidden Path", "value": "/opt/models/x"}
+        {"name": "Hidden Path", "value": "/opt/models/x"},
+        {"name": "Flash Pro", "value": "flash-pro"},
+        {"name": "Preview Build", "value": "preview-build"}
     ]}
+]"#;
+
+/// One option text offered under both the `model` and the `mode` control.
+const CROSS_CONTROL_CONTROLS: &str = r#"[
+    {"id": "model", "options": [{"name": "Flash Pro", "value": "flash-pro"}]},
+    {"id": "mode", "options": [{"name": "Flash Pro", "value": "flash-pro"}]}
+]"#;
+
+/// The model control offers a value-proven text as its display name.
+const KIND_PROBE_CONTROLS: &str = r#"[
+    {"id": "model", "options": [{"name": "kind-text", "value": "kind-actual"}]},
+    {"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}
 ]"#;
 
 const PROBE_WITH_GHOST: &str = r#"
@@ -1514,7 +1556,57 @@ description = "Selects an unapproved path"
 
 [[agent.bind]]
 source = "peer"
-set = [{ id = "model", name = "Hidden Path" }]
+set = [{ id = "model", value = "/opt/models/x" }]
+
+[[agent]]
+name = "dual"
+description = "Selects an option with an approved name and value"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", value = "flash-pro" }]
+
+[[agent]]
+name = "proven"
+description = "Selects the proven display name"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", name = "Flash Pro" }]
+
+[[agent]]
+name = "valued"
+description = "Selects an approved value without an approved name"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", value = "preview-build" }]
+
+[[agent]]
+name = "rawvalue"
+description = "Proves a raw value pick"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", value = "kind-text" }]
+
+[[agent]]
+name = "kindprobe"
+description = "Offers the value-proven text as a display name"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+"#;
+
+const ROLE_AGENT: &str = r#"
+[[agent]]
+name = "routed"
+description = "Pins the architect role"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "role", name = "z-architect" }]
 "#;
 
 const REVIEWER_AGENT: &str = r#"
@@ -1595,6 +1687,44 @@ fn spawn_agent<'a>(
         fleet: None,
     };
     move || supervisor.spawn(&mut Quiet, &spawn, workspace, prompt, &|| false, None)
+}
+
+/// Spawns one catalog agent with a recording sink, asserts its status row,
+/// closes it, and reports the model the row published.
+fn spawn_catalog_agent(
+    supervisor: &Supervisor,
+    sink: &mut StartedSink,
+    name: &str,
+    workspace: &Path,
+) -> Option<String> {
+    let spawn = Spawn::Agent {
+        name: name.to_owned(),
+        source: None,
+        fleet: None,
+    };
+    let turn = supervisor
+        .spawn(sink, &spawn, workspace, "notify", &|| false, None)
+        .unwrap_or_else(|error| panic!("spawn {name}: {error}"));
+    let status = supervisor.status(workspace, None).unwrap();
+    assert_eq!(status.len(), 1, "one worker answers for {name}");
+    assert_eq!(status[0].agent.as_deref(), Some(name));
+    supervisor
+        .close(&turn.handle.expect("handle"), workspace)
+        .expect("close");
+    status[0].model.clone()
+}
+
+/// The model label every `Ready` fact carried, in order.
+fn ready_models(facts: &Mutex<Vec<Fact>>) -> Vec<Option<String>> {
+    facts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Ready { identity, .. } => Some(identity.model.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn an_agent_starts_its_first_runnable_binding() {
@@ -2181,28 +2311,522 @@ fn the_bundle_shares_one_startup_deadline() {
 }
 
 fn a_catalog_model_selection_publishes_only_an_approved_display_name() {
-    let bench = setup_agent(
+    let ws = tempfile::tempdir().unwrap();
+    let transcript = ws.path().join("transcript.jsonl");
+    let (bench, facts) = setup_agent_observed(
         Limits::default(),
-        &[("ACP_PEER_CONTROLS", MODEL_CONTROLS)],
+        &[
+            ("ACP_PEER_CONTROLS", MODEL_CONTROLS),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript.to_str().expect("utf8 transcript path"),
+            ),
+        ],
         MODEL_AGENTS,
     );
+    let mut sink = StartedSink::default();
+    let legacy = spawn_catalog_agent(&bench.supervisor, &mut sink, "named", ws.path());
+    assert_eq!(legacy.as_deref(), Some("Gemini 3.8 Flash"));
+
+    let ws2 = tempfile::tempdir().unwrap();
+    let hidden = spawn_catalog_agent(&bench.supervisor, &mut sink, "hidden", ws2.path());
+    assert_eq!(hidden, None);
+
+    let dual_ws = tempfile::tempdir().unwrap();
+    let dual = spawn_catalog_agent(&bench.supervisor, &mut sink, "dual", dual_ws.path());
+    assert_eq!(
+        dual.as_deref(),
+        Some("Flash Pro"),
+        "an approved name beats an equally approved value"
+    );
+
+    let proven_ws = tempfile::tempdir().unwrap();
+    let proven = spawn_catalog_agent(&bench.supervisor, &mut sink, "proven", proven_ws.path());
+    assert_eq!(
+        proven.as_deref(),
+        Some("Flash Pro"),
+        "the name pick publishes the approved display name"
+    );
+
+    let valued_ws = tempfile::tempdir().unwrap();
+    let valued = spawn_catalog_agent(&bench.supervisor, &mut sink, "valued", valued_ws.path());
+    assert_eq!(
+        valued.as_deref(),
+        Some("preview-build"),
+        "an approved value publishes when the display name is unapproved"
+    );
+
+    let published = vec![
+        Some("Gemini 3.8 Flash".to_owned()),
+        None,
+        Some("Flash Pro".to_owned()),
+        Some("Flash Pro".to_owned()),
+        Some("preview-build".to_owned()),
+    ];
+    assert_eq!(
+        ready_models(&facts),
+        published,
+        "Ready carries exactly the approved labels"
+    );
+    assert_eq!(
+        sink.models(),
+        published,
+        "SessionStarted reports the same approved labels"
+    );
+    assert_eq!(
+        applied_selections(&transcript),
+        vec![
+            ("model".to_owned(), "opaque".to_owned()),
+            ("model".to_owned(), "/opt/models/x".to_owned()),
+            ("model".to_owned(), "flash-pro".to_owned()),
+            ("model".to_owned(), "flash-pro".to_owned()),
+            ("model".to_owned(), "preview-build".to_owned()),
+        ],
+        "every pick applies its option value, the name pick included"
+    );
+}
+
+fn a_catalog_role_binding_publishes_no_role_but_proves_raw_provenance() {
     let ws = tempfile::tempdir().unwrap();
-    let approved = spawn_agent(&bench.supervisor, "named", None, ws.path(), "notify")()
-        .expect("spawn with the approved display name");
+    let transcript = ws.path().join("transcript.jsonl");
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_ROLES", "z-architect,standard"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+        ROLE_AGENT,
+    );
+    let catalog = spawn_agent(&bench.supervisor, "routed", None, ws.path(), "notify")()
+        .expect("spawn the role-pinned agent");
     let status = bench.supervisor.status(ws.path(), None).unwrap();
-    assert_eq!(status[0].agent.as_deref(), Some("named"));
+    assert_eq!(status[0].agent.as_deref(), Some("routed"));
+    assert_eq!(status[0].model, None);
+
+    let approved_ws = tempfile::tempdir().unwrap();
+    let approved = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: Some("z-architect".into()),
+                fleet: None,
+            },
+            approved_ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn the provenance-approved role");
+    let unproven_ws = tempfile::tempdir().unwrap();
+    let unproven = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: Some("standard".into()),
+                fleet: None,
+            },
+            unproven_ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn the unproven role");
+    assert_eq!(
+        applied_selections(&transcript),
+        vec![
+            ("role".to_owned(), "z-architect".to_owned()),
+            ("role".to_owned(), "z-architect".to_owned()),
+            ("role".to_owned(), "standard".to_owned()),
+        ],
+        "every spawn applied its role before its turn"
+    );
+    let published: Vec<(Option<String>, bool)> = facts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Ready {
+                identity, read_only, ..
+            } => Some((identity.role.clone(), *read_only)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        published,
+        vec![
+            (None, false),
+            (Some("z-architect".to_owned()), false),
+            (None, false),
+        ],
+        "the catalog spawn suppresses its role; raw roles publish only with catalog provenance"
+    );
+    for (turn, workspace) in [
+        (catalog, ws.path()),
+        (approved, approved_ws.path()),
+        (unproven, unproven_ws.path()),
+    ] {
+        bench
+            .supervisor
+            .close(&turn.handle.expect("handle"), workspace)
+            .expect("close");
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            bench.supervisor.reap();
+            fs::read_dir(bench.state.path()).unwrap().count() == 0
+        }),
+        "closed workers never left the state root"
+    );
+}
+
+/// One option text proven for the `model` control stays unpublished when
+/// the same text arrives under the `mode` control.
+fn the_same_text_under_another_control_stays_unpublished() {
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", CROSS_CONTROL_CONTROLS),
+            ("ACP_PEER_DEFAULTS", "mode=flash-pro"),
+        ],
+        MODEL_AGENTS,
+    );
+    let mut sink = StartedSink::default();
+    let ws = tempfile::tempdir().unwrap();
+    let model = spawn_catalog_agent(&bench.supervisor, &mut sink, "dual", ws.path());
+    assert_eq!(
+        model.as_deref(),
+        Some("Flash Pro"),
+        "the model control still publishes its proven name"
+    );
+    assert!(
+        facts.lock().unwrap().iter().any(|fact| matches!(
+            fact,
+            Fact::Ready { identity, .. }
+                if identity.model.as_deref() == Some("Flash Pro") && identity.mode.is_none()
+        )),
+        "the same text under the mode control stays unpublished"
+    );
+    assert_eq!(
+        ready_models(&facts),
+        vec![Some("Flash Pro".to_owned())],
+        "exactly one worker reported ready"
+    );
+    assert_eq!(sink.models(), vec![Some("Flash Pro".to_owned())]);
+}
+
+/// The same default offer publishes for its proven source and stays
+/// unpublished for an unproven source.
+fn the_same_text_from_another_source_stays_unpublished() {
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODEL_CONTROLS),
+            ("ACP_PEER_DEFAULTS", "model=flash-pro"),
+        ],
+        MODEL_AGENTS,
+    );
+    let mut sink = StartedSink::default();
+    let proven_ws = tempfile::tempdir().unwrap();
+    let approved = bench
+        .supervisor
+        .spawn(
+            &mut sink,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+                fleet: None,
+            },
+            proven_ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn the proven source");
+    assert_eq!(
+        bench.supervisor.status(proven_ws.path(), None).unwrap()[0]
+            .model
+            .as_deref(),
+        Some("Flash Pro"),
+        "the proven source publishes the proven default"
+    );
+    bench
+        .supervisor
+        .close(&approved.handle.expect("handle"), proven_ws.path())
+        .expect("close");
+
+    let stranger_ws = tempfile::tempdir().unwrap();
+    let stranger = bench
+        .supervisor
+        .spawn(
+            &mut sink,
+            &Spawn::Source {
+                source: "peer2".into(),
+                role: None,
+                fleet: None,
+            },
+            stranger_ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn the stranger source");
+    assert_eq!(
+        bench.supervisor.status(stranger_ws.path(), None).unwrap()[0].model,
+        None,
+        "the same offer stays unpublished for the unproven source"
+    );
+    bench
+        .supervisor
+        .close(&stranger.handle.expect("handle"), stranger_ws.path())
+        .expect("close");
+    assert_eq!(
+        ready_models(&facts),
+        vec![Some("Flash Pro".to_owned()), None],
+        "the proven label publishes once"
+    );
+    assert_eq!(sink.models(), vec![Some("Flash Pro".to_owned()), None]);
+}
+
+/// A display name equal to a value-proven text stays unpublished while
+/// the probe's own proven binding still publishes its mode.
+fn a_value_proven_name_stays_unpublished() {
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", KIND_PROBE_CONTROLS),
+            ("ACP_PEER_DEFAULTS", "model=kind-actual"),
+        ],
+        MODEL_AGENTS,
+    );
+    let mut sink = StartedSink::default();
+    let ws = tempfile::tempdir().unwrap();
+    let model = spawn_catalog_agent(&bench.supervisor, &mut sink, "kindprobe", ws.path());
+    assert_eq!(
+        model, None,
+        "the value-proven text is not a proven display name"
+    );
+    assert!(
+        facts.lock().unwrap().iter().any(|fact| matches!(
+            fact,
+            Fact::Ready { identity, .. }
+                if identity.model.is_none() && identity.mode.as_deref() == Some("Read-only")
+        )),
+        "the probe's own proven binding still publishes its mode"
+    );
+    assert_eq!(ready_models(&facts), vec![None]);
+    assert_eq!(sink.models(), vec![None]);
+}
+
+fn a_launch_default_publishes_only_an_approved_model() {
+    let ws = tempfile::tempdir().unwrap();
+    let transcript = ws.path().join("transcript.jsonl");
+    let (bench, facts) = setup_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_MODELS", "Gemini 3.8 Flash=gemini-3-8-flash"),
+            ("ACP_PEER_DEFAULTS", "model=gemini-3-8-flash"),
+            (
+                "ACP_PEER_TRANSCRIPT",
+                transcript.to_str().expect("utf8 transcript path"),
+            ),
+        ],
+    );
+    let approved = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+                fleet: None,
+            },
+            ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn with the launch default");
+    assert_eq!(
+        applied_selections(&transcript),
+        vec![],
+        "a launch default resolves without any selection"
+    );
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
     assert_eq!(status[0].model.as_deref(), Some("Gemini 3.8 Flash"));
+    assert!(
+        facts.lock().unwrap().iter().any(|fact| matches!(
+            fact,
+            Fact::Ready {
+                identity,
+                read_only: false,
+                ..
+            } if identity.model.as_deref() == Some("Gemini 3.8 Flash")
+        )),
+        "the approved launch default publishes on Ready"
+    );
     bench
         .supervisor
         .close(&approved.handle.expect("handle"), ws.path())
         .expect("close");
 
-    let ws2 = tempfile::tempdir().unwrap();
-    spawn_agent(&bench.supervisor, "hidden", None, ws2.path(), "notify")()
-        .expect("spawn with the unapproved path");
-    let status = bench.supervisor.status(ws2.path(), None).unwrap();
-    assert_eq!(status[0].agent.as_deref(), Some("hidden"));
+    let hidden_ws = tempfile::tempdir().unwrap();
+    let (bench, facts) = setup_observed(
+        Limits::default(),
+        &[
+            ("ACP_PEER_META_MODELS", "fast=mini"),
+            ("ACP_PEER_DEFAULTS", "model=fast"),
+        ],
+    );
+    let hidden = bench
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+                fleet: None,
+            },
+            hidden_ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn with the unapproved default");
+    let status = bench.supervisor.status(hidden_ws.path(), None).unwrap();
     assert_eq!(status[0].model, None);
+    assert!(
+        !facts.lock().unwrap().iter().any(|fact| matches!(
+            fact,
+            Fact::Ready { identity, .. } if identity.model.is_some()
+        )),
+        "an unapproved launch default stays unpublished"
+    );
+    bench
+        .supervisor
+        .close(&hidden.handle.expect("handle"), hidden_ws.path())
+        .expect("close");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            bench.supervisor.reap();
+            fs::read_dir(bench.state.path()).unwrap().count() == 0
+        }),
+        "closed workers never left the state root"
+    );
+}
+
+fn an_option_less_confirmation_still_publishes_the_selection() {
+    let bench = setup_agent(
+        Limits::default(),
+        &[
+            ("ACP_PEER_CONTROLS", MODEL_CONTROLS),
+            ("ACP_PEER_OMIT_OPTIONS", "1"),
+        ],
+        MODEL_AGENTS,
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let named = spawn_agent(&bench.supervisor, "named", None, ws.path(), "notify")()
+        .expect("spawn with the approved display name");
+    let status = bench.supervisor.status(ws.path(), None).unwrap();
+    assert_eq!(status[0].model.as_deref(), Some("Gemini 3.8 Flash"));
+    bench
+        .supervisor
+        .close(&named.handle.expect("handle"), ws.path())
+        .expect("close");
+
+    let hidden_ws = tempfile::tempdir().unwrap();
+    let hidden = spawn_agent(&bench.supervisor, "hidden", None, hidden_ws.path(), "notify")()
+        .expect("spawn with the unapproved path");
+    let status = bench.supervisor.status(hidden_ws.path(), None).unwrap();
+    assert_eq!(status[0].model, None);
+    bench
+        .supervisor
+        .close(&hidden.handle.expect("handle"), hidden_ws.path())
+        .expect("close");
+}
+
+fn the_ready_fact_reports_the_read_only_lifecycle() {
+    let (bench, facts) = setup_agent_observed(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &reader_with_codex_registry(),
+    );
+    let ws = tempfile::tempdir().unwrap();
+    let turn = spawn_agent(&bench.supervisor, "reviewer", None, ws.path(), "review")()
+        .expect("spawn the read-only agent");
+    let events = lifecycle(&facts, 0);
+    let mut steps = events.iter();
+    assert!(
+        matches!(steps.next(), Some(Fact::Starting { .. })),
+        "expected the Starting fact first: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::Ready {
+                read_only: true,
+                identity,
+                ..
+            }) if identity.role.is_none()
+                && identity.model.is_none()
+                && identity.mode.as_deref() == Some("Read-only")
+        ),
+        "the read-only agent reports its confinement once ready: {events:?}"
+    );
+    assert!(
+        matches!(
+            steps.next(),
+            Some(Fact::TurnBegan {
+                turn: 1,
+                warm: false,
+                ..
+            })
+        ),
+        "the first turn follows Ready: {events:?}"
+    );
+    bench
+        .supervisor
+        .close(&turn.handle.expect("handle"), ws.path())
+        .expect("close");
+
+    let (plain, plain_facts) = setup_observed(Limits::default(), &[]);
+    let plain_ws = tempfile::tempdir().unwrap();
+    let ordinary = plain
+        .supervisor
+        .spawn(
+            &mut Quiet,
+            &Spawn::Source {
+                source: "peer".into(),
+                role: None,
+                fleet: None,
+            },
+            plain_ws.path(),
+            "notify",
+            &|| false,
+            None,
+        )
+        .expect("spawn an ordinary worker");
+    assert!(
+        plain_facts.lock().unwrap().iter().any(|fact| matches!(
+            fact,
+            Fact::Ready {
+                read_only: false,
+                identity,
+                ..
+            } if identity.mode.is_none()
+        )),
+        "an ordinary worker reports no confinement"
+    );
+    plain
+        .supervisor
+        .close(&ordinary.handle.expect("handle"), plain_ws.path())
+        .expect("close");
 }
 
 fn an_unqualified_read_only_binding_is_unavailable() {
@@ -2216,7 +2840,11 @@ fn an_unqualified_read_only_binding_is_unavailable() {
 [[agent.bind]]\nsource = \"codex\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\nenv = {{ EXTRA = \"1\" }}\n",
         source_table("codex"),
     );
-    let bench = setup_agent(Limits::default(), &[("ACP_PEER_CONTROLS", MODE_CONTROL)], &extra);
+    let bench = setup_agent(
+        Limits::default(),
+        &[("ACP_PEER_CONTROLS", MODE_CONTROL)],
+        &extra,
+    );
     let ws = tempfile::tempdir().unwrap();
     for (agent, pins) in [
         ("reviewer", [None, Some("peer")]),
@@ -2544,8 +3172,8 @@ fn a_read_only_bundle_invalidated_by_a_later_selection_reclaims_without_fallback
         &registry,
     );
     let ws = tempfile::tempdir().unwrap();
-    let error = spawn_agent(&bench.supervisor, "reviewer", None, ws.path(), "notify")()
-        .unwrap_err();
+    let error =
+        spawn_agent(&bench.supervisor, "reviewer", None, ws.path(), "notify")().unwrap_err();
     assert!(
         matches!(
             &error,
@@ -2660,9 +3288,10 @@ fn answer_bytes_survive_rejected_chunks_and_failures() {
     );
     let events = lifecycle(&facts, mark);
     assert!(
-        !events
-            .iter()
-            .any(|fact| matches!(fact, Fact::PermissionBegan { .. } | Fact::PermissionEnded { .. })),
+        !events.iter().any(|fact| matches!(
+            fact,
+            Fact::PermissionBegan { .. } | Fact::PermissionEnded { .. }
+        )),
         "the cancelled-before-wait permission recorded {events:?}"
     );
     assert_eq!(
@@ -2810,7 +3439,9 @@ fn permission_outcomes_classify_every_path() {
     let mark = facts.lock().unwrap().len();
     bench
         .supervisor
-        .send(&mut UnknownSink, &handle, ws.path(), "permission", &|| false)
+        .send(&mut UnknownSink, &handle, ws.path(), "permission", &|| {
+            false
+        })
         .expect("the unknown-option turn");
     assert_permission(&facts, mark, 4, PermissionOutcome::Other);
     let mark = facts.lock().unwrap().len();
@@ -2888,11 +3519,19 @@ fn turn_counters_start_at_one_per_worker() {
     );
     bench
         .supervisor
-        .send(&mut Quiet, &first_handle, first.path(), "slow 20", &|| false)
+        .send(&mut Quiet, &first_handle, first.path(), "slow 20", &|| {
+            false
+        })
         .expect("first warm turn");
     bench
         .supervisor
-        .send(&mut Quiet, &second_handle, second.path(), "slow 20", &|| false)
+        .send(
+            &mut Quiet,
+            &second_handle,
+            second.path(),
+            "slow 20",
+            &|| false,
+        )
         .expect("second warm turn");
     assert_eq!(
         turns(&facts),
@@ -2914,7 +3553,10 @@ fn binding_env_reaches_only_its_worker() {
     let alpha_value = "a b \"c\" $d é";
     let beta_value = "second 'value'";
     let workspaces: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let paths: Vec<PathBuf> = workspaces.iter().map(|ws| ws.path().to_path_buf()).collect();
+    let paths: Vec<PathBuf> = workspaces
+        .iter()
+        .map(|ws| ws.path().to_path_buf())
+        .collect();
     let spawns = [
         Spawn::Agent {
             name: "alpha".into(),
@@ -3000,7 +3642,10 @@ fn binding_env_reaches_only_its_worker() {
             "{unit} ExecStart carries a literal value: {exec_start}"
         );
         for leaked in [alpha_value, beta_value] {
-            assert!(!exec_start.contains(leaked), "{unit} ExecStart: {exec_start}");
+            assert!(
+                !exec_start.contains(leaked),
+                "{unit} ExecStart: {exec_start}"
+            );
         }
     }
     // Only a selected catalog worker receives binding literals, so the raw
@@ -3037,6 +3682,20 @@ set = [{{ id = "mode", name = "Read-only" }}]
     )
 }
 
+/// The `(configId, value)` pairs one fixture transcript recorded.
+fn applied_selections(path: &Path) -> Vec<(String, String)> {
+    transcript_entries(path)
+        .into_iter()
+        .filter(|(method, _)| method == "session/set_config_option")
+        .map(|(_, params)| {
+            (
+                params["configId"].as_str().unwrap_or("").to_owned(),
+                params["value"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
 /// The request lines one fixture transcript recorded.
 fn transcript_entries(path: &Path) -> Vec<(String, serde_json::Value)> {
     let text = fs::read_to_string(path).unwrap_or_default();
@@ -3044,7 +3703,10 @@ fn transcript_entries(path: &Path) -> Vec<(String, serde_json::Value)> {
         .map(|line| {
             let value: serde_json::Value = serde_json::from_str(line).unwrap();
             (
-                value["method"].as_str().expect("transcript method").to_string(),
+                value["method"]
+                    .as_str()
+                    .expect("transcript method")
+                    .to_string(),
                 value["params"].clone(),
             )
         })
@@ -3121,8 +3783,14 @@ fn a_body_reaches_session_new_before_the_prompt() {
         ],
         &body_agent("plain", None),
     );
-    let plain = spawn_agent(&bench_plain.supervisor, "plain", None, ws_plain.path(), "notify")()
-        .expect("spawn without a body");
+    let plain = spawn_agent(
+        &bench_plain.supervisor,
+        "plain",
+        None,
+        ws_plain.path(),
+        "notify",
+    )()
+    .expect("spawn without a body");
     assert_eq!(plain.stop_reason, "end_turn");
     // Transfer facts scale with the request bytes and `Closed` depends on
     // the close order, so the comparison covers the spawn-and-turn trail:
@@ -3132,9 +3800,7 @@ fn a_body_reaches_session_new_before_the_prompt() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|fact| {
-                !matches!(fact, Fact::Transfer { .. } | Fact::Closed { .. })
-            })
+            .filter(|fact| !matches!(fact, Fact::Transfer { .. } | Fact::Closed { .. }))
             .map(|fact| {
                 let text = format!("{fact:?}");
                 // The discriminant only: the Debug text carries elapsed
@@ -3233,7 +3899,10 @@ fn a_body_without_capability_refuses_before_session_new() {
     assert!(
         matches!(
             error,
-            Fault::AgentNoCapability { capability: "systemPrompt", .. }
+            Fault::AgentNoCapability {
+                capability: "systemPrompt",
+                ..
+            }
         ),
         "expected the capability refusal, got {error}"
     );
@@ -3348,7 +4017,8 @@ fn another_version_or_a_rejected_initialize_starts_no_prompt() {
         ],
         &body_agent("refused", Some(&body_path)),
     );
-    let error = spawn_agent(&bench.supervisor, "refused", None, ws2.path(), "notify")().unwrap_err();
+    let error =
+        spawn_agent(&bench.supervisor, "refused", None, ws2.path(), "notify")().unwrap_err();
     assert!(
         matches!(
             &error,
@@ -3511,8 +4181,14 @@ body = {:?}
         ),
     );
     let ws = tempfile::tempdir().unwrap();
-    let error =
-        spawn_agent(&bench.supervisor, "single", Some("peer"), ws.path(), "notify")().unwrap_err();
+    let error = spawn_agent(
+        &bench.supervisor,
+        "single",
+        Some("peer"),
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
     assert!(
         matches!(error, Fault::AgentBodySkipped(_)),
         "expected the pinned body skip, got {error}"
@@ -3816,8 +4492,8 @@ body = {:?}
     assert!(matches!(error, Fault::NotInFleet), "got {error}");
 
     for unqualified in ["badenv", "badcollab", "badvalue"] {
-        let error = spawn_agent(&bench.supervisor, unqualified, None, ws.path(), "notify")()
-            .unwrap_err();
+        let error =
+            spawn_agent(&bench.supervisor, unqualified, None, ws.path(), "notify")().unwrap_err();
         assert!(
             matches!(error, Fault::AgentUnavailable),
             "{unqualified}: got {error}"
@@ -3856,10 +4532,16 @@ body = {:?}
         "unqualified peer binding was not inspected"
     );
 
-    let missing_err = spawn_agent(&bench.supervisor, "missingbody", None, ws.path(), "notify")()
-        .unwrap_err();
-    let untrusted_err =
-        spawn_agent(&bench.supervisor, "untrustedbody", None, ws.path(), "notify")().unwrap_err();
+    let missing_err =
+        spawn_agent(&bench.supervisor, "missingbody", None, ws.path(), "notify")().unwrap_err();
+    let untrusted_err = spawn_agent(
+        &bench.supervisor,
+        "untrustedbody",
+        None,
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
     if allows_body {
         assert!(
             matches!(
@@ -3971,7 +4653,8 @@ body = {:?}
         ],
         &registry,
     );
-    let error = spawn_agent(&bench2.supervisor, "mutable", None, ws2.path(), "notify")().unwrap_err();
+    let error =
+        spawn_agent(&bench2.supervisor, "mutable", None, ws2.path(), "notify")().unwrap_err();
     assert_eq!(
         error.to_string(),
         "the agent has no runnable binding: binding 1 (peer): body missing"
@@ -4068,8 +4751,7 @@ body = {readable:?}
     );
 
     let ws2 = tempfile::tempdir().unwrap();
-    let error =
-        spawn_agent(&bench.supervisor, "clean", None, ws2.path(), "notify")().unwrap_err();
+    let error = spawn_agent(&bench.supervisor, "clean", None, ws2.path(), "notify")().unwrap_err();
     assert_eq!(
         error.to_string(),
         "the agent has no runnable binding: clean: binding 1 (peer2): capability `systemPrompt` is missing",
@@ -4102,7 +4784,10 @@ fn a_bound_literal_never_reaches_a_worker_error() {
     );
     assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
     for line in bench.log.lock().unwrap().iter() {
-        assert!(!line.contains(SENTINEL), "the log carries the literal: {line}");
+        assert!(
+            !line.contains(SENTINEL),
+            "the log carries the literal: {line}"
+        );
     }
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 
@@ -4116,8 +4801,7 @@ fn a_bound_literal_never_reaches_a_worker_error() {
         "",
     );
     let ws = tempfile::tempdir().unwrap();
-    let error =
-        spawn_agent(&bench.supervisor, "alpha", None, ws.path(), "notify")().unwrap_err();
+    let error = spawn_agent(&bench.supervisor, "alpha", None, ws.path(), "notify")().unwrap_err();
     assert!(
         matches!(
             &error,
@@ -4129,7 +4813,10 @@ fn a_bound_literal_never_reaches_a_worker_error() {
     assert!(!error.to_string().contains(SENTINEL));
     assert!(bench.supervisor.status(ws.path(), None).unwrap().is_empty());
     for line in bench.log.lock().unwrap().iter() {
-        assert!(!line.contains(SENTINEL), "the log carries the literal: {line}");
+        assert!(
+            !line.contains(SENTINEL),
+            "the log carries the literal: {line}"
+        );
     }
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 
@@ -4164,8 +4851,7 @@ set = [{{ id = "mode", name = "Read-only" }}]
         &registry,
     );
     let ws = tempfile::tempdir().unwrap();
-    let error =
-        spawn_agent(&bench.supervisor, "plain", None, ws.path(), "notify")().unwrap_err();
+    let error = spawn_agent(&bench.supervisor, "plain", None, ws.path(), "notify")().unwrap_err();
     assert!(
         matches!(
             &error,
@@ -4208,8 +4894,14 @@ fn a_backpressured_body_write_ends_at_its_deadline_or_cancel() {
         &body_agent("backpressured", Some(&body_path)),
     );
     let began = Instant::now();
-    let error = spawn_agent(&bench.supervisor, "backpressured", None, ws.path(), "notify")()
-        .unwrap_err();
+    let error = spawn_agent(
+        &bench.supervisor,
+        "backpressured",
+        None,
+        ws.path(),
+        "notify",
+    )()
+    .unwrap_err();
     assert!(
         matches!(&error, Fault::Timeout),
         "expected the startup deadline, got {error}"
@@ -4278,8 +4970,7 @@ fn a_backpressured_body_write_ends_at_its_deadline_or_cancel() {
     assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
 }
 
-const USAGE_WITH_COST: &str =
-    r#"[{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}]"#;
+const USAGE_WITH_COST: &str = r#"[{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}]"#;
 const USAGE_COSTLESS: &str = r#"[{"sessionUpdate":"usage_update","used":100,"size":1000}]"#;
 const USAGE_NULL_COST: &str =
     r#"[{"sessionUpdate":"usage_update","used":200,"size":1000,"cost":null}]"#;
@@ -4363,7 +5054,9 @@ exec '{}' "$@"
         assert!(matches!(closing.join().unwrap(), Err(Fault::Manager(_))));
     });
     assert!(matches!(
-        bench.supervisor.send(&mut Quiet, &handle, ws.path(), "echo", &|| false),
+        bench
+            .supervisor
+            .send(&mut Quiet, &handle, ws.path(), "echo", &|| false),
         Err(Fault::UnknownHandle)
     ));
     let closed = || {
@@ -4387,10 +5080,7 @@ exec '{}' "$@"
 }
 
 fn a_cold_turn_reports_its_measurements() {
-    let bench = setup(
-        Limits::default(),
-        &[("ACP_PEER_USAGE", USAGE_WITH_COST)],
-    );
+    let bench = setup(Limits::default(), &[("ACP_PEER_USAGE", USAGE_WITH_COST)]);
     let ws = tempfile::tempdir().unwrap();
     let turn = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("cold spawn");
     assert_eq!(turn.stop_reason, "end_turn");
@@ -4438,7 +5128,10 @@ fn a_warm_send_reports_only_its_turn() {
     let spawned = spawn_source(&bench.supervisor, ws.path(), "usage")().expect("cold spawn");
     let handle = spawned.handle.expect("handle");
     let cold = spawned.telemetry.as_ref().expect("cold telemetry");
-    assert!(cold.spawn_ms.is_some(), "the spawn turn carries its ready wait");
+    assert!(
+        cold.spawn_ms.is_some(),
+        "the spawn turn carries its ready wait"
+    );
     let warm = bench
         .supervisor
         .send(&mut Quiet, &handle, ws.path(), "usage", &|| false)
@@ -4515,7 +5208,10 @@ fn a_cancelled_response_still_reports() {
     let ws = tempfile::tempdir().unwrap();
     let turn = spawn_source(&bench.supervisor, ws.path(), "cancelled")().expect("spawn");
     assert_eq!(turn.stop_reason, "cancelled");
-    let telemetry = turn.telemetry.as_ref().expect("a cancelled turn reports too");
+    let telemetry = turn
+        .telemetry
+        .as_ref()
+        .expect("a cancelled turn reports too");
     assert_eq!(telemetry.usage_source, UsageSource::None);
     assert_eq!(telemetry.usage, None);
     assert_eq!(telemetry.first_update_ms, None);
@@ -4577,7 +5273,11 @@ fn status_keeps_the_last_completed_turn() {
         "no starting row",
     );
     assert_eq!(
-        starting.supervisor.status(starting_ws.path(), None).unwrap()[0].telemetry,
+        starting
+            .supervisor
+            .status(starting_ws.path(), None)
+            .unwrap()[0]
+            .telemetry,
         None,
         "a starting session reports no turn",
     );
@@ -4720,8 +5420,7 @@ body = {:?}
         &registry,
     );
     let ws = tempfile::tempdir().unwrap();
-    let error =
-        spawn_agent(&bench.supervisor, "crowded", None, ws.path(), "notify")().unwrap_err();
+    let error = spawn_agent(&bench.supervisor, "crowded", None, ws.path(), "notify")().unwrap_err();
     let expected = format!(
         "the agent has no runnable binding: {}",
         (1..=8)
@@ -4848,8 +5547,7 @@ fn each_worker_evaluates_its_own_capabilities() {
             capability_agent("plain", &body_path, false)
         ),
     );
-    let error =
-        spawn_agent(&bench.supervisor, "plain", None, ws2.path(), "notify")().unwrap_err();
+    let error = spawn_agent(&bench.supervisor, "plain", None, ws2.path(), "notify")().unwrap_err();
     assert_eq!(
         error.to_string(),
         "the agent has no runnable binding: plain: binding 1 (cap): capability `systemPrompt` is missing",
@@ -4890,8 +5588,13 @@ fn each_worker_evaluates_its_own_capabilities() {
         .expect("the third worker is evaluated on its own result");
     assert_eq!(turn.stop_reason, "end_turn");
     let entries = transcript_entries(&transcript_path);
-    assert!(entries.iter().any(|(method, params)| method == "session/new"
-        && params["systemPrompt"]["content"][0]["text"] == json!("capability body sentinel")));
+    assert!(
+        entries
+            .iter()
+            .any(|(method, params)| method == "session/new"
+                && params["systemPrompt"]["content"][0]["text"]
+                    == json!("capability body sentinel"))
+    );
     bench
         .supervisor
         .close(&turn.handle.expect("handle"), ws3.path())
@@ -4933,8 +5636,7 @@ env = {{ ACP_PEER_LITERAL = "{LITERAL}" }}
             body_path.display().to_string(),
         ),
     );
-    let error =
-        spawn_agent(&bench.supervisor, "routed", None, ws.path(), "notify")().unwrap_err();
+    let error = spawn_agent(&bench.supervisor, "routed", None, ws.path(), "notify")().unwrap_err();
     assert!(
         matches!(
             &error,
@@ -4988,8 +5690,7 @@ fn first_update_latches_one_kind_per_turn() {
         .send(&mut Quiet, &handle, ws.path(), "flood 1", &|| false)
         .expect("thought turn");
     assert!(
-        warm
-            .telemetry
+        warm.telemetry
             .as_ref()
             .expect("telemetry")
             .first_update_ms
@@ -5002,8 +5703,7 @@ fn first_update_latches_one_kind_per_turn() {
         .send(&mut Quiet, &handle, ws.path(), "tools 1", &|| false)
         .expect("tool turn");
     assert!(
-        warm
-            .telemetry
+        warm.telemetry
             .as_ref()
             .expect("telemetry")
             .first_update_ms
@@ -5224,12 +5924,18 @@ fn two_concurrent_handles_keep_their_own_snapshots() {
     let slow_handle = slow.handle.expect("handle");
     let slow_telemetry = slow.telemetry.clone().expect("telemetry");
     assert_eq!(
-        bench.supervisor.status(ws1.path(), Some(&slow_handle)).unwrap()[0]
+        bench
+            .supervisor
+            .status(ws1.path(), Some(&slow_handle))
+            .unwrap()[0]
             .telemetry,
         Some(slow_telemetry.clone()),
     );
     assert_eq!(
-        bench.supervisor.status(ws2.path(), Some(&fast_handle)).unwrap()[0]
+        bench
+            .supervisor
+            .status(ws2.path(), Some(&fast_handle))
+            .unwrap()[0]
             .telemetry,
         Some(fast_telemetry.clone()),
         "the finished handle keeps its own snapshot",
@@ -5266,7 +5972,10 @@ fn a_new_handle_starts_with_no_snapshot() {
         .expect("warm turn");
     let warm_telemetry = warm.telemetry.expect("telemetry");
     assert_eq!(
-        bench.supervisor.status(ws.path(), Some(&first_handle)).unwrap()[0]
+        bench
+            .supervisor
+            .status(ws.path(), Some(&first_handle))
+            .unwrap()[0]
             .telemetry,
         Some(warm_telemetry.clone()),
     );
@@ -5327,7 +6036,10 @@ fn a_new_handle_starts_with_no_snapshot() {
         "the new handle turns cold",
     );
     assert_eq!(
-        bench.supervisor.status(ws.path(), Some(&fresh_handle)).unwrap()[0]
+        bench
+            .supervisor
+            .status(ws.path(), Some(&fresh_handle))
+            .unwrap()[0]
             .telemetry,
         Some(fresh_telemetry.clone()),
         "the new handle reports only its own turn",
@@ -5363,7 +6075,7 @@ fn main() {
             filters.push(text.to_string());
         }
     }
-    let scenarios: [(&str, fn()); 65] = [
+    let scenarios: [(&str, fn()); 72] = [
         (
             "failed_close_holds_capacity_until_reap",
             failed_close_holds_capacity_until_reap,
@@ -5379,6 +6091,34 @@ fn main() {
         (
             "a_catalog_model_selection_publishes_only_an_approved_display_name",
             a_catalog_model_selection_publishes_only_an_approved_display_name,
+        ),
+        (
+            "a_catalog_role_binding_publishes_no_role_but_proves_raw_provenance",
+            a_catalog_role_binding_publishes_no_role_but_proves_raw_provenance,
+        ),
+        (
+            "the_same_text_under_another_control_stays_unpublished",
+            the_same_text_under_another_control_stays_unpublished,
+        ),
+        (
+            "the_same_text_from_another_source_stays_unpublished",
+            the_same_text_from_another_source_stays_unpublished,
+        ),
+        (
+            "a_value_proven_name_stays_unpublished",
+            a_value_proven_name_stays_unpublished,
+        ),
+        (
+            "a_launch_default_publishes_only_an_approved_model",
+            a_launch_default_publishes_only_an_approved_model,
+        ),
+        (
+            "an_option_less_confirmation_still_publishes_the_selection",
+            an_option_less_confirmation_still_publishes_the_selection,
+        ),
+        (
+            "the_ready_fact_reports_the_read_only_lifecycle",
+            the_ready_fact_reports_the_read_only_lifecycle,
         ),
         (
             "a_confirmed_but_unapproved_model_stays_unpublished",

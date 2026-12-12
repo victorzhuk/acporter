@@ -46,8 +46,7 @@ fn run() -> io::Result<()> {
     let mut out = stdout.lock();
     let mut queued_usage = false;
     loop {
-        let Some(line) = read_request(&mut reader, &sessions, &stdout, &mut queued_usage)?
-        else {
+        let Some(line) = read_request(&mut reader, &sessions, &stdout, &mut queued_usage)? else {
             return Ok(());
         };
         wire("in", line.len(), 1);
@@ -78,7 +77,10 @@ fn run() -> io::Result<()> {
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(1);
                 if let Some(code) = initialize_error_code() {
-                    failure(id, (code, "the requested protocol version is not supported"))
+                    failure(
+                        id,
+                        (code, "the requested protocol version is not supported"),
+                    )
                 } else {
                     reply(
                         id,
@@ -137,8 +139,7 @@ fn run() -> io::Result<()> {
                                 turn,
                                 &mut reader,
                                 &mut out,
-                            )?
-                            {
+                            )? {
                                 Some(stop) => {
                                     report_applied(&session_id, &applied, &mut out)?;
                                     reply(id, json!({"stopReason": stop}))
@@ -520,8 +521,14 @@ fn prompt_turn(
             }),
         )?;
         if let Some((_, answer)) = await_reply(reader, "perm-probe")? {
-            let chosen = answer["result"]["outcome"]["outcome"].as_str().unwrap_or("");
-            return Ok(Some(if chosen == "cancelled" { "cancelled" } else { "end_turn" }));
+            let chosen = answer["result"]["outcome"]["outcome"]
+                .as_str()
+                .unwrap_or("");
+            return Ok(Some(if chosen == "cancelled" {
+                "cancelled"
+            } else {
+                "end_turn"
+            }));
         }
         return Ok(None);
     }
@@ -655,8 +662,14 @@ fn prompt_turn(
             }),
         )?;
         if let Some((_, answer)) = await_reply(reader, "perm-spill")? {
-            let chosen = answer["result"]["outcome"]["outcome"].as_str().unwrap_or("");
-            return Ok(Some(if chosen == "cancelled" { "cancelled" } else { "end_turn" }));
+            let chosen = answer["result"]["outcome"]["outcome"]
+                .as_str()
+                .unwrap_or("");
+            return Ok(Some(if chosen == "cancelled" {
+                "cancelled"
+            } else {
+                "end_turn"
+            }));
         }
         return Ok(None);
     }
@@ -1417,7 +1430,11 @@ fn session_error_code() -> Option<i64> {
 /// object `{mode, content}` or the bare fx array.
 fn system_prompt_text(params: &Value) -> &str {
     let prompt = &params["systemPrompt"];
-    let blocks = if prompt.is_object() { &prompt["content"] } else { prompt };
+    let blocks = if prompt.is_object() {
+        &prompt["content"]
+    } else {
+        prompt
+    };
     blocks[0]["text"].as_str().unwrap_or("")
 }
 
@@ -1703,7 +1720,8 @@ fn failure(id: &Value, (code, message): (i64, &str)) -> Value {
 /// mode options from `ACP_PEER_MODES`, and permission options from
 /// `ACP_PEER_PERMISSIONS`; every shaped entry is
 /// `name=value`. The elements of the `ACP_PEER_CONTROLS` JSON array are
-/// appended verbatim. `None` when no control is advertised.
+/// appended verbatim. `ACP_PEER_DEFAULTS` names the `id=currentValue`
+/// pairs every list reports. `None` when no control is advertised.
 fn advertised_config() -> Option<Value> {
     let controls = advertised_controls();
     if controls.is_empty() {
@@ -1753,7 +1771,28 @@ fn advertised_controls() -> Vec<Value> {
     {
         controls.extend(extra.iter().cloned());
     }
+    apply_defaults(&mut controls);
     controls
+}
+
+/// Reports the `id=currentValue` pairs of `ACP_PEER_DEFAULTS` as the
+/// `currentValue` of every control with that id, so a peer can
+/// advertise startup defaults on any control list.
+fn apply_defaults(controls: &mut [Value]) {
+    let Some(text) = env::var_os("ACP_PEER_DEFAULTS") else {
+        return;
+    };
+    for pair in text.to_string_lossy().split(',') {
+        let Some((id, value)) = pair.split_once('=') else {
+            continue;
+        };
+        for control in controls
+            .iter_mut()
+            .filter(|control| control["id"].as_str() == Some(id))
+        {
+            control["currentValue"] = json!(value);
+        }
+    }
 }
 
 /// The control list every apply reply advertises once
@@ -1783,7 +1822,9 @@ fn delay_config_reply() {
 /// reports a stale value so the broker's confirmation must refuse it.
 /// `ACP_PEER_INVALIDATES_EARLIER=1` reports every previously applied
 /// control other than the one just applied as changed, so a later
-/// selection invalidates an earlier one.
+/// selection invalidates an earlier one. `ACP_PEER_OMIT_OPTIONS=1`
+/// hides every `options` list, so the confirming reply carries ids and
+/// current values only.
 fn set_config_option(
     request: &serde_json::Map<String, Value>,
     sessions: &mut Vec<String>,
@@ -1820,10 +1861,12 @@ fn set_config_option(
     delay_config_reply();
     let unconfirmed = env::var_os("ACP_PEER_UNCONFIRMED").is_some_and(|flag| flag == "1");
     let invalidates = env::var_os("ACP_PEER_INVALIDATES_EARLIER").is_some_and(|flag| flag == "1");
+    let omit_options = env::var_os("ACP_PEER_OMIT_OPTIONS").is_some_and(|flag| flag == "1");
     let history = applied.entry(session_id.to_string()).or_default();
     history.push((config_id.to_string(), value.clone()));
     let fresh = history.last().map(|(id, _)| id.as_str());
     let mut controls = rotated_controls().unwrap_or_else(advertised_controls);
+    apply_defaults(&mut controls);
     for (id, value) in history.iter() {
         let Some(control) = controls
             .iter_mut()
@@ -1839,6 +1882,13 @@ fn set_config_option(
             value.as_str()
         };
         control["currentValue"] = json!(reported);
+    }
+    if omit_options {
+        for control in controls.iter_mut() {
+            if let Some(object) = control.as_object_mut() {
+                object.remove("options");
+            }
+        }
     }
     Ok(json!({"configOptions": controls}))
 }

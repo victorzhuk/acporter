@@ -405,6 +405,27 @@ fn triples(findings: &[Value]) -> Vec<(String, String, u64)> {
     triples
 }
 
+/// The trusted worker reference of every finding, sorted, so a restart
+/// comparison sees the persisted attribution and not the history order.
+fn worker_refs(findings: &[Value]) -> Vec<(String, String, String, u64)> {
+    let mut refs: Vec<(String, String, String, u64)> = findings
+        .iter()
+        .map(|finding| {
+            (
+                finding["detector"].as_str().unwrap_or_default().to_owned(),
+                finding["rule"].as_str().unwrap_or_default().to_owned(),
+                finding["workerRef"]["instance"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                finding["workerRef"]["id"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    refs.sort();
+    refs
+}
+
 #[test]
 #[ignore]
 fn runtime_findings_classify_closes_signals_and_oom() {
@@ -695,12 +716,16 @@ fn findings_survive_a_restart_and_leave_turns_untouched() {
     ok_of(client.call(close(ws.path(), &session), CALL));
 
     // The engine finding lands under the cited observation's workspace.
-    let seq = lines_of(&dir.path().join("frames.log"))
+    let started = lines_of(&dir.path().join("frames.log"))
         .into_iter()
         .find(|frame| frame["kind"] == json!("worker_started"))
-        .expect("the first observation")["seq"]
+        .expect("the first observation");
+    let seq = started["seq"]
         .as_u64()
         .expect("the observation carries a seq");
+    let started_worker = started["worker"]
+        .as_u64()
+        .expect("the observation carries a worker");
     cite(dir.path(), seq, "saw_start");
     wait_findings(
         &mut client,
@@ -713,14 +738,47 @@ fn findings_survive_a_restart_and_leave_turns_untouched() {
         },
     );
 
-    let before = triples(&findings_of(&mut client, ws.path()));
+    let landed = findings_of(&mut client, ws.path());
+    let before = triples(&landed);
     assert_eq!(before.len(), 2, "the retry finding and the engine finding");
+    let instance = ok_of(client.call(snapshot(Some(ws.path())), CALL))["instance"]
+        .as_str()
+        .expect("the snapshot names the instance")
+        .to_owned();
+    let before_refs = worker_refs(&landed);
+    for finding in &landed {
+        let id = finding["workerRef"]["id"]
+            .as_u64()
+            .expect("the finding names its worker");
+        assert_eq!(
+            finding["workerRef"]["instance"].as_str(),
+            Some(instance.as_str()),
+            "the reference names the observing daemon: {finding}"
+        );
+        if finding["detector"] == json!("watch") {
+            assert_eq!(
+                id, started_worker,
+                "the engine finding follows the cited observation: {finding}"
+            );
+        } else {
+            assert_eq!(
+                Some(id),
+                finding["evidence"]["worker"].as_u64(),
+                "the built-in finding cites its own worker: {finding}"
+            );
+        }
+    }
     daemon.stop();
     let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &toml);
     daemon.await_ready();
     let mut client = daemon.client();
     let after = triples(&findings_of(&mut client, ws.path()));
     assert_eq!(after, before, "the findings survive the restart unchanged");
+    assert_eq!(
+        worker_refs(&findings_of(&mut client, ws.path())),
+        before_refs,
+        "the worker references survive the restart unchanged"
+    );
     for finding in findings_of(&mut client, ws.path()) {
         assert_eq!(finding["source"], json!("peer"));
         assert_eq!(finding["workspace"], json!(key));
