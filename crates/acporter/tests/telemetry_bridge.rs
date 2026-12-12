@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 mod support;
 
@@ -24,7 +24,8 @@ const SERVER_INFO_META: &str = "io.modelcontextprotocol/serverInfo";
 const MODERN: &str = "2026-07-28";
 const LEGACY_PROTOCOL: &str = "2025-11-25";
 const INSTRUCTIONS: &str = "Read-only telemetry of the local ACP broker: live snapshot, minute history with findings, and a content-free event journal. No prompts, answers, paths or handles are recorded. Omit cwd for all workspaces.";
-const UNAVAILABLE_MESSAGE: &str = "acporter-telemetry: daemon_unavailable: the daemon socket is unreachable";
+const UNAVAILABLE_MESSAGE: &str =
+    "acporter-telemetry: daemon_unavailable: the daemon socket is unreachable";
 
 /// One scripted daemon reply: the payload under `ok`, or the static
 /// code and message under `error`.
@@ -292,7 +293,11 @@ fn assert_typed_tool_list(tools: &Value) {
     ];
     for (entry, (name, properties)) in entries.iter().zip(expected) {
         assert_eq!(entry["name"], json!(name), "{name}");
-        assert_eq!(entry["annotations"], json!({"readOnlyHint": true}), "{name}");
+        assert_eq!(
+            entry["annotations"],
+            json!({"readOnlyHint": true}),
+            "{name}"
+        );
         let schema = &entry["inputSchema"];
         assert_eq!(schema["type"], json!("object"), "{name}");
         assert_eq!(schema["required"], json!([]), "{name}");
@@ -352,7 +357,11 @@ fn arguments_are_a_usage_error_before_any_contact() {
 fn both_revisions_see_the_exact_typed_tool_list() {
     let fake = fake_daemon(Vec::new());
     let mut bridge = start_bridge(fake._dir.path());
-    let legacy = bridge.legacy(1, "initialize", &json!({"protocolVersion": LEGACY_PROTOCOL}));
+    let legacy = bridge.legacy(
+        1,
+        "initialize",
+        &json!({"protocolVersion": LEGACY_PROTOCOL}),
+    );
     assert_eq!(legacy["result"]["protocolVersion"], json!(LEGACY_PROTOCOL));
     assert_eq!(
         legacy["result"]["serverInfo"],
@@ -368,6 +377,18 @@ fn both_revisions_see_the_exact_typed_tool_list() {
     assert_eq!(modern_tools["result"]["cacheScope"], json!("private"));
     assert_typed_tool_list(&modern_tools["result"]["tools"]);
     assert_eq!(fake.request_count(), 0, "listing never touches the daemon");
+}
+
+#[test]
+fn legacy_initialize_negotiates_supported_versions() {
+    let fake = fake_daemon(Vec::new());
+    let mut older = start_bridge(fake._dir.path());
+    let reply = older.legacy(1, "initialize", &json!({"protocolVersion": "2025-06-18"}));
+    assert_eq!(reply["result"]["protocolVersion"], json!("2025-06-18"));
+
+    let mut unknown = start_bridge(fake._dir.path());
+    let reply = unknown.legacy(1, "initialize", &json!({"protocolVersion": "2024-11-05"}));
+    assert_eq!(reply["result"]["protocolVersion"], json!(LEGACY_PROTOCOL));
 }
 
 #[test]
@@ -389,7 +410,11 @@ fn the_legacy_gate_follows_the_session_bridge_grammar() {
         ready["error"]["code"] == json!(-32000),
         "tools/call waits for notifications/initialized"
     );
-    let initialized = bridge.legacy(3, "initialize", &json!({"protocolVersion": LEGACY_PROTOCOL}));
+    let initialized = bridge.legacy(
+        3,
+        "initialize",
+        &json!({"protocolVersion": LEGACY_PROTOCOL}),
+    );
     assert!(initialized.get("result").is_some());
     bridge.notify("notifications/initialized", &json!({}));
     let served = bridge.legacy(
@@ -402,9 +427,16 @@ fn the_legacy_gate_follows_the_session_bridge_grammar() {
         json!({"scope": {"workspace": "abc"}}),
         "the initialized notification completes the handshake"
     );
-    let again = bridge.legacy(6, "initialize", &json!({"protocolVersion": LEGACY_PROTOCOL}));
+    let again = bridge.legacy(
+        6,
+        "initialize",
+        &json!({"protocolVersion": LEGACY_PROTOCOL}),
+    );
     assert_eq!(again["error"]["code"], json!(-32600));
-    assert_eq!(again["error"]["message"], json!("Invalid Request: already initialized"));
+    assert_eq!(
+        again["error"]["message"],
+        json!("Invalid Request: already initialized")
+    );
 }
 
 #[test]
@@ -486,7 +518,11 @@ fn malformed_calls_are_refused_before_any_contact() {
             "{call}"
         );
     }
-    assert_eq!(fake.request_count(), 0, "no malformed call reached the daemon");
+    assert_eq!(
+        fake.request_count(),
+        0,
+        "no malformed call reached the daemon"
+    );
     assert_eq!(fake.connections(), 0);
 }
 
@@ -499,7 +535,10 @@ fn a_missing_socket_reports_daemon_unavailable() {
         &json!({"name": "acp_telemetry", "arguments": {}}),
     );
     assert_eq!(failed["error"]["code"], json!(100));
-    assert_eq!(failed["error"]["data"], json!({"code": "daemon_unavailable"}));
+    assert_eq!(
+        failed["error"]["data"],
+        json!({"code": "daemon_unavailable"})
+    );
     assert_eq!(failed["error"]["message"], json!(UNAVAILABLE_MESSAGE));
 }
 
@@ -509,7 +548,10 @@ fn tool_calls_map_to_one_scoped_daemon_frame() {
     let events_ok = json!({"events": [], "coverage": {"gaps": 0}});
     let fake = fake_daemon(vec![
         ("analyst-snapshot", Scripted::Ok(snapshot_ok.clone())),
-        ("analyst-history", Scripted::Ok(json!({"rows": [], "findings": []}))),
+        (
+            "analyst-history",
+            Scripted::Ok(json!({"rows": [], "findings": []})),
+        ),
         ("events", Scripted::Ok(events_ok.clone())),
         ("events", Scripted::Ok(events_ok.clone())),
         ("events", Scripted::Ok(events_ok.clone())),
@@ -593,7 +635,10 @@ fn tool_calls_map_to_one_scoped_daemon_frame() {
 fn a_failed_scoped_read_is_returned_once_without_a_global_retry() {
     let fake = fake_daemon(vec![(
         "analyst-history",
-        Scripted::Error("invalid_workspace", "the daemon's own words are never echoed"),
+        Scripted::Error(
+            "invalid_workspace",
+            "the daemon's own words are never echoed",
+        ),
     )]);
     let mut bridge = start_bridge(fake._dir.path());
     let failed = bridge.modern(
@@ -601,7 +646,10 @@ fn a_failed_scoped_read_is_returned_once_without_a_global_retry() {
         &json!({"name": "acp_history", "arguments": {"cwd": "/w"}}),
     );
     assert_eq!(failed["error"]["code"], json!(100));
-    assert_eq!(failed["error"]["data"], json!({"code": "invalid_workspace"}));
+    assert_eq!(
+        failed["error"]["data"],
+        json!({"code": "invalid_workspace"})
+    );
     assert_eq!(
         failed["error"]["message"],
         json!("acporter-telemetry: invalid_workspace: the workspace is not served by this daemon")
@@ -610,7 +658,11 @@ fn a_failed_scoped_read_is_returned_once_without_a_global_retry() {
         !failed.to_string().contains("never echoed"),
         "daemon detail never reaches the client"
     );
-    assert_eq!(fake.request_count(), 1, "exactly one request, no global retry");
+    assert_eq!(
+        fake.request_count(),
+        1,
+        "exactly one request, no global retry"
+    );
     assert_eq!(fake.connections(), 1);
     drop(bridge);
     drop(fake);
@@ -638,8 +690,15 @@ fn the_real_daemon_projects_analyst_reads_fail_closed() {
     let Reply::Ok(snapshot) = reply else {
         panic!("the legacy snapshot is answered: {reply:?}");
     };
-    let key = snapshot["scope"]["workspace"].as_str().expect("the key").to_owned();
-    assert_eq!(snapshot["scope"]["label"], json!(label), "legacy: {snapshot}");
+    let key = snapshot["scope"]["workspace"]
+        .as_str()
+        .expect("the key")
+        .to_owned();
+    assert_eq!(
+        snapshot["scope"]["label"],
+        json!(label),
+        "legacy: {snapshot}"
+    );
 
     let reply = client.call(json!({"op": "analyst-snapshot", "cwd": &path}), deadline);
     let Reply::Ok(safe) = reply else {
@@ -658,7 +717,10 @@ fn the_real_daemon_projects_analyst_reads_fail_closed() {
     let text = page.to_string();
     assert!(!text.contains("probe-parent"), "no path label: {text}");
     assert_eq!(page["workspace"]["key"], json!(key));
-    assert_eq!(page["workspace"]["label"], json!(format!("ws-{}", &key[..8])));
+    assert_eq!(
+        page["workspace"]["label"],
+        json!(format!("ws-{}", &key[..8]))
+    );
 
     let reply = client.call(json!({"op": "history", "cwd": &path}), deadline);
     let Reply::Ok(legacy_page) = reply else {
@@ -725,7 +787,11 @@ fn unknown_daemon_fault_codes_collapse_to_daemon_error() {
         json!("acporter-telemetry: daemon_error: the daemon refused the request")
     );
 
-    let init = bridge.legacy(1, "initialize", &json!({"protocolVersion": LEGACY_PROTOCOL}));
+    let init = bridge.legacy(
+        1,
+        "initialize",
+        &json!({"protocolVersion": LEGACY_PROTOCOL}),
+    );
     assert!(init.get("result").is_some());
     bridge.notify("notifications/initialized", &json!({}));
     let legacy = bridge.legacy(
@@ -742,7 +808,10 @@ fn unknown_daemon_fault_codes_collapse_to_daemon_error() {
     );
 
     let text = format!("{failed}{legacy}");
-    assert!(!text.contains("MARK"), "no marker reaches the client: {text}");
+    assert!(
+        !text.contains("MARK"),
+        "no marker reaches the client: {text}"
+    );
     assert_eq!(fake.request_count(), 2, "one daemon frame per tool call");
     drop(bridge);
     drop(fake);
@@ -859,7 +928,10 @@ fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
     }));
     let structured2 = second["result"]["structuredContent"].clone();
     assert_eq!(structured2["cursor"], Value::Null, "the chain ends");
-    assert!(measured2 + 1 <= MAX_FRAME, "page two fits: {measured2} bytes");
+    assert!(
+        measured2 + 1 <= MAX_FRAME,
+        "page two fits: {measured2} bytes"
+    );
 
     // The continuation repeats only the cursor: the frozen window and the
     // limit travel in the token, not in the request.

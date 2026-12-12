@@ -359,7 +359,13 @@ fn legacy_handshake_lists_tools_and_calls() {
         .collect();
     assert_eq!(
         names,
-        ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+        [
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents"
+        ]
     );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
@@ -434,7 +440,9 @@ fn turn_telemetry_travels_in_both_result_forms() {
 
     let both_forms = |result: &Value, what: &str| {
         assert_eq!(result["isError"], false, "{what}");
-        let text = result["content"][0]["text"].as_str().expect("the text copy");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("the text copy");
         let parsed: Value = serde_json::from_str(text).expect("the text copy parses");
         assert_eq!(parsed, result["structuredContent"], "{what}");
     };
@@ -473,11 +481,7 @@ fn turn_telemetry_travels_in_both_result_forms() {
     assert_eq!(warm["spawnMs"], Value::Null, "{sent}");
     assert_eq!(warm["usageSource"], json!("acp_context"));
 
-    let listed = bridge.request(
-        "l",
-        "tools/call",
-        call("acp_status", json!({}), json!({})),
-    );
+    let listed = bridge.request("l", "tools/call", call("acp_status", json!({}), json!({})));
     both_forms(&listed["result"], "status");
     let rows = listed["result"]["structuredContent"]["sessions"]
         .as_array()
@@ -1669,7 +1673,11 @@ fn acp_status_keeps_newer_and_legacy_shapes() {
     let handled = modern.request(
         "h",
         "tools/call",
-        call("acp_status", json!({"handle": handle.clone()}), modern_meta(false)),
+        call(
+            "acp_status",
+            json!({"handle": handle.clone()}),
+            modern_meta(false),
+        ),
     );
     assert_eq!(handled["result"]["isError"], false, "{handled}");
     let handled_keys = session_keys(&handled["result"]["structuredContent"]["sessions"][0]);
@@ -2079,7 +2087,13 @@ fn acp_agents_answers_the_catalog_and_refuses_request_state() {
         .collect();
     assert_eq!(
         names,
-        ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+        [
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents"
+        ]
     );
     assert_eq!(tools[4]["annotations"], json!({"readOnlyHint": true}));
 
@@ -2121,7 +2135,14 @@ fn acp_agents_answers_the_catalog_and_refuses_request_state() {
     assert!(sources.contains(&json!("peer")), "{sources:?}");
     let text = serde_json::to_string(&agents).expect("the reply is valid JSON");
     for leak in [
-        "set", "body", "env", "value", "binds", "eligible", "z-probe", "Read-only",
+        "set",
+        "body",
+        "env",
+        "value",
+        "binds",
+        "eligible",
+        "z-probe",
+        "Read-only",
     ] {
         assert!(!text.contains(leak), "`{leak}` leaked: {text}");
     }
@@ -2156,8 +2177,7 @@ fn acp_agents_answers_the_catalog_and_refuses_request_state() {
     );
     assert_eq!(faulted["result"]["isError"], true, "{faulted}");
     assert_eq!(
-        faulted["result"]["structuredContent"]["code"],
-        "unknown_fleet",
+        faulted["result"]["structuredContent"]["code"], "unknown_fleet",
         "{faulted}"
     );
     let text = serde_json::to_string(&faulted["result"]).expect("the result is valid JSON");
@@ -2214,7 +2234,9 @@ fn acp_agents_fails_closed_on_an_unexpected_catalog() {
         "{failed}"
     );
     assert!(
-        failed["result"]["structuredContent"].get("agents").is_none(),
+        failed["result"]["structuredContent"]
+            .get("agents")
+            .is_none(),
         "{failed}"
     );
     let text = serde_json::to_string(&failed).expect("the reply is valid JSON");
@@ -2250,7 +2272,14 @@ fn acp_agents_fails_closed_on_an_unexpected_catalog() {
         "{projected}"
     );
     let text = serde_json::to_string(&projected).expect("the reply is valid JSON");
-    for marker in ["z-catalog", "z-desc", "z-flag", "z-source", "z-body", "z-peer"] {
+    for marker in [
+        "z-catalog",
+        "z-desc",
+        "z-flag",
+        "z-source",
+        "z-body",
+        "z-peer",
+    ] {
         assert!(!text.contains(marker), "`{marker}` leaked: {text}");
     }
 
@@ -2281,7 +2310,9 @@ fn acp_agents_unreachable_daemon_fails_without_a_catalog() {
         "{agents}"
     );
     assert!(
-        agents["result"]["structuredContent"].get("agents").is_none(),
+        agents["result"]["structuredContent"]
+            .get("agents")
+            .is_none(),
         "{agents}"
     );
     let text = agents["result"]["content"][0]["text"]
@@ -2312,7 +2343,13 @@ fn acp_agents_answers_without_a_workspace_directory() {
         .collect();
     assert_eq!(
         names,
-        ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+        [
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents"
+        ]
     );
 
     let agents = bridge.request(
@@ -3015,4 +3052,51 @@ fn acp_spawn_with_agent_selects_a_binding() {
     assert!(wait_until(Duration::from_secs(10), || daemon
         .state_dirs()
         .is_empty()));
+}
+
+#[test]
+fn legacy_initialize_echoes_supported_versions_and_falls_back() {
+    let runtime = private_dir();
+    let ws = private_dir();
+    let spawn = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_acporter"));
+        command.env("XDG_RUNTIME_DIR", runtime.path());
+        Bridge::start_flags(command, ws.path(), &["stdio-bridge"])
+    };
+
+    let older = spawn();
+    let init = older.request(
+        "i1",
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    let latest = spawn();
+    let init = latest.request(
+        "i2",
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
+
+    let unknown = spawn();
+    let init = unknown.request(
+        "i3",
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "bridge-test", "version": "0"},
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], PROTOCOL);
 }

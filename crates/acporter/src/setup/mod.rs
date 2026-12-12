@@ -41,6 +41,10 @@ pub enum SetupError {
     Conflict {
         source: PathBuf,
     },
+    FleetConflict {
+        source: PathBuf,
+        fleet: String,
+    },
     Disabled {
         source: PathBuf,
     },
@@ -98,6 +102,11 @@ impl std::fmt::Display for SetupError {
             Self::Conflict { source } => write!(
                 formatter,
                 "{} already registers acporter with a different command",
+                source.display()
+            ),
+            Self::FleetConflict { source, fleet } => write!(
+                formatter,
+                "{} already registers acporter with a different command (found --fleet {fleet}; pass --fleet {fleet} to verify)",
                 source.display()
             ),
             Self::Disabled { source } => {
@@ -586,12 +595,7 @@ fn verify_registration(
         {
             Classification::Present { source: effective } if effective == source => {}
             Classification::Present { source: effective } => {
-                return Err(fail(
-                    host_name,
-                    SetupError::Shadowed {
-                        source: effective,
-                    },
-                ));
+                return Err(fail(host_name, SetupError::Shadowed { source: effective }));
             }
             Classification::Absent => {
                 return Err(fail(
@@ -806,6 +810,34 @@ fn launch_of(entry: &Value, registration: &Registration) -> Launch {
         return Launch::Mismatch;
     }
     Launch::Match
+}
+
+/// Returns the registered fleet name when `entry` runs the same binary and
+/// bridge subcommand with `--fleet <NAME>`, so a mismatch diagnostic can
+/// hint which `--fleet` flag to pass.
+fn detected_fleet(entry: &Value, registration: &Registration) -> Option<String> {
+    let fields = entry.as_object()?;
+    if fields.contains_key("url") {
+        return None;
+    }
+    let command = fields.get("command").and_then(Value::as_str)?;
+    if command != registration.command.to_string_lossy() {
+        return None;
+    }
+    let args: Vec<&str> = fields
+        .get("args")
+        .and_then(Value::as_array)?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    match args.as_slice() {
+        [sub, "--fleet", name]
+            if *sub == registration.subcommand() && session::registry::valid_fleet_name(name) =>
+        {
+            Some((*name).to_owned())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `tools`, a list of names or `{name}` objects, holds `tool`.

@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use super::{
     Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    launch_of, not_absolute, read_optional, reader, run_host, shadow,
+    detected_fleet, launch_of, not_absolute, read_optional, reader, run_host, shadow,
 };
 
 /// The smallest `tool_timeout_sec` a Codex registration may report: one
@@ -173,7 +173,8 @@ impl Codex {
         overlay: Option<&[u8]>,
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
-        let (effective, overlay_entry, base_present) = self.effective(overlay, registration.name)?;
+        let (effective, overlay_entry, base_present) =
+            self.effective(overlay, registration.name)?;
         let Some(entry) = effective else {
             return Ok(Classification::Absent);
         };
@@ -192,14 +193,19 @@ impl Codex {
                 },
                 reason: ENTRY_SHAPE.into(),
             }),
-            Launch::Mismatch => Err(SetupError::Conflict {
-                source: setter_of(
+            Launch::Mismatch => {
+                let source = setter_of(
                     overlay_entry.as_ref(),
                     &["command", "args"],
                     &self.destination,
                     &self.base,
-                ),
-            }),
+                );
+                if let Some(fleet) = detected_fleet(&entry, registration) {
+                    Err(SetupError::FleetConflict { source, fleet })
+                } else {
+                    Err(SetupError::Conflict { source })
+                }
+            }
             Launch::Match => {
                 if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
                     Err(SetupError::Disabled {
@@ -707,11 +713,15 @@ mod tests {
         );
         assert_eq!(
             classified("command = '/bin/acporter'\nargs = ['telemetry-bridge']\n"),
-            Ok(Classification::Present { source: base.clone() })
+            Ok(Classification::Present {
+                source: base.clone()
+            })
         );
         assert_eq!(
             classified("command = '/bin/other'\nargs = ['telemetry-bridge']\n"),
-            Err(SetupError::Conflict { source: base.clone() })
+            Err(SetupError::Conflict {
+                source: base.clone()
+            })
         );
     }
 
@@ -730,5 +740,53 @@ mod tests {
             host(Some("work"), env(&[("CODEX_HOME", "relative/codex")])).map(|_| ()),
             Err(SetupError::Unrecognized { .. })
         ));
+    }
+
+    #[test]
+    fn a_fleet_mismatch_preserves_refusal_and_hints_the_registered_fleet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let base = path.join("config.toml");
+        let host = host_in(&path, None);
+
+        fs::write(
+            &base,
+            table("command = '/bin/acporter'\nargs = ['stdio-bridge', '--fleet', 'codex']\n"),
+        )
+        .unwrap();
+        let err = host
+            .classify(&snapshot(&base).unwrap(), &test_registration())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SetupError::FleetConflict {
+                source: base.clone(),
+                fleet: "codex".to_owned(),
+            }
+        );
+        let text = err.to_string();
+        assert!(text.contains("already registers acporter with a different command"));
+        assert!(text.contains("pass --fleet codex to verify"));
+
+        let wrong_fleet = host
+            .classify(&snapshot(&base).unwrap(), &test_fleet_registration())
+            .unwrap_err();
+        assert_eq!(
+            wrong_fleet,
+            SetupError::FleetConflict {
+                source: base.clone(),
+                fleet: "codex".to_owned(),
+            }
+        );
+
+        fs::write(
+            &base,
+            table("command = '/bin/acporter'\nargs = ['stdio-bridge']\n"),
+        )
+        .unwrap();
+        let bare_against_fleet = host
+            .classify(&snapshot(&base).unwrap(), &test_fleet_registration())
+            .unwrap_err();
+        assert_eq!(bare_against_fleet, SetupError::Conflict { source: base });
     }
 }

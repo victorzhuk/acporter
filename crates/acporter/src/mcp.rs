@@ -77,6 +77,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// The legacy protocol this bridge speaks after `initialize`.
 const PROTOCOL: &str = "2025-11-25";
 
+/// Legacy protocol revisions this bridge negotiates by echoing the
+/// client's requested revision.
+const SUPPORTED_LEGACY: &[&str] = &[PROTOCOL, "2025-06-18"];
+
 /// The modern protocol this bridge speaks without a handshake.
 const MODERN: &str = "2026-07-28";
 
@@ -145,7 +149,8 @@ const AGENTS_TOOL: Tool = Tool {
 };
 
 fn find_tool(name: &str) -> Option<&'static Tool> {
-    TOOLS.iter()
+    TOOLS
+        .iter()
         .chain(std::iter::once(&AGENTS_TOOL))
         .find(|tool| tool.name == name)
 }
@@ -477,13 +482,9 @@ pub(crate) fn legacy_initialize(
     capabilities: &Value,
     params: &Value,
 ) -> Result<Value, McpError> {
-    if params
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .is_none()
-    {
+    let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) else {
         return Err(McpError::invalid_params("protocolVersion must be a string"));
-    }
+    };
     if legacy.state != LegacyState::Fresh {
         return Err(McpError {
             code: -32600,
@@ -495,8 +496,13 @@ pub(crate) fn legacy_initialize(
     legacy.elicitation = capabilities
         .get("elicitation")
         .is_some_and(form_elicitation);
+    let negotiated = SUPPORTED_LEGACY
+        .iter()
+        .copied()
+        .find(|&version| version == requested)
+        .unwrap_or(PROTOCOL);
     Ok(json!({
-        "protocolVersion": PROTOCOL,
+        "protocolVersion": negotiated,
         "capabilities": {"tools": {}},
         "serverInfo": identity.server_info(),
         "instructions": identity.instructions,
@@ -965,7 +971,10 @@ fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
     match method {
         "initialize" => {
             let mut legacy = server.legacy.lock().unwrap();
-            let capabilities = params.get("capabilities").cloned().unwrap_or_else(|| json!({}));
+            let capabilities = params
+                .get("capabilities")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match legacy_initialize(&mut legacy, &server.identity, &capabilities, params) {
                 Ok(result) => Outcome::Result(result),
                 Err(error) => Outcome::Error(error),
@@ -1858,9 +1867,9 @@ fn drive(
             // A session frame only announces a spawn; its terminal reply
             // carries the handle.
             Frame::Started { .. }
-                | Frame::Accepted(_)
-                | Frame::Rejected { .. }
-                | Frame::Observation(_) => {}
+            | Frame::Accepted(_)
+            | Frame::Rejected { .. }
+            | Frame::Observation(_) => {}
             Frame::Ok(value) => return Drive::Ok(value),
             Frame::Error { code, message } => return Drive::Fault { code, message },
         }
@@ -2559,6 +2568,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_handshake_negotiates_supported_protocol_versions() {
+        let mut legacy = Legacy::default();
+        let init = legacy_initialize(
+            &mut legacy,
+            &IDENTITY,
+            &json!({}),
+            &json!({"protocolVersion": "2025-06-18"}),
+        )
+        .expect("2025-06-18 is supported");
+        assert_eq!(init["protocolVersion"], "2025-06-18");
+
+        let mut latest = Legacy::default();
+        let init = legacy_initialize(
+            &mut latest,
+            &IDENTITY,
+            &json!({}),
+            &json!({"protocolVersion": PROTOCOL}),
+        )
+        .expect("2025-11-25 is supported");
+        assert_eq!(init["protocolVersion"], PROTOCOL);
+
+        let mut unknown = Legacy::default();
+        let init = legacy_initialize(
+            &mut unknown,
+            &IDENTITY,
+            &json!({}),
+            &json!({"protocolVersion": "2024-11-05"}),
+        )
+        .expect("unknown version falls back to latest supported");
+        assert_eq!(init["protocolVersion"], PROTOCOL);
+    }
+
+    #[test]
     fn legacy_gates_requests_on_the_handshake() {
         let server = test_server();
         let Outcome::Error(error) = legacy_request(&server, &json!("l"), "tools/list", &json!({}))
@@ -2919,7 +2961,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents"
+            ]
         );
         let agents = listed
             .as_array()
@@ -2955,7 +3003,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_agents"]
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents"
+            ]
         );
         drop((server, dir));
         peer.join().expect("the peer thread");
@@ -2973,7 +3027,8 @@ mod tests {
     #[test]
     fn acp_agents_asks_the_daemon_for_the_bridge_fleet() {
         let catalog = json!({"agents": [], "sources": []});
-        let (socket, dir, peer) = agents_peer(Some("review"), move |id| crate::ipc::ok(id, catalog));
+        let (socket, dir, peer) =
+            agents_peer(Some("review"), move |id| crate::ipc::ok(id, catalog));
         let server = test_server_at(socket, Some("review".to_owned()));
         tool_call(
             &server,
@@ -2983,10 +3038,9 @@ mod tests {
         drop((server, dir));
         peer.join().expect("the peer thread");
 
-        let (socket, dir, peer) = agents_peer(
-            None,
-            |id| crate::ipc::ok(id, json!({"agents": [], "sources": []})),
-        );
+        let (socket, dir, peer) = agents_peer(None, |id| {
+            crate::ipc::ok(id, json!({"agents": [], "sources": []}))
+        });
         let server = test_server_at(socket, None);
         tool_call(
             &server,
@@ -3805,7 +3859,10 @@ mod tests {
                 Some(name) => {
                     assert_eq!(frame["fleet"], json!(name), "the bridge scopes the fleet")
                 }
-                None => assert!(frame.get("fleet").is_none(), "the bare bridge sends no fleet"),
+                None => assert!(
+                    frame.get("fleet").is_none(),
+                    "the bare bridge sends no fleet"
+                ),
             }
             let id = frame["id"].as_u64().expect("the operation id");
             stream
