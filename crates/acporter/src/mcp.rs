@@ -65,7 +65,7 @@ const TOMBSTONE_CAP: usize = 1024;
 const SWEEP: Duration = Duration::from_secs(30);
 
 /// Upper bound of one control-frame write, matching the client write
-/// timeout; the disconnect sweep reserves it before each cancel.
+/// timeout.
 const WRITE: Duration = Duration::from_secs(10);
 
 /// Interval of the idle sweeper that retires expired continuations.
@@ -515,18 +515,26 @@ pub(crate) fn legacy_initialize(
 /// operation that reused the id.
 struct LiveOp {
     op: Arc<Op>,
-    gate: Arc<Mutex<Gate>>,
+    gate: Arc<Gate>,
     mcp_id: Option<Value>,
 }
 
-/// Decision gate of one live operation. `cancelled` records a processed
-/// cancellation, and the mutex serializes permission-decision frames
-/// against the cancel frame: whoever holds the gate submits its frame
-/// first, so a cancellation the bridge has recorded is never followed
-/// by a permission decision on the wire. The registry lock never spans
-/// those writes.
+/// Publish cancellation under the live registry lock, then serialize
+/// the cancel frame with any decision already in progress.
+#[derive(Default)]
 struct Gate {
-    cancelled: bool,
+    cancelled: AtomicBool,
+    writer: Mutex<()>,
+}
+
+impl Gate {
+    fn decide(&self, op: &Op, action: &str, decision: &Decision) -> Result<(), Failure> {
+        let _writer = self.writer.lock().unwrap();
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        op.decide(action, decision)
+    }
 }
 
 /// A permission deferred as `input_required`, retryable through its
@@ -553,6 +561,9 @@ struct Tombstones {
 
 impl Tombstones {
     fn insert(&mut self, state: String) {
+        if self.set.contains(&state) {
+            return;
+        }
         if self.set.len() >= TOMBSTONE_CAP
             && let Some(oldest) = self.order.pop_front()
         {
@@ -658,7 +669,6 @@ fn sweep_expired(continuations: &mut Continuations, now: Instant) {
 
 /// Per-request context of one tool call.
 struct CallContext {
-    id: Value,
     modern: bool,
     elicitation: bool,
     progress_token: Option<Value>,
@@ -680,7 +690,7 @@ struct Server {
     fleet: Option<String>,
     identity: Identity,
     client: Mutex<Option<Arc<Client>>>,
-    out: io::Stdout,
+    out: mpsc::SyncSender<Output>,
     inflight: AtomicUsize,
     next_live: AtomicU64,
     next_elicitation: AtomicU64,
@@ -730,7 +740,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         fleet,
         identity: IDENTITY,
         client: Mutex::new(None),
-        out: io::stdout(),
+        out: stdout_writer(),
         inflight: AtomicUsize::new(0),
         next_live: AtomicU64::new(0),
         next_elicitation: AtomicU64::new(0),
@@ -1024,19 +1034,16 @@ fn handle_notification(server: &Arc<Server>, method: &str, params: &Value) {
                 return;
             };
             let stopped = {
-                let mut live = server.live.lock().unwrap();
+                let live = server.live.lock().unwrap();
                 server
                     .cancelled
                     .lock()
                     .unwrap()
                     .insert(request_id.to_string());
-                let found = live
-                    .values_mut()
-                    .find(|live| live.mcp_id.as_ref() == Some(request_id));
-                found.map(|live| {
-                    live.gate.lock().unwrap().cancelled = true;
-                    (Arc::clone(&live.op), Arc::clone(&live.gate))
-                })
+                live.values()
+                    .find(|live| live.mcp_id.as_ref() == Some(request_id))
+                    .filter(|live| !live.gate.cancelled.swap(true, Ordering::AcqRel))
+                    .map(|live| (Arc::clone(&live.op), Arc::clone(&live.gate)))
             };
             if let Some((op, gate)) = stopped {
                 stop_turn(server, &op, &gate);
@@ -1127,7 +1134,7 @@ pub(crate) fn tools_list_result(modern: bool, tools: &Value) -> Value {
 /// never falls back to an unscoped request.
 fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
     let deadline = Instant::now() + DISCOVERY;
-    let listing = connected_within(server, DISCOVERY).ok().map(|client| {
+    let listing = connected_until(server, deadline).ok().map(|client| {
         client.call_bounded(
             Request::Agents {
                 fleet: server.fleet.clone(),
@@ -1219,7 +1226,6 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
         server.provisional.lock().unwrap().remove(handle);
     }
     let context = CallContext {
-        id: id.clone(),
         modern,
         elicitation: elicitation_capable(server, params, modern),
         progress_token: params
@@ -1592,17 +1598,9 @@ fn retry_call(
         &fallback,
     );
     let (key, gate) = register_live(server, &op, id);
-    let submitted = {
-        let gate = gate.lock().unwrap();
-        if gate.cancelled {
-            // An observed cancellation is never followed by a decision;
-            // the gate already asked the daemon to end this turn.
-            Ok(())
-        } else {
-            op.decide(&action, &decision)
-                .map_err(|failure| (daemon_code(&failure), daemon_message(&failure)))
-        }
-    };
+    let submitted = gate
+        .decide(&op, &action, &decision)
+        .map_err(|failure| (daemon_code(&failure), daemon_message(&failure)));
     // A rejection means the daemon no longer holds the action; nothing
     // re-grants it, so driving on can only end in the daemon's decline.
     let outcome = match submitted {
@@ -1630,12 +1628,13 @@ fn retry_decision(
     }
 }
 
-fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Mutex<Gate>>) {
+fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Gate>) {
     let key = server.next_live.fetch_add(1, Ordering::Relaxed) + 1;
-    let gate = Arc::new(Mutex::new(Gate { cancelled: false }));
+    let gate = Arc::new(Gate::default());
     let cancelled = {
         let mut live = server.live.lock().unwrap();
         let cancelled = server.cancelled.lock().unwrap().remove(&id.to_string());
+        gate.cancelled.store(cancelled, Ordering::Release);
         live.insert(
             key,
             LiveOp {
@@ -1658,7 +1657,7 @@ fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Mu
 /// JSON-RPC request; a cancelled call loses its reply.
 fn finish_live(server: &Arc<Server>, key: u64) -> bool {
     match server.live.lock().unwrap().remove(&key) {
-        Some(live) => live.gate.lock().unwrap().cancelled,
+        Some(live) => live.gate.cancelled.load(Ordering::Acquire),
         None => false,
     }
 }
@@ -1668,11 +1667,10 @@ fn finish_live(server: &Arc<Server>, key: u64) -> bool {
 /// state nor grants a decision after the fact. The cancel frame goes
 /// out under the gate, so a decision submitted after this call observes
 /// the cancellation.
-fn stop_turn(server: &Arc<Server>, op: &Arc<Op>, gate: &Mutex<Gate>) {
+fn stop_turn(server: &Arc<Server>, op: &Arc<Op>, gate: &Gate) {
     {
-        let mut gate = gate.lock().unwrap();
-        gate.cancelled = true;
-        let _ = op.cancel();
+        let _writer = gate.writer.lock().unwrap();
+        let _ = op.cancel_bounded(Instant::now() + WRITE);
     }
     let mut continuations = server.continuations.lock().unwrap();
     let stopped: Vec<String> = continuations
@@ -1797,7 +1795,7 @@ fn drive(
     context: &CallContext,
     tool_name: &'static str,
     arguments: &Map<String, Value>,
-    gate: &Mutex<Gate>,
+    gate: &Gate,
 ) -> Drive {
     let end = Instant::now() + client::TURN;
     let mut inbox: VecDeque<Frame> = VecDeque::new();
@@ -1828,7 +1826,9 @@ fn drive(
         match frame {
             Frame::Update(update) => {
                 progress += 1;
-                emit_progress(server, context, progress, &update);
+                if !gate.cancelled.load(Ordering::Acquire) {
+                    emit_progress(server, context, progress, &update);
+                }
             }
             Frame::Permission {
                 action,
@@ -1836,7 +1836,7 @@ fn drive(
                 expires_in,
             } => {
                 let step = if !context.elicitation {
-                    match op.decide(&action, &request.decline()) {
+                    match gate.decide(op, &action, &request.decline()) {
                         Ok(()) => PermissionStep::Continue,
                         Err(failure) => PermissionStep::Fault {
                             code: daemon_code(&failure),
@@ -1844,6 +1844,10 @@ fn drive(
                         },
                     }
                 } else if context.modern {
+                    let _writer = gate.writer.lock().unwrap();
+                    if gate.cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
                     input_required(
                         server, op, client, &action, tool_name, arguments, &request, expires_in,
                     )
@@ -1956,7 +1960,7 @@ fn legacy_elicitation(
     request: &Permission,
     expires_in: Duration,
     inbox: &mut VecDeque<Frame>,
-    gate: &Mutex<Gate>,
+    gate: &Gate,
 ) -> PermissionStep {
     let schema_labels = labels(&request.options);
     let choices: Vec<(String, String)> = schema_labels
@@ -2015,12 +2019,7 @@ fn legacy_elicitation(
     server.elicitations.lock().unwrap().remove(&elicitation_id);
     match waited {
         Waited::Decision(decision) => {
-            // An observed cancellation is never followed by a decision;
-            // the gate already asked the daemon to end this turn.
-            let gate = gate.lock().unwrap();
-            if gate.cancelled {
-                PermissionStep::Continue
-            } else if let Err(failure) = op.decide(action, &decision) {
+            if let Err(failure) = gate.decide(op, action, &decision) {
                 PermissionStep::Fault {
                     code: daemon_code(&failure),
                     message: daemon_message(&failure),
@@ -2143,14 +2142,6 @@ fn emit_progress(server: &Arc<Server>, context: &CallContext, progress: u64, upd
     let Some(token) = &context.progress_token else {
         return;
     };
-    if server
-        .cancelled
-        .lock()
-        .unwrap()
-        .contains(&context.id.to_string())
-    {
-        return;
-    }
     let Some(text) = progress_text(update) else {
         return;
     };
@@ -2184,35 +2175,66 @@ fn daemon_message(failure: &Failure) -> String {
 /// The live client, reconnecting after a daemon restart. Nothing in
 /// flight is ever resubmitted to the fresh connection.
 fn connected(server: &Server) -> Result<Arc<Client>, String> {
-    connected_within(server, client::CALL)
+    connected_until(server, Instant::now() + client::CALL)
 }
 
-/// Like `connected`, but never waits on another thread's acquisition:
-/// cleanup takes this path so it cannot block on a busy handshake.
-fn connected_within(server: &Server, budget: Duration) -> Result<Arc<Client>, String> {
-    let Ok(mut guard) = server.client.try_lock() else {
-        return Err("the daemon connection is busy".to_owned());
+/// A concurrent handshake may supply this connection. Waiting for it
+/// consumes the same deadline as opening a connection ourselves.
+fn connected_until(server: &Server, deadline: Instant) -> Result<Arc<Client>, String> {
+    let mut guard = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TIMEOUT_MESSAGE.to_owned());
+        }
+        match server.client.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(CLOSED_MESSAGE.to_owned()),
+            Err(std::sync::TryLockError::WouldBlock) => thread::sleep(POLL.min(remaining)),
+        }
     };
     if let Some(client) = guard.as_ref().filter(|client| client.is_alive()) {
         return Ok(Arc::clone(client));
     }
-    let client =
-        Arc::new(Client::connect(&server.socket, budget).map_err(|error| error.to_string())?);
+    let client = Arc::new(
+        Client::connect_bounded(&server.socket, deadline).map_err(|error| error.to_string())?,
+    );
     *guard = Some(Arc::clone(&client));
     Ok(client)
 }
 
-/// Writes one JSON-RPC message; `false` means stdout is gone.
+struct Output {
+    line: String,
+    sent: mpsc::Sender<bool>,
+}
+
+// A host can keep the pipe open without reading. Only the writer may
+// block in stdout, so disconnect cleanup can still finish.
+fn stdout_writer() -> mpsc::SyncSender<Output> {
+    let (sender, receiver) = mpsc::sync_channel::<Output>(MAX_INFLIGHT + 1);
+    thread::spawn(move || {
+        for output in receiver {
+            let mut out = io::stdout().lock();
+            let written = out
+                .write_all(output.line.as_bytes())
+                .and_then(|()| out.flush())
+                .is_ok();
+            if output.sent.send(written).is_err() || !written {
+                break;
+            }
+        }
+    });
+    sender
+}
+
 fn emit(server: &Server, message: &Value) -> bool {
     if server.disconnected.load(Ordering::Acquire) {
         return true;
     }
-    let line = serde_json::to_string(message).expect("messages are valid JSON");
-    let mut out = server.out.lock();
-    out.write_all(line.as_bytes())
-        .and_then(|()| out.write_all(b"\n"))
-        .and_then(|()| out.flush())
-        .is_ok()
+    let mut line = serde_json::to_string(message).expect("messages are valid JSON");
+    line.push('\n');
+    let (sent, result) = mpsc::channel();
+    server.out.try_send(Output { line, sent }).is_ok()
+        && result.recv_timeout(WRITE).unwrap_or(false)
 }
 
 fn reply(server: &Server, message: &Value) {
@@ -2224,8 +2246,8 @@ fn reply(server: &Server, message: &Value) {
 /// Tears the bridge down after stdin EOF or a failed stdout write: marks
 /// the server disconnected, cancels every live and continuation
 /// operation and closes handles the host never claimed, all inside one
-/// `SWEEP` budget, then exits. Anything the budget skips is reclaimed by
-/// the daemon once this process drops its sockets.
+/// `SWEEP` budget, then exits. Claimed handles left after the cutoff
+/// remain subject to the daemon's idle timeout.
 fn fail_disconnect(server: &Server, code: i32) -> ! {
     if server.disconnected.swap(true, Ordering::AcqRel) {
         // The first arriving failure performs the cleanup and exits.
@@ -2251,10 +2273,11 @@ fn fail_disconnect(server: &Server, code: i32) -> ! {
             .map(|pending| Arc::clone(&pending.op)),
     );
     for op in ops {
-        if Instant::now() + WRITE >= end {
+        let now = Instant::now();
+        if now >= end {
             break;
         }
-        let _ = op.cancel();
+        let _ = op.cancel_bounded(end.min(now + WRITE));
     }
     close_provisional(server, end);
     process::exit(code);
@@ -2263,19 +2286,18 @@ fn fail_disconnect(server: &Server, code: i32) -> ! {
 fn close_provisional(server: &Server, end: Instant) {
     let handles: Vec<(String, PathBuf)> = server.provisional.lock().unwrap().drain().collect();
     for (handle, workspace) in handles {
-        let now = Instant::now();
-        if now >= end {
+        if Instant::now() >= end {
             break;
         }
-        let Ok(client) = connected_within(server, end - now) else {
+        let Ok(client) = connected_until(server, end) else {
             break;
         };
-        let _ = client.call(
+        let _ = client.call_bounded(
             Request::Close {
                 cwd: workspace.to_string_lossy().into_owned(),
                 handle,
             },
-            (end - now).min(client::CALL),
+            end,
         );
     }
 }
@@ -2931,6 +2953,41 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_provisional_handle_shares_the_handshake_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = test_server_at(socket, None);
+        server
+            .provisional
+            .lock()
+            .unwrap()
+            .insert("pending".into(), dir.path().into());
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(400));
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let hello = json!({"ok": {"revision": ipc::REVISION, "build": "test"}});
+            writeln!(stream, "{hello}").unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "close");
+            let _ = reader.read_line(&mut line);
+        });
+        let start = Instant::now();
+        close_provisional(&server, start + Duration::from_millis(700));
+        let elapsed = start.elapsed();
+        drop(server);
+        peer.join().unwrap();
+        assert!(elapsed < Duration::from_millis(950), "{elapsed:?}");
+    }
+
+    #[test]
     fn a_catalog_fault_keeps_the_bare_bridge_base_tools() {
         let (socket, dir, peer) = faulting_peer();
         let server = test_server_at(socket, None);
@@ -3566,6 +3623,46 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_cancellations_are_bounded() {
+        let mut retired = Tombstones::default();
+        for _ in 0..=TOMBSTONE_CAP {
+            retired.insert("turn".into());
+        }
+        assert_eq!(retired.order.len(), 1);
+        assert!(retired.remove("turn"));
+        assert!(retired.order.is_empty());
+    }
+
+    #[test]
+    fn a_blocked_decision_does_not_hold_the_live_registry_during_cancellation() {
+        let server = test_server();
+        let (_client, op) = test_op();
+        let (key, gate) = register_live(&server, &op, &json!("request"));
+        let writer = gate.writer.lock().unwrap();
+        let cancel = thread::spawn({
+            let server = Arc::clone(&server);
+            move || {
+                handle_notification(
+                    &server,
+                    "notifications/cancelled",
+                    &json!({"requestId": "request"}),
+                );
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(2);
+        while !gate.cancelled.load(Ordering::Acquire) || server.live.try_lock().is_err() {
+            assert!(
+                Instant::now() < end,
+                "cancellation blocked the live registry"
+            );
+            thread::yield_now();
+        }
+        assert!(finish_live(&server, key));
+        drop(writer);
+        cancel.join().unwrap();
+    }
+
+    #[test]
     fn cancelled_turns_retire_their_continuations() {
         let server = test_server();
         let (client, op) = test_op();
@@ -3595,9 +3692,8 @@ mod tests {
         assert!(
             server.live.lock().unwrap()[&key]
                 .gate
-                .lock()
-                .unwrap()
-                .cancelled,
+                .cancelled
+                .load(Ordering::Acquire),
             "the live entry is cancelled"
         );
         {
@@ -3631,9 +3727,8 @@ mod tests {
         assert!(
             server.live.lock().unwrap()[&key]
                 .gate
-                .lock()
-                .unwrap()
-                .cancelled,
+                .cancelled
+                .load(Ordering::Acquire),
             "a cancellation before registration still lands"
         );
         let continuations = server.continuations.lock().unwrap();
@@ -3894,7 +3989,7 @@ mod tests {
             fleet,
             identity: IDENTITY,
             client: Mutex::new(None),
-            out: io::stdout(),
+            out: stdout_writer(),
             inflight: AtomicUsize::new(0),
             next_live: AtomicU64::new(0),
             next_elicitation: AtomicU64::new(0),

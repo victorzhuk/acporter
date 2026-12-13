@@ -37,6 +37,7 @@ const MAX_IN_FLIGHT: usize = 64;
 const CLAIM_TTL: Duration = Duration::from_secs(5);
 /// The poll interval of a pending permission decision.
 const PERMISSION_TICK: Duration = Duration::from_millis(20);
+const SHUTDOWN: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let limits = limits(args)?;
@@ -121,6 +122,9 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_secs(1));
+            if sweeper.supervisor.is_stopping() {
+                break;
+            }
             sweeper.expire_unclaimed();
             sweeper.supervisor.reap();
             sweeper
@@ -155,8 +159,6 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             break;
         }
         if polls[1].revents & libc::POLLIN != 0 {
-            // Drain every recorded signal, then take the stop path, where
-            // the journal Stop flushes the queue and the pending gap.
             let mut drained = [0u8; 64];
             loop {
                 let read =
@@ -218,10 +220,12 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         });
         thread::spawn(move || connection.serve());
     }
+    drop(endpoint.listener);
+    let stopped = shared.supervisor.stop(Instant::now() + SHUTDOWN);
     shared.collector.stop();
     restore_signal_pipe();
     drop(signal_write);
-    Ok(())
+    stopped.map_err(|error| (1, format!("worker cleanup during shutdown failed: {error}")))
 }
 
 /// The one operator knobs: `--memory-max-mib <MiB>` clamps every worker's
@@ -571,6 +575,10 @@ impl Connection {
         }
         let (written, result) = {
             let mut writer = lock(&self.writer);
+            if self.shared.supervisor.is_stopping() {
+                self.kill();
+                return Err(io::Error::from(ErrorKind::BrokenPipe));
+            }
             counted_write(frame.as_bytes(), &mut writer, &|| {
                 if counts_backpressure(&class) {
                     self.shared.collector.backpressure(Link::Ipc);
@@ -666,7 +674,7 @@ impl Connection {
                     return self.end();
                 }
             };
-            if self.dead.load(Ordering::Acquire) {
+            if self.dead.load(Ordering::Acquire) || self.shared.supervisor.is_stopping() {
                 return self.end();
             }
             let bytes = (line.len() + 1) as u64;

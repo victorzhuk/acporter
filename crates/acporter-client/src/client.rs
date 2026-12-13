@@ -12,7 +12,7 @@ use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,7 +137,8 @@ pub enum Frame {
 }
 
 struct Inner {
-    stream: Mutex<UnixStream>,
+    stream: UnixStream,
+    writer: Mutex<()>,
     ops: Mutex<HashMap<u64, Arc<OpShared>>>,
     next_id: AtomicU64,
     dead: AtomicBool,
@@ -147,30 +148,47 @@ struct Inner {
 
 impl Inner {
     fn write(&self, frame: &str) -> Result<(), Failure> {
-        self.write_with(frame, ipc::write_frame)
+        self.write_frame(frame, None)
     }
 
-    /// Writes one request frame against an absolute cutoff, so a peer
-    /// that stops draining the socket cannot stretch the write past it.
+    /// Bounds both writer acquisition and socket writes by one cutoff.
     fn write_bounded(&self, frame: &str, deadline: Instant) -> Result<(), Failure> {
-        self.write_with(frame, |stream, frame| {
-            ipc::write_frame_bounded(stream, frame, deadline)
-        })
+        self.write_frame(frame, Some(deadline))
     }
 
-    fn write_with(
-        &self,
-        frame: &str,
-        write: impl FnOnce(&UnixStream, &str) -> io::Result<()>,
-    ) -> Result<(), Failure> {
+    fn write_frame(&self, frame: &str, deadline: Option<Instant>) -> Result<(), Failure> {
         if self.dead.load(Ordering::Acquire) {
             return Err(Failure::Closed);
         }
-        let stream = self.stream.lock().unwrap();
-        match write(&stream, frame) {
+        let timed_out = || Failure::Io(io::Error::from(io::ErrorKind::TimedOut));
+        let _writer = match deadline {
+            None => self.writer.lock().unwrap(),
+            Some(deadline) => loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(timed_out());
+                }
+                match self.writer.try_lock() {
+                    Ok(writer) => break writer,
+                    Err(TryLockError::Poisoned(error)) => panic!("{error}"),
+                    Err(TryLockError::WouldBlock) => {
+                        thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                }
+            },
+        };
+        if self.dead.load(Ordering::Acquire) {
+            return Err(Failure::Closed);
+        }
+        let result = match deadline {
+            Some(deadline) if Instant::now() >= deadline => return Err(timed_out()),
+            Some(deadline) => ipc::write_frame_bounded(&self.stream, frame, deadline)
+                .and_then(|()| self.stream.set_write_timeout(Some(WRITE_TIMEOUT))),
+            None => ipc::write_frame(&self.stream, frame),
+        };
+        match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                drop(stream);
                 self.fail_all();
                 Err(Failure::Io(error))
             }
@@ -181,8 +199,7 @@ impl Inner {
     /// daemon and the demux thread see the end at once.
     fn sever(&self) {
         self.dead.store(true, Ordering::Release);
-        let stream = self.stream.lock().unwrap();
-        let _ = stream.shutdown(Shutdown::Both);
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
     /// Ends every operation: the connection stopped delivering frames.
@@ -310,6 +327,9 @@ impl Client {
     fn handshake_bounded(stream: UnixStream, deadline: Instant) -> Result<Client, ConnectError> {
         ipc::write_frame_bounded(&stream, &ipc::hello(&[ipc::REVISION]), deadline)
             .map_err(ConnectError::Io)?;
+        stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(ConnectError::Io)?;
         let mut reader = FrameReader::new(&stream).map_err(ConnectError::Io)?;
         let reply = match reader.read_frame_bounded(deadline) {
             Ok(Some(line)) => line,
@@ -386,7 +406,8 @@ impl Client {
             .set_read_timeout(Some(READ_TICK))
             .map_err(ConnectError::Io)?;
         let inner = Arc::new(Inner {
-            stream: Mutex::new(stream),
+            stream,
+            writer: Mutex::new(()),
             ops: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             dead: AtomicBool::new(false),
@@ -547,16 +568,9 @@ impl Client {
         }
     }
 
-    /// One `status` round trip bounded by an absolute cutoff: the request
-    /// write and the reply wait share `deadline`, and the write recomputes
-    /// the stream timeout from the remaining time on every syscall. The
-    /// capability gate refuses an unsupported catalog listing or fleet
-    /// scope before any write.
-    pub fn call_bounded(
-        &self,
-        request: Request,
-        deadline: Instant,
-    ) -> Result<Value, CallError> {
+    /// The writer lock, request write, and reply wait share `deadline`.
+    /// The capability gate refuses unsupported requests before any write.
+    pub fn call_bounded(&self, request: Request, deadline: Instant) -> Result<Value, CallError> {
         self.require(&request).map_err(CallError::Io)?;
         let op = self
             .submit_bounded(|id| request.frame(id), deadline)
@@ -638,8 +652,10 @@ impl Op {
 
     /// Answers a pending permission request.
     pub fn decide(&self, action: &str, decision: &Decision) -> Result<(), Failure> {
-        self.inner
-            .write(&ipc::decision_frame(self.id, action, decision))
+        self.inner.write_bounded(
+            &ipc::decision_frame(self.id, action, decision),
+            Instant::now() + WRITE_TIMEOUT,
+        )
     }
 
     /// The connection-local id of this operation, stable for its
@@ -652,6 +668,12 @@ impl Op {
     /// Asks the daemon to end this operation's turn.
     pub fn cancel(&self) -> Result<(), Failure> {
         self.inner.write(&ipc::cancel_frame(self.id))
+    }
+
+    /// Asks the daemon to end this turn within the caller's write deadline.
+    pub fn cancel_bounded(&self, deadline: Instant) -> Result<(), Failure> {
+        self.inner
+            .write_bounded(&ipc::cancel_frame(self.id), deadline)
     }
 }
 
@@ -970,6 +992,88 @@ mod tests {
             cwd: "/".to_owned(),
             handle: None,
         }
+    }
+
+    #[test]
+    fn a_bounded_call_expires_while_another_writer_holds_the_lock() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let (released, reply) = std::sync::mpsc::channel();
+        let peer = peer(theirs, move |reader| {
+            let id = read_request(reader);
+            reply.recv_timeout(TIMEOUT).expect("release the reply");
+            writeln!(reader.get_mut(), "{{\"id\":{id},\"ok\":{{}}}}").unwrap();
+            let mut line = String::new();
+            assert_eq!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "unexpected request"
+            );
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let op = client.request(status_request()).unwrap();
+
+        thread::scope(|scope| {
+            let locked = client.inner.writer.lock().unwrap();
+            let (done, result) = std::sync::mpsc::channel();
+            let client = &client;
+            let worker = scope.spawn(move || {
+                let result = client.call_bounded(
+                    status_request(),
+                    Instant::now() + Duration::from_millis(100),
+                );
+                let _ = done.send(result);
+            });
+            let outcome = result.recv_timeout(Duration::from_secs(2));
+            drop(locked);
+            worker.join().unwrap();
+            assert!(matches!(
+                outcome,
+                Ok(Err(CallError::Io(error))) if error.kind() == io::ErrorKind::TimedOut
+            ));
+        });
+
+        assert!(client.is_alive());
+        released.send(()).unwrap();
+        assert!(matches!(op.next(TIMEOUT), Ok(Some(Frame::Ok(_)))));
+        drop(client);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_call_restores_the_write_timeout() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let peer = peer(theirs, |reader| {
+            let id = read_request(reader);
+            writeln!(reader.get_mut(), "{{\"id\":{id},\"ok\":{{}}}}").unwrap();
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        client
+            .call_bounded(status_request(), Instant::now() + TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            client.inner.stream.write_timeout().unwrap(),
+            Some(WRITE_TIMEOUT)
+        );
+        drop(client);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_bounded_handshake_restores_the_write_timeout() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let peer = peer(theirs, |reader| {
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+        });
+        let client = Client::handshake_bounded(mine, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(
+            client.inner.stream.write_timeout().unwrap(),
+            Some(WRITE_TIMEOUT)
+        );
+        drop(client);
+        peer.join().unwrap();
     }
 
     /// The hello of a daemon that supports role selection.

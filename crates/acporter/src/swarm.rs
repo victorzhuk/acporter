@@ -160,7 +160,7 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
             snapshot = None;
             match Client::connect(socket, CONNECT) {
                 Ok(stream) => {
-                    watcher.mark_reconnect();
+                    watcher.require_snapshot();
                     observe = stream.request(Request::Observe { cwd: None }).ok();
                     client = Some(stream);
                 }
@@ -172,7 +172,12 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
         if let Some(op) = observe.as_ref() {
             loop {
                 match op.next(Duration::ZERO) {
-                    Ok(Some(Frame::Observation(value))) => watcher.observation(&value),
+                    Ok(Some(Frame::Observation(value))) => {
+                        if watcher.observation(&value) {
+                            // Only a request sent after the gap can resync the roster.
+                            snapshot = None;
+                        }
+                    }
                     Ok(Some(Frame::Error { .. })) => {
                         observe_dead = true;
                         break;
@@ -204,7 +209,7 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
                 }
                 Ok(Some(Frame::Error { .. })) => snapshot_dead = true,
                 Ok(Some(_)) => {}
-                Ok(None) => {}
+                Ok(None) => snapshot_dead = last_snapshot.elapsed() >= CALL,
                 Err(Failure::Closed | Failure::Io(_)) => snapshot_dead = true,
             }
         }
@@ -384,7 +389,7 @@ struct Watcher {
     dropped_since_emit: bool,
     dirty: bool,
     pending_full: bool,
-    applied: bool,
+    snapshot_ready: bool,
 }
 
 impl Watcher {
@@ -403,28 +408,28 @@ impl Watcher {
             dropped_since_emit: false,
             dirty: false,
             pending_full: true,
-            applied: false,
+            snapshot_ready: false,
         }
     }
 
-    /// A fresh connection: the next document starts from scratch, after
-    /// the first snapshot of the new connection arrived.
-    fn mark_reconnect(&mut self) {
+    fn require_snapshot(&mut self) {
         self.pending_full = true;
-        self.applied = false;
+        self.snapshot_ready = false;
     }
 
-    fn observation(&mut self, value: &Value) {
+    /// Returns true if an observation invalidates a pending snapshot request.
+    fn observation(&mut self, value: &Value) -> bool {
         let kind = value["kind"].as_str().unwrap_or_default();
         if !self.hears(kind, value) {
-            return;
+            return false;
         }
         let measure = &value["measure"];
         match kind {
             "gap" => {
                 let lost = measure["lost"].as_u64().unwrap_or(0);
                 self.push("acporter", format!("observation gap: {lost} events"));
-                self.pending_full = true;
+                self.require_snapshot();
+                return true;
             }
             "capacity" => self.push("acporter", "spawn refused: capacity".to_owned()),
             "busy" => {
@@ -494,6 +499,7 @@ impl Watcher {
             }
             _ => {}
         }
+        false
     }
 
     /// Whether this watcher posts the observation: gap and capacity are
@@ -546,7 +552,7 @@ impl Watcher {
     /// Folds one snapshot into the roster. Member changes move only the
     /// members that changed, so an unchanged snapshot marks nothing dirty.
     fn apply(&mut self, snapshot: &Value) {
-        self.applied = true;
+        self.snapshot_ready = true;
         let instance = snapshot["instance"].as_str().map(str::to_owned);
         if self.instance.as_ref() != instance.as_ref() {
             self.instance = instance;
@@ -617,7 +623,7 @@ impl Watcher {
     /// (re)connect, resync, or a dropped delta; a delta otherwise.
     fn take_emit(&mut self) -> Option<Value> {
         if self.pending_full {
-            if !self.applied {
+            if !self.snapshot_ready {
                 return None;
             }
             self.pending_full = false;
@@ -1341,6 +1347,12 @@ mod tests {
         for (value, (agent, text)) in cases {
             let head = watcher.head;
             watcher.observation(&value);
+            if value["kind"] == json!("gap") {
+                watcher.apply(&snapshot(
+                    "i1",
+                    json!([worker(1, json!("peer"), "idle", Value::Null)]),
+                ));
+            }
             let doc = watcher.take_emit().expect("every mapped observation emits");
             if value["kind"] == json!("gap") {
                 assert_eq!(doc["since"], json!(0), "a gap emits a full document");
@@ -1657,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_falls_back_to_a_full_document() {
+    fn a_gap_falls_back_to_a_full_document_after_refresh() {
         let mut watcher = Watcher::new("aaaa1111".to_owned(), "d".to_owned());
         watcher.apply(&snapshot("i1", json!([])));
         watcher.take_emit();
@@ -1677,8 +1689,17 @@ mod tests {
             "outcome": Value::Null,
             "tool": Value::Null,
         }));
+        assert!(
+            watcher.take_emit().is_none(),
+            "a gap waits for a new snapshot"
+        );
+        watcher.apply(&snapshot(
+            "i1",
+            json!([worker(2, json!("peer"), "idle", Value::Null)]),
+        ));
         let doc = watcher.take_emit().expect("a gap emits");
         assert_eq!(doc["since"], json!(0), "the gap document is full");
+        assert!(doc["members"].get("peer-2").is_some(), "{doc}");
         let all = doc["messages"].as_array().expect("messages is a list");
         assert_eq!(all.len(), 2, "the ring survives a gap: {all:?}");
     }

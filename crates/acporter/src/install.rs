@@ -32,6 +32,8 @@ const READY_TICK: Duration = Duration::from_millis(250);
 const CALL: Duration = Duration::from_secs(5);
 /// Budget of the systemd calls that reload or move the unit.
 const SYSTEMCTL: Duration = Duration::from_secs(30);
+// The daemon can spend 60 seconds closing workers, then drain telemetry.
+const SERVICE_STOP: Duration = Duration::from_secs(70);
 /// Budget of the `--version` and manager probes.
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 /// Mode of the installed binary.
@@ -164,7 +166,7 @@ enum Activity {
 struct Prior {
     binary: Option<Snapshot>,
     unit: Option<Snapshot>,
-    enabled: bool,
+    enablement: (bool, String),
     activity: Activity,
 }
 
@@ -474,11 +476,11 @@ fn systemctl_report(args: &[&str], deadline: Duration) -> Result<(bool, String),
 /// opposite one, so a `failed` daemon counts as inactive. An empty or
 /// unrecognized report is a transport failure, refused here before any
 /// write.
-fn classify_state(
+fn checked_report(
     args: &[&str],
     deadline: Duration,
     reports: &[&str],
-) -> Result<bool, InstallError> {
+) -> Result<(bool, String), InstallError> {
     let (exit_zero, stdout) = systemctl_report(args, deadline)?;
     if !reports.contains(&stdout.as_str()) {
         return Err(InstallError::Systemctl {
@@ -486,7 +488,7 @@ fn classify_state(
             detail: format!("reports {stdout:?}, expected one of {}", reports.join(", ")),
         });
     }
-    Ok(exit_zero)
+    Ok((exit_zero, stdout))
 }
 
 /// One bounded `systemctl --user` state query, accepted only when the
@@ -510,8 +512,8 @@ fn systemctl_state(args: &[&str], deadline: Duration, expected: &str) -> Result<
 fn prior(paths: &Paths) -> Result<Prior, Failure> {
     let binary = setup::snapshot(&paths.binary).map_err(wrap)?;
     let unit = setup::snapshot(&paths.unit).map_err(wrap)?;
-    let enabled = classify_state(&["--user", "is-enabled", UNIT], CALL, ENABLED_REPORTS)?;
-    let activity = if classify_state(&["--user", "is-active", UNIT], CALL, ACTIVE_REPORTS)? {
+    let enablement = checked_report(&["--user", "is-enabled", UNIT], CALL, ENABLED_REPORTS)?;
+    let activity = if checked_report(&["--user", "is-active", UNIT], CALL, ACTIVE_REPORTS)?.0 {
         Activity::Active
     } else {
         Activity::Inactive
@@ -519,9 +521,45 @@ fn prior(paths: &Paths) -> Result<Prior, Failure> {
     Ok(Prior {
         binary,
         unit,
-        enabled,
+        enablement,
         activity,
     })
+}
+
+fn recover_failed_stop(paths: &Paths, prior: &Prior) -> String {
+    let deadline = Instant::now() + READY_DEADLINE;
+    loop {
+        let Some(budget) = remaining(deadline) else {
+            return "acporter.service did not finish stopping within the recovery deadline".into();
+        };
+        match systemctl_report(&["--user", "is-active", UNIT], budget.min(CALL)) {
+            Ok((true, state)) if state == "active" => return "acporter.service is active".into(),
+            Ok((false, state)) if state == "inactive" || state == "failed" => break,
+            Ok((_, state)) if state == "deactivating" => {
+                thread::sleep(READY_TICK.min(deadline.saturating_duration_since(Instant::now())));
+            }
+            _ => return "systemctl cannot confirm the state of acporter.service".into(),
+        }
+    }
+    if !matches!(
+        systemctl_report(&["--user", "is-enabled", UNIT], CALL),
+        Ok(enablement) if enablement == prior.enablement
+    ) {
+        return "restart skipped because the previous enablement could not be verified".into();
+    }
+    if !stopped_confirmed() {
+        return "restart skipped because the service state could not be verified".into();
+    }
+    if let Err(error) = setup::check_unchanged(&paths.binary, &prior.binary)
+        .and_then(|()| setup::check_unchanged(&paths.unit, &prior.unit))
+    {
+        return format!("restart skipped ({error})");
+    }
+    match systemctl(&["--user", "start", UNIT], SYSTEMCTL) {
+        Ok(_) if wait_active() => "previous activation restored".into(),
+        Ok(_) => "the previous service did not restart".into(),
+        Err(error) => format!("the previous service could not restart ({error})"),
+    }
 }
 
 /// Stops the running daemon, backs the previous files up, replaces them
@@ -535,18 +573,16 @@ fn stage(
     candidate_bytes: &[u8],
     unit_bytes: &[u8],
 ) -> Result<Staged, Failure> {
-    let mut problems = Vec::new();
     if prior.activity == Activity::Active
-        && let Err(error) = systemctl(&["--user", "stop", UNIT], SYSTEMCTL)
+        && let Err(error) = systemctl(&["--user", "stop", UNIT], SERVICE_STOP)
     {
-        problems.push(Problem::Failed {
-            detail: error.to_string(),
-        });
+        let service = recover_failed_stop(paths, prior);
         return Err(Failure {
             cause: error,
-            outcome: finish_recovery(false, prior, problems),
+            outcome: format!("{NOTHING_REPLACED} ({service})"),
         });
     }
+    let mut problems = Vec::new();
     let binary_backup = match Backup::create(&paths.state, &paths.binary, &prior.binary) {
         Ok(backup) => backup,
         Err(error) => {
@@ -688,7 +724,7 @@ fn recover(paths: &Paths, prior: &Prior, staged: &Staged, cause: InstallError) -
             detail: error.to_string(),
         });
     }
-    if !prior.enabled {
+    if !prior.enablement.0 {
         let _ = systemctl(&["--user", "disable", UNIT], SYSTEMCTL);
         if let Err(error) = systemctl_state(&["--user", "is-enabled", UNIT], CALL, "disabled") {
             problems.push(Problem::Failed {
@@ -748,7 +784,7 @@ fn finish_recovery(replaced: bool, prior: &Prior, mut problems: Vec<Problem>) ->
     }
     if problems.is_empty() {
         let _ = systemctl(&["--user", "reset-failed", UNIT], SYSTEMCTL);
-        if prior.enabled {
+        if prior.enablement.0 {
             if let Err(error) = systemctl(&["--user", "enable", UNIT], SYSTEMCTL) {
                 problems.push(Problem::Failed {
                     detail: error.to_string(),

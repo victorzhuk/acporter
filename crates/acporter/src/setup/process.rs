@@ -5,6 +5,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, sync_channel},
@@ -97,29 +98,27 @@ pub(crate) fn run_program(
     })
 }
 
-/// Runs one prepared command until exit or `deadline`, killing the child
-/// at the deadline and discarding stdout beyond 4 MiB. A timeout is a
-/// `Reader` error; the exit status is returned for the caller to judge.
+/// Captures up to 4 MiB of stdout until the command exits and closes its output.
 fn run_with(
     program: &Path,
     deadline: Duration,
     configure: impl FnOnce(&mut Command),
 ) -> Result<HostOutput, SetupError> {
-    let started = Instant::now();
+    let end = Instant::now() + deadline;
     let mut command = Command::new(program);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     configure(&mut command);
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = command.process_group(0).spawn().map_err(|error| {
         reader(
             &program.to_string_lossy(),
             format!("cannot be started ({error})"),
         )
     })?;
     let stdout = child.stdout.take().expect("stdout is piped");
-    let (sender, receiver) = sync_channel(QUEUE_CAP);
+    let (sender, receiver) = sync_channel(1);
     thread::spawn(move || {
         let mut stdout = stdout;
         let mut buffer = Vec::new();
@@ -137,45 +136,40 @@ fn run_with(
         }
         let _ = sender.send(buffer);
     });
-    let mut status = None;
-    let mut failure = None;
-    while status.is_none() && failure.is_none() {
-        if started.elapsed() >= deadline {
-            let _ = child.kill();
-            failure = Some(reader(&program.to_string_lossy(), "timeout".into()));
-            break;
-        }
-        match child.try_wait() {
-            Ok(waited) => status = waited,
-            Err(error) => {
-                let _ = child.kill();
-                failure = Some(reader(
-                    &program.to_string_lossy(),
-                    format!("cannot be waited ({error})"),
-                ));
+    // Keep the leader unreaped while a descendant can still hold stdout open.
+    if let Ok(stdout) = receiver.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(HostOutput {
+                        stdout,
+                        code: status.code(),
+                    });
+                }
+                Ok(None) => {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(POLL.min(remaining));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(reader(
+                        &program.to_string_lossy(),
+                        format!("cannot be waited ({error})"),
+                    ));
+                }
             }
         }
-        if status.is_none() && failure.is_none() {
-            thread::sleep(POLL);
-        }
     }
+    // SAFETY: this child started a private group, and its unreaped PID still
+    // reserves that group ID even if the child has already exited.
+    let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.kill();
     let _ = child.wait();
-    let grace = if failure.is_some() {
-        Duration::from_secs(1)
-    } else {
-        // Draining stdout must not extend the run far past the deadline.
-        deadline
-            .saturating_sub(started.elapsed())
-            .clamp(Duration::from_millis(200), Duration::from_secs(1))
-    };
-    let stdout = receiver.recv_timeout(grace).unwrap_or_default();
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(HostOutput {
-            stdout,
-            code: status.and_then(|status| status.code()),
-        }),
-    }
+    Err(reader(&program.to_string_lossy(), "timeout".into()))
 }
 
 /// One JSONL conversation with a spawned helper over piped stdio. The
@@ -409,6 +403,38 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn native_timeout_reclaims_helpers_even_after_command_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let result = run_with(Path::new("/bin/sh"), Duration::from_secs(1), |command| {
+            command
+                .args(["-c", "sleep 5 & echo \"$!\" > \"$1\"", "host"])
+                .arg(&pid_file);
+        });
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let status = format!("/proc/{pid}/status");
+        let end = Instant::now() + Duration::from_secs(1);
+        loop {
+            match fs::read_to_string(&status) {
+                Ok(contents) if contents.lines().any(|line| line.starts_with("State:\tZ")) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Ok(_) => {}
+                Err(error) => panic!("cannot read helper status: {error}"),
+            }
+            assert!(
+                Instant::now() < end,
+                "helper {pid} survived its command deadline"
+            );
+            thread::sleep(POLL);
+        }
+        assert!(matches!(result, Err(SetupError::Reader { detail, .. }) if detail == "timeout"));
+    }
+
+    #[test]
     fn an_oversized_unterminated_reply_is_rejected_with_the_pipe_still_open() {
         let script = format!("head -c {} /dev/zero; read hold", LINE_CAP + 1);
         let mut talk = JsonlTalk::spawn("sh", ["-c", &script]).unwrap();
@@ -475,7 +501,12 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "#!/bin/sh\ncat <<'EOF'\n{initialize}\n{{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": {{\"tools\": [{entries}]}}}}\nEOF\n"
+                "#!/bin/sh\n\
+                 IFS= read -r request || exit 1\n\
+                 cat <<'EOF'\n{initialize}\nEOF\n\
+                 IFS= read -r initialized || exit 1\n\
+                 IFS= read -r request || exit 1\n\
+                 cat <<'EOF'\n{{\"jsonrpc\": \"2.0\", \"id\": 2, \"result\": {{\"tools\": [{entries}]}}}}\nEOF\n"
             ),
         )
         .unwrap();

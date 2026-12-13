@@ -960,7 +960,22 @@ fn failed_stop_aborts_staging_without_changes() {
     let pid_before: u32 = support::unit(UNIT)["MainPID"].parse().expect("MainPID");
     sandbox.sandbox_exec(false);
     let broken = broken_unit(&sandbox.home);
-    let fake = refusing_ctl(&sandbox.home, "stop");
+    let fake = sandbox.home.join("fake-bin");
+    expect_clean(fs::create_dir_all(&fake), &fake);
+    let shim = fake.join("systemctl");
+    expect_clean(
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ \"$*\" = \"--user stop acporter.service\" ]; then\n  \
+                 if [ ! -e \"$HOME/stop-attempted\" ]; then\n    \
+                 : > \"$HOME/stop-attempted\"\n    exit 1\n  fi\nfi\nexec {:?} \"$@\"\n",
+                systemctl_path().display(),
+            ),
+        ),
+        &shim,
+    );
+    set_mode(&shim, 0o755);
     let tag = format!("v{version}");
     let mut command = sandbox.command(
         &exe,
@@ -979,15 +994,6 @@ fn failed_stop_aborts_staging_without_changes() {
         stderr.contains("systemctl --user stop acporter.service failed: exit status 1"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("recovery incomplete"), "stderr: {stderr}");
-    assert!(
-        stderr.contains("cannot confirm acporter.service is stopped"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        !stderr.contains("; acporter.service is stopped"),
-        "stderr claims a confirmed stop: {stderr}"
-    );
     assert_eq!(fs::read(sandbox.bin()).unwrap(), wrapper_bytes(&exe));
     assert_eq!(
         fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
@@ -1001,8 +1007,105 @@ fn failed_stop_aborts_staging_without_changes() {
     assert_eq!(sandbox.state(), ("active".to_owned(), "enabled".to_owned()));
     let pid_after: u32 = support::unit(UNIT)["MainPID"].parse().expect("MainPID");
     assert_eq!(pid_after, pid_before, "the previous daemon was replaced");
+    assert!(
+        stderr.contains("nothing was replaced (acporter.service is active)"),
+        "stderr: {stderr}"
+    );
     sandbox.assert_no_backups();
     println!("INSTALL_RECORD | failed-stop | files=untouched | active=active enabled=enabled");
+}
+
+#[test]
+#[ignore]
+fn failed_stop_restores_previous_activation_when_safe() {
+    require_prerequisites();
+    let exe = candidate();
+    let tag = format!("v{}", version());
+    for changed in [false, true] {
+        let sandbox = Sandbox::open();
+        set_prior(&sandbox, true, true);
+        let prior_pid = support::unit(UNIT)["MainPID"].clone();
+        let broken = broken_unit(&sandbox.home);
+        let fake = sandbox.home.join("fake-bin");
+        expect_clean(fs::create_dir_all(&fake), &fake);
+        let shim = fake.join("systemctl");
+        let ctl = systemctl_path();
+        let edit = "\n# operator edit\n";
+        let mutate = if changed {
+            format!(
+                "printf '%s' '{edit}' >> {:?} || exit 2",
+                sandbox.unit.display()
+            )
+        } else {
+            String::new()
+        };
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 '--user stop acporter.service')\n\
+                   printf '%s\\n' stop >> \"$HOME/stop-attempts\"\n\
+                   {:?} \"$@\" || exit 2\n\
+                   {mutate}\n\
+                   exit 1 ;;\n\
+                 '--user is-active acporter.service')\n\
+                   if [ -e \"$HOME/stop-attempts\" ] && [ ! -e \"$HOME/settled\" ]; then\n\
+                     : > \"$HOME/settled\"\n\
+                     printf '%s\\n' deactivating\n\
+                     exit 3\n\
+                   fi ;;\n\
+                 esac\nexec {:?} \"$@\"\n",
+                ctl.display(),
+                ctl.display()
+            ),
+        )
+        .unwrap();
+        set_mode(&shim, 0o755);
+        let output = sandbox
+            .command(&exe, &["install", &tag, "--unit", broken.to_str().unwrap()])
+            .env("PATH", path_with(&fake))
+            .output()
+            .expect("the installer runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("systemctl --user stop acporter.service failed: exit status 1"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(sandbox.home.join("stop-attempts")).unwrap(),
+            "stop\n"
+        );
+        assert!(sandbox.home.join("settled").exists());
+        assert_eq!(fs::read(sandbox.bin()).unwrap(), wrapper_bytes(&exe));
+        assert_eq!(
+            fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&sandbox.unit).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        let mut expected = previous_bytes();
+        if changed {
+            expected.extend_from_slice(edit.as_bytes());
+            assert!(stderr.contains("restart skipped"), "{stderr}");
+            assert_eq!(
+                sandbox.state(),
+                ("inactive".to_owned(), "enabled".to_owned())
+            );
+        } else {
+            assert!(stderr.contains("previous activation restored"), "{stderr}");
+            assert_eq!(sandbox.state(), ("active".to_owned(), "enabled".to_owned()));
+            let pid = &support::unit(UNIT)["MainPID"];
+            assert_ne!(pid, &prior_pid);
+            assert!(support::wait_until(Duration::from_secs(5), || {
+                Client::connect(&socket()).is_ok()
+            }));
+        }
+        assert_eq!(fs::read(&sandbox.unit).unwrap(), expected);
+        sandbox.assert_no_backups();
+    }
 }
 
 #[test]

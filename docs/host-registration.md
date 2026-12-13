@@ -40,6 +40,8 @@ Success is exit 0 and one JSON line containing `"status":"registered"`. The `evi
 
 For the other parent hosts, use `acporter setup <HOST> [--profile <NAME>]`, apply the printed step, and run the same command with `--verify`. See `acporter help setup` and the host details below.
 
+Native readback commands must exit and close stdout within their deadline. On timeout, verification terminates the command and any helpers in its process group.
+
 ## Register a fleet
 
 Define the [fleet](agents.md#fleets) and restart the daemon. Print the registration for the selected host and profile. For Codex:
@@ -178,18 +180,15 @@ In the droid 1.23.0 probe, nearer folder definitions took precedence over the Gi
 root and user definitions. Files above the Git root and `.mcp.json` imports
 were not applied.
 
-Verify rests on three independent proofs. The native readback runs `droid mcp
-list` from `/` with the C locale and requires a row naming the registration
-`connected user stdio`; the native output names the server, its layer, and its
-transport, and never carries the launch command. Telemetry verification refuses
-a second row naming the registration, because the native output cannot say
-which layer droid applies; the session row keeps its first match. The launch is
-file-proven instead: the effective user file must hold the exact command and
-arguments, and telemetry verification re-reads that file and re-applies the
-project scan after the native readback, refusing a destination whose bytes
-changed or whose effective source moved while it ran. The bridge probe runs the
-registered command and arguments and requires the tool list, independently
-of droid.
+Verification runs `droid mcp list` from `/` with the C locale and requires a
+`connected user stdio` row. Session verification uses the first matching row.
+Telemetry verification rejects duplicate rows because the output cannot identify
+which layer droid applies.
+
+The row omits the launch command. After readback, verification checks the exact
+command and arguments in the user file again and repeats the project scan.
+Telemetry verification also rejects any change to the user file's bytes.
+The bridge probe runs the registered command and checks its tool list independently.
 
 Registration verification passed with droid 1.23.0 in a disposable home and on
 the operator installation. An operator `acporter spawn droid` returned an

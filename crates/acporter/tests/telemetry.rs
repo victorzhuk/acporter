@@ -3460,10 +3460,10 @@ fn export_reports_health_against_a_fake_collector() {
         .collect();
     for (index, body) in bodies.iter().enumerate() {
         let text = String::from_utf8_lossy(body);
-        for needle in needle_hits(&text, &keys) {
+        if let Some(needle) = needle_hits(&text, &keys).first() {
             panic!("the OTLP body {index} carries the turn-telemetry key {needle}");
         }
-        for key in otlp_turn_telemetry_hits(body) {
+        if let Some(key) = otlp_turn_telemetry_hits(body).first() {
             panic!("the OTLP body {index} carries the turn-telemetry field {key}");
         }
     }

@@ -33,7 +33,7 @@ use crate::{
 };
 use process::bridge_lists_tools;
 pub(super) use process::{run_host, run_program};
-pub(super) use update::{Backup, Installed, install, rollback};
+pub(super) use update::{Backup, Installed, check_unchanged, install, rollback};
 
 /// The registration write of one host failed or was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -569,7 +569,7 @@ fn verify_registration(
     let evidence = host
         .readback(registration, &source)
         .map_err(|error| fail(host_name, error))?;
-    if probe == Probe::Telemetry || registration.fleet().is_some() {
+    if probe == Probe::Telemetry || registration.fleet().is_some() || host_name == "droid" {
         // A native telemetry readback can take minutes, so the file
         // proof is taken again before success: the destination bytes and
         // the effective source must still be the ones the classification
@@ -577,7 +577,7 @@ fn verify_registration(
         // the effective launch turns bare, so it repeats the
         // classification without the byte identity, because the dsh
         // readback rewrites the composed cordis.yml beside the patch.
-        // Bare session verification trusts its readback result alone.
+        // Droid omits argv and runs outside the caller's project.
         let after = snapshot(&destination).map_err(|error| fail(host_name, error))?;
         if probe == Probe::Telemetry {
             let same_bytes = match (&previous, &after) {

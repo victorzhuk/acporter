@@ -1012,6 +1012,114 @@ fn memory_exhaustion_fails_one_session_only() {
 
 #[ignore]
 #[test]
+fn foreground_sigterm_reclaims_workers_before_exit() {
+    let ws = private_dir();
+    let mut daemon = Daemon::start(&[], &[], &[]);
+    assert!(daemon.log().contains("worker lifetime is not bound"));
+
+    let handle = handle_of(ok_of(
+        daemon.client().call(spawn(ws.path(), "peer", "echo"), CALL),
+    ));
+    let worker = wait_one_active_worker(&daemon);
+    let cgroup = cgroup_dir(&worker).expect("the worker cgroup is known");
+    let mut client = daemon.client();
+    raw_send(&mut client, ws.path(), &handle, "linger", 9);
+    assert!(wait_for_descendants(&cgroup));
+
+    let start = Instant::now();
+    let exit = daemon.terminate().expect("the foreground daemon exits");
+    assert!(exit.success(), "{exit}: {}", daemon.log());
+    assert!(start.elapsed() < CALL, "shutdown exceeded {CALL:?}");
+    assert_eq!(unit(&worker)["ActiveState"], "inactive");
+    assert!(!cgroup.exists());
+    assert!(daemon.state_dirs().is_empty());
+}
+
+#[ignore]
+#[test]
+fn foreground_sigterm_retries_a_failed_worker_stop() {
+    let ws = private_dir();
+    let tools = private_dir();
+    let paths = std::env::var_os("PATH").unwrap();
+    let tool = |name| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap()
+    };
+    std::os::unix::fs::symlink(tool("systemd-run"), tools.path().join("systemd-run")).unwrap();
+    let shim = tools.path().join("systemctl");
+    fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+case "$2 $3" in
+    'stop acporter-w-'*)
+        attempts="${{0%/*}}/stop-attempts"
+        if [ ! -e "$attempts" ]; then
+            printf '%s\n' "$3" > "$attempts"
+            exit 1
+        fi
+        printf '%s\n' "$3" >> "$attempts"
+        ;;
+esac
+exec '{}' "$@"
+"#,
+            tool("systemctl").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:{}", tools.path().display(), paths.to_str().unwrap());
+    let mut daemon = Daemon::start(&[], &[("PATH", &path)], &[]);
+
+    let mut client = daemon.client();
+    let handle = handle_of(ok_of(client.call(spawn(ws.path(), "peer", "echo"), CALL)));
+    let worker = wait_one_active_worker(&daemon);
+    let cgroup = cgroup_dir(&worker).expect("the worker cgroup is known");
+    raw_send(&mut client, ws.path(), &handle, "linger", 9);
+    assert!(wait_for_descendants(&cgroup));
+
+    let start = Instant::now();
+    let exit = daemon.terminate().expect("the foreground daemon exits");
+    assert!(exit.success(), "{exit}: {}", daemon.log());
+    assert!(start.elapsed() < CALL, "shutdown exceeded {CALL:?}");
+    assert_eq!(
+        fs::read_to_string(tools.path().join("stop-attempts")).unwrap(),
+        format!("{worker}\n{worker}\n")
+    );
+    assert_eq!(unit(&worker)["ActiveState"], "inactive");
+    assert!(!cgroup.exists());
+    assert!(daemon.state_dirs().is_empty());
+}
+
+#[ignore]
+#[test]
+fn foreground_sigterm_reclaims_a_starting_worker() {
+    let ws = private_dir();
+    let mut daemon = Daemon::start(
+        &["ACP_PEER_START_DELAY_MS"],
+        &[("ACP_PEER_START_DELAY_MS", "30000")],
+        &[],
+    );
+    let mut client = daemon.client();
+    raw_spawn(&mut client, ws.path(), "echo", 9);
+    let worker = wait_one_active_worker(&daemon);
+    let cgroup = cgroup_dir(&worker).expect("the starting worker cgroup is known");
+    let rows = ok_of(daemon.client().call(status(ws.path()), CALL));
+    assert_eq!(rows["sessions"][0]["state"], "starting");
+
+    let start = Instant::now();
+    let exit = daemon.terminate().expect("the foreground daemon exits");
+    assert!(exit.success(), "{exit}: {}", daemon.log());
+    assert!(start.elapsed() < CALL, "shutdown waited for startup");
+    assert_eq!(unit(&worker)["ActiveState"], "inactive");
+    assert!(!cgroup.exists());
+    assert!(daemon.state_dirs().is_empty());
+}
+
+#[ignore]
+#[test]
 fn restart_reclaims_workers_and_expires_handles() {
     let ws = private_dir();
     let mut first = Daemon::start(&[], &[], &[]);

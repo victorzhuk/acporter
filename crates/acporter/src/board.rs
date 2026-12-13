@@ -34,6 +34,7 @@ use crate::{
 
 const WAKE: Duration = Duration::from_millis(250);
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const PAGE_EVERY: Duration = Duration::from_secs(10);
 /// Pages one feed window may span before the chain stops: a bound, not a
 /// target, for unusually dense launch scopes.
@@ -656,7 +657,7 @@ impl Model {
         self.input_binding = None;
     }
 
-    /// A refused or malformed snapshot reply: the cached rows stay for
+    /// With an invalid or missing snapshot reply, the cached rows stay for
     /// display, but freshness is revoked and the unsent controls die,
     /// because they may no longer address a live worker. An operation
     /// already in flight keeps its notes and its target.
@@ -2546,7 +2547,7 @@ fn drive(
         for demand in model.due_requests(now) {
             match demand {
                 Demand::Connect => link.connect(&mut model, now),
-                demand => link.send(&mut model, demand, cwd.clone()),
+                demand => link.send(&mut model, demand, cwd.clone(), Instant::now()),
             }
         }
         let quit = match event::poll(WAKE) {
@@ -2591,7 +2592,7 @@ fn history_selector(model: &Model, cwd: Option<&str>) -> (Option<String>, Option
 struct Link {
     client: Option<Client>,
     socket: PathBuf,
-    snapshot: Option<Op>,
+    snapshot: Option<(Op, Instant)>,
     feed: Option<Op>,
     feed_generation: u64,
     page: Option<Op>,
@@ -2633,7 +2634,7 @@ impl Link {
         }
     }
 
-    fn send(&mut self, model: &mut Model, demand: Demand, cwd: Option<String>) {
+    fn send(&mut self, model: &mut Model, demand: Demand, cwd: Option<String>, now: Instant) {
         let Some(client) = self.client.as_ref() else {
             return;
         };
@@ -2747,7 +2748,7 @@ impl Link {
         let sent = client.request(request);
         match sent {
             Ok(op) => match &demand {
-                Demand::Snapshot => self.snapshot = Some(op),
+                Demand::Snapshot => self.snapshot = Some((op, now + SNAPSHOT_TIMEOUT)),
                 Demand::Page(_) => {
                     self.page_generation = model.generation;
                     self.page = Some(op);
@@ -2763,21 +2764,26 @@ impl Link {
     /// old instance's control op before any of its frames render or
     /// block a fresh one.
     fn drain(&mut self, model: &mut Model, now: Instant) {
-        if self.snapshot.is_some() {
-            let op = self.snapshot.take().expect("the op is pending");
-            match op.next(Duration::ZERO) {
-                Ok(Some(Reply::Ok(value))) => {
-                    model.pending_snapshot = false;
-                    if model.apply_snapshot(&value, now) {
-                        self.control = None;
+        if let Some((op, deadline)) = self.snapshot.take() {
+            if now >= deadline {
+                model.pending_snapshot = false;
+                model.snapshot_error = Some("snapshot timed out".to_owned());
+                model.snapshot_invalid();
+            } else {
+                match op.next(Duration::ZERO) {
+                    Ok(Some(Reply::Ok(value))) => {
+                        model.pending_snapshot = false;
+                        if model.apply_snapshot(&value, now) {
+                            self.control = None;
+                        }
                     }
+                    Ok(Some(Reply::Error { message, .. })) => {
+                        model.pending_snapshot = false;
+                        model.snapshot_refused(&message);
+                    }
+                    Ok(Some(_)) | Ok(None) => self.snapshot = Some((op, deadline)),
+                    Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
                 }
-                Ok(Some(Reply::Error { message, .. })) => {
-                    model.pending_snapshot = false;
-                    model.snapshot_refused(&message);
-                }
-                Ok(Some(_)) | Ok(None) => self.snapshot = Some(op),
-                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
             }
         }
         if self
@@ -3656,7 +3662,7 @@ mod tests {
 
     #[test]
     fn narrow_widths_drop_columns_before_state_and_wait_age() {
-        let (mut model, _) = model_with_f8();
+        let (model, _) = model_with_f8();
         model.inspector_visible.set(false);
         let header = header_cells(&model, 106, 40);
         assert!(
@@ -4496,6 +4502,87 @@ mod tests {
             Some(binding(&model, 9)),
             "a valid sample re-arms the surviving selection"
         );
+    }
+
+    #[test]
+    fn snapshot_timeout_drops_unsent_controls_and_retries() {
+        use std::{os::unix::net::UnixListener, thread};
+
+        use crate::ipc::{self, FrameReader, REVISION};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("board.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(CONNECT)).unwrap();
+            stream.set_write_timeout(Some(CONNECT)).unwrap();
+            let mut reader = FrameReader::new(&stream).unwrap();
+            let frame = reader.read_frame().unwrap().unwrap();
+            let hello: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(hello["op"], "hello");
+            let hello = ipc::hello_reply(REVISION, false, true, false, false, false);
+            ipc::write_frame(&stream, &hello).unwrap();
+            (stream, reader)
+        });
+        let mut link = Link::new(socket);
+        let mut model = Model::new(false);
+        let now = Instant::now();
+        link.connect(&mut model, now);
+        let (stream, mut reader) = peer.join().unwrap();
+        let mut request_id = |op: &str| {
+            let frame = reader.read_frame().unwrap().unwrap();
+            let value: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(value["op"], op);
+            value["id"].as_u64().unwrap()
+        };
+        let accept_snapshot = |link: &mut Link, model: &mut Model, now| {
+            let deadline = Instant::now() + CONNECT;
+            while model.pending_snapshot && Instant::now() < deadline {
+                link.drain(model, now);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(model.snapshot_fresh, "a valid snapshot restores controls");
+            assert!(!model.pending_snapshot, "the fresh request completed");
+        };
+
+        assert!(model.due_requests(now).contains(&Demand::Snapshot));
+        link.send(&mut model, Demand::Snapshot, None, now);
+        let id = request_id("snapshot");
+        ipc::write_frame(&stream, &ipc::ok(id, f8())).unwrap();
+        accept_snapshot(&mut link, &mut model, now);
+
+        link.send(&mut model, Demand::Interrupt(7), None, now);
+        request_id("interrupt");
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, Some(binding(&model, 9)));
+
+        let next = now + SNAPSHOT_EVERY;
+        assert!(model.due_requests(next).contains(&Demand::Snapshot));
+        link.send(&mut model, Demand::Snapshot, None, next);
+        let expired = request_id("snapshot");
+
+        let after = next + SNAPSHOT_TIMEOUT;
+        link.drain(&mut model, after);
+        assert!(!model.snapshot_fresh, "a stalled reply revokes freshness");
+        assert_eq!(model.confirm_kill, None, "the armed kill expires");
+        assert!(link.control.is_some(), "the sent interrupt survives");
+        model.handle(key(KeyCode::Char('y')));
+        let demands = model.due_requests(after);
+        assert!(!demands.contains(&Demand::Kill(9)));
+        assert!(demands.contains(&Demand::Snapshot), "the board retries");
+
+        link.send(&mut model, Demand::Snapshot, None, after);
+        let fresh = request_id("snapshot");
+        let mut stale = f8();
+        stale["instance"] = json!("stale");
+        ipc::write_frame(&stream, &ipc::ok(expired, stale)).unwrap();
+        ipc::write_frame(&stream, &ipc::ok(fresh, f8())).unwrap();
+        accept_snapshot(&mut link, &mut model, after);
+        assert!(link.control.is_some(), "the late reply was discarded");
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.confirm_kill, Some(binding(&model, 9)));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use session::random_hex;
 
-use super::safe_source;
+use super::{Collector, LossRange, safe_source};
 
 pub(crate) const RETENTION_DAYS: u64 = 14;
 pub(crate) const RETENTION_BYTES: u64 = 64 << 20;
@@ -745,20 +745,12 @@ struct Writer {
     available: Arc<AtomicBool>,
     health: Arc<Mutex<Health>>,
     workspaces: Arc<Mutex<BTreeMap<String, (PathBuf, String)>>>,
-    lost: Vec<LostRange>,
+    lost: Vec<LossRange>,
     /// The revision of the last written finding: wall-clock milliseconds
     /// pushed past the previous value, so revisions never repeat or go
     /// backwards within a run even when the clock rolls back.
     finding_rev: u64,
     cursors: Arc<Mutex<Cursors>>,
-}
-
-struct LostRange {
-    partition: Partition,
-    from: u64,
-    to: u64,
-    records: u64,
-    gap_written: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1022,17 +1014,18 @@ impl Writer {
         health.last_error = Some(truncate_text(message, 200));
     }
 
+    fn next_finding_revision(&mut self) -> u64 {
+        let now = u64::try_from(super::system_time_millis(SystemTime::now())).unwrap_or(u64::MAX);
+        self.finding_rev = self.finding_rev.saturating_add(1).max(now);
+        self.finding_rev
+    }
+
     fn write_record(&mut self, record: Record) {
         if self.unavailable {
             return;
         }
         let rev = match record {
-            Record::Finding { .. } => {
-                let now =
-                    u64::try_from(super::system_time_millis(SystemTime::now())).unwrap_or(u64::MAX);
-                self.finding_rev = self.finding_rev.saturating_add(1).max(now);
-                self.finding_rev
-            }
+            Record::Finding { .. } => self.next_finding_revision(),
             _ => 0,
         };
         let (partition, hour, line) = record_wire(&record, rev);
@@ -1051,23 +1044,32 @@ impl Writer {
     }
 
     fn note_loss(&mut self, partition: Partition, minute: u64) {
-        if let Some(last) = self
+        if let Some(range) = self
             .lost
             .iter_mut()
-            .rev()
-            .find(|range| range.partition == partition && range.to == minute)
+            .find(|range| range.partition == partition && (range.from..range.to).contains(&minute))
         {
-            last.to = minute + 1;
-            last.records += 1;
+            range.records += 1;
             return;
         }
-        self.lost.push(LostRange {
-            partition,
+        let mut pending = LossRange {
+            partition: partition.clone(),
             from: minute,
             to: minute + 1,
             records: 1,
             gap_written: false,
+        };
+        self.lost.retain(|range| {
+            if range.partition != partition || range.to < minute || range.from > minute + 1 {
+                return true;
+            }
+            pending.from = pending.from.min(range.from);
+            pending.to = pending.to.max(range.to);
+            pending.records += range.records;
+            false
         });
+        self.lost.push(pending);
+        Collector::bound_loss(&mut self.lost, &partition);
     }
 
     fn flush_lost(&mut self) {
@@ -1104,8 +1106,13 @@ impl Writer {
                 ]),
                 worker_ref: None,
             };
-            let line = format!("f {} {}", range.from * 60, finding.to_record_json());
-            if let Err(error) = self.append(&range.partition, range.from / 60, &line) {
+            let record = Record::Finding {
+                at: UNIX_EPOCH + Duration::from_secs(range.from * 60),
+                partition: range.partition.clone(),
+                finding,
+            };
+            let (partition, hour, line) = record_wire(&record, self.next_finding_revision());
+            if let Err(error) = self.append(&partition, hour, &line) {
                 self.degrade(&format!("writing a history loss finding failed: {error}"));
                 remaining.push(range);
             }
@@ -1133,12 +1140,21 @@ impl Writer {
         }
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(dir.join(segment_name(hour)))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != self.uid {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "unsafe history segment",
+            ));
+        }
         enforce_owner_mode(&file)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")
+        repair_tail_before_append(&mut file, metadata.len(), hour)?;
+        writeln!(file, "{line}")
     }
 
     fn prune(&mut self) {
@@ -2065,15 +2081,7 @@ fn scan_partition(
             if let Ok(handle) = OpenOptions::new().write(true).open(&path) {
                 let _ = handle.set_len(complete as u64);
             }
-            let tail = String::from_utf8_lossy(&bytes[complete..]);
-            let minute = tail
-                .split(' ')
-                .nth(1)
-                .and_then(|entry| entry.parse::<u64>().ok());
-            let (from, to) = match minute {
-                Some(minute) => (minute, minute + 1),
-                None => (hour * 60, hour.saturating_mul(60) + 60),
-            };
+            let (from, to) = truncated_range(&bytes[complete..], hour);
             truncations.push((partition.clone(), from, to));
         }
         for line in String::from_utf8_lossy(&bytes[..complete]).lines() {
@@ -2094,6 +2102,63 @@ fn scan_partition(
     (latest, max_rev)
 }
 
+fn repair_tail_before_append(file: &mut fs::File, len: u64, hour: u64) -> io::Result<()> {
+    let mut last = [0];
+    if len == 0 {
+        return Ok(());
+    }
+    file.read_exact_at(&mut last, len - 1)?;
+    if last == [b'\n'] {
+        return Ok(());
+    }
+
+    let mut chunk = [0; 4096];
+    let mut end = len;
+    let mut nonzero = false;
+    while end != 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let bytes = &mut chunk[..(end - start) as usize];
+        file.read_exact_at(bytes, start)?;
+        if let Some(newline) = bytes.iter().rposition(|&byte| byte == b'\n') {
+            nonzero |= bytes[newline + 1..].iter().any(|&byte| byte != 0);
+            end = start + newline as u64 + 1;
+            break;
+        }
+        nonzero |= bytes.iter().any(|&byte| byte != 0);
+        end = start;
+    }
+    if !nonzero {
+        return file.write_all(b"\n");
+    }
+    let mut prefix = [0; 32];
+    let prefix_len = (len - end).min(prefix.len() as u64) as usize;
+    file.read_exact_at(&mut prefix[..prefix_len], end)?;
+    let (from, to) = truncated_range(&prefix[..prefix_len], hour);
+    file.set_len(end)?;
+    writeln!(
+        file,
+        "g {from} {to} {{\"v\":{VERSION},\"reason\":\"truncated\"}}"
+    )
+}
+
+fn truncated_range(tail: &[u8], hour: u64) -> (u64, u64) {
+    let tail = String::from_utf8_lossy(tail);
+    let minute = tail
+        .split_once(' ')
+        .and_then(|(kind, rest)| {
+            let (number, _) = rest.split_once(' ')?;
+            record_minute(kind, number)
+        })
+        .filter(|minute| minute / 60 == hour);
+    match minute {
+        Some(minute) => (minute, minute.saturating_add(1)),
+        None => {
+            let from = hour.saturating_mul(60);
+            (from, from.saturating_add(60))
+        }
+    }
+}
+
 fn parse_line(line: &str) -> Option<(&str, Vec<&str>, &str)> {
     let (kind, rest) = line.split_once(' ')?;
     if kind == "g" {
@@ -2108,12 +2173,16 @@ fn parse_line(line: &str) -> Option<(&str, Vec<&str>, &str)> {
 fn line_minute(line: &str) -> Option<u64> {
     let (kind, rest) = line.split_once(' ')?;
     let (number, body) = rest.split_once(' ')?;
-    if body_version(body) != Some(VERSION) {
+    if !matches!(kind, "m" | "s") || body_version(body) != Some(VERSION) {
         return None;
     }
+    record_minute(kind, number)
+}
+
+fn record_minute(kind: &str, number: &str) -> Option<u64> {
     match kind {
-        "m" => number.parse().ok(),
-        "s" => number.parse::<u64>().ok().map(|secs| secs / 60),
+        "m" | "g" => number.parse().ok(),
+        "s" | "f" => number.parse::<u64>().ok().map(|secs| secs / 60),
         _ => None,
     }
 }
@@ -2809,6 +2878,52 @@ mod tests {
     }
 
     #[test]
+    fn truncated_tail_uses_the_record_unit_and_segment_hour() {
+        let base = (now_minute() / 60 - 1) * 60;
+        let minute = base + 8;
+        let seconds = minute * 60 + 37;
+        for (tail, expected) in [
+            (format!("f {seconds} {{"), minute..minute + 1),
+            (format!("s {seconds} {{"), minute..minute + 1),
+            (format!("g {minute} {}", minute + 1), minute..minute + 1),
+            (format!("m {minute}"), base..base + 60),
+            (format!("m {} {{", base + 60), base..base + 60),
+            (format!("unknown {minute} {{"), base..base + 60),
+        ] {
+            let (dir, history) = temp_history();
+            let root = dir.path().join("telemetry");
+            let segment = root.join("daemon").join(segment_name(base / 60));
+            drop(history);
+            fs::write(&segment, &tail).unwrap();
+            fs::set_permissions(&segment, fs::Permissions::from_mode(0o600)).unwrap();
+            let history = History::spawn(Some(root), uid_of(dir.path()));
+            let page = history
+                .query(Query::First {
+                    partition: Partition::Daemon,
+                    source: None,
+                    agent: None,
+                    controller: None,
+                    from: Some(base),
+                    to: Some(base + 60),
+                    limit: None,
+                })
+                .unwrap();
+            let gaps = page.rows.iter().rev().filter_map(|row| match row {
+                Row::Gap {
+                    minute,
+                    reason: "truncated",
+                } => Some(*minute),
+                _ => None,
+            });
+            assert_eq!(
+                gaps.collect::<Vec<_>>(),
+                expected.collect::<Vec<_>>(),
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
     fn prune_removes_expired_then_oldest_segments_until_under_cap() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("telemetry");
@@ -2974,6 +3089,78 @@ mod tests {
         assert!(page.findings[0].finding.evidence["records"] >= 2);
         assert_eq!(page.findings[0].finding.severity, "warning");
         assert_eq!(page.findings[0].workspace.as_deref(), Some("w1"));
+    }
+
+    #[test]
+    fn repeated_and_sparse_write_losses_report_bounded_ranges() {
+        let (dir, history) = temp_history();
+        let base = (now_minute() / 60 - 1) * 60;
+        let partition = Partition::Workspace("w1".into());
+        let record = |minute| Record::Minute {
+            minute,
+            partition: partition.clone(),
+            body: Box::default(),
+        };
+        assert!(history.submit(record(base)));
+        drain(&history);
+        let segment = dir
+            .path()
+            .join("telemetry/w-w1")
+            .join(segment_name(base / 60));
+        fs::remove_file(&segment).unwrap();
+        fs::create_dir(&segment).unwrap();
+
+        let lost = (0..=super::super::LOSS_RANGE_CAP as u64).map(|offset| base + 1 + offset * 3);
+        for minute in lost.clone() {
+            for _ in 0..3 {
+                assert!(history.submit(Record::Finding {
+                    at: minute_time(minute),
+                    partition: partition.clone(),
+                    finding: Finding {
+                        detector: "collector".into(),
+                        rule: "fixture".into(),
+                        severity: "warning",
+                        source: None,
+                        agent: None,
+                        controller: None,
+                        evidence: BTreeMap::new(),
+                        worker_ref: None,
+                    },
+                }));
+            }
+        }
+        drain(&history);
+        assert_eq!(history.health().state, "degraded");
+
+        fs::remove_dir(&segment).unwrap();
+        assert!(history.submit(record(base + 59)));
+        let page = history
+            .query(Query::First {
+                partition,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 60),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(history.health().state, "ok");
+        assert_eq!(page.findings.len(), 1);
+        assert_eq!(page.findings[0].finding.rule, "history_lost");
+        assert_eq!(
+            page.findings[0].finding.evidence["records"],
+            lost.clone().count() as i64 * 3,
+        );
+        for minute in lost {
+            assert!(page.rows.contains(&Row::Gap {
+                minute,
+                reason: "storage",
+            }));
+        }
+        assert!(
+            matches!(page.rows.first(), Some(Row::Data { minute, .. }) if *minute == base + 59)
+        );
     }
 
     #[test]
@@ -4036,6 +4223,83 @@ mod properties {
         seen.sort();
         assert_eq!(seen, (0..10).collect::<Vec<i64>>(), "complete unique coverage");
         assert_eq!(minutes.len(), 5, "the frozen window stays complete");
+    }
+
+    #[test]
+    fn loss_recovery_respects_a_frozen_cursor() {
+        let (dir, history) = temp_history();
+        let base = (now_minute() / 60 - 1) * 60;
+        assert!(history.submit(dense_finding(base, Partition::Daemon, 1, 10)));
+        drain(&history);
+        let path = dir
+            .path()
+            .join("telemetry/daemon")
+            .join(segment_name(base / 60 - 1));
+        fs::create_dir(&path).unwrap();
+        assert!(history.submit(dense_finding(base - 1, Partition::Daemon, 2, 10)));
+        drain(&history);
+        assert_eq!(history.health().state, "degraded");
+        let query = || Query::First {
+            partition: Partition::Daemon,
+            source: None,
+            agent: None,
+            controller: None,
+            from: Some(base - 1),
+            to: Some(base + 1),
+            limit: Some(1),
+        };
+        let first = history.query(query()).unwrap();
+        fs::remove_dir(&path).unwrap();
+        assert!(history.submit(dense_finding(base, Partition::Daemon, 3, 10)));
+        drain(&history);
+        assert_eq!(history.health().state, "ok");
+        let fresh = next_page(&history, history.query(query()).unwrap().cursor.unwrap());
+        assert_eq!(fresh.findings[0].finding.rule, "history_lost");
+        let prior = next_page(&history, first.cursor.unwrap());
+        assert!(
+            prior.findings.is_empty(),
+            "old cursor observed {:?}",
+            prior.findings
+        );
+    }
+
+    #[test]
+    fn partial_tail_does_not_consume_the_next_complete_record() {
+        let (dir, history) = temp_history();
+        let base = (now_minute() / 60 - 1) * 60;
+        let cut = base + 1;
+        assert!(history.submit(dense_finding(base, Partition::Daemon, 1, 10)));
+        drain(&history);
+        let path = dir
+            .path()
+            .join("telemetry/daemon")
+            .join(segment_name(base / 60));
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "f {} {{\"v\":", cut * 60).unwrap();
+        drop(file);
+        assert!(history.submit(dense_finding(base + 2, Partition::Daemon, 2, 10)));
+        drain(&history);
+        let page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 3),
+                limit: None,
+            })
+            .unwrap();
+        let tags: Vec<_> = page
+            .findings
+            .iter()
+            .map(|entry| entry.finding.evidence["hits"])
+            .collect();
+        assert_eq!(tags, [1, 2]);
+        assert!(page.rows.iter().any(|row| matches!(
+            row,
+            Row::Gap { minute, reason: "truncated" } if *minute == cut
+        )));
     }
 
     #[test]

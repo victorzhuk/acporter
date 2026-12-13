@@ -199,6 +199,10 @@ An unpinned spawn skips excluded and non-runnable bindings before starting a wor
 
 ### MCP discovery and launch
 
+Discovery has two seconds for the socket connection, handshake, request write and catalog reply combined. If the deadline expires, the bridge returns the base tools. A later request can fetch a fresh catalog.
+
+The bridge allows ten seconds for a stdout message to reach the host pipe. If the host stops reading and a write times out, the bridge starts [disconnect cleanup](#worker-cleanup) and exits.
+
 Register the host to launch `acporter stdio-bridge --fleet review`. See [Register a fleet](host-registration.md#register-a-fleet) for host-specific instructions. The bridge takes the fleet from its launch arguments, not from individual tool calls. For example, after `tools/list`, call `acp_spawn` with:
 
 ```json
@@ -240,4 +244,8 @@ After callers stop naming the agents, remove their names from fleet lists before
 
 ## Worker cleanup
 
-Closing a session retires its handle. The worker keeps its capacity slot until systemd confirms the stop. If the manager is unavailable, the daemon keeps the state directory and retries on subsequent cleanup passes.
+Closing a session retires its handle. The worker keeps its capacity slot until systemd confirms the stop and the daemon removes the state directory. If either step fails, the daemon retries on subsequent cleanup passes.
+
+On SIGINT or SIGTERM, the daemon stops admitting turns and allows up to 60 seconds for worker cleanup. It retries failed stops within that deadline, including when it runs in the foreground. If cleanup does not finish, the daemon reports the failure and exits with an error. The next startup checks for remaining units and state directories.
+
+On host disconnect, the MCP bridge shares a 30-second deadline across turn cancellation and provisional session cleanup. A claimed session that the bridge cannot close remains subject to the 15-minute idle timeout.

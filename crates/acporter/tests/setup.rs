@@ -1302,6 +1302,45 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
 }
 
 #[test]
+fn droid_verify_rechecks_the_effective_launch_after_readback() {
+    for shadow in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let destination = write_droid_fixture(home.path(), &droid_registration(&[]));
+        let changed = if shadow {
+            cwd.path().join(".factory/mcp.json")
+        } else {
+            destination
+        };
+        fs::create_dir_all(changed.parent().unwrap()).unwrap();
+        let replacement = if shadow {
+            droid_registration(&[])
+        } else {
+            droid_registration(&[("args", json!(["telemetry-bridge"]))])
+        };
+        let body = format!(
+            "#!/bin/sh\nprintf '%s' \"$ACP_REWRITE\" > \"$ACP_CHANGED\"\n{}",
+            droid_list_body(DROID_CONNECTED_ROW, false)
+        );
+        let bin = write_fake(home.path(), "droid", &body);
+        let output = run_from(
+            cwd.path(),
+            home.path(),
+            &["setup", "droid", "--verify"],
+            &[
+                ("PATH", &path_with(&bin)),
+                ("ACP_CHANGED", changed.to_str().unwrap()),
+                ("ACP_REWRITE", &replacement),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+        assert!(output.stdout.is_empty());
+        assert!(stderr_of(&output).contains(changed.to_str().unwrap()));
+        assert_eq!(fs::read_to_string(changed).unwrap(), replacement);
+    }
+}
+
+#[test]
 fn telemetry_verify_refuses_a_config_changed_during_the_droid_readback() {
     // The destination holds the matching telemetry launch and the native
     // row is connected, yet the fake droid rewrites the user file to the

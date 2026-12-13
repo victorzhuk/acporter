@@ -212,6 +212,7 @@ enum Event {
     Notification {
         method: String,
         params: Value,
+        received: Instant,
     },
 }
 
@@ -272,34 +273,11 @@ impl Shared {
     }
 }
 
-/// The turn cancel deadline, shared with the supervisor's `Control`: the
-/// grace arms when the cancel notification is on the wire, so the worker
-/// keeps its full grace from the frame it actually reads.
-#[derive(Clone, Default)]
-pub(crate) struct CancelClock(Arc<Mutex<Option<Instant>>>);
-
-impl CancelClock {
-    fn arm(&self, grace: Duration) {
-        let mut deadline = self.0.lock().unwrap();
-        let candidate = Instant::now() + grace;
-        *deadline = Some(match *deadline {
-            Some(held) => held.min(candidate),
-            None => candidate,
-        });
-    }
-
-    pub(crate) fn armed(&self) -> Option<Instant> {
-        *self.0.lock().unwrap()
-    }
-
-    pub(crate) fn reset(&self) {
-        *self.0.lock().unwrap() = None;
-    }
-}
-
 /// The cancel ordering state of the current turn.
 #[derive(Default)]
 struct CancelGate {
+    turn: u64,
+    deadline: Option<Instant>,
     /// The current turn's prompt frame is on the wire; later cancels
     /// write straight away.
     written: bool,
@@ -311,7 +289,6 @@ struct CancelGate {
 struct PendingCancel {
     session_id: String,
     grace: Duration,
-    clock: CancelClock,
 }
 
 pub struct Agent {
@@ -586,46 +563,59 @@ impl Agent {
     /// before the current turn's prompt frame is held until the frame is
     /// on the wire, so the worker never reads the cancellation first; the
     /// grace arms at the write either way.
-    pub(crate) fn cancel(&self, session_id: &str, grace: Duration, clock: &CancelClock) {
-        let direct = {
+    pub(crate) fn cancel(&self, turn: u64, session_id: &str, grace: Duration) {
+        {
             let mut gate = self.cancel_gate.lock().unwrap();
-            if gate.written {
-                true
-            } else {
+            if gate.turn != turn {
+                return;
+            }
+            if !gate.written {
                 match &mut gate.pending {
                     Some(held) => held.grace = held.grace.min(grace),
                     None => {
                         gate.pending = Some(PendingCancel {
                             session_id: session_id.to_owned(),
                             grace,
-                            clock: clock.clone(),
                         });
                     }
                 }
-                false
+                return;
             }
-        };
-        if direct {
-            self.write_cancel(session_id);
-            clock.arm(grace);
         }
+        self.dispatch_cancel(turn, session_id, grace);
     }
 
     /// The close path's notification: written at once, without the gate.
     /// The session is already marked for teardown and the input closes
     /// right after, so a held notification would never leave.
     pub(crate) fn cancel_unordered(&self, session_id: &str) {
-        self.write_cancel(session_id);
+        self.write_cancel(session_id, None);
     }
 
     /// A new turn starts with no prompt frame on the wire and no held
     /// cancel: leftovers from the previous turn must not route a new
     /// interrupt or leak onto the next frame.
-    pub(crate) fn reset_cancel_gate(&self) {
-        *self.cancel_gate.lock().unwrap() = CancelGate::default();
+    pub(crate) fn reset_cancel_gate(&self, turn: u64) {
+        *self.cancel_gate.lock().unwrap() = CancelGate {
+            turn,
+            ..CancelGate::default()
+        };
     }
 
-    fn write_cancel(&self, session_id: &str) {
+    pub(crate) fn cancel_deadline(&self) -> Option<Instant> {
+        self.cancel_gate.lock().unwrap().deadline
+    }
+
+    fn dispatch_cancel(&self, turn: u64, session_id: &str, grace: Duration) {
+        self.write_cancel(session_id, Some(turn));
+        let mut gate = self.cancel_gate.lock().unwrap();
+        if gate.turn == turn {
+            let deadline = Instant::now() + grace;
+            gate.deadline = Some(gate.deadline.map_or(deadline, |held| held.min(deadline)));
+        }
+    }
+
+    fn write_cancel(&self, session_id: &str, turn: Option<u64>) {
         let _ = self.write_message(
             &json!({
                 "jsonrpc": "2.0",
@@ -634,6 +624,7 @@ impl Agent {
             }),
             Instant::now() + SHORT_WRITE_BUDGET,
             &|| false,
+            turn,
         );
     }
 
@@ -710,7 +701,8 @@ impl Agent {
         value: &Value,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), AcpError> {
+        cancel_turn: Option<u64>,
+    ) -> Result<Instant, AcpError> {
         let out_of_sync = || AcpError::Io {
             source: io::Error::new(
                 ErrorKind::InvalidData,
@@ -728,7 +720,14 @@ impl Agent {
         }
         let mut written = 0;
         let mut retries = 0;
-        let result = self.write_frame(&line, &mut written, &mut retries, deadline, cancelled);
+        let result = self.write_frame(
+            &line,
+            &mut written,
+            &mut retries,
+            deadline,
+            cancelled,
+            cancel_turn,
+        );
         (self.transfers)(Transfer {
             direction: Direction::Out,
             bytes: written as u64,
@@ -772,27 +771,42 @@ impl Agent {
         retries: &mut u32,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), AcpError> {
+        cancel_turn: Option<u64>,
+    ) -> Result<Instant, AcpError> {
         // The write can block on a backpressured worker: cancellation and
         // the deadline are polled before every attempt, so a blocked
         // startup write ends as a timeout or a cancelled call instead of
         // an I/O failure.
-        while *written < line.len() {
+        loop {
             if cancelled() {
                 return Err(AcpError::Closed);
             }
             if Instant::now() >= deadline {
                 return Err(AcpError::Timeout);
             }
-            let attempt = {
+            let (attempt, started) = {
                 let mut guard = self.stdin.lock().unwrap();
-                match guard.as_mut() {
+                // Admission can invalidate a cancel while it waits on the pipe.
+                // A frame with bytes already written must still finish in order.
+                let gate = cancel_turn
+                    .filter(|_| *written == 0)
+                    .map(|_| self.cancel_gate.lock().unwrap());
+                if gate
+                    .as_ref()
+                    .is_some_and(|gate| Some(gate.turn) != cancel_turn)
+                {
+                    return Err(AcpError::Closed);
+                }
+                // A fast reply can arrive before the write syscall returns.
+                let started = Instant::now();
+                let attempt = match guard.as_mut() {
                     Some(worker) => worker.write(&line[*written..]),
                     None => Err(io::Error::new(
                         ErrorKind::BrokenPipe,
                         "the worker input is closed",
                     )),
-                }
+                };
+                (attempt, started)
             };
             match attempt {
                 Ok(0) => {
@@ -803,7 +817,12 @@ impl Agent {
                         ),
                     });
                 }
-                Ok(n) => *written += n,
+                Ok(n) => {
+                    *written += n;
+                    if *written == line.len() {
+                        return Ok(started);
+                    }
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     *retries += 1;
                     std::thread::sleep(WRITE_RETRY);
@@ -812,7 +831,6 @@ impl Agent {
                 Err(source) => return Err(AcpError::Io { source }),
             }
         }
-        Ok(())
     }
 
     fn exchange(
@@ -828,29 +846,25 @@ impl Agent {
         let rx = self.lock_receiver(deadline, cancelled)?;
         self.drain(&rx, sink, deadline, cancelled)?;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.write_message(&request, deadline, cancelled)?;
+        let written = self.write_message(&request, deadline, cancelled, None)?;
         // The prompt frame is on the wire: an interrupt held ahead of it
         // goes out now, right after the frame, and its grace starts here.
         if method == "session/prompt" {
             let mut gate = self.cancel_gate.lock().unwrap();
             gate.written = true;
+            let turn = gate.turn;
             let held = gate.pending.take();
             drop(gate);
             if let Some(held) = held {
-                self.write_cancel(&held.session_id);
-                held.clock.arm(held.grace);
+                self.dispatch_cancel(turn, &held.session_id, held.grace);
             }
         }
-        // Events that queued while the request was being written predate
-        // it: the worker had not received the request, so nothing it sent
-        // in that window belongs to this call.
-        self.drain(&rx, sink, deadline, cancelled)?;
         loop {
             if cancelled() {
                 return Err(AcpError::Closed);
             }
             if self.shared.has_ended() {
-                return self.finish(&rx, id, sink, deadline, cancelled);
+                return self.finish(&rx, id, written, sink, deadline, cancelled);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -860,7 +874,7 @@ impl Agent {
                 Ok(event) => {
                     Self::gate(deadline, cancelled)?;
                     if let Handled::Done(result) =
-                        self.serve(Some(id), event, sink, deadline, cancelled)
+                        self.serve(id, written, event, sink, deadline, cancelled)
                     {
                         Self::gate(deadline, cancelled)?;
                         return result;
@@ -868,7 +882,7 @@ impl Agent {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return self.finish(&rx, id, sink, deadline, cancelled);
+                    return self.finish(&rx, id, written, sink, deadline, cancelled);
                 }
             }
         }
@@ -943,6 +957,7 @@ impl Agent {
         &self,
         rx: &Receiver<Event>,
         id: u64,
+        written: Instant,
         sink: &mut dyn TurnSink,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
@@ -958,7 +973,7 @@ impl Agent {
                 Ok(event) => {
                     Self::gate(deadline, cancelled)?;
                     if let Handled::Done(result) =
-                        self.serve(Some(id), event, sink, deadline, cancelled)
+                        self.serve(id, written, event, sink, deadline, cancelled)
                     {
                         Self::gate(deadline, cancelled)?;
                         return result;
@@ -973,14 +988,15 @@ impl Agent {
 
     fn serve(
         &self,
-        expected: Option<u64>,
+        expected: u64,
+        written: Instant,
         event: Event,
         sink: &mut dyn TurnSink,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Handled {
         match event {
-            Event::Response { id, result } if Some(id) == expected => Handled::Done(match result {
+            Event::Response { id, result } if id == expected => Handled::Done(match result {
                 Ok(value) => Ok(value),
                 Err((code, message)) => Err(AcpError::Rpc { code, message }),
             }),
@@ -991,8 +1007,14 @@ impl Agent {
                     Err(error) => Handled::Done(Err(error)),
                 }
             }
-            Event::Notification { method, params } => {
-                self.notice(&method, params, sink);
+            Event::Notification {
+                method,
+                params,
+                received,
+            } => {
+                if received >= written {
+                    self.notice(&method, params, sink);
+                }
                 Handled::Continue
             }
         }
@@ -1052,7 +1074,9 @@ impl Agent {
             Instant::now()
                 + SHORT_WRITE_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
             &|| false,
+            None,
         )
+        .map(|_| ())
     }
 
     fn notice(&self, method: &str, params: Value, sink: &mut dyn TurnSink) {
@@ -1157,7 +1181,7 @@ fn cut(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-fn parse_line(line: &str) -> Option<Event> {
+fn parse_line(line: &str, received: Instant) -> Option<Event> {
     let value: Value = serde_json::from_str(line).ok()?;
     let object = value.as_object()?;
     let method = object.get("method").and_then(Value::as_str);
@@ -1187,6 +1211,7 @@ fn parse_line(line: &str) -> Option<Event> {
         None => Some(Event::Notification {
             method: method.to_string(),
             params,
+            received,
         }),
     }
 }
@@ -1229,6 +1254,7 @@ fn spawn_reader(
             };
             match outcome {
                 Outcome::Line(line) => {
+                    let received = Instant::now();
                     (transfers)(Transfer {
                         direction: Direction::In,
                         bytes: line.len() as u64 + 1,
@@ -1237,7 +1263,9 @@ fn spawn_reader(
                     });
                     match std::str::from_utf8(&line) {
                         Ok(text) => {
-                            if parse_line(text).is_some_and(|event| sender.send(event).is_err()) {
+                            if parse_line(text, received)
+                                .is_some_and(|event| sender.send(event).is_err())
+                            {
                                 break;
                             }
                         }
@@ -1470,6 +1498,39 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_cancel_cannot_enter_the_next_turn() {
+        use std::process::{Command, Stdio};
+
+        let writes = Arc::new(AtomicU64::new(0));
+        let transfers = Arc::new({
+            let writes = Arc::clone(&writes);
+            move |transfer: Transfer| {
+                if transfer.direction == Direction::Out {
+                    writes.fetch_add(transfer.frames, Ordering::Relaxed);
+                }
+            }
+        });
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let agent = Agent::from_child(&mut child, transfers).unwrap();
+        agent.reset_cancel_gate(1);
+        agent.reset_cancel_gate(2);
+        agent.cancel(1, "warm-session", Duration::ZERO);
+        let leaked = agent.cancel_gate.lock().unwrap().pending.is_some();
+        // A cancel may also have passed the gate before admission reset it.
+        agent.dispatch_cancel(1, "warm-session", Duration::ZERO);
+        agent.close_input();
+        assert!(child.wait().unwrap().success());
+        assert!(!leaked, "the next turn inherited a delayed cancel");
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        assert!(agent.cancel_deadline().is_none());
+    }
+
+    #[test]
     fn cancel_before_the_prompt_frame_reaches_the_worker_after_it() {
         use std::process::{Command, Stdio};
         use std::thread;
@@ -1506,16 +1567,16 @@ mod tests {
         let session_id = agent
             .new_session(home.path(), timeout, &|| false)
             .expect("session/new");
-        let clock = CancelClock::default();
+        agent.reset_cancel_gate(1);
         // The interrupt registers while no prompt frame is on the wire, so
         // the gate must hold it instead of writing.
-        agent.cancel(&session_id, Duration::from_secs(1), &clock);
+        agent.cancel(1, &session_id, Duration::from_secs(1));
         assert!(
             agent.cancel_gate.lock().unwrap().pending.is_some(),
             "a cancel ahead of the prompt frame must be held"
         );
         assert!(
-            clock.armed().is_none(),
+            agent.cancel_deadline().is_none(),
             "a held cancel must not arm its grace"
         );
         // The fixture answers `cancelled` only from inside its prompt
@@ -1537,7 +1598,7 @@ mod tests {
         .expect("prompt thread");
         assert_eq!(turn, "cancelled");
         assert!(
-            clock.armed().is_some(),
+            agent.cancel_deadline().is_some(),
             "the grace arms when the notification is written"
         );
         let _ = child.kill();

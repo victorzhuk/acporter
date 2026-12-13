@@ -1,7 +1,7 @@
 //! MCP bridge scenarios: the legacy handshake and tool calls, the modern
 //! per-request protocol, elicitation, continuations, cancellation and
-//! disconnect cleanup. Every test needs a user manager and runs
-//! `#[ignore]d`, serially, behind the disposable manager wrapper.
+//! disconnect cleanup. Tests that need a user manager run serially
+//! behind the disposable manager wrapper.
 
 mod support;
 
@@ -1113,7 +1113,16 @@ fn cancelled_notification_stops_the_turn() {
         "jsonrpc": "2.0", "id": "t", "method": "tools/call",
         "params": call("acp_send", json!({"handle": handle, "prompt": "linger"}), modern_meta(false)),
     }));
-    thread::sleep(Duration::from_millis(300));
+    let mut observer = daemon.client();
+    let mut wait_busy = |handle: &str| {
+        assert!(wait_until(AWAIT, || {
+            matches!(
+                observer.call(status_of(ws.path(), handle), Duration::from_secs(2)),
+                Reply::Ok(value) if value["sessions"][0]["state"] == "busy"
+            )
+        }));
+    };
+    wait_busy(&handle);
     bridge.send(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "t"},
     }));
@@ -1133,13 +1142,13 @@ fn cancelled_notification_stops_the_turn() {
     );
     let handle = spawned["result"]["structuredContent"]["handle"]
         .as_str()
-        .expect("the handle")
+        .unwrap_or_else(|| panic!("second spawn failed: {spawned}\n{}", daemon.log()))
         .to_owned();
     bridge.send(&json!({
         "jsonrpc": "2.0", "id": "t2", "method": "tools/call",
         "params": call("acp_send", json!({"handle": handle, "prompt": "await-cancel"}), modern_meta(false)),
     }));
-    thread::sleep(Duration::from_millis(300));
+    wait_busy(&handle);
     bridge.send(&json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "t2"},
     }));
@@ -2478,6 +2487,96 @@ fn discovery_recovery_serves_fresh_entries() {
     daemon.stop();
     let listed = bridge.request("d3", "tools/list", json!({"_meta": modern_meta(false)}));
     assert_eq!(spawn_description(&listed), SPAWN_BASE);
+}
+
+#[test]
+fn unread_stdout_cannot_hold_the_bridge_open() {
+    let runtime = private_dir();
+    let mut child = Command::new(support::tested_exe())
+        .arg("stdio-bridge")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let request = json!({"jsonrpc": "2.0", "id": "p".repeat(512 * 1024), "method": "ping"});
+    writeln!(stdin, "{request}").unwrap();
+    drop(stdin);
+    if !wait_until(Duration::from_secs(15), || {
+        child.try_wait().unwrap().is_some()
+    }) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the bridge waited for a stalled stdout reader after EOF");
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+}
+
+#[test]
+fn status_waits_for_an_inflight_discovery_handshake() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock")).unwrap();
+    let mut command = Command::new(support::tested_exe());
+    command
+        .arg("stdio-bridge")
+        .env("XDG_RUNTIME_DIR", runtime.path());
+    let bridge = Bridge::spawn_process(command);
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "list", "method": "tools/list",
+        "params": {"_meta": modern_meta(false)},
+    }));
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(next()["op"], "hello");
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "status", "method": "tools/call",
+        "params": call("acp_status", json!({}), modern_meta(false)),
+    }));
+    bridge.assert_silent_for("status", Duration::from_millis(250));
+    let hello = json!({"ok": {"revision": 1, "build": "test"}});
+    writeln!(stream, "{hello}").unwrap();
+    let status = next();
+    assert_eq!(status["op"], "status");
+    let ok = json!({"id": status["id"], "ok": {"sessions": []}});
+    writeln!(stream, "{ok}").unwrap();
+    let reply = bridge.wait_response("status", Duration::from_secs(3));
+    assert_eq!(reply["result"]["structuredContent"]["sessions"], json!([]));
+    let list = bridge.wait_response("list", Duration::from_secs(3));
+    assert_eq!(spawn_description(&list), SPAWN_BASE);
+}
+
+#[test]
+fn discovery_deadline_covers_a_trickling_handshake() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock")).unwrap();
+    let mut command = Command::new(support::tested_exe());
+    command
+        .arg("stdio-bridge")
+        .env("XDG_RUNTIME_DIR", runtime.path());
+    let bridge = Bridge::spawn_process(command);
+    bridge.send(&json!({
+        "jsonrpc": "2.0", "id": "list", "method": "tools/list",
+        "params": {"_meta": modern_meta(false)},
+    }));
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for _ in 0..10 {
+            if stream.write_all(b" ").is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    });
+    let listed = bridge.wait_response("list", Duration::from_secs(3));
+    assert_eq!(spawn_description(&listed), SPAWN_BASE);
+    bridge.close_stdin();
+    assert_eq!(bridge.wait_exit(Duration::from_secs(2)), 0);
+    peer.join().unwrap();
 }
 
 /// A socket that accepts and never answers: `ping` answers within 1 s

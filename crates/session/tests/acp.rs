@@ -4,8 +4,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -17,6 +17,35 @@ use session::acp::{
 use session::registry::{Pick, Selection};
 
 const LIMIT: Duration = Duration::from_secs(20);
+
+#[test]
+fn a_reply_queued_before_the_write_returns_is_kept() {
+    let active = Arc::new(Mutex::new(Weak::<Agent>::new()));
+    let transfers: session::observe::TransferSink = Arc::new({
+        let active = Arc::clone(&active);
+        move |transfer: session::observe::Transfer| {
+            if transfer.direction == session::observe::Direction::Out {
+                let agent = active.lock().unwrap().upgrade().expect("reply agent");
+                assert!(agent.wait_end(Duration::from_secs(3)), "peer did not exit");
+            }
+        }
+    });
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"IFS= read -r line && printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start one-shot ACP peer");
+    let agent = Arc::new(Agent::from_child(&mut child, transfers).expect("agent over peer pipes"));
+    *active.lock().unwrap() = Arc::downgrade(&agent);
+    let result = agent.initialize(Duration::from_secs(5), &|| false);
+    assert!(child.wait().expect("reap peer").success());
+    assert_eq!(result.expect("queued initialize response"), 1);
+}
 
 struct Peer {
     home: tempfile::TempDir,

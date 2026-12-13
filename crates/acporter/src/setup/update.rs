@@ -183,7 +183,7 @@ pub(crate) fn install(
 
 /// Confirms `path` still resolves to the snapshot's file with the exact
 /// identity and bytes right before the rename.
-fn check_unchanged(path: &Path, previous: &Option<Snapshot>) -> Result<(), SetupError> {
+pub(crate) fn check_unchanged(path: &Path, previous: &Option<Snapshot>) -> Result<(), SetupError> {
     let changed = || SetupError::Concurrent {
         destination: path.to_path_buf(),
     };

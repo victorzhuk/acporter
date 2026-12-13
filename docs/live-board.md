@@ -41,7 +41,7 @@ Main controls require an advertised `workerControl` capability, a fresh snapshot
 
 An action stays bound to its original worker when rows move. If a fresh snapshot no longer lists that worker, the board immediately dismisses the kill prompt or message editor for that worker and drops any unsent action for it.
 
-A malformed or refused snapshot leaves the last worker rows visible but disables controls until a valid snapshot arrives. It dismisses the kill prompt, discards editor text, and drops unsent actions. It does not cancel an operation already sent. Disconnect or daemon replacement discards pending actions and editor text. Reconnect alone does not restore controls.
+A malformed, refused, or timed-out snapshot leaves the last worker rows visible and disables controls until a valid snapshot arrives. The board dismisses the kill prompt, discards editor text, and drops unsent actions. An operation already sent continues. Disconnect or daemon replacement discards pending actions and editor text. Reconnect alone does not restore controls.
 
 Only one control operation runs at a time. The board drops a second request and reports `control busy` if no other control note is showing. Message turns automatically decline permission requests. The Main footer prefixes control feedback with the worker's display ID (`w<id>`) and shows permission declines alongside the turn outcome, even with the inspector hidden. The Worker inspector only shows control notes for that worker. A workspace-scoped board cannot control a worker in another workspace.
 
@@ -67,7 +67,7 @@ History shows completed turns and bytes for all four traffic directions. Each ce
 
 ## Polling
 
-The board requests snapshots every second and refreshes the Main findings feed every ten seconds. One feed refresh can span up to 16 pages of the same 60-minute window. If more pages remain, the full list marks the feed stale and reports that it was truncated.
+The board requests snapshots every second. If a snapshot request goes unanswered for two seconds, the board retires it and requests a new one. The Main findings feed refreshes every ten seconds. One feed refresh can span up to 16 pages of the same 60-minute window. If more pages remain, the full list marks the feed stale and reports that it was truncated.
 
 The newest History page also refreshes every ten seconds while open. A page covers up to 60 minutes. Older pages use a cursor and do not refresh. With `--all`, selecting a workspace in History sends its key rather than its path. History cursors stay bound to the same workspace and source.
 
@@ -91,6 +91,8 @@ With two or more controller groups after filtering, the Main table shows bold co
 ## agy swarm mirror
 
 `acporter swarm-setup --conversation <ID>` attaches the local daemon's workers to an agy conversation. The anchor selects the local daemon. Do not copy it to another machine. If setup updates the board definition while the Swarm sidecar is running, restart agy. In agy CLI 1.5.20, Alt+S runs `/swarm board`, which rejects the `acporter` backend. `acporter swarm --json --watch <swarm_id>` streams the mirror directly.
+
+After an observation gap, the mirror discards any pending roster request. It waits for a new snapshot before sending the next full document and keeps the recent messages. If the daemon does not answer a snapshot request within five seconds, the mirror reconnects and requests a fresh roster.
 
 ## Acceptance record
 

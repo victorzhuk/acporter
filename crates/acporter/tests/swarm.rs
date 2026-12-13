@@ -740,7 +740,7 @@ fn error_frame(id: u64, code: &str, message: &str) -> String {
     )
 }
 
-fn observation_frame(id: u64, kind: &str) -> String {
+fn observation_frame(id: u64, kind: &str, measure: Value) -> String {
     format!(
         "{}\n",
         json!({
@@ -750,12 +750,118 @@ fn observation_frame(id: u64, kind: &str) -> String {
                 "worker": Value::Null,
                 "source": Value::Null,
                 "workspace": Value::Null,
-                "measure": {},
+                "measure": measure,
                 "outcome": Value::Null,
                 "tool": Value::Null,
             },
         })
     )
+}
+
+#[test]
+fn an_observation_gap_requires_a_new_snapshot_before_the_full_document() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let (mut child, rx) = spawn_bare_watch(runtime.path(), &daemon_swarm_id());
+    let mut conn = Conn::accept(&listener);
+    conn.handshake();
+    let observe_id = conn.request_id("observe");
+    let snapshot = |id, worker| {
+        format!(
+            "{}\n",
+            json!({ "id": id, "ok": {
+                "v": 1, "instance": "scripted",
+                "workers": [{ "id": worker, "source": "peer", "state": "idle" }],
+                "workspaces": [],
+            }})
+        )
+    };
+    let initial_id = conn.request_id("snapshot");
+    conn.write(&snapshot(initial_id, 1));
+    let initial = next_doc(&rx, CALL, |_| true);
+    assert_eq!(initial["since"], json!(0), "{initial}");
+    assert!(initial["members"].get("peer-1").is_some(), "{initial}");
+
+    conn.write(&observation_frame(observe_id, "capacity", json!({})));
+    let before_gap = next_doc(&rx, CALL, |_| true);
+    assert_eq!(before_gap["head"], json!(1), "{before_gap}");
+    let stale_id = conn.request_id("snapshot");
+    let gap = observation_frame(observe_id, "gap", json!({"lost": 2}));
+    conn.write(&gap);
+    let superseded_id = conn.request_id("snapshot");
+    conn.write(&gap);
+    let refreshed_id = conn.request_id("snapshot");
+    assert_ne!(stale_id, refreshed_id);
+    assert_ne!(superseded_id, refreshed_id);
+    conn.write(&snapshot(stale_id, 2));
+    conn.write(&snapshot(superseded_id, 4));
+    conn.write(&snapshot(refreshed_id, 3));
+    let full = next_doc(&rx, CALL, |_| true);
+    assert_eq!(full["since"], json!(0), "{full}");
+    let members = full["members"].as_object().expect("members is an object");
+    assert_eq!(members.len(), 1, "{full}");
+    assert!(members.contains_key("peer-3"), "{full}");
+    let messages = full["messages"].as_array().expect("messages is a list");
+    assert_eq!(messages.len(), 3, "{full}");
+    assert_eq!(
+        messages[0]["text"],
+        json!("spawn refused: capacity"),
+        "{full}"
+    );
+    for (index, message) in messages[1..].iter().enumerate() {
+        assert_eq!(message["seq"], json!(index + 2), "{full}");
+        assert_eq!(
+            message["text"],
+            json!("observation gap: 2 events"),
+            "{full}"
+        );
+    }
+
+    drop(child.stdin.take());
+    watch_exit_and_stop(child);
+}
+
+#[test]
+fn a_stalled_refresh_after_a_gap_reconnects_before_emitting() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock")).unwrap();
+    let (mut child, rx) = spawn_bare_watch(runtime.path(), &daemon_swarm_id());
+    let mut first = Conn::accept(&listener);
+    first.handshake();
+    let observe = first.request_id("observe");
+    let snapshot = first.request_id("snapshot");
+    first.write(&format!(
+        "{}\n",
+        json!({"id": snapshot, "ok": {
+            "v": 1, "instance": "first", "workers": [], "workspaces": [],
+        }})
+    ));
+    let initial = next_doc(&rx, CALL, |_| true);
+    assert_eq!(initial["since"], 0);
+    first.write(&observation_frame(observe, "gap", json!({"lost": 2})));
+    let _ = first.request_id("snapshot");
+    first.write(&observation_frame(observe, "capacity", json!({})));
+    assert!(read_to_eof(&mut first, Duration::from_secs(8)));
+
+    let mut second = Conn::accept(&listener);
+    second.handshake();
+    let _ = second.request_id("observe");
+    let refreshed = second.request_id("snapshot");
+    second.write(&format!(
+        "{}\n",
+        json!({"id": refreshed, "ok": {
+            "v": 1, "instance": "first", "workspaces": [],
+            "workers": [{"id": 3, "source": "peer", "state": "idle"}],
+        }})
+    ));
+    let full = next_doc(&rx, CALL, |_| true);
+    assert_eq!(full["since"], 0, "{full}");
+    assert!(full["members"].get("peer-3").is_some(), "{full}");
+    assert_eq!(full["messages"][0]["text"], "observation gap: 2 events");
+    assert_eq!(full["messages"][1]["text"], "spawn refused: capacity");
+    drop(child.stdin.take());
+    watch_exit_and_stop(child);
 }
 
 /// A terminal snapshot error must drop the connection: the watcher
@@ -793,7 +899,7 @@ fn a_snapshot_error_reconnects_and_replays_a_full_document() {
             }})
         ));
         if observe_rx.recv_timeout(AWAIT).is_ok() {
-            second.write(&observation_frame(observe_id, "capacity"));
+            second.write(&observation_frame(observe_id, "capacity", json!({})));
         }
         let _ = done_rx.recv_timeout(AWAIT);
     });
@@ -857,7 +963,7 @@ fn a_broken_stdout_ends_the_watcher_and_releases_the_socket() {
             closed_rx.recv_timeout(AWAIT).is_ok(),
             "the reader side never closed"
         );
-        conn.write(&observation_frame(observe_id, "capacity"));
+        conn.write(&observation_frame(observe_id, "capacity", json!({})));
         assert!(
             read_to_eof(&mut conn, AWAIT),
             "the watcher held the observation open past a broken stdout"
