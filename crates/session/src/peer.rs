@@ -59,8 +59,9 @@ pub(crate) fn parse_control_group(text: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("0::").map(str::trim))
 }
 
-/// The parent hosts the controller attribution knows. `tern` is the shell
-/// the omp host runs under, so it maps to its host.
+use crate::registry::ControllerConfig;
+
+/// The parent hosts the controller attribution knows by default.
 const KNOWN_HOSTS: [&str; 8] = [
     "codex", "agy", "omp", "dsh", "pi", "gemini", "tern", "droid",
 ];
@@ -68,19 +69,28 @@ const KNOWN_HOSTS: [&str; 8] = [
 /// How many ancestry hops `/proc/<pid>` walk may take before giving up.
 const ANCESTRY_HOPS: usize = 16;
 
-/// The comm of `comm`'s process line mapped to a host name, or `None` for
-/// a name no host owns.
-fn host_name(comm: &str) -> Option<String> {
+fn host_name_with(comm: &str, cfg: Option<&ControllerConfig>) -> Option<String> {
     let name = comm
         .trim_matches(|c| c == '(' || c == ')')
         .trim()
         .to_lowercase();
-    let mapped = if name == "tern" {
+    let mapped = if let Some(target) = cfg.and_then(|c| c.aliases.get(&name)) {
+        target.clone()
+    } else if cfg.is_none() && name == "tern" {
         "omp".to_owned()
     } else {
         name
     };
-    KNOWN_HOSTS.contains(&mapped.as_str()).then_some(mapped)
+    if let Some(known) = cfg.and_then(|c| c.known.as_ref()) {
+        known.iter().any(|k| k == &mapped).then_some(mapped)
+    } else {
+        KNOWN_HOSTS.contains(&mapped.as_str()).then_some(mapped)
+    }
+}
+
+#[cfg(test)]
+fn host_name(comm: &str) -> Option<String> {
+    host_name_with(comm, None)
 }
 
 /// The parent pid and comm of one `/proc/<pid>/stat` line: the comm sits
@@ -103,13 +113,18 @@ fn parse_stat(text: &str) -> Option<(libc::pid_t, &str)> {
 /// hops, whose name is a known host wins. `None` means no attribution;
 /// this stays best-effort and never gates control.
 pub fn controller_name(pid: libc::pid_t) -> Option<String> {
+    controller_name_with(pid, None)
+}
+
+/// Same as `controller_name`, honoring optional `[controllers]` overrides.
+pub fn controller_name_with(pid: libc::pid_t, cfg: Option<&ControllerConfig>) -> Option<String> {
     let mut current = pid;
     for _ in 0..ANCESTRY_HOPS {
         let text = fs::read_to_string(format!("/proc/{current}/stat")).ok()?;
         let Some((parent, comm)) = parse_stat(&text) else {
             return None;
         };
-        if let Some(host) = host_name(comm) {
+        if let Some(host) = host_name_with(comm, cfg) {
             return Some(host);
         }
         if parent <= 1 || parent == current {
@@ -167,6 +182,22 @@ mod tests {
         assert_eq!(host_name(" DROID "), Some("droid".to_owned()));
         assert_eq!(host_name("zsh"), None);
         assert_eq!(host_name("acporter"), None);
+    }
+
+    #[test]
+    fn host_names_honor_controller_config() {
+        use std::collections::BTreeMap;
+        use super::host_name_with;
+        use crate::registry::ControllerConfig;
+
+        let cfg = ControllerConfig {
+            known: Some(vec!["agy".to_owned(), "codex".to_owned(), "dsh".to_owned()]),
+            aliases: BTreeMap::from([("my-ctrl".to_owned(), "dsh".to_owned())]),
+        };
+        assert_eq!(host_name_with("agy", Some(&cfg)), Some("agy".to_owned()));
+        assert_eq!(host_name_with("my-ctrl", Some(&cfg)), Some("dsh".to_owned()));
+        assert_eq!(host_name_with("omp", Some(&cfg)), None);
+        assert_eq!(host_name_with("tern", Some(&cfg)), None);
     }
 
     #[test]

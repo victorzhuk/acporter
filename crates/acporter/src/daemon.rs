@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use session::acp::{Decision, Permission, SessionStarted, TurnSink, Update};
 use session::manager::Manager;
 use session::peer;
-use session::registry::{Binding, Fleet, Pick, Registry};
+use session::registry::{Binding, ControllerConfig, Fleet, Pick, Registry};
 use session::supervisor::{
     Config, Fault, Limits, Spawn, Status, Supervisor, TurnTelemetry, TurnToken,
 };
@@ -40,23 +40,16 @@ const PERMISSION_TICK: Duration = Duration::from_millis(20);
 const SHUTDOWN: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
-    let limits = limits(args)?;
+    let base_limits = limits(args)?;
     let uid =
         current_uid().map_err(|error| (1, format!("cannot read the user identity: {error}")))?;
     let registry = Registry::load_user(|name| std::env::var_os(name), uid)
         .map_err(|error| (1, error.to_string()))?;
+    let mut limits = base_limits.clone();
+    limits.apply_registry(registry.limits(), registry.budgets());
     let unscoped = validated_catalog(&registry).map_err(|error| (1, error))?;
-    // Fleet-scoped catalogs are precomputed once: a scope only removes
-    // rows, bindings and sources from the unscoped catalog, so every
-    // scoped reply stays inside the frame budget the guard checked above.
-    let mut fleets = BTreeMap::new();
-    fleets.insert(
-        "default".to_owned(),
-        catalog(&registry, Some(&Fleet::DEFAULT)),
-    );
-    for (name, fleet) in registry.fleets() {
-        fleets.insert(name.to_owned(), catalog(&registry, Some(fleet)));
-    }
+    let fleets = build_fleets(&registry);
+    let controllers = registry.controllers().cloned();
     let telemetry_settings = registry.telemetry().clone();
     let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
     let history_dir = std::env::var_os("XDG_STATE_HOME")
@@ -104,14 +97,19 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         );
     }
     let supervisor = Arc::new(supervisor);
-    let limits = supervisor.limits().clone();
+    let limits = supervisor.limits();
     let shared = Arc::new(Shared {
+        uid,
+        base_limits,
         supervisor,
-        limits,
-        catalog: unscoped,
-        fleets,
+        live: RwLock::new(Arc::new(LiveConfig {
+            limits,
+            catalog: unscoped,
+            fleets,
+            known_sources,
+            controllers,
+        })),
         collector,
-        known_sources,
         unclaimed: Mutex::new(Unclaimed {
             entries: HashMap::new(),
         }),
@@ -160,14 +158,32 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         }
         if polls[1].revents & libc::POLLIN != 0 {
             let mut drained = [0u8; 64];
+            let mut shutdown = false;
+            let mut reload = false;
             loop {
                 let read =
                     unsafe { libc::read(polls[1].fd, drained.as_mut_ptr().cast(), drained.len()) };
                 if read <= 0 {
                     break;
                 }
+                for &byte in &drained[..read as usize] {
+                    if byte == SIGNAL_HUP {
+                        reload = true;
+                    } else {
+                        shutdown = true;
+                    }
+                }
             }
-            break;
+            if shutdown {
+                break;
+            }
+            if reload {
+                match shared.reload() {
+                    Ok(summary) => eprintln!("acporter: reloaded registry ({summary})"),
+                    Err(error) => eprintln!("acporter: reload rejected (kept live config): {error}"),
+                }
+            }
+            continue;
         }
         if polls[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
             break;
@@ -189,19 +205,20 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             .as_ref()
             .and_then(|credentials| peer::control_group(credentials.pid))
             .is_some_and(|group| shared.supervisor.owns_worker(&group));
+        let live = shared.live();
         // Best-effort host attribution for the board's grouping; it never
         // gates control.
         let controller = credentials
             .as_ref()
-            .and_then(|credentials| peer::controller_name(credentials.pid));
-        if shared.connections.fetch_add(1, Ordering::SeqCst) >= shared.limits.max_connections {
+            .and_then(|credentials| peer::controller_name_with(credentials.pid, live.controllers.as_ref()));
+        if shared.connections.fetch_add(1, Ordering::SeqCst) >= live.limits.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             shared.collector.rejection(Rejection::Connections);
             let refusal = ipc::error(None, "busy", "connection limit reached");
             let _ = ipc::write_frame(&stream, &refusal);
             continue;
         }
-        let _ = stream.set_read_timeout(Some(shared.limits.connection_idle_ttl));
+        let _ = stream.set_read_timeout(Some(live.limits.connection_idle_ttl));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let Ok(writer) = stream.try_clone() else {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
@@ -279,26 +296,77 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+struct LiveConfig {
+    limits: Limits,
+    catalog: Value,
+    fleets: BTreeMap<String, Value>,
+    known_sources: BTreeSet<String>,
+    controllers: Option<ControllerConfig>,
+}
+
+fn build_fleets(registry: &Registry) -> BTreeMap<String, Value> {
+    let mut fleets = BTreeMap::new();
+    fleets.insert(
+        "default".to_owned(),
+        catalog(registry, Some(&Fleet::DEFAULT)),
+    );
+    for (name, fleet) in registry.fleets() {
+        fleets.insert(name.to_owned(), catalog(registry, Some(fleet)));
+    }
+    fleets
+}
+
 /// Daemon-wide state shared by every connection thread and the reaper.
 struct Shared {
+    uid: u32,
+    base_limits: Limits,
     supervisor: Arc<Supervisor>,
-    limits: Limits,
-    /// The trusted registry's agent catalog, computed once at startup; the
-    /// `agents` reply serves it verbatim.
-    catalog: Value,
-    /// The same catalog scoped to every configured fleet plus `default`,
-    /// keyed by fleet name. A scope only removes rows, bindings and
-    /// sources from the unscoped catalog, so each reply stays inside the
-    /// frame budget the unscoped guard enforces; no per-fleet guard.
-    fleets: BTreeMap<String, Value>,
+    live: RwLock<Arc<LiveConfig>>,
     collector: Arc<Collector>,
-    known_sources: BTreeSet<String>,
     /// Spawn results written but not claimed yet, keyed by handle. The
     /// reaper and the connection sweeps close every entry and leave a
     /// tombstone only while their close runs.
     unclaimed: Mutex<Unclaimed>,
     connections: Arc<AtomicUsize>,
     next_connection: AtomicU64,
+}
+
+impl Shared {
+    fn live(&self) -> Arc<LiveConfig> {
+        Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Reloads the user registry and drop-ins off-lock, validates the catalog,
+    /// and atomically swaps live config for future spawns and queries. On error
+    /// the live configuration stays untouched.
+    fn reload(&self) -> Result<Value, String> {
+        let registry = Registry::load_user(|name| std::env::var_os(name), self.uid)
+            .map_err(|error| error.to_string())?;
+        let unscoped = validated_catalog(&registry)?;
+        let fleets = build_fleets(&registry);
+        let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
+        let controllers = registry.controllers().cloned();
+        let mut limits = self.base_limits.clone();
+        limits.apply_registry(registry.limits(), registry.budgets());
+        let agent_count = registry.agents().count();
+        let source_count = known_sources.len();
+        let fleet_count = fleets.len();
+        self.supervisor.reload(registry, limits.clone());
+        let next = Arc::new(LiveConfig {
+            limits,
+            catalog: unscoped,
+            fleets,
+            known_sources,
+            controllers,
+        });
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
+        Ok(json!({
+            "reloaded": true,
+            "agents": agent_count,
+            "sources": source_count,
+            "fleets": fleet_count,
+        }))
+    }
 }
 
 /// The unclaimed spawn results.
@@ -769,7 +837,8 @@ impl Connection {
             | Request::AnalystHistory { .. }
             | Request::Events { .. }
             | Request::Observe { .. }
-            | Request::Agents { .. } => {}
+            | Request::Agents { .. }
+            | Request::Reload => {}
             Request::Status { cwd, .. } => {
                 let class = Class::Workload {
                     op: Operation::Status,
@@ -840,6 +909,7 @@ impl Connection {
 
     fn known_source(&self, source: &str) -> Option<String> {
         self.shared
+            .live()
             .known_sources
             .contains(source)
             .then(|| source.to_owned())
@@ -1170,7 +1240,10 @@ impl Connection {
                 "nested_spawn",
                 "a process inside a broker-owned worker cannot start a session",
             )),
-            Request::Interrupt { .. } | Request::Kill { .. } | Request::Message { .. } => Some((
+            Request::Interrupt { .. }
+            | Request::Kill { .. }
+            | Request::Message { .. }
+            | Request::Reload => Some((
                 "nested_control",
                 "a process inside a broker-owned worker cannot control a session",
             )),
@@ -1215,9 +1288,10 @@ impl Connection {
         );
         let (kind, workspace, handle, key, source) = match request {
             Request::Agents { fleet } => {
+                let live = self.shared.live();
                 let reply = match fleet.as_deref() {
-                    None => self.shared.catalog.clone(),
-                    Some(name) => match self.shared.fleets.get(name) {
+                    None => live.catalog.clone(),
+                    Some(name) => match live.fleets.get(name) {
                         Some(catalog) => catalog.clone(),
                         None => {
                             let _ = self.write(
@@ -1233,6 +1307,20 @@ impl Connection {
                     },
                 };
                 let _ = self.write(&ipc::ok(id, reply), Class::Observation);
+                return;
+            }
+            Request::Reload => {
+                match self.shared.reload() {
+                    Ok(summary) => {
+                        let _ = self.write(&ipc::ok(id, summary), Class::Observation);
+                    }
+                    Err(error) => {
+                        let _ = self.write(
+                            &ipc::error(Some(id), "reload_failed", &error),
+                            Class::Observation,
+                        );
+                    }
+                }
                 return;
             }
             Request::Snapshot { cwd } => {
@@ -2043,7 +2131,8 @@ pub(crate) fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
                 .filter(|binding| match fleet {
                     None => true,
                     Some(fleet) => {
-                        fleet.allows_source(&binding.source) && agent.binding_is_qualified(binding)
+                        fleet.allows_source(&binding.source)
+                            && registry.binding_is_qualified(agent, binding)
                     }
                 })
                 .map(binding_row)
@@ -2053,7 +2142,7 @@ pub(crate) fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
             }
             let eligible = match fleet {
                 Some(_) => true,
-                None => !agent.disabled && agent.eligible(),
+                None => registry.agent_eligible(agent),
             };
             Some(json!({
                 "name": agent.name,
@@ -2167,7 +2256,7 @@ impl IpcSink {
             id: action.clone(),
             decision: None,
         });
-        let budget = self.connection.shared.limits.permission_timeout;
+        let budget = self.connection.shared.live().limits.permission_timeout;
         let frame = ipc::permission(self.id, &action, &request, budget);
         if self.connection.write(&frame, self.op.class()).is_err() {
             let decision = request.decline();
@@ -2709,20 +2798,26 @@ mod tests {
     }
 }
 
-/// The self-pipe that records SIGTERM and SIGINT for the listener loop.
+/// The self-pipe that records SIGTERM, SIGINT, and SIGHUP for the listener loop.
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+const SIGNAL_TERM: u8 = b'T';
+const SIGNAL_HUP: u8 = b'H';
 
-extern "C" fn record_signal(_: libc::c_int) {
+extern "C" fn record_signal(signum: libc::c_int) {
     let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
     if fd >= 0 {
-        let byte = 1u8;
+        let byte = if signum == libc::SIGHUP {
+            SIGNAL_HUP
+        } else {
+            SIGNAL_TERM
+        };
         unsafe {
             libc::write(fd, std::ptr::addr_of!(byte).cast(), 1);
         }
     }
 }
 
-/// Installs the SIGTERM and SIGINT self-pipe before the listener loop. The
+/// Installs the SIGTERM, SIGINT, and SIGHUP self-pipe before the listener loop. The
 /// handler is async-signal-safe (one byte into a nonblocking pipe), and both
 /// ends are closed on exec, so no child inherits them. Returns the read and
 /// write ends.
@@ -2740,7 +2835,7 @@ fn install_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         sa_flags: libc::SA_RESTART,
         sa_restorer: None,
     };
-    for signal in [libc::SIGTERM, libc::SIGINT] {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         if unsafe { libc::sigaction(signal, &handler, std::ptr::null_mut()) } != 0 {
             let error = io::Error::last_os_error();
             SIGNAL_PIPE.store(-1, Ordering::SeqCst);
@@ -2768,7 +2863,7 @@ fn restore_signal_pipe() {
         sa_flags: 0,
         sa_restorer: None,
     };
-    for signal in [libc::SIGTERM, libc::SIGINT] {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         unsafe { libc::sigaction(signal, &default, std::ptr::null_mut()) };
     }
     SIGNAL_PIPE.store(-1, Ordering::SeqCst);

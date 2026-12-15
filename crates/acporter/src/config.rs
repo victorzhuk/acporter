@@ -26,12 +26,14 @@ fn check(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
         return page();
     }
     let mut file: Option<&OsString> = None;
+    let mut drop_in_dir: Option<&OsString> = None;
     let mut rest = args;
     while let [name, value, tail @ ..] = rest {
-        if name.to_str() != Some("--file") || file.is_some() {
-            return Err((2, help::usage_error("config")));
+        match name.to_str() {
+            Some("--file") if file.is_none() => file = Some(value),
+            Some("--drop-in-dir") if drop_in_dir.is_none() => drop_in_dir = Some(value),
+            _ => return Err((2, help::usage_error("config"))),
         }
-        file = Some(value);
         rest = tail;
     }
     if !rest.is_empty() {
@@ -44,8 +46,19 @@ fn check(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
             return fail(json, format!("cannot read the user identity: {error}"));
         }
     };
-    let registry = match file {
-        Some(path) => {
+    let registry = match (file, drop_in_dir) {
+        (Some(path), Some(dir)) => {
+            if fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return fail(
+                    json,
+                    format!("{}: registry file does not exist", path.display()),
+                );
+            }
+            Registry::load_with_drop_ins(Path::new(path), Some(Path::new(dir)), uid)
+        }
+        (Some(path), None) => {
             if fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
@@ -56,7 +69,11 @@ fn check(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
             }
             Registry::load(Path::new(path), uid)
         }
-        None => Registry::load_user(|name| env::var_os(name), uid),
+        (None, Some(dir)) => {
+            let base = Registry::user_path(|name| env::var_os(name)).unwrap_or_default();
+            Registry::load_with_drop_ins(&base, Some(Path::new(dir)), uid)
+        }
+        (None, None) => Registry::load_user(|name| env::var_os(name), uid),
     };
     let registry = match registry {
         Ok(registry) => registry,
@@ -131,7 +148,8 @@ fn effective(registry: &Registry, fleet: &Fleet) -> (usize, usize) {
             !agent.disabled
                 && fleet.allows_agent(&agent.name)
                 && agent.binds.iter().any(|binding| {
-                    fleet.allows_source(&binding.source) && agent.binding_is_qualified(binding)
+                    fleet.allows_source(&binding.source)
+                        && registry.binding_is_qualified(agent, binding)
                 })
         })
         .count();

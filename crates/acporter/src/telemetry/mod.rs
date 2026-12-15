@@ -2839,6 +2839,29 @@ impl Observer for Collector {
                         minute.frames += amount.frames;
                     }
                 }
+                Fact::Fallback {
+                    workspace,
+                    agent,
+                    from_source,
+                    to_source,
+                    reason,
+                } => {
+                    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+                    let key = attribute(&mut state, Some(workspace_key(&canonical)));
+                    let mut value = observation_base(
+                        "fallback",
+                        key.as_deref(),
+                        Some(&from_source),
+                        None,
+                        Some(&agent),
+                        None,
+                        0,
+                    );
+                    value["fromSource"] = json!(from_source);
+                    value["toSource"] = json!(to_source);
+                    value["outcome"] = json!(reason);
+                    observation = Some((value, key));
+                }
             }
             for (detection, key, source, agent, controller, worker) in detections {
                 self.retain_finding(&mut state, &key, source, agent, controller, detection, worker);

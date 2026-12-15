@@ -221,6 +221,13 @@ pub enum Fact {
         bytes: u64,
         frames: u64,
     },
+    Fallback {
+        workspace: PathBuf,
+        agent: String,
+        from_source: String,
+        to_source: String,
+        reason: String,
+    },
 }
 
 /// Receives the facts of supervised sessions.

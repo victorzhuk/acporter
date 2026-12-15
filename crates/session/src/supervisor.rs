@@ -1,6 +1,6 @@
 //! Workspace-bound sessions over supervised workers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::acp::{
     AcpError, ActiveOption, Agent, Decision, Permission, SessionStarted, StartupIdentity, TurnSink,
@@ -28,7 +28,10 @@ use crate::observe::{
     ToolStatus, WorkerId, WorkerIdentity,
 };
 use crate::random_hex;
-use crate::registry::{Fleet, Pick, Registry, RegistryError, Selection};
+use crate::registry::{
+    DuplicateReviewPolicy, FallbackTrigger, Fleet, Pick, Registry, RegistryBudgets, RegistryError,
+    RegistryLimits, Selection,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -39,6 +42,10 @@ pub struct Limits {
     pub max_pending_starts: usize,
     pub max_connections: usize,
     pub session_idle_ttl: Duration,
+    pub review_session_idle_ttl: Duration,
+    pub review_max_rounds: usize,
+    pub review_window: Duration,
+    pub duplicate_open_review: DuplicateReviewPolicy,
     pub connection_idle_ttl: Duration,
     pub start_timeout: Duration,
     pub turn_timeout: Duration,
@@ -50,6 +57,15 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
+        let review_max_rounds = std::env::var("ACPORTER_REVIEW_MAX_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3);
+        let review_window_secs = std::env::var("ACPORTER_REVIEW_WINDOW_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(2 * 60 * 60);
         Self {
             memory_max: 2 * 1024 * 1024 * 1024,
             memory_swap_max: 0,
@@ -58,12 +74,51 @@ impl Default for Limits {
             max_pending_starts: 4,
             max_connections: 64,
             session_idle_ttl: Duration::from_secs(15 * 60),
+            review_session_idle_ttl: Duration::from_secs(30 * 60),
+            review_max_rounds,
+            review_window: Duration::from_secs(review_window_secs),
+            duplicate_open_review: DuplicateReviewPolicy::Reject,
             connection_idle_ttl: Duration::from_secs(5 * 60),
             start_timeout: Duration::from_secs(60),
             turn_timeout: Duration::from_secs(30 * 60),
             permission_timeout: Duration::from_secs(300),
             close_grace: Duration::from_secs(2),
             stop_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+impl Limits {
+    /// Overlays TOML `[limits]` and `[budgets]` onto `self`; explicit
+    /// `ACPORTER_REVIEW_*` environment overrides stay higher precedence.
+    pub fn apply_registry(&mut self, limits: &RegistryLimits, budgets: &RegistryBudgets) {
+        if let Some(v) = limits.max_sessions {
+            self.max_sessions = v;
+        }
+        if let Some(v) = limits.idle_ttl_secs {
+            self.session_idle_ttl = Duration::from_secs(v);
+        }
+        if let Some(v) = limits.review_idle_ttl_secs {
+            self.review_session_idle_ttl = Duration::from_secs(v);
+        }
+        if let Some(v) = limits.turn_timeout_secs {
+            self.turn_timeout = Duration::from_secs(v);
+        }
+        if let Some(v) = limits.start_timeout_secs {
+            self.start_timeout = Duration::from_secs(v);
+        }
+        if std::env::var_os("ACPORTER_REVIEW_MAX_ROUNDS").is_none()
+            && let Some(v) = budgets.review_max_rounds
+        {
+            self.review_max_rounds = v;
+        }
+        if std::env::var_os("ACPORTER_REVIEW_WINDOW_SECS").is_none()
+            && let Some(v) = budgets.review_window_secs
+        {
+            self.review_window = Duration::from_secs(v);
+        }
+        if let Some(v) = budgets.duplicate_open_review {
+            self.duplicate_open_review = v;
         }
     }
 }
@@ -429,6 +484,8 @@ pub enum Fault {
     Cancelled,
     #[error("the answer exceeds the output budget")]
     OutputLimit,
+    #[error("{reason}")]
+    BudgetExceeded { reason: String },
     #[error(transparent)]
     Manager(#[from] ManagerError),
 }
@@ -463,6 +520,7 @@ impl Fault {
             Fault::Timeout => "timeout",
             Fault::Cancelled => "cancelled",
             Fault::OutputLimit => "output_limit",
+            Fault::BudgetExceeded { .. } => "budget_exceeded",
             Fault::Manager(_) => "manager_unavailable",
         }
     }
@@ -499,6 +557,11 @@ struct Session {
     cgroup: OnceLock<PathBuf>,
     model: OnceLock<String>,
     agent: Option<String>,
+    read_only: bool,
+    idle_ttl: Option<Duration>,
+    max_rounds: Option<usize>,
+    window: Option<Duration>,
+    controller: Option<String>,
     worker: WorkerId,
     phase: Mutex<Phase>,
     /// A concurrent close waits for the launcher to hand over the manager child.
@@ -544,11 +607,14 @@ struct Plan {
     read_only: bool,
     /// The binding's literal environment; `None` for a raw source.
     env: Option<BTreeMap<String, String>>,
-    /// The binding body read at plan time; `None` for a raw source or a
-    /// binding without one.
-    body: Option<String>,
+    /// Path to the binding body; read lazily when the candidate runs.
+    body_path: Option<String>,
     /// The 1-based index of the resolved binding; `None` for a raw source.
     index: Option<usize>,
+    fallback_on: Vec<FallbackTrigger>,
+    idle_ttl: Option<Duration>,
+    max_rounds: Option<usize>,
+    window: Option<Duration>,
 }
 
 /// One tracked tool call of the current turn; `kind` is the first kind the
@@ -777,11 +843,91 @@ impl TurnSink for Assembler<'_> {
     }
 }
 
-pub struct Supervisor {
-    manager: Manager,
+type ReviewKey = (PathBuf, String, String);
+
+struct ReviewBudget {
+    rounds: Mutex<HashMap<ReviewKey, VecDeque<SystemTime>>>,
+    reset_file: PathBuf,
+}
+
+impl ReviewBudget {
+    fn new(state_root: &Path) -> Self {
+        Self {
+            rounds: Mutex::new(HashMap::new()),
+            reset_file: state_root.join(".budget-reset"),
+        }
+    }
+
+    fn check_and_record(
+        &self,
+        workspace: &Path,
+        controller: Option<&str>,
+        agent: &str,
+        max_rounds: usize,
+        window: Duration,
+        now: SystemTime,
+    ) -> Result<(), Fault> {
+        if max_rounds == 0 {
+            return Ok(());
+        }
+        let reset_at = fs::metadata(&self.reset_file)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+        let key: ReviewKey = (
+            workspace.to_path_buf(),
+            controller.unwrap_or("default").to_owned(),
+            agent.to_owned(),
+        );
+        let mut map = lock(&self.rounds);
+        let entry = map.entry(key).or_default();
+        while let Some(&front) = entry.front() {
+            let expired = front < cutoff || reset_at.is_some_and(|mark| front <= mark);
+            if expired {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.len() >= max_rounds {
+            let mins = window.as_secs().div_ceil(60);
+            return Err(Fault::BudgetExceeded {
+                reason: format!(
+                    "review budget exceeded for `{agent}` ({}/{max_rounds} rounds in {mins}m); \
+                     escalate remaining findings to the user instead of looping (reset with `touch {}`)",
+                    entry.len(),
+                    self.reset_file.display()
+                ),
+            });
+        }
+        entry.push_back(now);
+        Ok(())
+    }
+
+    fn rollback(&self, workspace: &Path, controller: Option<&str>, agent: &str, stamp: SystemTime) {
+        let key: ReviewKey = (
+            workspace.to_path_buf(),
+            controller.unwrap_or("default").to_owned(),
+            agent.to_owned(),
+        );
+        let mut map = lock(&self.rounds);
+        if let Some(entry) = map.get_mut(&key)
+            && let Some(pos) = entry.iter().rposition(|t| *t == stamp)
+        {
+            entry.remove(pos);
+        }
+    }
+}
+
+struct RuntimeConfig {
     registry: Registry,
     identity_approval: IdentityApproval,
     limits: Limits,
+}
+
+pub struct Supervisor {
+    manager: Manager,
+    runtime: RwLock<Arc<RuntimeConfig>>,
     state_root: PathBuf,
     search_path: OsString,
     inherited: Inherited,
@@ -790,6 +936,7 @@ pub struct Supervisor {
     next_worker: AtomicU64,
     stopping: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    review_budget: ReviewBudget,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1332,11 +1479,15 @@ impl Supervisor {
             "reclaimed {} worker unit(s) and {directories} state directory(s)",
             units.len()
         ));
-        Ok(Supervisor {
-            manager,
+        let review_budget = ReviewBudget::new(&state_root);
+        let runtime = Arc::new(RuntimeConfig {
             identity_approval: IdentityApproval::from_registry(&registry),
             registry,
             limits,
+        });
+        Ok(Supervisor {
+            manager,
+            runtime: RwLock::new(runtime),
             state_root,
             search_path,
             inherited,
@@ -1345,11 +1496,27 @@ impl Supervisor {
             next_worker: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
+            review_budget,
         })
     }
 
-    pub fn limits(&self) -> &Limits {
-        &self.limits
+    fn runtime(&self) -> Arc<RuntimeConfig> {
+        Arc::clone(&self.runtime.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.runtime().limits.clone()
+    }
+
+    /// Atomically swaps the registry, identity approval table, and limits for
+    /// future spawns and reaps without disrupting running sessions.
+    pub fn reload(&self, registry: Registry, limits: Limits) {
+        let next = Arc::new(RuntimeConfig {
+            identity_approval: IdentityApproval::from_registry(&registry),
+            registry,
+            limits,
+        });
+        *self.runtime.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     /// The `.service` unit of this daemon when it runs under the user manager.
@@ -1399,103 +1566,86 @@ impl Supervisor {
         Ok((session.handle.clone(), session.workspace.clone()))
     }
 
-    /// Resolves one spawn to the binding that runs it. A pin must name one
-    /// of the agent's bindings; without a pin the first runnable binding
-    /// wins. An omitted fleet is `default`; a selected fleet restricts the
-    /// agent, its pinned binding and every candidate.
-    fn plan(&self, spawn: &Spawn) -> Result<Plan, Fault> {
+    /// Resolves one spawn to ordered candidate bindings. A pin names one
+    /// binding; without a pin all resolvable qualified bindings are returned in
+    /// priority order so `spawn` can fall over on configured `fallback_on`
+    /// faults.
+    fn plan_candidates(&self, registry: &Registry, spawn: &Spawn) -> Result<Vec<Plan>, Fault> {
         let fleet = match spawn {
             Spawn::Source { fleet, .. } | Spawn::Agent { fleet, .. } => match fleet {
                 None => &Fleet::DEFAULT,
-                Some(name) => self.registry.fleet(name).ok_or(Fault::UnknownFleet)?,
+                Some(name) => registry.fleet(name).ok_or(Fault::UnknownFleet)?,
             },
         };
         match spawn {
             Spawn::Source { source, role, .. } => {
-                if !fleet.allows_source(source) && self.registry.source(source).is_ok() {
+                if !fleet.allows_source(source) && registry.source(source).is_ok() {
                     return Err(Fault::NotInFleet);
                 }
-                Ok(Plan {
+                Ok(vec![Plan {
                     source: source.clone(),
                     role: role.clone(),
                     bundle: Vec::new(),
                     agent: None,
                     read_only: false,
                     env: None,
-                    body: None,
+                    body_path: None,
                     index: None,
-                })
+                    fallback_on: Vec::new(),
+                    idle_ttl: None,
+                    max_rounds: None,
+                    window: None,
+                }])
             }
             Spawn::Agent { name, source, .. } => {
-                let agent = self
-                    .registry
+                let agent = registry
                     .agent(name)
                     .filter(|agent| !agent.disabled)
                     .ok_or(Fault::UnknownAgent)?;
                 if !fleet.allows_agent(name) {
                     return Err(Fault::NotInFleet);
                 }
-                let mut skips = Vec::new();
+                let mut candidates = Vec::new();
                 for (position, binding) in agent.binds.iter().enumerate() {
-                    // A pin narrows the candidates; a binding outside it is
-                    // never a candidate for this spawn.
                     if let Some(pin) = source
                         && binding.source != *pin
                     {
                         continue;
                     }
-                    // A pinned binding outside the fleet is a caller
-                    // mistake; an unpinned one is a lower candidate.
                     if !fleet.allows_source(&binding.source) {
                         if source.is_some() {
                             return Err(Fault::NotInFleet);
                         }
                         continue;
                     }
-                    if !agent.binding_is_qualified(binding)
-                        || launch::resolvable(&self.registry, &binding.source, &self.search_path)
-                            .is_err()
+                    if !registry.binding_is_qualified(agent, binding)
+                        || launch::resolvable(registry, &binding.source, &self.search_path).is_err()
                     {
                         continue;
                     }
-                    // The body is read only after every cheaper check, and
-                    // only for the binding that would otherwise run.
-                    let text = match binding.body.as_deref() {
-                        None => None,
-                        Some(path) => match body::read(Path::new(path)) {
-                            Ok(text) => Some(text),
-                            Err(reason) => {
-                                (self.log)(&format!(
-                                    "agent {} skipped binding {} ({}): body {}",
-                                    agent.name,
-                                    position + 1,
-                                    source_label(&binding.source),
-                                    reason.as_str(),
-                                ));
-                                skips.push(BodySkip {
-                                    index: position + 1,
-                                    source: binding.source.clone(),
-                                    reason,
-                                });
-                                continue;
-                            }
-                        },
-                    };
-                    return Ok(Plan {
+                    candidates.push(Plan {
                         source: binding.source.clone(),
                         role: None,
                         bundle: binding.set.clone(),
                         agent: Some(agent.name.clone()),
                         read_only: agent.read_only,
                         env: binding.env.clone(),
-                        body: text,
+                        body_path: binding.body.clone(),
                         index: Some(position + 1),
+                        fallback_on: if source.is_some() {
+                            Vec::new()
+                        } else {
+                            agent.fallback_on.clone()
+                        },
+                        idle_ttl: agent.idle_ttl_secs.map(Duration::from_secs),
+                        max_rounds: agent.max_rounds,
+                        window: agent.window_secs.map(Duration::from_secs),
                     });
                 }
-                if skips.is_empty() {
+                if candidates.is_empty() {
                     Err(Fault::AgentUnavailable)
                 } else {
-                    Err(Fault::AgentBodySkipped(skips))
+                    Ok(candidates)
                 }
             }
         }
@@ -1521,12 +1671,13 @@ impl Supervisor {
             return Err(Fault::Cancelled);
         }
         let workspace = canonical_dir(workspace)?;
+        let runtime = self.runtime();
         let mut rejected = false;
         {
             let sessions = lock(&self.sessions);
             let starting = sessions.values().filter(|s| s.is_starting()).count();
-            if starting >= self.limits.max_pending_starts
-                || sessions.len() >= self.limits.max_sessions
+            if starting >= runtime.limits.max_pending_starts
+                || sessions.len() >= runtime.limits.max_sessions
             {
                 rejected = true;
             }
@@ -1537,22 +1688,132 @@ impl Supervisor {
             });
             return Err(Fault::Capacity);
         }
-        let resolved = self.plan(spawn)?;
-        // Nothing exists yet at this point, so a cancelled spawn leaves no
-        // state behind.
+        let candidates = self.plan_candidates(&runtime.registry, spawn)?;
         if abort() {
             return Err(Fault::Cancelled);
         }
-        if resolved.read_only
-            && let Some(prerequisite) = read_only_workspace_prerequisite(&workspace)
-        {
-            return Err(Fault::Isolation { prerequisite });
+        let mut body_skips = Vec::new();
+        let mut tried_any = false;
+        let mut idx = 0;
+        while idx < candidates.len() {
+            let candidate = &candidates[idx];
+            let body_text = match candidate.body_path.as_deref() {
+                None => None,
+                Some(path) => match body::read(Path::new(path)) {
+                    Ok(text) => Some(text),
+                    Err(reason) => {
+                        if let (Some(agent_name), Some(index)) =
+                            (candidate.agent.as_deref(), candidate.index)
+                        {
+                            (self.log)(&format!(
+                                "agent {agent_name} skipped binding {index} ({}): body {}",
+                                source_label(&candidate.source),
+                                reason.as_str(),
+                            ));
+                            body_skips.push(BodySkip {
+                                index,
+                                source: candidate.source.clone(),
+                                reason,
+                            });
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                },
+            };
+            tried_any = true;
+            let next_source = candidates.get(idx + 1).map(|next| next.source.as_str());
+            let defer_started = next_source.is_some() && !candidate.fallback_on.is_empty();
+            let mut wrapper = FallbackSink {
+                inner: sink,
+                defer_started,
+                pending_started: None,
+                committed: false,
+            };
+            let result = self.spawn_plan(
+                &runtime,
+                &mut wrapper,
+                candidate,
+                body_text.as_deref(),
+                &workspace,
+                prompt,
+                &abort,
+                controller,
+            );
+            match result {
+                Ok(turn) => {
+                    wrapper.flush_started();
+                    return Ok(turn);
+                }
+                Err((fault, budget_stamp)) => {
+                    if let Some(next) = next_source
+                        && !wrapper.committed
+                        && fault_matches_triggers(&fault, &candidate.fallback_on)
+                    {
+                        if let Some((agent_name, stamp)) = budget_stamp {
+                            self.review_budget.rollback(
+                                &workspace,
+                                controller,
+                                &agent_name,
+                                stamp,
+                            );
+                        }
+                        if let Some(agent_name) = &candidate.agent {
+                            self.observer.fact(Fact::Fallback {
+                                workspace: workspace.clone(),
+                                agent: agent_name.clone(),
+                                from_source: candidate.source.clone(),
+                                to_source: next.to_owned(),
+                                reason: fault.code().to_owned(),
+                            });
+                            (self.log)(&format!(
+                                "agent {agent_name} failed over from {} to {} ({})",
+                                source_label(&candidate.source),
+                                source_label(next),
+                                fault.code(),
+                            ));
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    return Err(fault);
+                }
+            }
         }
-        let exe = std::env::current_exe().map_err(|_| Fault::StartFailed {
-            reason: "cannot locate the daemon executable".into(),
+        if !tried_any && !body_skips.is_empty() {
+            Err(Fault::AgentBodySkipped(body_skips))
+        } else {
+            Err(Fault::AgentUnavailable)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_plan(
+        &self,
+        runtime: &RuntimeConfig,
+        sink: &mut dyn TurnSink,
+        resolved: &Plan,
+        body_text: Option<&str>,
+        workspace: &Path,
+        prompt: &str,
+        abort: &dyn Fn() -> bool,
+        controller: Option<&str>,
+    ) -> Result<Turn, (Fault, Option<(String, SystemTime)>)> {
+        let no_budget = |fault: Fault| (fault, None);
+        if resolved.read_only
+            && let Some(prerequisite) = read_only_workspace_prerequisite(workspace)
+        {
+            return Err(no_budget(Fault::Isolation { prerequisite }));
+        }
+        let exe = std::env::current_exe().map_err(|_| {
+            no_budget(Fault::StartFailed {
+                reason: "cannot locate the daemon executable".into(),
+            })
         })?;
-        let missing_random = || Fault::StartFailed {
-            reason: "cannot read the system random source".into(),
+        let missing_random = || {
+            no_budget(Fault::StartFailed {
+                reason: "cannot read the system random source".into(),
+            })
         };
         let id = random_hex(16).ok_or_else(&missing_random)?;
         let handle = random_hex(32).ok_or_else(missing_random)?;
@@ -1561,19 +1822,20 @@ impl Supervisor {
         let empty: BTreeMap<String, String> = BTreeMap::new();
         let literals = resolved.env.as_ref().unwrap_or(&empty);
         let command = launch::command_with(
-            &self.registry,
+            &runtime.registry,
             &resolved.source,
             &self.search_path,
             &state_dir,
             |name| (self.inherited)(name),
             literals,
-        )?;
+        )
+        .map_err(|e| no_budget(e.into()))?;
         let payload = match (!literals.is_empty()).then(|| serde_json::to_vec(&literals)) {
             Some(Ok(bytes)) => Some(bytes),
             Some(Err(_)) => {
-                return Err(Fault::StartFailed {
+                return Err(no_budget(Fault::StartFailed {
                     reason: "cannot release the worker gate".into(),
-                });
+                }));
             }
             None => None,
         };
@@ -1596,13 +1858,13 @@ impl Supervisor {
         gate_argv.push(command.get_program().to_os_string());
         gate_argv.extend(command.get_args().map(|arg| arg.to_os_string()));
         let plan = UnitPlan {
-            memory_max: self.limits.memory_max,
-            memory_swap_max: self.limits.memory_swap_max,
-            tasks_max: self.limits.tasks_max,
-            stop_timeout: self.limits.stop_timeout,
+            memory_max: runtime.limits.memory_max,
+            memory_swap_max: runtime.limits.memory_swap_max,
+            tasks_max: runtime.limits.tasks_max,
+            stop_timeout: runtime.limits.stop_timeout,
             bind_to: self.manager.daemon_unit().map(str::to_string),
-            workspace: workspace.clone(),
-            read_only: resolved.read_only.then(|| workspace.clone()),
+            workspace: workspace.to_path_buf(),
+            read_only: resolved.read_only.then(|| workspace.to_path_buf()),
             inaccessible: if resolved.read_only {
                 vec![self.manager.user_runtime_dir()]
             } else {
@@ -1614,39 +1876,90 @@ impl Supervisor {
             handle: handle.clone(),
             unit: unit.clone(),
             source: resolved.source.clone(),
-            workspace: workspace.clone(),
+            workspace: workspace.to_path_buf(),
             state_dir: state_dir.clone(),
             cgroup: OnceLock::new(),
             model: OnceLock::new(),
             agent: resolved.agent.clone(),
+            read_only: resolved.read_only,
+            idle_ttl: resolved.idle_ttl,
+            max_rounds: resolved.max_rounds,
+            window: resolved.window,
+            controller: controller.map(str::to_owned),
             worker,
             phase: Mutex::new(Phase::Starting),
             launching: Mutex::new(()),
             control: Mutex::new(None),
             admitted: Mutex::new(None),
         });
-        // Shutdown sees either the published session with its state directory
-        // or no state to reclaim. The same lock protects both admission limits.
         let launching = lock(&session.launching);
         let mut capacity = false;
+        let mut budget_stamp: Option<(String, SystemTime)> = None;
         {
             let mut sessions = lock(&self.sessions);
             if self.is_stopping() {
-                return Err(Fault::Cancelled);
+                return Err(no_budget(Fault::Cancelled));
             }
             let starting = sessions.values().filter(|s| s.is_starting()).count();
-            if starting >= self.limits.max_pending_starts
-                || sessions.len() >= self.limits.max_sessions
+            if starting >= runtime.limits.max_pending_starts
+                || sessions.len() >= runtime.limits.max_sessions
             {
                 capacity = true;
             } else {
-                let state_error = |error| Fault::StartFailed {
-                    reason: format!("cannot create the state directory: {error}"),
+                let effective_max_rounds = resolved
+                    .max_rounds
+                    .unwrap_or(runtime.limits.review_max_rounds);
+                let effective_window = resolved.window.unwrap_or(runtime.limits.review_window);
+                if resolved.read_only && effective_max_rounds > 0 {
+                    let agent_name = resolved
+                        .agent
+                        .as_deref()
+                        .unwrap_or(resolved.source.as_str());
+                    if runtime.limits.duplicate_open_review == DuplicateReviewPolicy::Reject
+                        && let Some(existing) = sessions.values().find(|s| {
+                            s.read_only
+                                && s.workspace == workspace
+                                && s.agent.as_deref().unwrap_or(s.source.as_str()) == agent_name
+                                && s.controller.as_deref() == controller
+                                && !matches!(
+                                    *lock(&s.phase),
+                                    Phase::Closing | Phase::RetryClose { .. }
+                                )
+                        })
+                    {
+                        return Err(no_budget(Fault::BudgetExceeded {
+                            reason: format!(
+                                "review agent `{agent_name}` already has open handle `{}` in this workspace; \
+                                 reuse it via acp_send with the incremental diff instead of cold-spawning a duplicate reviewer",
+                                existing.handle
+                            ),
+                        }));
+                    }
+                    let now = SystemTime::now();
+                    self.review_budget
+                        .check_and_record(
+                            workspace,
+                            controller,
+                            agent_name,
+                            effective_max_rounds,
+                            effective_window,
+                            now,
+                        )
+                        .map_err(no_budget)?;
+                    budget_stamp = Some((agent_name.to_owned(), now));
+                }
+                let state_error = |error| {
+                    (
+                        Fault::StartFailed {
+                            reason: format!("cannot create the state directory: {error}"),
+                        },
+                        budget_stamp.clone(),
+                    )
                 };
                 fs::DirBuilder::new()
                     .mode(0o700)
                     .create(&state_dir)
-                    .map_err(state_error)?;
+                    .map_err(&state_error)?;
                 if let Err(error) =
                     fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))
                 {
@@ -1658,15 +1971,16 @@ impl Supervisor {
         }
         if capacity {
             self.observer.fact(Fact::Capacity {
-                workspace: workspace.clone(),
+                workspace: workspace.to_path_buf(),
             });
-            return Err(Fault::Capacity);
+            return Err(no_budget(Fault::Capacity));
         }
+        let with_budget = |fault: Fault| (fault, budget_stamp.clone());
         let launched = Instant::now();
         self.observer.fact(Fact::Starting {
             worker,
             source: resolved.source.clone(),
-            workspace: workspace.clone(),
+            workspace: workspace.to_path_buf(),
             controller: controller.map(str::to_owned),
             agent: resolved.agent.clone(),
         });
@@ -1674,17 +1988,17 @@ impl Supervisor {
             Ok(child) => child,
             Err(error) => {
                 self.release(&session, false);
-                return Err(Fault::StartFailed {
+                return Err(with_budget(Fault::StartFailed {
                     reason: format!("cannot start {unit}: {error}"),
-                });
+                }));
             }
         };
         if abort() {
             reap_child(&mut child);
             self.release(&session, true);
-            return Err(Fault::Cancelled);
+            return Err(with_budget(Fault::Cancelled));
         }
-        let start_deadline = Instant::now() + self.limits.start_timeout;
+        let start_deadline = Instant::now() + runtime.limits.start_timeout;
         let cgroup = loop {
             match self
                 .manager
@@ -1706,21 +2020,21 @@ impl Supervisor {
                     }
                     (self.log)(&detail);
                     if resolved.read_only && namespace_setup_failed(&info) {
-                        return Err(Fault::Isolation {
+                        return Err(with_budget(Fault::Isolation {
                             prerequisite: "the worker unit could not set up its namespace \
                                           (systemd exit status 226)"
                                 .into(),
-                        });
+                        }));
                     }
-                    return Err(Fault::StartFailed {
+                    return Err(with_budget(Fault::StartFailed {
                         reason: format!("unit {}", info.result),
-                    });
+                    }));
                 }
                 Err(UnitEvent::Timeout) => {
                     if abort() {
                         reap_child(&mut child);
                         self.release(&session, true);
-                        return Err(Fault::Cancelled);
+                        return Err(with_budget(Fault::Cancelled));
                     }
                     if Instant::now() >= start_deadline {
                         self.startup_deadline(worker, 0, launched);
@@ -1730,25 +2044,25 @@ impl Supervisor {
                         if !diagnostic.is_empty() {
                             (self.log)(&format!("worker {unit} start timed out: {diagnostic}"));
                         }
-                        return Err(Fault::Timeout);
+                        return Err(with_budget(Fault::Timeout));
                     }
                 }
             }
         };
         let cgroup_dir = self.manager.cgroup_path(cgroup.to_string_lossy().as_ref());
-        if let Err(reason) = verify_limits(&cgroup_dir, &self.limits) {
+        if let Err(reason) = verify_limits(&cgroup_dir, &runtime.limits) {
             self.release(&session, false);
             reap_child(&mut child);
-            return Err(Fault::Isolation {
+            return Err(with_budget(Fault::Isolation {
                 prerequisite: reason,
-            });
+            }));
         }
         if resolved.read_only
-            && let Err(prerequisite) = verify_read_only(Path::new("/proc"), &cgroup_dir, &workspace)
+            && let Err(prerequisite) = verify_read_only(Path::new("/proc"), &cgroup_dir, workspace)
         {
             self.release(&session, false);
             reap_child(&mut child);
-            return Err(Fault::Isolation { prerequisite });
+            return Err(with_budget(Fault::Isolation { prerequisite }));
         }
         if resolved.read_only
             && let Err(prerequisite) = verify_inaccessible(
@@ -1759,35 +2073,35 @@ impl Supervisor {
         {
             self.release(&session, false);
             reap_child(&mut child);
-            return Err(Fault::Isolation { prerequisite });
+            return Err(with_budget(Fault::Isolation { prerequisite }));
         }
         let _ = session.cgroup.set(cgroup_dir.clone());
         if abort() {
             reap_child(&mut child);
             self.release(&session, true);
-            return Err(Fault::Cancelled);
+            return Err(with_budget(Fault::Cancelled));
         }
-        match write_release(&mut child, payload.as_deref(), start_deadline, &abort) {
+        match write_release(&mut child, payload.as_deref(), start_deadline, abort) {
             Ok(()) => {}
             Err(ReleaseFailure::Cancelled) => {
                 reap_child(&mut child);
                 self.release(&session, true);
-                return Err(Fault::Cancelled);
+                return Err(with_budget(Fault::Cancelled));
             }
             Err(ReleaseFailure::Pipe(error)) => {
                 (self.log)(&format!("cannot release the worker gate: {error}"));
                 self.release(&session, false);
                 reap_child(&mut child);
-                return Err(Fault::StartFailed {
+                return Err(with_budget(Fault::StartFailed {
                     reason: "cannot release the worker gate".into(),
-                });
+                }));
             }
             Err(_) => {
                 self.release(&session, false);
                 reap_child(&mut child);
-                return Err(Fault::StartFailed {
+                return Err(with_budget(Fault::StartFailed {
                     reason: "cannot release the worker gate".into(),
-                });
+                }));
             }
         }
         let turn = Arc::new(AtomicU64::new(0));
@@ -1814,9 +2128,9 @@ impl Supervisor {
             Err(error) => {
                 self.release(&session, false);
                 reap_child(&mut child);
-                return Err(Fault::StartFailed {
+                return Err(with_budget(Fault::StartFailed {
                     reason: format!("cannot connect to the worker: {error}"),
-                });
+                }));
             }
         };
         let control = Arc::new(Control {
@@ -1840,53 +2154,50 @@ impl Supervisor {
         *lock(&session.control) = Some(control.clone());
         drop(launching);
         let remaining = || start_deadline.saturating_duration_since(Instant::now());
-        if let Err(error) = control.agent.initialize(remaining(), &abort) {
+        if let Err(error) = control.agent.initialize(remaining(), abort) {
             if abort() && matches!(error, AcpError::Closed) {
                 self.release(&session, true);
-                return Err(Fault::Cancelled);
+                return Err(with_budget(Fault::Cancelled));
             }
             if matches!(error, AcpError::Timeout) {
                 self.startup_deadline(control.worker, control.turn(), launched);
             }
             self.release(&session, false);
-            return Err(start_fault(error, !literals.is_empty()));
+            return Err(with_budget(start_fault(error, !literals.is_empty())));
         }
-        // The body reaches the worker only with an advertised systemPrompt
-        // session capability, so the refusal happens before session creation.
-        if resolved.body.is_some()
+        if body_text.is_some()
             && let (Some(agent), Some(index)) = (resolved.agent.clone(), resolved.index)
             && !control.agent.session_capability("systemPrompt")
         {
             self.release(&session, false);
-            return Err(Fault::AgentNoCapability {
+            return Err(with_budget(Fault::AgentNoCapability {
                 agent,
                 index,
                 r#source: resolved.source.clone(),
                 capability: "systemPrompt",
-            });
+            }));
         }
         let opened = if resolved.agent.is_some() {
             control.agent.new_session_with_bundle(
-                &workspace,
+                workspace,
                 &resolved.bundle,
-                resolved.body.as_deref(),
+                body_text,
                 remaining(),
-                &abort,
+                abort,
             )
         } else {
             control.agent.new_session_with_role(
-                &workspace,
+                workspace,
                 resolved.role.as_deref(),
                 remaining(),
-                &abort,
+                abort,
             )
         };
-        // Only the turn that started the worker carries its ready wait.
         let ready_ms;
         match opened {
             Ok((session_id, startup)) => {
                 *lock(&control.acp_session) = Some(session_id);
-                let identity = self.identity_approval.approve_startup(
+                let identity = runtime.identity_approval.approve_startup(
                     &resolved.source,
                     &startup,
                     resolved.agent.is_some(),
@@ -1906,18 +2217,18 @@ impl Supervisor {
             Err(error) => {
                 if abort() && matches!(error, AcpError::Closed) {
                     self.release(&session, true);
-                    return Err(Fault::Cancelled);
+                    return Err(with_budget(Fault::Cancelled));
                 }
                 if matches!(error, AcpError::Timeout) {
                     self.startup_deadline(control.worker, control.turn(), launched);
                 }
                 self.release(&session, false);
-                return Err(match error {
+                return Err(with_budget(match error {
                     AcpError::Protocol { reason } if resolved.agent.is_some() => {
                         Fault::Protocol { reason }
                     }
                     error => start_fault(error, !literals.is_empty()),
-                });
+                }));
             }
         }
         (self.log)(&format!(
@@ -1929,7 +2240,7 @@ impl Supervisor {
             if abort() || !matches!(*phase, Phase::Starting) {
                 drop(phase);
                 self.release(&session, true);
-                return Err(Fault::Cancelled);
+                return Err(with_budget(Fault::Cancelled));
             }
             control.begin_turn();
             *phase = Phase::Busy;
@@ -1947,7 +2258,7 @@ impl Supervisor {
             agent: session.agent.as_deref(),
             model: session.model.get().map(String::as_str),
         });
-        match self.run_turn(&control, prompt, sink, &abort, ready_ms) {
+        match self.run_turn(&control, prompt, sink, abort, ready_ms) {
             Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
@@ -1957,16 +2268,15 @@ impl Supervisor {
                     telemetry: done.telemetry,
                 })
             }
-            // The close that set `closing` owns the cleanup.
             Err(TurnError::Fault(Fault::Cancelled)) if control.closing.load(Ordering::Acquire) => {
-                Err(Fault::Cancelled)
+                Err(with_budget(Fault::Cancelled))
             }
-            Err(TurnError::Ended) => Err(Fault::WorkerFailed {
+            Err(TurnError::Ended) => Err(with_budget(Fault::WorkerFailed {
                 reason: self.release(&session, false),
-            }),
+            })),
             Err(TurnError::Fault(error)) => {
                 self.release(&session, matches!(error, Fault::Cancelled));
-                Err(error)
+                Err(with_budget(error))
             }
         }
     }
@@ -2033,6 +2343,25 @@ impl Supervisor {
                         // one a cancel can stop.
                         if token.is_some_and(|token| token.is_cancelled()) || abort() {
                             return Err(Fault::Cancelled);
+                        }
+                        if session.read_only {
+                            let runtime = self.runtime();
+                            let agent_name = session
+                                .agent
+                                .as_deref()
+                                .unwrap_or(session.source.as_str());
+                            let max_rounds = session
+                                .max_rounds
+                                .unwrap_or(runtime.limits.review_max_rounds);
+                            let window = session.window.unwrap_or(runtime.limits.review_window);
+                            self.review_budget.check_and_record(
+                                &session.workspace,
+                                session.controller.as_deref(),
+                                agent_name,
+                                max_rounds,
+                                window,
+                                SystemTime::now(),
+                            )?;
                         }
                         control.begin_turn();
                         // Every admission rebinds the slot, so a turn sent
@@ -2150,7 +2479,7 @@ impl Supervisor {
         if let Some((turn, session_id)) = cancellation {
             control
                 .agent
-                .cancel(turn, &session_id, self.limits.close_grace);
+                .cancel(turn, &session_id, self.runtime().limits.close_grace);
         }
         Ok(())
     }
@@ -2246,6 +2575,7 @@ impl Supervisor {
 
     /// Retries pending stops and closes sessions past the idle deadline.
     pub fn reap(&self) {
+        let limits = self.runtime().limits.clone();
         let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
         for session in sessions {
             let (control, expected) = {
@@ -2253,9 +2583,14 @@ impl Supervisor {
                 if self.is_stopping() {
                     return;
                 }
+                let ttl = session.idle_ttl.unwrap_or(if session.read_only {
+                    limits.review_session_idle_ttl
+                } else {
+                    limits.session_idle_ttl
+                });
                 let expected = match *phase {
                     Phase::RetryClose { expected } => expected,
-                    Phase::Idle { since } if since.elapsed() >= self.limits.session_idle_ttl => {
+                    Phase::Idle { since } if since.elapsed() >= ttl => {
                         true
                     }
                     _ => continue,
@@ -2363,7 +2698,7 @@ impl Supervisor {
             &session_id,
             prompt,
             &mut assembler,
-            self.limits.turn_timeout,
+            self.runtime().limits.turn_timeout,
             &ended,
         );
         let completed = Instant::now();
@@ -2566,7 +2901,7 @@ impl Supervisor {
                 control.agent.cancel_unordered(&session_id);
             }
             control.agent.close_input();
-            control.agent.wait_end(self.limits.close_grace);
+            control.agent.wait_end(self.runtime().limits.close_grace);
         }
         let stopped = self.manager.stop(&session.unit);
         if let Some(control) = control {
@@ -2589,6 +2924,81 @@ impl Supervisor {
             exit: unit_exit(&info),
         })
     }
+}
+
+struct OwnedStarted {
+    handle: String,
+    worker: WorkerId,
+    source: String,
+    agent: Option<String>,
+    model: Option<String>,
+}
+
+struct FallbackSink<'a> {
+    inner: &'a mut dyn TurnSink,
+    defer_started: bool,
+    pending_started: Option<OwnedStarted>,
+    committed: bool,
+}
+
+impl FallbackSink<'_> {
+    fn flush_started(&mut self) {
+        if let Some(started) = self.pending_started.take() {
+            self.committed = true;
+            self.inner.started(&SessionStarted {
+                handle: &started.handle,
+                worker: started.worker,
+                source: &started.source,
+                agent: started.agent.as_deref(),
+                model: started.model.as_deref(),
+            });
+        }
+    }
+}
+
+impl TurnSink for FallbackSink<'_> {
+    fn started(&mut self, session: &SessionStarted) {
+        if self.defer_started {
+            self.pending_started = Some(OwnedStarted {
+                handle: session.handle.to_owned(),
+                worker: session.worker,
+                source: session.source.to_owned(),
+                agent: session.agent.map(str::to_owned),
+                model: session.model.map(str::to_owned),
+            });
+        } else {
+            self.committed = true;
+            self.inner.started(session);
+        }
+    }
+
+    fn update(&mut self, update: Update) {
+        self.flush_started();
+        self.committed = true;
+        self.inner.update(update);
+    }
+
+    fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
+        self.flush_started();
+        self.committed = true;
+        self.inner.permission(request, cancelled)
+    }
+
+    fn permission_expired(&self) -> bool {
+        self.inner.permission_expired()
+    }
+}
+
+fn fault_matches_triggers(fault: &Fault, triggers: &[FallbackTrigger]) -> bool {
+    let needed = match fault {
+        Fault::StartFailed { .. }
+        | Fault::AgentNoCapability { .. }
+        | Fault::Protocol { .. } => FallbackTrigger::StartFailed,
+        Fault::WorkerFailed { .. } | Fault::WorkerRpc { .. } => FallbackTrigger::WorkerError,
+        Fault::Timeout => FallbackTrigger::Timeout,
+        _ => return false,
+    };
+    triggers.contains(&needed)
 }
 
 #[cfg(test)]
@@ -2963,5 +3373,98 @@ mod tests {
         );
         write(cgroup.path(), "memory.current", "4096\n");
         assert_eq!(resources(cgroup.path()), (Some(1234), Some(4096)));
+    }
+
+    #[test]
+    fn review_budget_caps_single_lens_without_choking_parallel_lenses() {
+        let state = tempfile::tempdir().unwrap();
+        let budget = ReviewBudget::new(state.path());
+        let ws = Path::new("/tmp/ws");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let window = Duration::from_secs(7200);
+
+        for i in 0..3 {
+            let now = t0 + Duration::from_secs(i * 60);
+            assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, now).is_ok());
+            assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 3, window, now).is_ok());
+            assert!(budget.check_and_record(ws, Some("agy"), "review-common", 3, window, now).is_ok());
+        }
+
+        let err = budget
+            .check_and_record(ws, Some("agy"), "review-code", 3, window, t0 + Duration::from_secs(300))
+            .unwrap_err();
+        assert_eq!(err.code(), "budget_exceeded");
+
+        // Another controller or workspace stays independent.
+        assert!(budget.check_and_record(ws, Some("droid"), "review-code", 3, window, t0 + Duration::from_secs(300)).is_ok());
+
+        // Sliding window expiry restores budget.
+        assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, t0 + window + Duration::from_secs(1)).is_ok());
+
+        // Cap 0 disables enforcement.
+        assert!(budget.check_and_record(ws, Some("agy"), "review-code", 0, window, t0 + Duration::from_secs(300)).is_ok());
+    }
+
+    #[test]
+    fn review_budget_reset_file_clears_prior_rounds() {
+        let state = tempfile::tempdir().unwrap();
+        let budget = ReviewBudget::new(state.path());
+        let ws = Path::new("/tmp/ws");
+        let past = SystemTime::now() - Duration::from_secs(60);
+        let window = Duration::from_secs(7200);
+
+        for i in 0..3 {
+            assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, past + Duration::from_secs(i)).is_ok());
+        }
+        assert_eq!(
+            budget.check_and_record(ws, Some("agy"), "review-code", 3, window, SystemTime::now()).unwrap_err().code(),
+            "budget_exceeded"
+        );
+
+        write(state.path(), ".budget-reset", "");
+        assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, SystemTime::now() + Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn fallback_trigger_matching_never_masks_budget_isolation_or_cancel() {
+        let all = [
+            FallbackTrigger::StartFailed,
+            FallbackTrigger::WorkerError,
+            FallbackTrigger::Timeout,
+        ];
+        assert!(fault_matches_triggers(
+            &Fault::StartFailed { reason: "boom".into() },
+            &all
+        ));
+        assert!(fault_matches_triggers(
+            &Fault::WorkerRpc { code: 429, message: "rate limit".into() },
+            &all
+        ));
+        assert!(fault_matches_triggers(&Fault::Timeout, &all));
+        assert!(!fault_matches_triggers(
+            &Fault::WorkerRpc { code: 429, message: "rate limit".into() },
+            &[FallbackTrigger::StartFailed]
+        ));
+        assert!(!fault_matches_triggers(&Fault::Cancelled, &all));
+        assert!(!fault_matches_triggers(
+            &Fault::BudgetExceeded { reason: "cap".into() },
+            &all
+        ));
+        assert!(!fault_matches_triggers(
+            &Fault::Isolation { prerequisite: "ro".into() },
+            &all
+        ));
+    }
+
+    #[test]
+    fn review_budget_rollback_releases_failed_failover_leg() {
+        let state = tempfile::tempdir().unwrap();
+        let budget = ReviewBudget::new(state.path());
+        let ws = Path::new("/tmp/ws");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let window = Duration::from_secs(7200);
+        assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 1, window, t0).is_ok());
+        budget.rollback(ws, Some("agy"), "review-arch", t0);
+        assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 1, window, t0 + Duration::from_secs(1)).is_ok());
     }
 }

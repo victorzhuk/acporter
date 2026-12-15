@@ -115,7 +115,8 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         | ("close", [_], _)
         | ("status", [], _)
         | ("status", [_], _)
-        | ("agents", [], _) => {}
+        | ("agents", [], _)
+        | ("reload", [], _) => {}
         _ => return Err((2, help::usage_error(command))),
     }
     let cwd = env::current_dir()
@@ -159,6 +160,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             output,
         ),
         ("agents", []) => simple(&client, Request::Agents { fleet }, agents_table, output),
+        ("reload", []) => simple(&client, Request::Reload, reload_line, output),
         ("send", [handle, prompt]) => turn(
             &client,
             Request::Send {
@@ -412,6 +414,13 @@ fn status_table(value: &Value) -> String {
 }
 
 const AGENT_COLUMNS: [&str; 4] = ["AGENT", "STATE", "BINDINGS", "DESCRIPTION"];
+
+fn reload_line(value: &Value) -> String {
+    let agents = value.get("agents").and_then(Value::as_u64).unwrap_or(0);
+    let sources = value.get("sources").and_then(Value::as_u64).unwrap_or(0);
+    let fleets = value.get("fleets").and_then(Value::as_u64).unwrap_or(0);
+    format!("Reloaded: {agents} agents, {sources} sources, {fleets} fleets.")
+}
 
 /// The agent catalog as a compact table with the sources line; any
 /// other shape keeps its JSON so nothing is invented.

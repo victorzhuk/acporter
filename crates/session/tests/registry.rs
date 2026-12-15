@@ -78,6 +78,7 @@ fn user_table_replaces_whole_record() {
             state_env: None,
             state_args: Vec::new(),
             env: Vec::new(),
+            read_only: None,
         }
     );
     assert_eq!(
@@ -100,6 +101,7 @@ fn fourth_source_registers_by_toml() {
             state_env: None,
             state_args: Vec::new(),
             env: Vec::new(),
+            read_only: None,
         }
     );
 }
@@ -1477,6 +1479,10 @@ fn the_read_only_table_qualifies_only_its_rows() {
         disabled: false,
         read_only: true,
         binds: vec![binding.clone()],
+        fallback_on: Vec::new(),
+        idle_ttl_secs: None,
+        max_rounds: None,
+        window_secs: None,
     };
     assert!(!read_only.binding_is_qualified(&binding));
     assert!(!read_only.eligible());
@@ -1551,6 +1557,10 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         disabled: false,
         read_only: true,
         binds: vec![qualified.clone()],
+        fallback_on: Vec::new(),
+        idle_ttl_secs: None,
+        max_rounds: None,
+        window_secs: None,
     };
     assert!(read_only.binding_is_qualified(&qualified));
     assert!(read_only.eligible());
@@ -1737,4 +1747,163 @@ body = "/roles/z-review-arch.md"
     assert!(arch.read_only);
     assert!(arch.binding_is_qualified(&arch.binds[0]));
     assert!(arch.eligible());
+}
+
+#[test]
+fn drop_ins_merge_and_disable_packaged_sources() {
+    use session::registry::{DuplicateReviewPolicy, FallbackTrigger};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let conf_d = dir.path().join("conf.d");
+    fs::create_dir(&conf_d).unwrap();
+    fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let base = dir.path().join("config.toml");
+    fs::write(
+        &base,
+        r#"[limits]
+max_sessions = 16
+review_idle_ttl_secs = 1800
+
+[budgets]
+review_max_rounds = 3
+review_window_secs = 7200
+duplicate_open_review = "reject"
+
+[controllers]
+known = ["agy", "codex", "dsh"]
+[controllers.aliases]
+my-ctrl = "dsh"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let s10 = conf_d.join("10-sources.toml");
+    fs::write(
+        &s10,
+        r#"[sources.omp]
+disabled = true
+
+[sources.fx]
+command = "/usr/bin/fx-worker"
+args = []
+[sources.fx.read_only]
+required = [{ id = "mode", value = "plan" }]
+allowed_extra = ["model", "role"]
+allows_body = true
+allow_env = true
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&s10, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let s20 = conf_d.join("20-agents.toml");
+    fs::write(
+        &s20,
+        r#"[[agent]]
+name = "review-arch"
+description = "Arch reviewer"
+read_only = true
+fallback_on = ["start_failed", "worker_error", "timeout"]
+idle_ttl_secs = 900
+max_rounds = 2
+window_secs = 3600
+
+[[agent.bind]]
+source = "fx"
+set = [{ id = "mode", value = "plan" }, { id = "model", value = "glm-5" }]
+env = { FX_WORKER_STEP_LIMIT = "40" }
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&s20, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let owner = fs::metadata(dir.path()).unwrap().uid();
+    let reg = Registry::load(&base, owner).expect("drop-ins load cleanly");
+    assert!(reg.source("omp").is_err(), "disabled packaged source removed");
+    assert!(reg.source("fx").is_ok());
+    assert_eq!(reg.limits().max_sessions, Some(16));
+    assert_eq!(reg.limits().review_idle_ttl_secs, Some(1800));
+    assert_eq!(reg.budgets().review_max_rounds, Some(3));
+    assert_eq!(
+        reg.budgets().duplicate_open_review,
+        Some(DuplicateReviewPolicy::Reject)
+    );
+    assert_eq!(
+        reg.controllers().unwrap().aliases.get("my-ctrl").map(String::as_str),
+        Some("dsh")
+    );
+
+    let agent = reg.agent("review-arch").unwrap();
+    assert!(reg.binding_is_qualified(agent, &agent.binds[0]));
+    assert!(reg.agent_eligible(agent));
+    assert_eq!(
+        agent.fallback_on,
+        vec![
+            FallbackTrigger::StartFailed,
+            FallbackTrigger::WorkerError,
+            FallbackTrigger::Timeout,
+        ]
+    );
+    assert_eq!(agent.idle_ttl_secs, Some(900));
+    assert_eq!(agent.max_rounds, Some(2));
+    assert_eq!(agent.window_secs, Some(3600));
+}
+
+#[test]
+fn drop_ins_reject_symlinks_writable_and_duplicate_agents() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let conf_d = dir.path().join("conf.d");
+    fs::create_dir(&conf_d).unwrap();
+    fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = fs::metadata(dir.path()).unwrap().uid();
+
+    let base = dir.path().join("config.toml");
+    fs::write(
+        &base,
+        "[[agent]]\nname = \"coder\"\ndescription = \"base\"\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"coder\" }]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Duplicate agent across base and drop-in is refused.
+    let dup = conf_d.join("20-dup.toml");
+    fs::write(
+        &dup,
+        "[[agent]]\nname = \"coder\"\ndescription = \"dup\"\n[[agent.bind]]\nsource = \"dsh\"\nset = [{ id = \"role\", value = \"coder\" }]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&dup, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        Registry::load(&base, owner),
+        Err(RegistryError::Invalid { .. })
+    ));
+    fs::remove_file(&dup).unwrap();
+
+    // Group-writable drop-in is refused.
+    let bad_perm = conf_d.join("30-perm.toml");
+    fs::write(&bad_perm, "").unwrap();
+    fs::set_permissions(&bad_perm, fs::Permissions::from_mode(0o660)).unwrap();
+    assert!(matches!(
+        Registry::load(&base, owner),
+        Err(RegistryError::Untrusted { .. })
+    ));
+    fs::remove_file(&bad_perm).unwrap();
+
+    // Symlink inside conf.d is refused.
+    let target = dir.path().join("outside.toml");
+    fs::write(&target, "").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = conf_d.join("40-link.toml");
+    symlink(&target, &link).unwrap();
+    assert!(matches!(
+        Registry::load(&base, owner),
+        Err(RegistryError::Untrusted { .. })
+    ));
 }

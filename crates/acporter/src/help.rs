@@ -21,6 +21,7 @@ Sessions:
 
 Setup and service:
   config   Check a registry configuration offline.
+  reload   Reload the running daemon registry without dropping sessions.
   setup    Print registration steps or verify a parent host.
   daemon   Run the daemon that owns the sessions and the socket.
   install  Install a tagged release binary and its user unit.
@@ -41,7 +42,7 @@ Options:
   -h, --help  Show this page; 'acporter help COMMAND' shows one command.
   --version   Print the version and exit.
   --json      Force machine output for spawn, send, status, close,
-              agents, config, telemetry, history, events.
+              agents, config, reload, telemetry, history, events.
 
 Next steps:
   acporter setup codex
@@ -57,7 +58,7 @@ pub(crate) const MISSING: &str = "missing command. Run 'acporter --help'.";
 /// `acporter:` body when the global machine-output prefix aims at a
 /// command without machine output, or at nothing.
 pub(crate) const JSON_SCOPE: &str =
-    "--json applies only to spawn, send, status, close, agents, config, telemetry, history, events. Run 'acporter --help'.";
+    "--json applies only to spawn, send, status, close, agents, config, reload, telemetry, history, events. Run 'acporter --help'.";
 
 /// `acporter:` body for a repeated global machine-output prefix.
 pub(crate) const JSON_REPEATED: &str = "--json given more than once. Run 'acporter --help'.";
@@ -68,7 +69,7 @@ struct Command {
     body: &'static str,
 }
 
-const COMMANDS: [Command; 18] = [
+const COMMANDS: [Command; 19] = [
     Command {
         name: "daemon",
         synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
@@ -325,7 +326,8 @@ packaged defaults. An explicit file must be a trusted registry:
 owned by this user and not writable by group or others, in a
 directory under the same rule.
 
-  --file <PATH>  Check this file instead of the user registry.
+  --file <PATH>         Check this file instead of the user registry.
+  --drop-in-dir <DIR>   Check drop-ins from DIR instead of sibling conf.d.
 
 Machine output:
 'acporter --json config check [--file PATH]' prints one compact
@@ -338,6 +340,17 @@ its user service's PATH.
 Example:
   acporter config check
   acporter --json config check --file ./candidate.toml",
+    },
+    Command {
+        name: "reload",
+        synopsis: "acporter reload",
+        body: "Reload the running daemon registry and conf.d drop-ins without
+disrupting active sessions. Invalid configuration is rejected and
+the live configuration stays intact.
+
+Example:
+  acporter reload
+  acporter --json reload",
     },
     Command {
         name: "install",

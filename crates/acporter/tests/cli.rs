@@ -513,7 +513,7 @@ fn the_global_json_prefix_dispatches_the_session_command() {
 
 #[test]
 fn the_global_json_prefix_stays_scoped() {
-    let scope = "acporter: --json applies only to spawn, send, status, close, agents, config, telemetry, history, events. Run 'acporter --help'.\n";
+    let scope = "acporter: --json applies only to spawn, send, status, close, agents, config, reload, telemetry, history, events. Run 'acporter --help'.\n";
     for args in [
         vec!["--json"],
         vec!["--json", "help"],
@@ -2255,7 +2255,7 @@ fn config_check_help_forms() {
         "{root}"
     );
     assert!(
-        root.contains("agents, config, telemetry, history, events"),
+        root.contains("agents, config, reload, telemetry, history, events"),
         "{root}"
     );
 }

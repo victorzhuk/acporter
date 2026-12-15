@@ -57,12 +57,98 @@ const FLEET_DESCRIPTION_SHAPE: &str = "1 to 1024 characters";
 const FLEET_LIST_SHAPE: &str = "an array of at most 128 unique names";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlyRule {
+    pub required: Vec<(String, Pick)>,
+    pub allowed_extra: Vec<String>,
+    pub allows_body: bool,
+    pub allow_env: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FallbackTrigger {
+    StartFailed,
+    WorkerError,
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateReviewPolicy {
+    Reject,
+    Allow,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryLimits {
+    pub max_sessions: Option<usize>,
+    pub max_per_workspace: Option<usize>,
+    pub idle_ttl_secs: Option<u64>,
+    pub review_idle_ttl_secs: Option<u64>,
+    pub turn_timeout_secs: Option<u64>,
+    pub start_timeout_secs: Option<u64>,
+    pub max_prompt_bytes: Option<usize>,
+}
+
+impl RegistryLimits {
+    fn merge(&mut self, other: Self) {
+        if other.max_sessions.is_some() {
+            self.max_sessions = other.max_sessions;
+        }
+        if other.max_per_workspace.is_some() {
+            self.max_per_workspace = other.max_per_workspace;
+        }
+        if other.idle_ttl_secs.is_some() {
+            self.idle_ttl_secs = other.idle_ttl_secs;
+        }
+        if other.review_idle_ttl_secs.is_some() {
+            self.review_idle_ttl_secs = other.review_idle_ttl_secs;
+        }
+        if other.turn_timeout_secs.is_some() {
+            self.turn_timeout_secs = other.turn_timeout_secs;
+        }
+        if other.start_timeout_secs.is_some() {
+            self.start_timeout_secs = other.start_timeout_secs;
+        }
+        if other.max_prompt_bytes.is_some() {
+            self.max_prompt_bytes = other.max_prompt_bytes;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryBudgets {
+    pub review_max_rounds: Option<usize>,
+    pub review_window_secs: Option<u64>,
+    pub duplicate_open_review: Option<DuplicateReviewPolicy>,
+}
+
+impl RegistryBudgets {
+    fn merge(&mut self, other: Self) {
+        if other.review_max_rounds.is_some() {
+            self.review_max_rounds = other.review_max_rounds;
+        }
+        if other.review_window_secs.is_some() {
+            self.review_window_secs = other.review_window_secs;
+        }
+        if other.duplicate_open_review.is_some() {
+            self.duplicate_open_review = other.duplicate_open_review;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControllerConfig {
+    pub known: Option<Vec<String>>,
+    pub aliases: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     pub command: String,
     pub args: Vec<String>,
     pub state_env: Option<String>,
     pub state_args: Vec<String>,
     pub env: Vec<String>,
+    pub read_only: Option<ReadOnlyRule>,
 }
 
 /// How one config selection is advertised: an exact display name or an
@@ -97,6 +183,10 @@ pub struct Agent {
     pub disabled: bool,
     pub read_only: bool,
     pub binds: Vec<Binding>,
+    pub fallback_on: Vec<FallbackTrigger>,
+    pub idle_ttl_secs: Option<u64>,
+    pub max_rounds: Option<usize>,
+    pub window_secs: Option<u64>,
 }
 
 impl Agent {
@@ -198,6 +288,22 @@ fn row_matches_set(row: &QualifiedReadOnly, source: &str, set: &[Selection]) -> 
     })
 }
 
+fn rule_matches_set(rule: &ReadOnlyRule, set: &[Selection]) -> bool {
+    let has_required = rule.required.iter().all(|(req_id, req_pick)| {
+        set.iter()
+            .any(|selection| selection.id == *req_id && selection.pick == *req_pick)
+    });
+    if !has_required {
+        return false;
+    }
+    set.iter().all(|selection| {
+        rule.required
+            .iter()
+            .any(|(req_id, _)| selection.id == *req_id)
+            || rule.allowed_extra.iter().any(|id| id == &selection.id)
+    })
+}
+
 /// Whether `set` is one of the `QUALIFIED_READ_ONLY` rows for `source`.
 pub fn qualified_read_only(source: &str, set: &[Selection]) -> bool {
     selection_ids_distinct(set)
@@ -246,6 +352,9 @@ pub struct Registry {
     telemetry: Telemetry,
     agents: BTreeMap<String, Agent>,
     fleets: BTreeMap<String, Fleet>,
+    limits: RegistryLimits,
+    budgets: RegistryBudgets,
+    controllers: Option<ControllerConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -351,83 +460,168 @@ pub enum Untrusted {
 }
 
 impl Registry {
-    /// Packaged profiles, then the user registry at `path` when the file exists.
+    /// Packaged profiles, then the user registry at `path` and any sibling
+    /// `conf.d/*.toml` drop-ins when present.
     pub fn load(path: &Path, owner: u32) -> Result<Registry, RegistryError> {
+        let drop_in_dir = path
+            .file_name()
+            .and_then(|_| path.parent())
+            .map(|parent| parent.join("conf.d"));
+        Self::load_with_drop_ins(path, drop_in_dir.as_deref(), owner)
+    }
+
+    /// Packaged profiles, then `path` (if present), then lexicographically
+    /// sorted `*.toml` drop-ins under `drop_in_dir` (if present).
+    pub fn load_with_drop_ins(
+        path: &Path,
+        drop_in_dir: Option<&Path>,
+        owner: u32,
+    ) -> Result<Registry, RegistryError> {
         let mut sources = packaged()?;
         let mut telemetry = Telemetry::default();
-        let mut agents = BTreeMap::new();
-        let mut fleets = BTreeMap::new();
+        let mut limits = RegistryLimits::default();
+        let mut budgets = RegistryBudgets::default();
+        let mut controllers: Option<ControllerConfig> = None;
+        let mut staged_agents: Vec<(PathBuf, Agent)> = Vec::new();
+        let mut seen_agents: BTreeSet<String> = BTreeSet::new();
+        let mut staged_fleets: BTreeMap<String, (PathBuf, Fleet)> = BTreeMap::new();
+
+        let mut files = Vec::new();
         if let Some(real) = trust(path, owner)? {
-            let text = fs::read_to_string(&real).map_err(|source| RegistryError::Io {
-                path: real.clone(),
+            files.push(real);
+        }
+        if let Some(dir) = drop_in_dir {
+            files.extend(trusted_drop_ins(dir, owner)?);
+        }
+
+        for file in files {
+            let text = fs::read_to_string(&file).map_err(|source| RegistryError::Io {
+                path: file.clone(),
                 source,
             })?;
-            let (parsed, parsed_telemetry, parsed_agents, parsed_fleets) = parse(&text, &real)?;
-            sources.extend(parsed);
-            if let Some(parsed_telemetry) = parsed_telemetry {
+            let doc = parse_doc(&text, &file)?;
+            for (name, patch) in doc.sources {
+                match patch {
+                    SourcePatch::Disabled => {
+                        sources.remove(&name);
+                    }
+                    SourcePatch::Enabled(source) => {
+                        sources.insert(name, source);
+                    }
+                }
+            }
+            if let Some(parsed_telemetry) = doc.telemetry {
                 telemetry = parsed_telemetry;
             }
-            for agent in parsed_agents {
-                for (index, binding) in agent.binds.iter().enumerate() {
-                    let Some(source) = sources.get(&binding.source) else {
-                        return Err(RegistryError::Invalid {
-                            path: real.clone(),
-                            reason: Invalid::Bind {
-                                agent: agent.name.clone(),
-                                source: binding.source.clone(),
-                            },
-                        });
-                    };
-                    if let Some(name) = binding
-                        .env
-                        .as_ref()
-                        .and_then(|env| env.keys().find(|name| reserved_env(name, source)))
-                    {
-                        return Err(RegistryError::Invalid {
-                            path: real.clone(),
-                            reason: Invalid::ReservedBindingEnv {
-                                agent: agent.name.clone(),
-                                index: index + 1,
-                                name: (*name).clone(),
-                            },
-                        });
-                    }
-                }
-                agents.insert(agent.name.clone(), agent);
+            if let Some(parsed_limits) = doc.limits {
+                limits.merge(parsed_limits);
             }
-            for (name, fleet) in parsed_fleets {
-                for agent_name in fleet.agents.iter().flatten() {
-                    if !agents.contains_key(agent_name) {
-                        return Err(RegistryError::Invalid {
-                            path: real.clone(),
-                            reason: Invalid::Member {
-                                fleet: name.clone(),
-                                kind: "agent",
-                                name: agent_name.clone(),
-                            },
-                        });
-                    }
+            if let Some(parsed_budgets) = doc.budgets {
+                budgets.merge(parsed_budgets);
+            }
+            if let Some(parsed_controllers) = doc.controllers {
+                let entry = controllers.get_or_insert_with(ControllerConfig::default);
+                if parsed_controllers.known.is_some() {
+                    entry.known = parsed_controllers.known;
                 }
-                for source_name in fleet.sources.iter().flatten() {
-                    if !sources.contains_key(source_name) {
-                        return Err(RegistryError::Invalid {
-                            path: real.clone(),
-                            reason: Invalid::Member {
-                                fleet: name.clone(),
-                                kind: "source",
-                                name: source_name.clone(),
-                            },
-                        });
-                    }
+                entry.aliases.extend(parsed_controllers.aliases);
+            }
+            for agent in doc.agents {
+                if !seen_agents.insert(agent.name.clone()) {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: invalid_shape(
+                            &format!("agent `{}`: `name`", agent.name),
+                            AGENT_NAME_SHAPE,
+                        ),
+                    });
                 }
-                fleets.insert(name, fleet);
+                if staged_agents.len() >= AGENT_CAP {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: invalid_shape("`agent`", AGENT_LIST_SHAPE),
+                    });
+                }
+                staged_agents.push((file.clone(), agent));
+            }
+            for (name, fleet) in doc.fleets {
+                if !staged_fleets.contains_key(&name) && staged_fleets.len() >= FLEET_CAP {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: invalid_shape("`fleets`", FLEET_TABLE_SHAPE),
+                    });
+                }
+                staged_fleets.insert(name, (file.clone(), fleet));
             }
         }
+
+        let mut agents = BTreeMap::new();
+        for (file, agent) in staged_agents {
+            for (index, binding) in agent.binds.iter().enumerate() {
+                let Some(source) = sources.get(&binding.source) else {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: Invalid::Bind {
+                            agent: agent.name.clone(),
+                            source: binding.source.clone(),
+                        },
+                    });
+                };
+                if let Some(name) = binding
+                    .env
+                    .as_ref()
+                    .and_then(|env| env.keys().find(|name| reserved_env(name, source)))
+                {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: Invalid::ReservedBindingEnv {
+                            agent: agent.name.clone(),
+                            index: index + 1,
+                            name: (*name).clone(),
+                        },
+                    });
+                }
+            }
+            agents.insert(agent.name.clone(), agent);
+        }
+
+        let mut fleets = BTreeMap::new();
+        for (name, (file, fleet)) in staged_fleets {
+            for agent_name in fleet.agents.iter().flatten() {
+                if !agents.contains_key(agent_name) {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: Invalid::Member {
+                            fleet: name.clone(),
+                            kind: "agent",
+                            name: agent_name.clone(),
+                        },
+                    });
+                }
+            }
+            for source_name in fleet.sources.iter().flatten() {
+                if !sources.contains_key(source_name) {
+                    return Err(RegistryError::Invalid {
+                        path: file.clone(),
+                        reason: Invalid::Member {
+                            fleet: name.clone(),
+                            kind: "source",
+                            name: source_name.clone(),
+                        },
+                    });
+                }
+            }
+            fleets.insert(name, fleet);
+        }
+
         Ok(Registry {
             sources,
             telemetry,
             agents,
             fleets,
+            limits,
+            budgets,
+            controllers,
         })
     }
 
@@ -497,6 +691,52 @@ impl Registry {
             .iter()
             .map(|(name, fleet)| (name.as_str(), fleet))
     }
+
+    /// Optional `[limits]` overrides from the registry.
+    pub fn limits(&self) -> &RegistryLimits {
+        &self.limits
+    }
+
+    /// Optional `[budgets]` overrides from the registry.
+    pub fn budgets(&self) -> &RegistryBudgets {
+        &self.budgets
+    }
+
+    /// Optional `[controllers]` overrides from the registry.
+    pub fn controllers(&self) -> Option<&ControllerConfig> {
+        self.controllers.as_ref()
+    }
+
+    /// Whether `binding` satisfies `agent.read_only`, honoring
+    /// `[sources.<name>.read_only]` first and falling back to
+    /// `QUALIFIED_READ_ONLY` when no per-source rule is configured.
+    pub fn binding_is_qualified(&self, agent: &Agent, binding: &Binding) -> bool {
+        if !agent.read_only {
+            return true;
+        }
+        if !selection_ids_distinct(&binding.set) {
+            return false;
+        }
+        if let Some(rule) = self
+            .sources
+            .get(&binding.source)
+            .and_then(|source| source.read_only.as_ref())
+        {
+            return (rule.allow_env || binding.env.as_ref().is_none_or(BTreeMap::is_empty))
+                && (binding.body.is_none() || rule.allows_body)
+                && rule_matches_set(rule, &binding.set);
+        }
+        agent.binding_is_qualified(binding)
+    }
+
+    /// Enabled with at least one binding qualified under this registry.
+    pub fn agent_eligible(&self, agent: &Agent) -> bool {
+        !agent.disabled
+            && agent
+                .binds
+                .iter()
+                .any(|binding| self.binding_is_qualified(agent, binding))
+    }
 }
 
 fn shorten(name: &str) -> String {
@@ -517,9 +757,9 @@ fn packaged() -> Result<BTreeMap<String, Source>, RegistryError> {
 
 fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, RegistryError> {
     let path = PathBuf::from(format!("crates/session/profiles/{name}.toml"));
-    let (parsed, telemetry, agents, fleets) = parse(text, &path)?;
-    debug_assert!(telemetry.is_none(), "a packaged profile sets telemetry");
-    if !fleets.is_empty() {
+    let doc = parse_doc(text, &path)?;
+    debug_assert!(doc.telemetry.is_none(), "a packaged profile sets telemetry");
+    if !doc.fleets.is_empty() {
         return Err(RegistryError::Invalid {
             path: path.clone(),
             reason: Invalid::Shape {
@@ -528,7 +768,7 @@ fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, 
             },
         });
     }
-    if !agents.is_empty() {
+    if !doc.agents.is_empty() {
         return Err(RegistryError::Invalid {
             path,
             reason: Invalid::Shape {
@@ -537,9 +777,31 @@ fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, 
             },
         });
     }
-    Ok(parsed)
+    let mut out = BTreeMap::new();
+    for (source_name, patch) in doc.sources {
+        if let SourcePatch::Enabled(source) = patch {
+            out.insert(source_name, source);
+        }
+    }
+    Ok(out)
 }
 
+enum SourcePatch {
+    Enabled(Source),
+    Disabled,
+}
+
+struct ParsedDoc {
+    sources: BTreeMap<String, SourcePatch>,
+    telemetry: Option<Telemetry>,
+    agents: Vec<Agent>,
+    fleets: BTreeMap<String, Fleet>,
+    limits: Option<RegistryLimits>,
+    budgets: Option<RegistryBudgets>,
+    controllers: Option<ControllerConfig>,
+}
+
+#[cfg(test)]
 type Parsed = (
     BTreeMap<String, Source>,
     Option<Telemetry>,
@@ -547,7 +809,21 @@ type Parsed = (
     BTreeMap<String, Fleet>,
 );
 
+#[cfg(test)]
 fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
+    let doc = parse_doc(text, path)?;
+    let sources = doc
+        .sources
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            SourcePatch::Enabled(s) => Some((k, s)),
+            SourcePatch::Disabled => None,
+        })
+        .collect();
+    Ok((sources, doc.telemetry, doc.agents, doc.fleets))
+}
+
+fn parse_doc(text: &str, path: &Path) -> Result<ParsedDoc, RegistryError> {
     let invalid = |reason| RegistryError::Invalid {
         path: path.to_path_buf(),
         reason,
@@ -564,7 +840,10 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         }
     };
     for key in table.keys() {
-        if key != "sources" && key != "telemetry" && key != "agent" && key != "fleets" {
+        if !matches!(
+            key.as_str(),
+            "sources" | "telemetry" | "agent" | "fleets" | "limits" | "budgets" | "controllers"
+        ) {
             return Err(invalid(Invalid::Setting { key: key.clone() }));
         }
     }
@@ -574,6 +853,36 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         Some(_) => {
             return Err(invalid(Invalid::Shape {
                 subject: "`telemetry`".to_owned(),
+                expected: "a table",
+            }));
+        }
+    };
+    let limits = match table.get("limits") {
+        None => None,
+        Some(toml::Value::Table(entries)) => Some(limits_table(entries).map_err(invalid)?),
+        Some(_) => {
+            return Err(invalid(Invalid::Shape {
+                subject: "`limits`".to_owned(),
+                expected: "a table",
+            }));
+        }
+    };
+    let budgets = match table.get("budgets") {
+        None => None,
+        Some(toml::Value::Table(entries)) => Some(budgets_table(entries).map_err(invalid)?),
+        Some(_) => {
+            return Err(invalid(Invalid::Shape {
+                subject: "`budgets`".to_owned(),
+                expected: "a table",
+            }));
+        }
+    };
+    let controllers = match table.get("controllers") {
+        None => None,
+        Some(toml::Value::Table(entries)) => Some(controllers_table(entries).map_err(invalid)?),
+        Some(_) => {
+            return Err(invalid(Invalid::Shape {
+                subject: "`controllers`".to_owned(),
                 expected: "a table",
             }));
         }
@@ -593,7 +902,17 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         }
     };
     let sources = match table.get("sources") {
-        None => return Ok((BTreeMap::new(), telemetry, agents, fleets)),
+        None => {
+            return Ok(ParsedDoc {
+                sources: BTreeMap::new(),
+                telemetry,
+                agents,
+                fleets,
+                limits,
+                budgets,
+                controllers,
+            });
+        }
         Some(toml::Value::Table(sources)) => sources,
         Some(_) => {
             return Err(invalid(Invalid::Shape {
@@ -619,7 +938,164 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
         let source = record(name, record_table).map_err(invalid)?;
         records.insert(name.clone(), source);
     }
-    Ok((records, telemetry, agents, fleets))
+    Ok(ParsedDoc {
+        sources: records,
+        telemetry,
+        agents,
+        fleets,
+        limits,
+        budgets,
+        controllers,
+    })
+}
+
+fn positive_usize(value: &toml::Value, subject: &str, max: usize) -> Result<usize, Invalid> {
+    match value.as_integer() {
+        Some(n) if n >= 1 && (n as usize) <= max => Ok(n as usize),
+        _ => Err(invalid_shape(subject, "a positive integer within bounds")),
+    }
+}
+
+fn positive_u64(value: &toml::Value, subject: &str, max: u64) -> Result<u64, Invalid> {
+    match value.as_integer() {
+        Some(n) if n >= 1 && (n as u64) <= max => Ok(n as u64),
+        _ => Err(invalid_shape(subject, "a positive integer within bounds")),
+    }
+}
+
+fn limits_table(table: &toml::Table) -> Result<RegistryLimits, Invalid> {
+    let mut limits = RegistryLimits::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "max_sessions" => {
+                limits.max_sessions = Some(positive_usize(value, "`limits.max_sessions`", 256)?);
+            }
+            "max_per_workspace" => {
+                limits.max_per_workspace =
+                    Some(positive_usize(value, "`limits.max_per_workspace`", 256)?);
+            }
+            "idle_ttl_secs" => {
+                limits.idle_ttl_secs = Some(positive_u64(value, "`limits.idle_ttl_secs`", 86_400)?);
+            }
+            "review_idle_ttl_secs" => {
+                limits.review_idle_ttl_secs = Some(positive_u64(
+                    value,
+                    "`limits.review_idle_ttl_secs`",
+                    86_400,
+                )?);
+            }
+            "turn_timeout_secs" => {
+                limits.turn_timeout_secs =
+                    Some(positive_u64(value, "`limits.turn_timeout_secs`", 86_400)?);
+            }
+            "start_timeout_secs" => {
+                limits.start_timeout_secs =
+                    Some(positive_u64(value, "`limits.start_timeout_secs`", 3_600)?);
+            }
+            "max_prompt_bytes" => {
+                limits.max_prompt_bytes = Some(positive_usize(
+                    value,
+                    "`limits.max_prompt_bytes`",
+                    64 * 1024 * 1024,
+                )?);
+            }
+            other => {
+                return Err(Invalid::Setting {
+                    key: format!("limits.{other}"),
+                });
+            }
+        }
+    }
+    Ok(limits)
+}
+
+fn budgets_table(table: &toml::Table) -> Result<RegistryBudgets, Invalid> {
+    let mut budgets = RegistryBudgets::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "review_max_rounds" => {
+                budgets.review_max_rounds =
+                    Some(positive_usize(value, "`budgets.review_max_rounds`", 100)?);
+            }
+            "review_window_secs" => {
+                budgets.review_window_secs =
+                    Some(positive_u64(value, "`budgets.review_window_secs`", 86_400)?);
+            }
+            "duplicate_open_review" => match value.as_str() {
+                Some("reject") => budgets.duplicate_open_review = Some(DuplicateReviewPolicy::Reject),
+                Some("allow") => budgets.duplicate_open_review = Some(DuplicateReviewPolicy::Allow),
+                _ => {
+                    return Err(invalid_shape(
+                        "`budgets.duplicate_open_review`",
+                        "\"reject\" or \"allow\"",
+                    ));
+                }
+            },
+            other => {
+                return Err(Invalid::Setting {
+                    key: format!("budgets.{other}"),
+                });
+            }
+        }
+    }
+    Ok(budgets)
+}
+
+fn controllers_table(table: &toml::Table) -> Result<ControllerConfig, Invalid> {
+    let mut cfg = ControllerConfig::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "known" => {
+                let list = strings(value)
+                    .filter(|list| {
+                        list.len() <= 64
+                            && list
+                                .iter()
+                                .all(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    })
+                    .ok_or_else(|| {
+                        invalid_shape("`controllers.known`", "an array of at most 64 host names")
+                    })?;
+                cfg.known = Some(list.into_iter().map(|s| s.to_lowercase()).collect());
+            }
+            "aliases" => {
+                let Some(map) = value.as_table() else {
+                    return Err(invalid_shape("`controllers.aliases`", "a table"));
+                };
+                if map.len() > 64 {
+                    return Err(invalid_shape(
+                        "`controllers.aliases`",
+                        "a table of at most 64 entries",
+                    ));
+                }
+                for (alias, target) in map {
+                    let Some(target) = target
+                        .as_str()
+                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    else {
+                        return Err(invalid_shape(
+                            "`controllers.aliases`",
+                            "a table mapping non-empty host names to non-empty host names",
+                        ));
+                    };
+                    if alias.is_empty() || alias.chars().any(char::is_control) {
+                        return Err(invalid_shape(
+                            "`controllers.aliases`",
+                            "a table mapping non-empty host names to non-empty host names",
+                        ));
+                    }
+                    cfg.aliases
+                        .insert(alias.to_lowercase(), target.to_lowercase());
+                }
+            }
+            other => {
+                return Err(Invalid::Setting {
+                    key: format!("controllers.{other}"),
+                });
+            }
+        }
+    }
+    Ok(cfg)
 }
 
 fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, Fleet>, Invalid> {
@@ -890,13 +1366,116 @@ fn strings(value: &toml::Value) -> Option<Vec<String>> {
         .collect()
 }
 
-fn record(name: &str, table: &toml::Table) -> Result<Source, Invalid> {
+fn read_only_rule(name: &str, table: &toml::Table) -> Result<ReadOnlyRule, Invalid> {
     for key in table.keys() {
         if !matches!(
             key.as_str(),
-            "command" | "args" | "state_env" | "state_args" | "env"
+            "required" | "allowed_extra" | "allows_body" | "allow_env"
+        ) {
+            return Err(Invalid::Setting {
+                key: format!("sources.{name}.read_only.{key}"),
+            });
+        }
+    }
+    let req_array = table
+        .get("required")
+        .and_then(toml::Value::as_array)
+        .filter(|list| !list.is_empty() && list.len() <= AGENT_SET_CAP && list.iter().all(toml::Value::is_table))
+        .ok_or_else(|| {
+            shape(
+                name,
+                "read_only.required",
+                "a non-empty array of selection tables",
+            )
+        })?;
+    let mut required = Vec::with_capacity(req_array.len());
+    let mut seen_ids = BTreeSet::new();
+    for item in req_array {
+        let entry = item.as_table().expect("checked above");
+        for key in entry.keys() {
+            if !matches!(key.as_str(), "id" | "name" | "value") {
+                return Err(Invalid::Setting {
+                    key: format!("sources.{name}.read_only.required.{key}"),
+                });
+            }
+        }
+        let id = match entry.get("id").and_then(toml::Value::as_str) {
+            Some(id) if valid_selection_id(id) && seen_ids.insert(id.to_owned()) => id.to_owned(),
+            _ => {
+                return Err(shape(
+                    name,
+                    "read_only.required",
+                    "entries with distinct valid `id`",
+                ));
+            }
+        };
+        let pick = match (entry.contains_key("name"), entry.contains_key("value")) {
+            (true, false) => match entry.get("name").and_then(toml::Value::as_str) {
+                Some(text) if valid_bounded(text, AGENT_ENTRY_CAP) => Pick::Name(text.to_owned()),
+                _ => return Err(shape(name, "read_only.required", SELECTION_ENTRY_SHAPE)),
+            },
+            (false, true) => match entry.get("value").and_then(toml::Value::as_str) {
+                Some(text) if valid_bounded(text, AGENT_ENTRY_CAP) => Pick::Value(text.to_owned()),
+                _ => return Err(shape(name, "read_only.required", SELECTION_ENTRY_SHAPE)),
+            },
+            _ => return Err(shape(name, "read_only.required", SELECTION_ENTRY_SHAPE)),
+        };
+        required.push((id, pick));
+    }
+    let allowed_extra = match table.get("allowed_extra") {
+        None => Vec::new(),
+        Some(value) => strings(value)
+            .filter(|list| list.len() <= AGENT_SET_CAP && list.iter().all(|id| valid_selection_id(id)))
+            .ok_or_else(|| {
+                shape(
+                    name,
+                    "read_only.allowed_extra",
+                    "an array of valid selection ids",
+                )
+            })?,
+    };
+    let allows_body = match table.get("allows_body") {
+        None => true,
+        Some(toml::Value::Boolean(v)) => *v,
+        Some(_) => return Err(shape(name, "read_only.allows_body", "a boolean")),
+    };
+    let allow_env = match table.get("allow_env") {
+        None => false,
+        Some(toml::Value::Boolean(v)) => *v,
+        Some(_) => return Err(shape(name, "read_only.allow_env", "a boolean")),
+    };
+    Ok(ReadOnlyRule {
+        required,
+        allowed_extra,
+        allows_body,
+        allow_env,
+    })
+}
+
+fn record(name: &str, table: &toml::Table) -> Result<SourcePatch, Invalid> {
+    for key in table.keys() {
+        if !matches!(
+            key.as_str(),
+            "command" | "args" | "state_env" | "state_args" | "env" | "disabled" | "read_only"
         ) {
             return Err(Invalid::Setting { key: key.clone() });
+        }
+    }
+
+    if let Some(disabled) = table.get("disabled") {
+        match disabled.as_bool() {
+            Some(true) => {
+                if table.len() > 1 {
+                    return Err(shape(
+                        name,
+                        "disabled",
+                        "the only key when disabling a source",
+                    ));
+                }
+                return Ok(SourcePatch::Disabled);
+            }
+            Some(false) => {}
+            None => return Err(shape(name, "disabled", "a boolean")),
         }
     }
 
@@ -950,6 +1529,12 @@ fn record(name: &str, table: &toml::Table) -> Result<Source, Invalid> {
         }
     };
 
+    let read_only = match table.get("read_only") {
+        None => None,
+        Some(toml::Value::Table(ro_table)) => Some(read_only_rule(name, ro_table)?),
+        Some(_) => return Err(shape(name, "read_only", "a table")),
+    };
+
     if let Some(variable) = &state_env {
         if env.contains(variable) {
             return Err(Invalid::Shape {
@@ -964,13 +1549,14 @@ fn record(name: &str, table: &toml::Table) -> Result<Source, Invalid> {
         }
     }
 
-    Ok(Source {
+    Ok(SourcePatch::Enabled(Source {
         command,
         args,
         state_env,
         state_args,
         env,
-    })
+        read_only,
+    }))
 }
 
 fn agents(value: &toml::Value) -> Result<Vec<Agent>, Invalid> {
@@ -990,7 +1576,15 @@ fn agent_record(index: usize, earlier: &[Agent], table: &toml::Table) -> Result<
     for key in table.keys() {
         if !matches!(
             key.as_str(),
-            "name" | "description" | "disabled" | "read_only" | "bind"
+            "name"
+                | "description"
+                | "disabled"
+                | "read_only"
+                | "bind"
+                | "fallback_on"
+                | "idle_ttl_secs"
+                | "max_rounds"
+                | "window_secs"
         ) {
             return Err(Invalid::Setting {
                 key: format!("agent.{key}"),
@@ -1025,6 +1619,59 @@ fn agent_record(index: usize, earlier: &[Agent], table: &toml::Table) -> Result<
     };
     let disabled = agent_flag(table, "disabled", &label)?;
     let read_only = agent_flag(table, "read_only", &label)?;
+    let fallback_on = match table.get("fallback_on") {
+        None => Vec::new(),
+        Some(value) => {
+            let items = strings(value).ok_or_else(|| {
+                invalid_shape(
+                    &format!("{label}: `fallback_on`"),
+                    "an array of \"start_failed\", \"worker_error\", or \"timeout\"",
+                )
+            })?;
+            let mut triggers = Vec::with_capacity(items.len());
+            for item in items {
+                let trigger = match item.as_str() {
+                    "start_failed" => FallbackTrigger::StartFailed,
+                    "worker_error" => FallbackTrigger::WorkerError,
+                    "timeout" => FallbackTrigger::Timeout,
+                    _ => {
+                        return Err(invalid_shape(
+                            &format!("{label}: `fallback_on`"),
+                            "an array of \"start_failed\", \"worker_error\", or \"timeout\"",
+                        ));
+                    }
+                };
+                if !triggers.contains(&trigger) {
+                    triggers.push(trigger);
+                }
+            }
+            triggers
+        }
+    };
+    let idle_ttl_secs = match table.get("idle_ttl_secs") {
+        None => None,
+        Some(value) => Some(positive_u64(
+            value,
+            &format!("{label}: `idle_ttl_secs`"),
+            86_400,
+        )?),
+    };
+    let max_rounds = match table.get("max_rounds") {
+        None => None,
+        Some(value) => Some(positive_usize(
+            value,
+            &format!("{label}: `max_rounds`"),
+            100,
+        )?),
+    };
+    let window_secs = match table.get("window_secs") {
+        None => None,
+        Some(value) => Some(positive_u64(
+            value,
+            &format!("{label}: `window_secs`"),
+            86_400,
+        )?),
+    };
     let binds = table
         .get("bind")
         .and_then(toml::Value::as_array)
@@ -1047,6 +1694,10 @@ fn agent_record(index: usize, earlier: &[Agent], table: &toml::Table) -> Result<
         disabled,
         read_only,
         binds: bindings,
+        fallback_on,
+        idle_ttl_secs,
+        max_rounds,
+        window_secs,
     })
 }
 
@@ -1292,6 +1943,73 @@ fn trust(path: &Path, owner: u32) -> Result<Option<PathBuf>, RegistryError> {
         });
     }
     Ok(Some(real))
+}
+
+fn trusted_drop_ins(dir: &Path, owner: u32) -> Result<Vec<PathBuf>, RegistryError> {
+    let io = |path: &Path, source| RegistryError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io(dir, error)),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(RegistryError::Untrusted {
+            path: dir.to_path_buf(),
+            reason: Untrusted::NotRegular,
+        });
+    }
+    if dir_meta.uid() != owner {
+        return Err(RegistryError::Untrusted {
+            path: dir.to_path_buf(),
+            reason: Untrusted::Owner,
+        });
+    }
+    if dir_meta.permissions().mode() & 0o022 != 0 {
+        return Err(RegistryError::Untrusted {
+            path: dir.to_path_buf(),
+            reason: Untrusted::Writable,
+        });
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| io(dir, e))? {
+        let entry = entry.map_err(|e| io(dir, e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".toml") {
+            continue;
+        }
+        entries.push((name_str.to_owned(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut paths = Vec::with_capacity(entries.len());
+    for (_, path) in entries {
+        let meta = fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RegistryError::Untrusted {
+                path,
+                reason: Untrusted::NotRegular,
+            });
+        }
+        if meta.uid() != owner {
+            return Err(RegistryError::Untrusted {
+                path,
+                reason: Untrusted::Owner,
+            });
+        }
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(RegistryError::Untrusted {
+                path,
+                reason: Untrusted::Writable,
+            });
+        }
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]

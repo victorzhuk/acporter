@@ -57,7 +57,7 @@ pub fn window_error(from: u64, to: u64) -> Option<&'static str> {
     (to - from > EVENTS_MAX_WINDOW).then_some("an events window spans at most 24 hours")
 }
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents, reload";
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
 const EVENTS_MAX_LIMIT: u64 = 2000;
 const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
@@ -199,6 +199,7 @@ pub enum Request {
         worker: u64,
         prompt: String,
     },
+    Reload,
 }
 
 /// `Err` carries the message of an `invalid_request` frame.
@@ -219,6 +220,12 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
                 fleet: fleet_of(object)?,
             },
         )),
+        "reload" => {
+            if object.keys().any(|k| k != "id" && k != "op") {
+                return Err("reload accepts no arguments");
+            }
+            Ok(Input::Request(id_of(object)?, Request::Reload))
+        }
         "snapshot" | "analyst-snapshot" | "observe" => {
             let id = id_of(object)?;
             let cwd = optional_cwd(object)?;
@@ -816,6 +823,7 @@ impl Request {
                 Some(name) => line(&json!({ "id": id, "op": "agents", "fleet": name })),
                 None => line(&json!({ "id": id, "op": "agents" })),
             },
+            Request::Reload => line(&json!({ "id": id, "op": "reload" })),
             Request::Send {
                 cwd,
                 handle,
