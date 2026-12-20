@@ -1481,15 +1481,16 @@ impl Connection {
                 limit,
             },
         };
-        let reply = match self.shared.collector.history(query) {
-            Ok(value) => {
-                let value = if analyst {
-                    self.shared.collector.analyst_history_page(value)
-                } else {
-                    value
-                };
-                ipc::ok(id, value)
-            }
+        let result = if analyst {
+            self.shared
+                .collector
+                .history(query)
+                .map(|value| ipc::ok(id, self.shared.collector.analyst_history_page(value)))
+        } else {
+            self.shared.collector.history_frame(id, query)
+        };
+        let reply = match result {
+            Ok(frame) => frame,
             Err(history::HistoryError::ForeignCursor) => ipc::error(
                 Some(id),
                 "foreign_cursor",

@@ -8,11 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use session::random_hex;
 
+use super::json_de::{self, MapOutcome, Scalar};
 use super::{Collector, LossRange, safe_source};
 
 pub(crate) const RETENTION_DAYS: u64 = 14;
@@ -34,6 +35,12 @@ const CURSOR_CAP: usize = 256;
 const WORKSPACE_CAP: usize = 1024;
 const VERSION: u64 = 1;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const PRUNE_WATERMARK: u64 = 1 << 20;
+const RECENT_FINDING_MINUTES: u64 = 65;
+const RECENT_FINDING_CAP: usize = 2048;
+const MAX_HISTORY_LINE: usize = 1 << 20;
+const REPAIR_RESERVE_BYTES: u64 = 96;
+const MAX_IDLE_WAIT: Duration = Duration::from_secs(3600);
 const GAP_REASONS: [&str; 4] = ["offline", "storage", "truncated", "uncovered"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,6 +96,7 @@ impl Finding {
         Value::Object(object)
     }
 
+    #[cfg(test)]
     fn parse(value: &Value) -> Option<Finding> {
         let object = value.as_object()?;
         if object.get("v").and_then(Value::as_u64) != Some(VERSION) {
@@ -184,6 +192,7 @@ impl Hist {
         })
     }
 
+    #[cfg(test)]
     fn parse(value: &Value) -> Option<Hist> {
         let object = value.as_object()?;
         let bounds = f64_array(object.get("bounds"), BOUNDS.len())?;
@@ -212,6 +221,7 @@ impl Dir {
         json!({ "bytes": self.bytes, "frames": self.frames })
     }
 
+    #[cfg(test)]
     fn parse(value: &Value) -> Option<Dir> {
         let object = value.as_object()?;
         Some(Dir {
@@ -234,6 +244,7 @@ impl LinkTraffic {
         json!({ "in": self.inbound.to_json(), "out": self.outbound.to_json() })
     }
 
+    #[cfg(test)]
     fn parse(value: &Value) -> Option<LinkTraffic> {
         let object = value.as_object()?;
         Some(LinkTraffic {
@@ -254,6 +265,7 @@ impl TrafficBody {
         json!({ "ipc": self.ipc.to_json(), "acp": self.acp.to_json() })
     }
 
+    #[cfg(test)]
     fn parse(value: &Value) -> Option<TrafficBody> {
         let object = value.as_object()?;
         Some(TrafficBody {
@@ -343,35 +355,77 @@ impl MinuteBody {
         self.coverage_tools += other.coverage_tools;
     }
 
-    /// The line body of a segment record: `v` first, then the label
-    /// identity, then the wire payload.
+    /// Compact version 1 line body: always emits `v` and `overflow`, omits
+    /// null labels, zero counters/arrays/maps/traffic directions, and empty
+    /// histograms while keeping `bounds`/`buckets` on populated histograms.
     pub fn to_record_json(&self) -> Value {
         let mut out = Map::new();
         out.insert("v".into(), Value::from(VERSION));
-        out.insert(
-            "source".into(),
-            match &self.source {
-                Some(source) => json!(source),
-                None => Value::Null,
-            },
-        );
-        out.insert(
-            "agent".into(),
-            match &self.agent {
-                Some(agent) => json!(agent),
-                None => Value::Null,
-            },
-        );
-        out.insert(
-            "controller".into(),
-            match &self.controller {
-                Some(controller) => json!(controller),
-                None => Value::Null,
-            },
-        );
+        if let Some(source) = &self.source {
+            out.insert("source".into(), json!(source));
+        }
+        if let Some(agent) = &self.agent {
+            out.insert("agent".into(), json!(agent));
+        }
+        if let Some(controller) = &self.controller {
+            out.insert("controller".into(), json!(controller));
+        }
         out.insert("overflow".into(), Value::from(self.overflow));
-        if let Value::Object(rest) = self.to_wire() {
-            out.extend(rest);
+        if self.turns > 0 {
+            out.insert("turns".into(), Value::from(self.turns));
+        }
+        if !self.outcomes.is_empty() {
+            out.insert("outcomes".into(), json!(self.outcomes));
+        }
+        if let Some(traffic) = compact_traffic(&self.traffic) {
+            out.insert("traffic".into(), traffic);
+        }
+        if self.cold.count > 0 {
+            out.insert("cold".into(), self.cold.to_value());
+        }
+        if self.first_answer.count > 0 {
+            out.insert("firstAnswer".into(), self.first_answer.to_value());
+        }
+        if self.turn.count > 0 {
+            out.insert("turn".into(), self.turn.to_value());
+        }
+        if self.permission.count > 0 {
+            out.insert("permission".into(), self.permission.to_value());
+        }
+        if let Some(rejections) = compact_named_counts(
+            &["capacity", "busy", "connections", "inFlight"],
+            &self.rejections,
+        ) {
+            out.insert("rejections".into(), rejections);
+        }
+        if let Some(backpressure) = compact_named_counts(&["ipc", "acp"], &self.backpressure) {
+            out.insert("backpressure".into(), backpressure);
+        }
+        if !self.tools.is_empty() {
+            out.insert("tools".into(), json!(self.tools));
+        }
+        if let Some(decisions) = compact_named_counts(
+            &["allow", "reject", "expiry", "cancel", "other"],
+            &self.decisions,
+        ) {
+            out.insert("decisions".into(), decisions);
+        }
+        if self.prompt_bytes > 0 {
+            out.insert("promptBytes".into(), Value::from(self.prompt_bytes));
+        }
+        if self.answer_bytes > 0 {
+            out.insert("answerBytes".into(), Value::from(self.answer_bytes));
+        }
+        if self.workers_started > 0 {
+            out.insert("workersStarted".into(), Value::from(self.workers_started));
+        }
+        if self.workers_closed > 0 {
+            out.insert("workersClosed".into(), Value::from(self.workers_closed));
+        }
+        if let Some(coverage) =
+            compact_named_counts(&["labels", "tools"], &[self.coverage_labels, self.coverage_tools])
+        {
+            out.insert("coverage".into(), coverage);
         }
         Value::Object(out)
     }
@@ -416,6 +470,7 @@ impl MinuteBody {
         })
     }
 
+    #[cfg(test)]
     fn parse(value: &Value) -> Option<MinuteBody> {
         let object = value.as_object()?;
         if object.get("v").and_then(Value::as_u64) != Some(VERSION) {
@@ -569,6 +624,8 @@ pub(crate) struct Page {
     pub to: u64,
     pub rows: Vec<Row>,
     pub findings: Vec<PageFinding>,
+    pub encoded_rows: Vec<String>,
+    pub encoded_findings: Vec<String>,
     pub cursor: Option<String>,
 }
 
@@ -603,6 +660,7 @@ pub(crate) struct Health {
 
 enum Command {
     Submit(Record),
+    #[allow(dead_code)]
     Prune,
     Register {
         key: String,
@@ -648,6 +706,18 @@ impl History {
             lost: Vec::new(),
             finding_rev: 0,
             cursors: Arc::clone(&cursors),
+            latest_start_minute: None,
+            gaps: Vec::new(),
+            recent_findings: Vec::new(),
+            recent_findings_count: 0,
+            cache_complete_from: None,
+            last_wall_minute: None,
+            retained_bytes: 0,
+            written_since_prune: 0,
+            last_pruned_hour: None,
+            oldest_retained_hour: None,
+            #[cfg(test)]
+            prune_sweeps: 0,
         };
         let mut writer = writer;
         writer.recover();
@@ -671,6 +741,7 @@ impl History {
         self.send(Command::Submit(record))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prune(&self) {
         let _ = self.send(Command::Prune);
     }
@@ -751,6 +822,20 @@ struct Writer {
     /// backwards within a run even when the clock rolls back.
     finding_rev: u64,
     cursors: Arc<Mutex<Cursors>>,
+    latest_start_minute: Option<u64>,
+    gaps: Vec<(Partition, u64, u64, &'static str)>,
+    recent_findings: Vec<(Partition, Vec<FindingEntry>)>,
+    recent_findings_count: usize,
+    /// Whole-minute inclusive lower bound where `recent_findings` holds
+    /// every persisted finding across all partitions; `None` forces disk scan.
+    cache_complete_from: Option<u64>,
+    last_wall_minute: Option<u64>,
+    retained_bytes: u64,
+    written_since_prune: u64,
+    last_pruned_hour: Option<u64>,
+    oldest_retained_hour: Option<u64>,
+    #[cfg(test)]
+    prune_sweeps: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,22 +1019,56 @@ struct PartitionData {
     starts: BTreeSet<u64>,
     heartbeats: BTreeSet<u64>,
     findings: Vec<FindingEntry>,
-    oldest_hour: Option<u64>,
 }
 
 impl Writer {
+    fn next_expiry_wait(&self) -> Duration {
+        let Some(hour) = self.oldest_retained_hour else {
+            return MAX_IDLE_WAIT;
+        };
+        let expires_at = hour
+            .saturating_add(1)
+            .saturating_mul(3600)
+            .saturating_add(RETENTION_DAYS * 86400);
+        let now = now_unix_secs();
+        if expires_at <= now {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_secs((expires_at - now).min(MAX_IDLE_WAIT.as_secs()))
+        }
+    }
+
     fn serve(mut self, incoming: Receiver<Command>) {
-        while let Ok(command) = incoming.recv() {
-            match command {
-                Command::Submit(record) => self.write_record(record),
-                Command::Prune => self.prune(),
-                Command::Register { key, path, label } => self.register(key, path, label),
-                Command::Query { query, reply } => {
+        loop {
+            let timeout = self.next_expiry_wait();
+            match incoming.recv_timeout(timeout) {
+                Ok(Command::Submit(record)) => self.write_record(record),
+                Ok(Command::Prune) => self.prune_with_reserve(0),
+                Ok(Command::Register { key, path, label }) => self.register(key, path, label),
+                Ok(Command::Query { query, reply }) => {
                     let result = self.run_query(query);
                     let _ = reply.send(result);
                 }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.prune_with_reserve(0);
+                    self.flush_lost();
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+    }
+
+    fn clear_cache(&mut self) {
+        self.recent_findings.clear();
+        self.recent_findings_count = 0;
+        self.cache_complete_from = None;
+    }
+
+    fn check_wall_clock(&mut self, now_min: u64) {
+        if self.last_wall_minute.is_some_and(|prev| now_min < prev) {
+            self.clear_cache();
+        }
+        self.last_wall_minute = Some(now_min);
     }
 
     fn recover(&mut self) {
@@ -962,17 +1081,52 @@ impl Writer {
             return;
         }
         self.load_workspaces(&root);
+        self.gaps.clear();
+        self.latest_start_minute = None;
+        self.clear_cache();
+        let now = now_minute();
+        self.last_wall_minute = Some(now);
+        let cache_floor = now.saturating_sub(RECENT_FINDING_MINUTES);
         let mut truncations: Vec<(Partition, u64, u64)> = Vec::new();
         let mut daemon_latest = None;
+        let mut cache_ok = true;
         for partition in list_partitions(&root) {
             if !partition_accepted(&root.join(partition_name(&partition)), self.uid) {
                 continue;
             }
-            let (latest, max_rev) = scan_partition(&root, &partition, &mut truncations);
+            for hour in segment_hours(&root.join(partition_name(&partition))) {
+                let path = root.join(partition_name(&partition)).join(segment_name(hour));
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.is_file()
+                {
+                    self.retained_bytes = self.retained_bytes.saturating_add(meta.len());
+                    self.oldest_retained_hour = Some(
+                        self.oldest_retained_hour
+                            .map_or(hour, |seen| seen.min(hour)),
+                    );
+                }
+            }
+            let (latest, max_rev, ok) = scan_partition(
+                &root,
+                &partition,
+                cache_floor,
+                Some(&mut truncations),
+                &mut self.latest_start_minute,
+                &mut self.gaps,
+                &mut self.recent_findings,
+                &mut self.recent_findings_count,
+            );
+            cache_ok &= ok;
             if partition == Partition::Daemon {
                 daemon_latest = latest;
             }
             self.finding_rev = self.finding_rev.max(max_rev);
+        }
+        if cache_ok {
+            self.cache_complete_from = Some(cache_floor);
+            self.trim_recent_findings(now);
+        } else {
+            self.clear_cache();
         }
         for (partition, from, to) in coalesce(truncations) {
             self.write_record(Record::Gap {
@@ -982,7 +1136,6 @@ impl Writer {
                 reason: "truncated",
             });
         }
-        let now = now_minute();
         if let Some(latest) = daemon_latest
             && latest + 1 < now
         {
@@ -993,10 +1146,97 @@ impl Writer {
                 reason: "offline",
             });
         }
-        self.prune();
+        self.prune_with_reserve(0);
         self.write_record(Record::Start {
             at: SystemTime::now(),
         });
+    }
+
+    fn rebuild_metadata(&mut self) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        self.gaps.clear();
+        self.latest_start_minute = None;
+        self.clear_cache();
+        let now = now_minute();
+        let cache_floor = now.saturating_sub(RECENT_FINDING_MINUTES);
+        let mut cache_ok = true;
+        for partition in list_partitions(&root) {
+            if !partition_accepted(&root.join(partition_name(&partition)), self.uid) {
+                continue;
+            }
+            let (_, max_rev, ok) = scan_partition(
+                &root,
+                &partition,
+                cache_floor,
+                None,
+                &mut self.latest_start_minute,
+                &mut self.gaps,
+                &mut self.recent_findings,
+                &mut self.recent_findings_count,
+            );
+            cache_ok &= ok;
+            self.finding_rev = self.finding_rev.max(max_rev);
+        }
+        if cache_ok {
+            self.cache_complete_from = Some(cache_floor);
+            self.trim_recent_findings(now);
+        } else {
+            self.clear_cache();
+        }
+    }
+
+    fn record_finding_cached(&mut self, partition: &Partition, entry: FindingEntry, now_min: u64) {
+        self.check_wall_clock(now_min);
+        let Some(floor) = self.cache_complete_from else {
+            return;
+        };
+        if entry.at / 60 < floor {
+            return;
+        }
+        findings_slot_mut(&mut self.recent_findings, partition).push(entry);
+        self.recent_findings_count += 1;
+        self.trim_recent_findings(now_min);
+    }
+
+    fn trim_recent_findings(&mut self, now_min: u64) {
+        let cutoff = now_min.saturating_sub(RECENT_FINDING_MINUTES);
+        while let Some(floor) = self.cache_complete_from {
+            if floor >= cutoff {
+                break;
+            }
+            self.evict_through_minute(floor);
+            self.cache_complete_from = Some(floor.saturating_add(1));
+        }
+        while self.recent_findings_count > RECENT_FINDING_CAP {
+            let Some(min_minute) = self
+                .recent_findings
+                .iter()
+                .filter_map(|(_, entries)| entries.iter().map(|entry| entry.at / 60).min())
+                .min()
+            else {
+                self.recent_findings_count = 0;
+                break;
+            };
+            self.evict_through_minute(min_minute);
+            let next_floor = min_minute.saturating_add(1);
+            self.cache_complete_from = Some(
+                self.cache_complete_from
+                    .map_or(next_floor, |floor| floor.max(next_floor)),
+            );
+        }
+    }
+
+    fn evict_through_minute(&mut self, max_minute: u64) {
+        let mut removed = 0usize;
+        self.recent_findings.retain_mut(|(_, entries)| {
+            let before = entries.len();
+            entries.retain(|entry| entry.at / 60 > max_minute);
+            removed += before - entries.len();
+            !entries.is_empty()
+        });
+        self.recent_findings_count = self.recent_findings_count.saturating_sub(removed);
     }
 
     fn mark_unavailable(&mut self, message: &str) {
@@ -1020,25 +1260,82 @@ impl Writer {
         self.finding_rev
     }
 
+    fn maybe_prune_after_write(&mut self, now_hour: u64) {
+        if self.last_pruned_hour != Some(now_hour) || self.written_since_prune >= PRUNE_WATERMARK {
+            self.prune_with_reserve(0);
+        }
+    }
+
     fn write_record(&mut self, record: Record) {
         if self.unavailable {
             return;
         }
+        let now_secs = now_unix_secs();
+        let now_hour = now_secs / 3600;
+        let now_min = now_secs / 60;
+        self.check_wall_clock(now_min);
         let rev = match record {
             Record::Finding { .. } => self.next_finding_revision(),
             _ => 0,
         };
         let (partition, hour, line) = record_wire(&record, rev);
-        if let Err(error) = self.append(&partition, hour, &line) {
-            self.degrade(&format!("writing a history record failed: {error}"));
-            match record {
-                Record::Minute {
-                    minute, partition, ..
-                } => self.note_loss(partition, minute),
-                Record::Finding { at, partition, .. } => self.note_loss(partition, unix_minute(at)),
-                Record::Start { .. } | Record::Gap { .. } => {}
+        match self.append(&partition, hour, &line) {
+            Ok((_written, repaired_gap)) => {
+                if let Some((from, to)) = repaired_gap {
+                    self.gaps.push((partition.clone(), from, to, "truncated"));
+                }
+                match record {
+                    Record::Start { at } => {
+                        let start_min = unix_minute(at);
+                        self.latest_start_minute = Some(
+                            self.latest_start_minute
+                                .map_or(start_min, |seen| seen.max(start_min)),
+                        );
+                    }
+                    Record::Gap {
+                        from,
+                        to,
+                        partition,
+                        reason,
+                    } => {
+                        self.gaps.push((partition, from, to, reason));
+                    }
+                    Record::Finding {
+                        at,
+                        partition,
+                        finding,
+                    } => {
+                        self.record_finding_cached(
+                            &partition,
+                            FindingEntry {
+                                at: unix_seconds(at),
+                                finding,
+                                rev: Some(rev),
+                            },
+                            now_min,
+                        );
+                    }
+                    Record::Minute { .. } => {}
+                }
+                self.oldest_retained_hour = Some(
+                    self.oldest_retained_hour
+                        .map_or(hour, |seen| seen.min(hour)),
+                );
+                self.maybe_prune_after_write(now_hour);
             }
-            return;
+            Err(error) => {
+                self.degrade(&format!("writing a history record failed: {error}"));
+                match record {
+                    Record::Minute {
+                        minute, partition, ..
+                    } => self.note_loss(partition, minute),
+                    Record::Finding { at, partition, .. } => {
+                        self.note_loss(partition, unix_minute(at))
+                    }
+                    Record::Start { .. } | Record::Gap { .. } => {}
+                }
+                return;
+            }
         }
         self.flush_lost();
     }
@@ -1076,6 +1373,7 @@ impl Writer {
         if self.lost.is_empty() {
             return;
         }
+        let now_min = now_minute();
         let pending = std::mem::take(&mut self.lost);
         let mut remaining = Vec::new();
         for mut range in pending {
@@ -1085,7 +1383,15 @@ impl Writer {
                     range.from, range.to
                 );
                 match self.append(&range.partition, range.from / 60, &line) {
-                    Ok(()) => range.gap_written = true,
+                    Ok((_, repaired_gap)) => {
+                        if let Some((from, to)) = repaired_gap {
+                            self.gaps
+                                .push((range.partition.clone(), from, to, "truncated"));
+                        }
+                        self.gaps
+                            .push((range.partition.clone(), range.from, range.to, "storage"));
+                        range.gap_written = true;
+                    }
                     Err(error) => {
                         self.degrade(&format!("writing a history coverage gap failed: {error}"));
                         remaining.push(range);
@@ -1106,15 +1412,33 @@ impl Writer {
                 ]),
                 worker_ref: None,
             };
+            let at = UNIX_EPOCH + Duration::from_secs(range.from * 60);
+            let rev = self.next_finding_revision();
             let record = Record::Finding {
-                at: UNIX_EPOCH + Duration::from_secs(range.from * 60),
+                at,
                 partition: range.partition.clone(),
-                finding,
+                finding: finding.clone(),
             };
-            let (partition, hour, line) = record_wire(&record, self.next_finding_revision());
-            if let Err(error) = self.append(&partition, hour, &line) {
-                self.degrade(&format!("writing a history loss finding failed: {error}"));
-                remaining.push(range);
+            let (partition, hour, line) = record_wire(&record, rev);
+            match self.append(&partition, hour, &line) {
+                Ok((_, repaired_gap)) => {
+                    if let Some((from, to)) = repaired_gap {
+                        self.gaps.push((partition.clone(), from, to, "truncated"));
+                    }
+                    self.record_finding_cached(
+                        &partition,
+                        FindingEntry {
+                            at: unix_seconds(at),
+                            finding,
+                            rev: Some(rev),
+                        },
+                        now_min,
+                    );
+                }
+                Err(error) => {
+                    self.degrade(&format!("writing a history loss finding failed: {error}"));
+                    remaining.push(range);
+                }
             }
         }
         if remaining.is_empty() {
@@ -1123,49 +1447,111 @@ impl Writer {
         self.lost = remaining;
     }
 
-    fn append(&self, partition: &Partition, hour: u64, line: &str) -> io::Result<()> {
-        let Some(root) = self.root.as_ref() else {
+    fn append(
+        &mut self,
+        partition: &Partition,
+        hour: u64,
+        line: &str,
+    ) -> io::Result<(u64, Option<(u64, u64)>)> {
+        let Some(root) = self.root.clone() else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 "history storage is disabled",
             ));
         };
-        let dir = root.join(partition_name(partition));
-        match fs::symlink_metadata(&dir) {
-            Ok(metadata) => check_private_dir(&metadata, self.uid)?,
-            Err(_) => {
-                DirBuilder::new().mode(0o700).create(&dir)?;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let projected = (line.len() as u64)
+            .saturating_add(1)
+            .saturating_add(REPAIR_RESERVE_BYTES);
+        if self.retained_bytes.saturating_add(projected) > RETENTION_BYTES {
+            self.prune_with_reserve(projected);
+            if self.retained_bytes.saturating_add(projected) > RETENTION_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::StorageFull,
+                    "history retention cap reached",
+                ));
             }
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join(segment_name(hour)))?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.uid() != self.uid {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "unsafe history segment",
-            ));
+        let dir = root.join(partition_name(partition));
+        for attempt in 0..2 {
+            match fs::symlink_metadata(&dir) {
+                Ok(metadata) => check_private_dir(&metadata, self.uid)?,
+                Err(_) => {
+                    DirBuilder::new().mode(0o700).create(&dir)?;
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.join(segment_name(hour)))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.uid() != self.uid {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "unsafe history segment",
+                ));
+            }
+            enforce_owner_mode(&file)?;
+            let before_len = metadata.len();
+            if attempt == 0
+                && (before_len > self.retained_bytes
+                    || before_len.saturating_add(projected) > RETENTION_BYTES)
+            {
+                drop(file);
+                self.prune_with_reserve(projected);
+                if self.retained_bytes.saturating_add(projected) > RETENTION_BYTES {
+                    return Err(io::Error::new(
+                        ErrorKind::StorageFull,
+                        "history retention cap reached",
+                    ));
+                }
+                continue;
+            }
+            let repaired_gap = repair_tail_before_append(&mut file, before_len, hour)?;
+            let write_result = writeln!(file, "{line}");
+            let after_len = file.metadata().map(|meta| meta.len()).unwrap_or(before_len);
+            let delta = after_len.saturating_sub(before_len);
+            if after_len < before_len {
+                let shrunk = before_len - after_len;
+                self.retained_bytes = self.retained_bytes.saturating_sub(shrunk);
+            } else {
+                self.retained_bytes = self.retained_bytes.saturating_add(delta);
+                self.written_since_prune = self.written_since_prune.saturating_add(delta);
+            }
+            self.health.lock().expect("history health").retained_bytes = self.retained_bytes;
+            write_result?;
+            return Ok((delta, repaired_gap));
         }
-        enforce_owner_mode(&file)?;
-        repair_tail_before_append(&mut file, metadata.len(), hour)?;
-        writeln!(file, "{line}")
+        Err(io::Error::new(
+            ErrorKind::StorageFull,
+            "history retention cap reached",
+        ))
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn prune(&mut self) {
+        self.prune_with_reserve(0);
+    }
+
+    fn prune_with_reserve(&mut self, incoming: u64) {
         if self.unavailable {
             return;
         }
         let Some(root) = self.root.clone() else {
             return;
         };
-        let cutoff = now_unix_secs().saturating_sub(RETENTION_DAYS * 86400);
+        #[cfg(test)]
+        {
+            self.prune_sweeps = self.prune_sweeps.saturating_add(1);
+        }
+        let now_secs = now_unix_secs();
+        let cutoff = now_secs.saturating_sub(RETENTION_DAYS * 86400);
         let mut retained: Vec<(u64, PathBuf, u64)> = Vec::new();
+        let mut removed_any = false;
         for partition in list_partitions(&root) {
             let dir = root.join(partition_name(&partition));
             if !partition_accepted(&dir, self.uid) {
@@ -1180,18 +1566,29 @@ impl Writer {
                     continue;
                 }
                 if hour.saturating_add(1).saturating_mul(3600) <= cutoff {
-                    let _ = fs::remove_file(&path);
+                    if fs::remove_file(&path).is_ok() {
+                        removed_any = true;
+                    } else {
+                        retained.push((hour, path, metadata.len()));
+                    }
                 } else {
                     retained.push((hour, path, metadata.len()));
                 }
             }
         }
         let mut total: u64 = retained.iter().map(|(_, _, len)| len).sum();
-        while total > RETENTION_BYTES && !retained.is_empty() {
-            let index = oldest_index(&retained);
-            let (_, path, len) = retained.remove(index);
-            let _ = fs::remove_file(&path);
-            total -= len;
+        let mut unremovable = 0usize;
+        while total.saturating_add(incoming) > RETENTION_BYTES && retained.len() > unremovable {
+            let index = oldest_index_skipping(&retained, unremovable);
+            let (_, path, len) = retained[index].clone();
+            if fs::remove_file(&path).is_ok() {
+                retained.remove(index);
+                total = total.saturating_sub(len);
+                removed_any = true;
+            } else {
+                retained.swap(index, unremovable);
+                unremovable += 1;
+            }
         }
         for partition in list_partitions(&root) {
             let dir = root.join(partition_name(&partition));
@@ -1199,7 +1596,14 @@ impl Writer {
                 let _ = fs::remove_dir(&dir);
             }
         }
+        self.retained_bytes = total;
+        self.written_since_prune = 0;
+        self.last_pruned_hour = Some(now_secs / 3600);
+        self.oldest_retained_hour = retained.iter().map(|(hour, _, _)| *hour).min();
         self.health.lock().expect("history health").retained_bytes = total;
+        if removed_any {
+            self.rebuild_metadata();
+        }
     }
 
     fn register(&mut self, key: String, path: PathBuf, label: String) {
@@ -1314,6 +1718,8 @@ impl Writer {
                 to: to_limit,
                 rows: Vec::new(),
                 findings: Vec::new(),
+                encoded_rows: Vec::new(),
+                encoded_findings: Vec::new(),
                 cursor: None,
             });
         }
@@ -1325,7 +1731,7 @@ impl Writer {
             skip: 0,
             boundary_rev: self.finding_rev,
         };
-        let (rows, findings, next) = self.fill_page(
+        let (rows, findings, encoded_rows, encoded_findings, next) = self.fill_page(
             &partition,
             source.as_deref(),
             agent.as_deref(),
@@ -1365,6 +1771,8 @@ impl Writer {
             to: to_limit,
             rows,
             findings,
+            encoded_rows,
+            encoded_findings,
             cursor,
         })
     }
@@ -1413,7 +1821,7 @@ impl Writer {
         let stop = cursor
             .floor
             .max(resume.minute.saturating_add(1).saturating_sub(cursor.limit));
-        let (rows, findings, next) = self.fill_page(
+        let (rows, findings, encoded_rows, encoded_findings, next) = self.fill_page(
             &partition,
             cursor.source.as_deref(),
             cursor.agent.as_deref(),
@@ -1453,6 +1861,8 @@ impl Writer {
             to: resume.minute.saturating_add(1),
             rows,
             findings,
+            encoded_rows,
+            encoded_findings,
             cursor: next_cursor,
         })
     }
@@ -1468,7 +1878,7 @@ impl Writer {
     /// findings alone exceed the budget split into finding chunks that
     /// repeat only its row. `stop` bounds the walk, `resume` carries the
     /// chain position and `reply` the from and to members of the reply.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn fill_page(
         &mut self,
         partition: &Partition,
@@ -1478,9 +1888,15 @@ impl Writer {
         stop: u64,
         resume: HistoryPosition,
         reply: (u64, u64),
-    ) -> (Vec<Row>, Vec<PageFinding>, Option<HistoryPosition>) {
+    ) -> (
+        Vec<Row>,
+        Vec<PageFinding>,
+        Vec<String>,
+        Vec<String>,
+        Option<HistoryPosition>,
+    ) {
         let Some(root) = self.root.clone() else {
-            return (Vec::new(), Vec::new(), None);
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
         };
         let instance = self
             .cursors
@@ -1501,49 +1917,108 @@ impl Writer {
             &instance,
         );
         if used >= budget {
-            return (Vec::new(), Vec::new(), None);
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
         }
-        let scopes = Scopes::load(&root, partition, self.uid);
-        let sources = scopes.sources();
-        let mut labels: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut entry_cost = |entry: &PageFinding| -> usize {
-            let label = entry.workspace.as_ref().and_then(|key| {
-                labels
-                    .entry(key.clone())
-                    .or_insert_with(|| self.label_of(key))
-                    .clone()
-            });
-            crate::ipc::page_bytes(&super::finding_json(entry, label.as_deref()).to_string())
-        };
-        let row_cost = |row: &Row| -> usize {
-            crate::ipc::page_bytes(&super::row_json(row).to_string())
-        };
+        let filtered = source.is_some() || agent.is_some() || controller.is_some();
         let daemon_scope = matches!(partition, Partition::Daemon);
-        let mut rows = Vec::new();
-        let mut findings = Vec::new();
-        let mut next = None;
-        if resume.skip > 0 {
-            let mut all = range_findings(
+        let hour_range = (stop / 60, resume.minute / 60);
+        let daemon_ok = partition_accepted(&root.join("daemon"), self.uid);
+        if !daemon_ok && self.cache_complete_from.is_some() {
+            self.clear_cache();
+        }
+        let use_cache = daemon_scope
+            && !filtered
+            && daemon_ok
+            && self
+                .cache_complete_from
+                .is_some_and(|floor| stop >= floor);
+        let scopes = Scopes::load_range(
+            &root,
+            partition,
+            self.uid,
+            hour_range,
+            use_cache,
+            daemon_scope && !filtered && !use_cache,
+        );
+        let eligible: Vec<PageFinding> = if use_cache {
+            collect_cached_findings(
+                &self.recent_findings,
+                source,
+                agent,
+                controller,
+                stop,
+                resume.minute.saturating_add(1),
+                resume.boundary_rev,
+            )
+        } else {
+            let sources = scopes.sources();
+            range_findings(
                 &sources,
                 source,
                 agent,
                 controller,
-                resume.minute,
+                stop,
                 resume.minute.saturating_add(1),
                 resume.boundary_rev,
-            );
-            let eligible = all.len() as u64;
+            )
+        };
+        let span = resume.minute.checked_sub(stop).map_or(0, |d| (d as usize) + 1);
+        let mut by_minute: Vec<Vec<usize>> = vec![Vec::new(); span];
+        for (idx, entry) in eligible.iter().enumerate() {
+            let m = entry.at / 60;
+            if m >= stop && m <= resume.minute {
+                by_minute[(m - stop) as usize].push(idx);
+            }
+        }
+        let mut memo: Vec<Option<(String, usize)>> = vec![None; eligible.len()];
+        let workspaces = self.workspaces.lock().expect("history workspaces");
+        let mut finding_cost = |idx: usize| -> usize {
+            if let Some((_, cost)) = memo[idx] {
+                return cost;
+            }
+            let entry = &eligible[idx];
+            let label = entry
+                .workspace
+                .as_deref()
+                .and_then(|key| workspaces.get(key))
+                .map(|(_, label)| label.as_str());
+            let text = super::finding_json(entry, label).to_string();
+            let cost = crate::ipc::page_bytes(&text);
+            memo[idx] = Some((text, cost));
+            cost
+        };
+        let encode_row = |row: &Row| -> (String, usize) {
+            let text = super::row_json(row).to_string();
+            let cost = crate::ipc::page_bytes(&text);
+            (text, cost)
+        };
+        let latest_start = self.latest_start_minute;
+        let mut rows = Vec::new();
+        let mut encoded_rows = Vec::new();
+        let mut finding_indices: Vec<usize> = Vec::new();
+        let mut next = None;
+        if resume.skip > 0 {
+            let minute_idxs = resume
+                .minute
+                .checked_sub(stop)
+                .and_then(|d| by_minute.get(d as usize))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let eligible_count = minute_idxs.len() as u64;
             let row = minute_row(
                 &scopes.target,
                 &scopes.scopes,
                 scopes.daemon(),
                 daemon_scope,
+                partition,
+                &self.gaps,
+                latest_start,
                 source,
                 agent,
                 controller,
                 resume.minute,
             );
-            let cost = row_cost(&row);
+            let (row_text, cost) = encode_row(&row);
             let follow = |minute: u64| {
                 (minute > 0).then(|| HistoryPosition {
                     minute: minute - 1,
@@ -1551,25 +2026,45 @@ impl Writer {
                     boundary_rev: resume.boundary_rev,
                 })
             };
-            if (resume.skip as usize) >= all.len() {
+            if (resume.skip as usize) >= minute_idxs.len() {
                 if used + cost <= budget {
                     rows.push(row);
+                    encoded_rows.push(row_text);
                 }
-                return (rows, Vec::new(), follow(resume.minute));
+                return (
+                    rows,
+                    Vec::new(),
+                    encoded_rows,
+                    Vec::new(),
+                    follow(resume.minute),
+                );
             }
-            let (chunk, with_row, consumed) =
-                dense_chunk(budget, used, cost, all.split_off(resume.skip as usize), &mut entry_cost);
+            let (chunk, with_row, consumed) = dense_chunk_indices(
+                budget,
+                used,
+                cost,
+                &minute_idxs[resume.skip as usize..],
+                &mut finding_cost,
+            );
             if chunk.is_empty() {
                 if used + cost <= budget {
                     rows.push(row);
+                    encoded_rows.push(row_text);
                 }
-                return (rows, Vec::new(), follow(resume.minute));
+                return (
+                    rows,
+                    Vec::new(),
+                    encoded_rows,
+                    Vec::new(),
+                    follow(resume.minute),
+                );
             }
             if with_row {
                 rows.push(row);
+                encoded_rows.push(row_text);
             }
-            findings = chunk;
-            next = if resume.skip + consumed >= eligible {
+            finding_indices = chunk;
+            next = if resume.skip + consumed >= eligible_count {
                 follow(resume.minute)
             } else {
                 Some(HistoryPosition {
@@ -1578,105 +2073,124 @@ impl Writer {
                     boundary_rev: resume.boundary_rev,
                 })
             };
-            return (rows, findings, next);
-        }
-        let mut minute = Some(resume.minute);
-        let mut covered: Option<u64> = None;
-        while let Some(current) = minute {
-            if current < stop {
-                break;
-            }
-            let row = minute_row(
-                &scopes.target,
-                &scopes.scopes,
-                scopes.daemon(),
-                daemon_scope,
-                source,
-                agent,
-                controller,
-                current,
-            );
-            let cost = row_cost(&row);
-            let minute_findings = range_findings(
-                &sources,
-                source,
-                agent,
-                controller,
-                current,
-                current.saturating_add(1),
-                resume.boundary_rev,
-            );
-            let mut total = cost;
-            for entry in &minute_findings {
-                total += entry_cost(entry);
-            }
-            if used + total <= budget {
-                used += total;
-                rows.push(row);
-                covered = Some(current);
-                minute = current.checked_sub(1);
-                continue;
-            }
-            if rows.is_empty() && total > budget {
-                let eligible = minute_findings.len() as u64;
-                let (chunk, with_row, consumed) =
-                    dense_chunk(budget, used, cost, minute_findings, &mut entry_cost);
-                if chunk.is_empty() {
-                    if used + cost <= budget {
-                        rows.push(row);
-                    }
-                    next = (current > 0).then(|| HistoryPosition {
-                        minute: current - 1,
-                        skip: 0,
-                        boundary_rev: resume.boundary_rev,
-                    });
-                } else {
-                    if with_row {
-                        rows.push(row);
-                    }
-                    findings = chunk;
-                    next = if consumed >= eligible {
-                        (current > 0).then(|| HistoryPosition {
+        } else {
+            let mut minute = Some(resume.minute);
+            let mut covered: Option<u64> = None;
+            while let Some(current) = minute {
+                if current < stop {
+                    break;
+                }
+                let row = minute_row(
+                    &scopes.target,
+                    &scopes.scopes,
+                    scopes.daemon(),
+                    daemon_scope,
+                    partition,
+                    &self.gaps,
+                    latest_start,
+                    source,
+                    agent,
+                    controller,
+                    current,
+                );
+                let (row_text, cost) = encode_row(&row);
+                let minute_idxs = current
+                    .checked_sub(stop)
+                    .and_then(|d| by_minute.get(d as usize))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut total = cost;
+                for &idx in minute_idxs {
+                    total += finding_cost(idx);
+                }
+                if used + total <= budget {
+                    used += total;
+                    rows.push(row);
+                    encoded_rows.push(row_text);
+                    covered = Some(current);
+                    minute = current.checked_sub(1);
+                    continue;
+                }
+                if rows.is_empty() && total > budget {
+                    let eligible_count = minute_idxs.len() as u64;
+                    let (chunk, with_row, consumed) =
+                        dense_chunk_indices(budget, used, cost, minute_idxs, &mut finding_cost);
+                    if chunk.is_empty() {
+                        if used + cost <= budget {
+                            rows.push(row);
+                            encoded_rows.push(row_text);
+                        }
+                        next = (current > 0).then(|| HistoryPosition {
                             minute: current - 1,
                             skip: 0,
                             boundary_rev: resume.boundary_rev,
-                        })
+                        });
                     } else {
-                        Some(HistoryPosition {
-                            minute: current,
-                            skip: consumed,
-                            boundary_rev: resume.boundary_rev,
-                        })
-                    };
+                        if with_row {
+                            rows.push(row);
+                            encoded_rows.push(row_text);
+                        }
+                        finding_indices = chunk;
+                        next = if consumed >= eligible_count {
+                            (current > 0).then(|| HistoryPosition {
+                                minute: current - 1,
+                                skip: 0,
+                                boundary_rev: resume.boundary_rev,
+                            })
+                        } else {
+                            Some(HistoryPosition {
+                                minute: current,
+                                skip: consumed,
+                                boundary_rev: resume.boundary_rev,
+                            })
+                        };
+                    }
+                } else {
+                    next = Some(HistoryPosition {
+                        minute: current,
+                        skip: 0,
+                        boundary_rev: resume.boundary_rev,
+                    });
                 }
-            } else {
-                next = Some(HistoryPosition {
-                    minute: current,
+                break;
+            }
+            if next.is_none() {
+                next = stop.checked_sub(1).map(|minute| HistoryPosition {
+                    minute,
                     skip: 0,
                     boundary_rev: resume.boundary_rev,
                 });
             }
-            break;
+            if let Some(low) = covered {
+                let hi = resume.minute;
+                // Keep partition-major stored order across the covered minute range.
+                for (idx, entry) in eligible.iter().enumerate() {
+                    let m = entry.at / 60;
+                    if m >= low && m <= hi {
+                        finding_indices.push(idx);
+                    }
+                }
+            }
         }
-        if next.is_none() {
-            next = stop.checked_sub(1).map(|minute| HistoryPosition {
-                minute,
-                skip: 0,
-                boundary_rev: resume.boundary_rev,
-            });
+        let mut findings = Vec::with_capacity(finding_indices.len());
+        let mut encoded_findings = Vec::with_capacity(finding_indices.len());
+        for idx in finding_indices {
+            let text = match memo[idx].take() {
+                Some((text, _)) => text,
+                None => {
+                    let entry = &eligible[idx];
+                    let label = entry
+                        .workspace
+                        .as_deref()
+                        .and_then(|key| workspaces.get(key))
+                        .map(|(_, label)| label.as_str());
+                    super::finding_json(entry, label).to_string()
+                }
+            };
+            findings.push(eligible[idx].clone());
+            encoded_findings.push(text);
         }
-        if let Some(low) = covered {
-            findings = range_findings(
-                &sources,
-                source,
-                agent,
-                controller,
-                low,
-                resume.minute.saturating_add(1),
-                resume.boundary_rev,
-            );
-        }
-        (rows, findings, next)
+        (rows, findings, encoded_rows, encoded_findings, next)
     }
 }
 
@@ -1692,24 +2206,47 @@ struct Scopes {
 }
 
 impl Scopes {
-    fn load(root: &Path, partition: &Partition, uid: u32) -> Scopes {
+    fn load_range(
+        root: &Path,
+        partition: &Partition,
+        uid: u32,
+        hour_range: (u64, u64),
+        skip_workspaces: bool,
+        workspaces_findings_only: bool,
+    ) -> Scopes {
         match partition {
             Partition::Workspace(key) => Scopes {
-                target: load_partition(root, partition, uid),
+                target: load_partition_range(root, partition, uid, hour_range, false),
                 target_key: Some(key.clone()),
                 scopes: Vec::new(),
-                daemon: Some(load_partition(root, &Partition::Daemon, uid)),
+                daemon: Some(load_partition_range(
+                    root,
+                    &Partition::Daemon,
+                    uid,
+                    hour_range,
+                    false,
+                )),
             },
             Partition::Daemon => {
-                let target = load_partition(root, partition, uid);
-                let mut scopes: Vec<(Partition, PartitionData)> = list_partitions(root)
-                    .into_iter()
-                    .filter(|entry| !matches!(entry, Partition::Daemon))
-                    .map(|entry| {
-                        let data = load_partition(root, &entry, uid);
-                        (entry, data)
-                    })
-                    .collect();
+                let target = load_partition_range(root, partition, uid, hour_range, false);
+                let mut scopes: Vec<(Partition, PartitionData)> = if skip_workspaces {
+                    Vec::new()
+                } else {
+                    list_partitions(root)
+                        .into_iter()
+                        .filter(|entry| !matches!(entry, Partition::Daemon))
+                        .map(|entry| {
+                            let data = load_partition_range(
+                                root,
+                                &entry,
+                                uid,
+                                hour_range,
+                                workspaces_findings_only,
+                            );
+                            (entry, data)
+                        })
+                        .collect()
+                };
                 scopes.sort_by(|left, right| left.0.cmp(&right.0));
                 Scopes {
                     target,
@@ -1761,11 +2298,15 @@ fn heartbeat_body(data: &PartitionData, minute: u64) -> Option<(MinuteBody, bool
 
 /// The row of one minute: merged matching records, a coverage gap or
 /// the zero and uncovered states.
+#[allow(clippy::too_many_arguments)]
 fn minute_row(
     target: &PartitionData,
     scopes: &[(Partition, PartitionData)],
     daemon: &PartitionData,
     daemon_scope: bool,
+    partition: &Partition,
+    cached_gaps: &[(Partition, u64, u64, &'static str)],
+    latest_start_minute: Option<u64>,
     source: Option<&str>,
     agent: Option<&str>,
     controller: Option<&str>,
@@ -1805,11 +2346,15 @@ fn minute_row(
             body: Box::new(body),
         };
     }
-    if let Some(reason) = gap_at(target, minute).or_else(|| gap_at(daemon, minute)) {
+    if let Some(reason) = gap_at(target, minute)
+        .or_else(|| gap_for_partition(cached_gaps, partition, minute))
+        .or_else(|| gap_at(daemon, minute))
+        .or_else(|| gap_for_partition(cached_gaps, &Partition::Daemon, minute))
+    {
         return Row::Gap { minute, reason };
     }
     let now = now_minute();
-    let covered_since = daemon.starts.iter().next_back().copied();
+    let covered_since = daemon.starts.iter().next_back().copied().into_iter().chain(latest_start_minute).max();
     let covered = daemon.heartbeats.contains(&minute)
         || covered_since.is_some_and(|begin| minute >= begin && minute <= now);
     if covered {
@@ -1820,6 +2365,78 @@ fn minute_row(
             reason: "uncovered",
         }
     }
+}
+
+fn finding_matches(
+    entry: &FindingEntry,
+    source: Option<&str>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    from_minute: u64,
+    to_minute: u64,
+    boundary_rev: u64,
+) -> bool {
+    let minute = entry.at / 60;
+    if minute < from_minute || minute >= to_minute {
+        return false;
+    }
+    if entry.rev.unwrap_or(0) > boundary_rev {
+        return false;
+    }
+    entry.finding.source.as_deref().is_none_or(|label| {
+        source.is_none_or(|value| safe_source(label) && label == value)
+    }) && entry
+        .finding
+        .agent
+        .as_deref()
+        .is_none_or(|label| agent.is_none_or(|value| label == value))
+        && entry
+            .finding
+            .controller
+            .as_deref()
+            .is_none_or(|label| controller.is_none_or(|value| label == value))
+}
+
+fn findings_slot_mut<'a>(
+    slots: &'a mut Vec<(Partition, Vec<FindingEntry>)>,
+    partition: &Partition,
+) -> &'a mut Vec<FindingEntry> {
+    match slots.binary_search_by(|(p, _)| p.cmp(partition)) {
+        Ok(idx) => &mut slots[idx].1,
+        Err(idx) => {
+            slots.insert(idx, (partition.clone(), Vec::new()));
+            &mut slots[idx].1
+        }
+    }
+}
+
+fn collect_cached_findings(
+    cache: &[(Partition, Vec<FindingEntry>)],
+    source: Option<&str>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    from_minute: u64,
+    to_minute: u64,
+    boundary_rev: u64,
+) -> Vec<PageFinding> {
+    let mut out = Vec::new();
+    // `cache` stays sorted by `Partition`, so `Daemon` precedes workspaces by key.
+    for (partition, entries) in cache {
+        let workspace = match partition {
+            Partition::Daemon => None,
+            Partition::Workspace(key) => Some(key.clone()),
+        };
+        for entry in entries {
+            if finding_matches(entry, source, agent, controller, from_minute, to_minute, boundary_rev) {
+                out.push(PageFinding {
+                    finding: entry.finding.clone(),
+                    at: entry.at,
+                    workspace: workspace.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The findings of a minute range in legacy output order: partition
@@ -1837,26 +2454,7 @@ fn range_findings(
     let mut out = Vec::new();
     for (workspace, data) in sources {
         for entry in &data.findings {
-            let minute = entry.at / 60;
-            if minute < from_minute || minute >= to_minute {
-                continue;
-            }
-            if entry.rev.unwrap_or(0) > boundary_rev {
-                continue;
-            }
-            let matches = entry.finding.source.as_deref().is_none_or(|label| {
-                source.is_none_or(|value| safe_source(label) && label == value)
-            }) && entry
-                .finding
-                .agent
-                .as_deref()
-                .is_none_or(|label| agent.is_none_or(|value| label == value))
-                && entry
-                    .finding
-                    .controller
-                    .as_deref()
-                    .is_none_or(|label| controller.is_none_or(|value| label == value));
-            if !matches {
+            if !finding_matches(entry, source, agent, controller, from_minute, to_minute, boundary_rev) {
                 continue;
             }
             out.push(PageFinding {
@@ -1869,34 +2467,30 @@ fn range_findings(
     out
 }
 
-/// The finding chunk of one dense minute: a greedy prefix beside its
-/// row, a lone finding when the row leaves no room for any, and
-/// permanent skips for findings too large for any page. Returns the
-/// chunk, whether the row fits beside it, and how many findings the
-/// chain consumed.
-fn dense_chunk(
+/// The finding chunk of one dense minute over pre-indexed entries.
+fn dense_chunk_indices(
     budget: usize,
     used: usize,
     row_cost: usize,
-    remaining: Vec<PageFinding>,
-    mut cost: impl FnMut(&PageFinding) -> usize,
-) -> (Vec<PageFinding>, bool, u64) {
+    remaining: &[usize],
+    cost: &mut dyn FnMut(usize) -> usize,
+) -> (Vec<usize>, bool, u64) {
     let mut chunk_used = used.saturating_add(row_cost);
-    let mut emitted: Vec<PageFinding> = Vec::new();
+    let mut emitted: Vec<usize> = Vec::new();
     let mut with_row = true;
     let mut consumed = 0u64;
-    for entry in remaining {
-        let entry_cost = cost(&entry);
+    for &idx in remaining {
+        let entry_cost = cost(idx);
         if chunk_used + entry_cost <= budget {
             chunk_used += entry_cost;
-            emitted.push(entry);
+            emitted.push(idx);
         } else if emitted.is_empty() {
             if entry_cost > budget {
                 consumed += 1;
                 continue;
             }
             with_row = false;
-            emitted.push(entry);
+            emitted.push(idx);
             break;
         } else {
             break;
@@ -1945,22 +2539,89 @@ fn filtered_minute_body(
     (matched > 0).then_some((body, counters))
 }
 
-fn gap_at(data: &PartitionData, minute: u64) -> Option<&'static str> {
-    data.gaps
-        .iter()
+fn gap_for_partition(
+    gaps: &[(Partition, u64, u64, &'static str)],
+    partition: &Partition,
+    minute: u64,
+) -> Option<&'static str> {
+    gaps.iter()
+        .find(|(part, from, to, _)| part == partition && *from <= minute && minute < *to)
+        .map(|(_, _, _, reason)| *reason)
+}
+
+fn gap_in(gaps: &[(u64, u64, &'static str)], minute: u64) -> Option<&'static str> {
+    gaps.iter()
         .find(|(from, to, _)| *from <= minute && minute < *to)
         .map(|(_, _, reason)| *reason)
 }
 
-fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData {
+fn gap_at(data: &PartitionData, minute: u64) -> Option<&'static str> {
+    gap_in(&data.gaps, minute)
+}
+
+fn stream_complete_lines(path: &Path, on_line: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "unsafe history segment",
+        ));
+    }
+    let mut reader = BufReader::with_capacity(64 << 10, file);
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        buf.clear();
+        let mut overflow = false;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !overflow && buf.len() + pos <= MAX_HISTORY_LINE {
+                    buf.extend_from_slice(&chunk[..pos]);
+                    reader.consume(pos + 1);
+                    let len = buf
+                        .last()
+                        .filter(|&&b| b == b'\r')
+                        .map_or(buf.len(), |_| buf.len() - 1);
+                    on_line(&buf[..len]);
+                } else {
+                    reader.consume(pos + 1);
+                }
+                break;
+            }
+            if !overflow {
+                if buf.len() + chunk.len() > MAX_HISTORY_LINE {
+                    buf.clear();
+                    overflow = true;
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            let n = chunk.len();
+            reader.consume(n);
+        }
+    }
+}
+
+fn load_partition_range(
+    root: &Path,
+    partition: &Partition,
+    uid: u32,
+    hour_range: (u64, u64),
+    findings_only: bool,
+) -> PartitionData {
     let mut data = PartitionData::default();
     let dir = root.join(partition_name(partition));
     if !partition_accepted(&dir, uid) {
         return data;
     }
-    let hours = segment_hours(&dir);
-    data.oldest_hour = hours.first().copied();
-    for hour in hours {
+    for hour in hour_range.0..=hour_range.1 {
         let path = dir.join(segment_name(hour));
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
@@ -1968,26 +2629,21 @@ fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData
         if !metadata.is_file() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Some(end) = bytes.iter().rposition(|&byte| byte == b'\n') else {
-            continue;
-        };
-        for line in String::from_utf8_lossy(&bytes[..=end]).lines() {
-            let Some((kind, numbers, body)) = parse_line(line) else {
-                continue;
+        let _ = stream_complete_lines(&path, &mut |raw| {
+            if findings_only && !raw.starts_with(b"f ") {
+                return;
+            }
+            let line = String::from_utf8_lossy(raw);
+            let Some((kind, numbers, body)) = parse_line(&line) else {
+                return;
             };
             let Some(first) = numbers.first().and_then(|entry| entry.parse::<u64>().ok()) else {
-                continue;
+                return;
             };
             match kind {
                 "m" => {
-                    let Ok(value) = serde_json::from_str::<Value>(body) else {
-                        continue;
-                    };
-                    let Some(parsed) = MinuteBody::parse(&value) else {
-                        continue;
+                    let Some((parsed, counters)) = parse_minute_body_str(body) else {
+                        return;
                     };
                     let source = parsed.source.clone();
                     if source.is_none() {
@@ -1999,7 +2655,6 @@ fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData
                         parsed.controller.clone(),
                         parsed.overflow,
                     );
-                    let counters = value.get("overflow").is_some();
                     data.minutes.entry(first).or_default().insert(
                         bucket,
                         MinuteEntry {
@@ -2009,17 +2664,13 @@ fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData
                     );
                 }
                 "s" => {
-                    if body_version(body) != Some(VERSION) {
-                        continue;
+                    if !matches!(parse_meta_str(body), Some((VERSION, _))) {
+                        return;
                     }
                     data.starts.insert(first / 60);
                 }
                 "f" => {
-                    let Ok(value) = serde_json::from_str::<Value>(body) else {
-                        continue;
-                    };
-                    if let Some(finding) = Finding::parse(&value) {
-                        let rev = value.get("r").and_then(Value::as_u64);
+                    if let Some((finding, rev)) = parse_finding_str(body) {
                         data.findings.push(FindingEntry {
                             at: first,
                             finding,
@@ -2030,37 +2681,34 @@ fn load_partition(root: &Path, partition: &Partition, uid: u32) -> PartitionData
                 "g" => {
                     let Some(second) = numbers.get(1).and_then(|entry| entry.parse::<u64>().ok())
                     else {
-                        continue;
+                        return;
                     };
-                    let Ok(value) = serde_json::from_str::<Value>(body) else {
-                        continue;
-                    };
-                    if value.get("v").and_then(Value::as_u64) != Some(VERSION) {
-                        continue;
+                    if let Some((VERSION, Some(reason))) = parse_meta_str(body) {
+                        data.gaps.push((first, second, reason));
                     }
-                    let Some(reason) = value.get("reason").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(reason) = GAP_REASONS.iter().find(|known| **known == reason) else {
-                        continue;
-                    };
-                    data.gaps.push((first, second, reason));
                 }
                 _ => {}
             }
-        }
+        });
     }
     data
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_partition(
     root: &Path,
     partition: &Partition,
-    truncations: &mut Vec<(Partition, u64, u64)>,
-) -> (Option<u64>, u64) {
+    cache_floor: u64,
+    mut truncations: Option<&mut Vec<(Partition, u64, u64)>>,
+    latest_start_minute: &mut Option<u64>,
+    gaps: &mut Vec<(Partition, u64, u64, &'static str)>,
+    recent_findings: &mut Vec<(Partition, Vec<FindingEntry>)>,
+    recent_findings_count: &mut usize,
+) -> (Option<u64>, u64, bool) {
     let dir = root.join(partition_name(partition));
     let mut latest = None;
     let mut max_rev = 0;
+    let mut cache_ok = true;
     for hour in segment_hours(&dir) {
         let path = dir.join(segment_name(hour));
         let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -2069,56 +2717,97 @@ fn scan_partition(
         if !metadata.is_file() {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        let complete = bytes
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |end| end + 1);
-        if complete < bytes.len() {
-            if bytes[complete..].iter().all(|&byte| byte == 0) {
-                continue;
+        if let Some(ref mut out) = truncations {
+            let len = metadata.len();
+            if let Ok(mut file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                && let Some((complete, nonzero, tail_prefix)) = inspect_tail(&mut file, len)
+                && complete < len
+                && nonzero
+            {
+                if let Ok(handle) = OpenOptions::new().write(true).open(&path) {
+                    let _ = handle.set_len(complete);
+                }
+                let (from, to) = truncated_range(&tail_prefix, hour);
+                out.push((partition.clone(), from, to));
             }
-            if let Ok(handle) = OpenOptions::new().write(true).open(&path) {
-                let _ = handle.set_len(complete as u64);
-            }
-            let (from, to) = truncated_range(&bytes[complete..], hour);
-            truncations.push((partition.clone(), from, to));
         }
-        for line in String::from_utf8_lossy(&bytes[..complete]).lines() {
-            match line.split_once(' ') {
-                Some(("f", _)) => {
-                    if let Some(rev) = finding_revision(line) {
-                        max_rev = max_rev.max(rev);
+        let check_m = truncations.is_some();
+        let res = stream_complete_lines(&path, &mut |raw| {
+            let line = String::from_utf8_lossy(raw);
+            let Some((kind, numbers, body)) = parse_line(&line) else {
+                return;
+            };
+            let Some(first) = numbers.first().and_then(|entry| entry.parse::<u64>().ok()) else {
+                return;
+            };
+            match kind {
+                "f" => {
+                    if let Some((finding, rev)) = parse_finding_str(body) {
+                        if let Some(r) = rev {
+                            max_rev = max_rev.max(r);
+                        }
+                        if first / 60 >= cache_floor {
+                            findings_slot_mut(recent_findings, partition).push(FindingEntry {
+                                at: first,
+                                finding,
+                                rev,
+                            });
+                            *recent_findings_count += 1;
+                        }
                     }
                 }
-                _ => {
-                    if let Some(minute) = line_minute(line) {
+                "s" => {
+                    if matches!(parse_meta_str(body), Some((VERSION, _))) {
+                        let minute = first / 60;
                         latest = Some(latest.map_or(minute, |seen: u64| seen.max(minute)));
+                        if *partition == Partition::Daemon {
+                            *latest_start_minute = Some(
+                                latest_start_minute.map_or(minute, |seen| seen.max(minute)),
+                            );
+                        }
                     }
                 }
+                "m" if check_m => {
+                    if matches!(parse_meta_str(body), Some((VERSION, _))) {
+                        latest = Some(latest.map_or(first, |seen: u64| seen.max(first)));
+                    }
+                }
+                "g" => {
+                    if let Some(second) = numbers.get(1).and_then(|entry| entry.parse::<u64>().ok())
+                        && let Some((VERSION, Some(reason))) = parse_meta_str(body)
+                    {
+                        gaps.push((partition.clone(), first, second, reason));
+                    }
+                }
+                _ => {}
             }
+        });
+        if res.is_err() {
+            cache_ok = false;
         }
     }
-    (latest, max_rev)
+    (latest, max_rev, cache_ok)
 }
 
-fn repair_tail_before_append(file: &mut fs::File, len: u64, hour: u64) -> io::Result<()> {
-    let mut last = [0];
+fn inspect_tail(file: &mut fs::File, len: u64) -> Option<(u64, bool, Vec<u8>)> {
     if len == 0 {
-        return Ok(());
+        return Some((0, false, Vec::new()));
     }
-    file.read_exact_at(&mut last, len - 1)?;
+    let mut last = [0u8];
+    file.read_exact_at(&mut last, len - 1).ok()?;
     if last == [b'\n'] {
-        return Ok(());
+        return Some((len, false, Vec::new()));
     }
-
-    let mut chunk = [0; 4096];
+    let mut chunk = [0u8; 4096];
     let mut end = len;
     let mut nonzero = false;
     while end != 0 {
         let start = end.saturating_sub(chunk.len() as u64);
         let bytes = &mut chunk[..(end - start) as usize];
-        file.read_exact_at(bytes, start)?;
+        file.read_exact_at(bytes, start).ok()?;
         if let Some(newline) = bytes.iter().rposition(|&byte| byte == b'\n') {
             nonzero |= bytes[newline + 1..].iter().any(|&byte| byte != 0);
             end = start + newline as u64 + 1;
@@ -2127,18 +2816,36 @@ fn repair_tail_before_append(file: &mut fs::File, len: u64, hour: u64) -> io::Re
         nonzero |= bytes.iter().any(|&byte| byte != 0);
         end = start;
     }
-    if !nonzero {
-        return file.write_all(b"\n");
+    let prefix_len = (len - end).min(32) as usize;
+    let mut prefix = vec![0u8; prefix_len];
+    if prefix_len > 0 {
+        file.read_exact_at(&mut prefix, end).ok()?;
     }
-    let mut prefix = [0; 32];
-    let prefix_len = (len - end).min(prefix.len() as u64) as usize;
-    file.read_exact_at(&mut prefix[..prefix_len], end)?;
-    let (from, to) = truncated_range(&prefix[..prefix_len], hour);
+    Some((end, nonzero, prefix))
+}
+
+fn repair_tail_before_append(
+    file: &mut fs::File,
+    len: u64,
+    hour: u64,
+) -> io::Result<Option<(u64, u64)>> {
+    let Some((end, nonzero, prefix)) = inspect_tail(file, len) else {
+        return Ok(None);
+    };
+    if end == len {
+        return Ok(None);
+    }
+    if !nonzero {
+        file.write_all(b"\n")?;
+        return Ok(None);
+    }
+    let (from, to) = truncated_range(&prefix, hour);
     file.set_len(end)?;
     writeln!(
         file,
         "g {from} {to} {{\"v\":{VERSION},\"reason\":\"truncated\"}}"
-    )
+    )?;
+    Ok(Some((from, to)))
 }
 
 fn truncated_range(tail: &[u8], hour: u64) -> (u64, u64) {
@@ -2170,42 +2877,12 @@ fn parse_line(line: &str) -> Option<(&str, Vec<&str>, &str)> {
     Some((kind, numbers.split(' ').collect(), body))
 }
 
-fn line_minute(line: &str) -> Option<u64> {
-    let (kind, rest) = line.split_once(' ')?;
-    let (number, body) = rest.split_once(' ')?;
-    if !matches!(kind, "m" | "s") || body_version(body) != Some(VERSION) {
-        return None;
-    }
-    record_minute(kind, number)
-}
-
 fn record_minute(kind: &str, number: &str) -> Option<u64> {
     match kind {
         "m" | "g" => number.parse().ok(),
         "s" | "f" => number.parse::<u64>().ok().map(|secs| secs / 60),
         _ => None,
     }
-}
-
-/// The revision of a persisted version-1 finding line; none for a
-/// revisionless legacy record.
-fn finding_revision(line: &str) -> Option<u64> {
-    let (kind, rest) = line.split_once(' ')?;
-    if kind != "f" {
-        return None;
-    }
-    let (_, body) = rest.split_once(' ')?;
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return None;
-    };
-    if value.get("v").and_then(Value::as_u64) != Some(VERSION) {
-        return None;
-    }
-    value.get("r").and_then(Value::as_u64)
-}
-
-fn body_version(body: &str) -> Option<u64> {
-    serde_json::from_str::<Value>(body).ok()?.get("v")?.as_u64()
 }
 
 fn record_wire(record: &Record, rev: u64) -> (Partition, u64, String) {
@@ -2367,14 +3044,321 @@ fn oldest_segment_hour(root: &Path, partition: &Partition) -> Option<u64> {
         .next()
 }
 
-fn oldest_index(segments: &[(u64, PathBuf, u64)]) -> usize {
-    let mut best = 0;
-    for (index, (hour, _, _)) in segments.iter().enumerate() {
+fn compact_dir(dir: Dir) -> Option<Value> {
+    (dir.bytes > 0 || dir.frames > 0).then(|| dir.to_json())
+}
+
+fn compact_link(link: LinkTraffic) -> Option<Value> {
+    let mut map = Map::new();
+    if let Some(v) = compact_dir(link.inbound) {
+        map.insert("in".into(), v);
+    }
+    if let Some(v) = compact_dir(link.outbound) {
+        map.insert("out".into(), v);
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+fn compact_traffic(traffic: &TrafficBody) -> Option<Value> {
+    let mut map = Map::new();
+    if let Some(v) = compact_link(traffic.ipc) {
+        map.insert("ipc".into(), v);
+    }
+    if let Some(v) = compact_link(traffic.acp) {
+        map.insert("acp".into(), v);
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+fn compact_named_counts(keys: &[&str], values: &[u64]) -> Option<Value> {
+    let mut map = Map::new();
+    for (&key, &val) in keys.iter().zip(values) {
+        if val > 0 {
+            map.insert(key.into(), Value::from(val));
+        }
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+fn oldest_index_skipping(segments: &[(u64, PathBuf, u64)], start: usize) -> usize {
+    let mut best = start;
+    for (index, (hour, _, _)) in segments.iter().enumerate().skip(start) {
         if *hour < segments[best].0 {
             best = index;
         }
     }
     best
+}
+
+fn parse_meta_str(body: &str) -> Option<(u64, Option<&'static str>)> {
+    let mut version = None;
+    let mut reason = None;
+    let ok = json_de::parse_object(body, &mut |key, r| {
+        match key {
+            "v" => version = r.scalar()?.as_u64(),
+            "reason" => {
+                reason = r
+                    .scalar()?
+                    .into_str()
+                    .and_then(|s| GAP_REASONS.iter().copied().find(|k| *k == s));
+            }
+            _ => r.ignore()?,
+        }
+        Ok(())
+    });
+    ok.then_some(version.map(|v| (v, reason))).flatten()
+}
+
+fn parse_hist(r: &mut dyn json_de::FieldReader) -> Result<Hist, ()> {
+    let mut bounds = [0.0f64; 15];
+    let mut bounds_ok = false;
+    let mut buckets = [0u64; 16];
+    let mut buckets_ok = false;
+    let mut count = 0u64;
+    let mut sum_ms = 0.0f64;
+    let outcome = r.map(&mut |key, inner| {
+        match key {
+            "bounds" => {
+                bounds_ok =
+                    inner.num_seq(json_de::NumSlice::F64(&mut bounds))? == Some(BOUNDS.len())
+                        && bounds == BOUNDS;
+            }
+            "buckets" => {
+                buckets_ok = inner.num_seq(json_de::NumSlice::U64(&mut buckets))? == Some(16);
+            }
+            "count" => count = inner.scalar()?.as_u64().unwrap_or(0),
+            "sumMs" => {
+                sum_ms = match inner.scalar()? {
+                    Scalar::F64(v) => v,
+                    Scalar::U64(v) => v as f64,
+                    Scalar::I64(v) => v as f64,
+                    _ => 0.0,
+                };
+            }
+            _ => inner.ignore()?,
+        }
+        Ok(())
+    })?;
+    Ok(if outcome == MapOutcome::Object && bounds_ok && buckets_ok {
+        Hist {
+            buckets,
+            count,
+            sum_ms,
+        }
+    } else {
+        Hist::default()
+    })
+}
+
+fn parse_counts_map(r: &mut dyn json_de::FieldReader, ok: &mut bool) -> Result<BTreeMap<String, u64>, ()> {
+    let mut out = BTreeMap::new();
+    let outcome = r.map(&mut |k, inner| {
+        match inner.scalar()?.as_u64() {
+            Some(v) => {
+                out.insert(k.to_owned(), v);
+            }
+            None => *ok = false,
+        }
+        Ok(())
+    })?;
+    if outcome == MapOutcome::Other {
+        *ok = false;
+    }
+    Ok(out)
+}
+
+fn parse_fixed_counts(r: &mut dyn json_de::FieldReader, names: &[&str], out: &mut [u64]) -> Result<(), ()> {
+    let _ = r.map(&mut |k, inner| {
+        if let Some(pos) = names.iter().position(|&n| n == k) {
+            out[pos] = inner.scalar()?.as_u64().unwrap_or(0);
+        } else {
+            inner.ignore()?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn parse_dir(r: &mut dyn json_de::FieldReader) -> Result<Dir, ()> {
+    let mut dir = Dir::default();
+    let _ = r.map(&mut |k, inner| {
+        match k {
+            "bytes" => dir.bytes = inner.scalar()?.as_u64().unwrap_or(0),
+            "frames" => dir.frames = inner.scalar()?.as_u64().unwrap_or(0),
+            _ => inner.ignore()?,
+        }
+        Ok(())
+    })?;
+    Ok(dir)
+}
+
+fn parse_link(r: &mut dyn json_de::FieldReader) -> Result<LinkTraffic, ()> {
+    let mut link = LinkTraffic::default();
+    let _ = r.map(&mut |k, inner| {
+        match k {
+            "in" => link.inbound = parse_dir(inner)?,
+            "out" => link.outbound = parse_dir(inner)?,
+            _ => inner.ignore()?,
+        }
+        Ok(())
+    })?;
+    Ok(link)
+}
+
+fn parse_minute_body_str(text: &str) -> Option<(MinuteBody, bool)> {
+    let mut version = None;
+    let mut has_overflow = false;
+    let mut ok = true;
+    let mut body = MinuteBody::default();
+    let parsed = json_de::parse_object(text, &mut |key, r| {
+        match key {
+            "v" => version = r.scalar()?.as_u64(),
+            "source" => body.source = r.scalar()?.into_str(),
+            "agent" => body.agent = r.scalar()?.into_str(),
+            "controller" => body.controller = r.scalar()?.into_str(),
+            "overflow" => {
+                has_overflow = true;
+                body.overflow = r.scalar()?.as_bool().unwrap_or(false);
+            }
+            "turns" => body.turns = r.scalar()?.as_u64().unwrap_or(0),
+            "outcomes" => body.outcomes = parse_counts_map(r, &mut ok)?,
+            "traffic" => {
+                let outcome = r.map(&mut |k, inner| {
+                    match k {
+                        "ipc" => body.traffic.ipc = parse_link(inner)?,
+                        "acp" => body.traffic.acp = parse_link(inner)?,
+                        _ => inner.ignore()?,
+                    }
+                    Ok(())
+                })?;
+                if outcome != MapOutcome::Object {
+                    ok = false;
+                }
+            }
+            "cold" => body.cold = parse_hist(r)?,
+            "firstAnswer" => body.first_answer = parse_hist(r)?,
+            "turn" => body.turn = parse_hist(r)?,
+            "permission" => body.permission = parse_hist(r)?,
+            "rejections" => parse_fixed_counts(
+                r,
+                &["capacity", "busy", "connections", "inFlight"],
+                &mut body.rejections,
+            )?,
+            "backpressure" => parse_fixed_counts(r, &["ipc", "acp"], &mut body.backpressure)?,
+            "tools" => body.tools = parse_counts_map(r, &mut ok)?,
+            "decisions" => parse_fixed_counts(
+                r,
+                &["allow", "reject", "expiry", "cancel", "other"],
+                &mut body.decisions,
+            )?,
+            "promptBytes" => body.prompt_bytes = r.scalar()?.as_u64().unwrap_or(0),
+            "answerBytes" => body.answer_bytes = r.scalar()?.as_u64().unwrap_or(0),
+            "workersStarted" => body.workers_started = r.scalar()?.as_u64().unwrap_or(0),
+            "workersClosed" => body.workers_closed = r.scalar()?.as_u64().unwrap_or(0),
+            "coverage" => {
+                let mut cov = [0u64; 2];
+                parse_fixed_counts(r, &["labels", "tools"], &mut cov)?;
+                body.coverage_labels = cov[0];
+                body.coverage_tools = cov[1];
+            }
+            _ => r.ignore()?,
+        }
+        Ok(())
+    });
+    (parsed && ok && version == Some(VERSION)).then_some((body, has_overflow))
+}
+
+fn parse_finding_str(text: &str) -> Option<(Finding, Option<u64>)> {
+    let mut version = None;
+    let mut rev = None;
+    let mut detector = None;
+    let mut rule = None;
+    let mut severity = None;
+    let mut source = None;
+    let mut agent = None;
+    let mut controller = None;
+    let mut evidence = BTreeMap::new();
+    let mut worker_ref = None;
+    let mut ok = true;
+    let parsed = json_de::parse_object(text, &mut |k, r| {
+        match k {
+            "v" => version = r.scalar()?.as_u64(),
+            "r" => rev = r.scalar()?.as_u64(),
+            "detector" => detector = r.scalar()?.into_str(),
+            "rule" => rule = r.scalar()?.into_str(),
+            "severity" => severity = r.scalar()?.into_str(),
+            "source" => source = r.scalar()?.into_str(),
+            "agent" => agent = r.scalar()?.into_str(),
+            "controller" => controller = r.scalar()?.into_str(),
+            "evidence" => {
+                let outcome = r.map(&mut |ek, inner| {
+                    match inner.scalar()?.as_i64() {
+                        Some(v) => {
+                            evidence.insert(ek.to_owned(), v);
+                        }
+                        None => ok = false,
+                    }
+                    Ok(())
+                })?;
+                if outcome == MapOutcome::Other {
+                    ok = false;
+                }
+            }
+            "workerRef" => {
+                let mut instance = None;
+                let mut id = None;
+                let outcome = r.map(&mut |wk, inner| {
+                    match wk {
+                        "instance" => instance = inner.scalar()?.into_str(),
+                        "id" => id = inner.scalar()?.as_u64(),
+                        _ => inner.ignore()?,
+                    }
+                    Ok(())
+                })?;
+                match outcome {
+                    MapOutcome::Null => worker_ref = None,
+                    MapOutcome::Object => match (instance, id) {
+                        (Some(instance), Some(id))
+                            if !instance.is_empty()
+                                && !instance.chars().any(char::is_control)
+                                && id > 0 =>
+                        {
+                            worker_ref = Some(WorkerRef { instance, id });
+                        }
+                        _ => ok = false,
+                    },
+                    MapOutcome::Other => ok = false,
+                }
+            }
+            _ => r.ignore()?,
+        }
+        Ok(())
+    });
+    if !parsed || !ok || version != Some(VERSION) {
+        return None;
+    }
+    let severity = match severity.as_deref() {
+        Some("critical") => "critical",
+        Some("warning") => "warning",
+        Some("info") => "info",
+        _ => return None,
+    };
+    let (Some(detector), Some(rule)) = (detector, rule) else {
+        return None;
+    };
+    Some((
+        Finding {
+            detector,
+            rule,
+            severity,
+            source,
+            agent,
+            controller,
+            evidence,
+            worker_ref,
+        },
+        rev,
+    ))
 }
 
 fn is_dir_empty(dir: &Path) -> bool {
@@ -2394,6 +3378,7 @@ fn workspaces_json(workspaces: &BTreeMap<String, (PathBuf, String)>) -> String {
     Value::Object(out).to_string()
 }
 
+#[cfg(test)]
 fn u64_array(value: Option<&Value>, len: usize) -> Option<Vec<u64>> {
     let items = value?.as_array()?;
     if items.len() != len {
@@ -2402,6 +3387,7 @@ fn u64_array(value: Option<&Value>, len: usize) -> Option<Vec<u64>> {
     items.iter().map(Value::as_u64).collect()
 }
 
+#[cfg(test)]
 fn f64_array(value: Option<&Value>, len: usize) -> Option<Vec<f64>> {
     let items = value?.as_array()?;
     if items.len() != len {
@@ -4684,6 +5670,349 @@ mod properties {
                 .file_type()
                 .is_symlink(),
             "the symlink stays untouched"
+        );
+    }
+
+    fn test_writer(root: PathBuf, uid: u32) -> Writer {
+        let available = Arc::new(AtomicBool::new(true));
+        let health = Arc::new(Mutex::new(Health {
+            state: "ok",
+            retained_bytes: 0,
+            last_error: None,
+        }));
+        let workspaces = Arc::new(Mutex::new(BTreeMap::new()));
+        let cursors = Arc::new(Mutex::new(Cursors::new("test-instance".into())));
+        Writer {
+            root: Some(root),
+            uid,
+            unavailable: false,
+            available,
+            health,
+            workspaces,
+            lost: Vec::new(),
+            finding_rev: 0,
+            cursors,
+            latest_start_minute: None,
+            gaps: Vec::new(),
+            recent_findings: Vec::new(),
+            recent_findings_count: 0,
+            cache_complete_from: None,
+            last_wall_minute: None,
+            retained_bytes: 0,
+            written_since_prune: 0,
+            last_pruned_hour: None,
+            oldest_retained_hour: None,
+            prune_sweeps: 0,
+        }
+    }
+
+    #[test]
+    fn compact_v1_records_round_trip_predecessor_and_streaming_parsers() {
+        let idle = MinuteBody::default();
+        let idle_line = format!("m {} {}", now_minute(), idle.to_record_json());
+        assert!(
+            idle_line.len() <= 40,
+            "idle heartbeat must be <= 40 bytes, got {}: {idle_line}",
+            idle_line.len()
+        );
+        let idle_json: Value = serde_json::from_str(&idle.to_record_json().to_string()).unwrap();
+        assert!(idle_json.get("overflow").is_some());
+        assert_eq!(MinuteBody::parse(&idle_json), Some(idle.clone()));
+        assert_eq!(parse_minute_body_str(&idle.to_record_json().to_string()), Some((idle.clone(), true)));
+
+        let mut populated_hist = Hist::default();
+        populated_hist.buckets[2] = 3;
+        populated_hist.count = 3;
+        populated_hist.sum_ms = 27.5;
+        let variants = vec![
+            idle,
+            MinuteBody {
+                traffic: TrafficBody {
+                    ipc: LinkTraffic {
+                        inbound: Dir { bytes: 120, frames: 2 },
+                        outbound: Dir::default(),
+                    },
+                    acp: LinkTraffic::default(),
+                },
+                ..MinuteBody::default()
+            },
+            MinuteBody {
+                source: Some("peer".into()),
+                agent: Some("coder".into()),
+                controller: Some("zcode".into()),
+                overflow: true,
+                turns: 4,
+                outcomes: BTreeMap::from([("end_turn".into(), 4)]),
+                cold: populated_hist,
+                rejections: [1, 0, 0, 0],
+                backpressure: [0, 2],
+                tools: BTreeMap::from([("read.completed".into(), 5)]),
+                decisions: [1, 0, 0, 1, 0],
+                prompt_bytes: 100,
+                answer_bytes: 200,
+                workers_started: 1,
+                workers_closed: 1,
+                coverage_labels: 2,
+                coverage_tools: 1,
+                ..MinuteBody::default()
+            },
+        ];
+        for body in variants {
+            let text = body.to_record_json().to_string();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert!(value.get("overflow").is_some(), "overflow always present");
+            if body.cold.count > 0 {
+                assert!(value["cold"].get("bounds").is_some());
+                assert!(value["cold"].get("buckets").is_some());
+            } else {
+                assert!(value.get("cold").is_none());
+            }
+            let legacy = MinuteBody::parse(&value).expect("predecessor parses compact v1");
+            let streaming = parse_minute_body_str(&text).expect("visitor parses compact v1");
+            assert_eq!(legacy, body);
+            assert_eq!(streaming, (body.clone(), true));
+            assert_eq!(legacy.to_wire(), body.to_wire());
+        }
+    }
+
+    #[test]
+    fn writer_metadata_handles_pre_window_gaps_cache_eviction_and_watermark_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let mut writer = test_writer(root.clone(), uid);
+        writer.recover();
+        let initial_sweeps = writer.prune_sweeps;
+        let now_min = now_minute();
+        let old_gap_from = now_min - 180;
+        let old_gap_to = now_min - 10;
+
+        writer.write_record(Record::Gap {
+            from: old_gap_from,
+            to: old_gap_to,
+            partition: Partition::Daemon,
+            reason: "offline",
+        });
+        assert_eq!(
+            writer.prune_sweeps, initial_sweeps,
+            "in-hour write below watermark must not run full directory prune sweep"
+        );
+        writer.write_record(Record::Start {
+            at: UNIX_EPOCH + Duration::from_secs((now_min - 300) * 60),
+        });
+        writer.write_record(Record::Finding {
+            at: UNIX_EPOCH + Duration::from_secs((now_min - 10) * 60),
+            partition: Partition::Workspace("ws1".into()),
+            finding: Finding {
+                detector: "d".into(),
+                rule: "r1".into(),
+                severity: "warning",
+                source: Some("peer".into()),
+                agent: Some("coder".into()),
+                controller: Some("zcode".into()),
+                evidence: BTreeMap::new(),
+                worker_ref: None,
+            },
+        });
+        let page = writer
+            .page_first(
+                Partition::Daemon,
+                None,
+                None,
+                None,
+                Some(now_min - 20),
+                Some(now_min - 15),
+                None,
+            )
+            .expect("page loads");
+        assert!(
+            matches!(&page.rows[0], Row::Gap { reason: "offline", .. }),
+            "multi-hour gap starting before window must classify overlapping minute: {:?}",
+            page.rows
+        );
+        // Simulate hour rollover triggering prune.
+        writer.last_pruned_hour = writer.last_pruned_hour.map(|h| h.saturating_sub(1));
+        writer.write_record(heartbeat_record(now_min - 1, 1));
+        assert!(writer.prune_sweeps > initial_sweeps, "hour rollover prunes");
+
+        // Whole-minute eviction when cache exceeds cap leaves no partial minute.
+        for i in 0..=RECENT_FINDING_CAP {
+            writer.record_finding_cached(
+                &Partition::Daemon,
+                FindingEntry {
+                    at: (now_min - 5) * 60 + (i as u64 % 59),
+                    finding: Finding {
+                        detector: "d".into(),
+                        rule: "burst".into(),
+                        severity: "info",
+                        source: None,
+                        agent: None,
+                        controller: None,
+                        evidence: BTreeMap::new(),
+                        worker_ref: None,
+                    },
+                    rev: Some(i as u64 + 1),
+                },
+                now_min,
+            );
+        }
+        assert!(
+            writer
+                .cache_complete_from
+                .is_some_and(|floor| floor > now_min - 5),
+            "overflowing minute must be evicted whole"
+        );
+        assert!(
+            writer
+                .recent_findings
+                .iter()
+                .flat_map(|(_, q)| q.iter())
+                .all(|e| e.at / 60 != now_min - 5),
+            "no partial minute may remain in cache"
+        );
+
+        // Verify out-of-window corrupt segment is never read on in-window query.
+        let ws_dir = root.join("w-ws2");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_hour = (now_min / 60).saturating_sub(48);
+        let old_seg = ws_dir.join(segment_name(old_hour));
+        fs::write(
+            &old_seg,
+            format!(
+                "f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"hist\",\"severity\":\"info\",\"evidence\":{{}}}}\n",
+                old_hour * 3600 + 10
+            ),
+        )
+        .unwrap();
+        let hist_page = writer
+            .page_first(
+                Partition::Daemon,
+                None,
+                None,
+                None,
+                Some(now_min - 20),
+                Some(now_min - 5),
+                None,
+            )
+            .expect("in-window page");
+        assert!(
+            hist_page.findings.iter().all(|f| f.finding.rule != "hist"),
+            "out-of-window findings must not enter page"
+        );
+    }
+
+    #[test]
+    fn writer_prune_enforces_cap_handles_partial_and_tail_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let mut writer = test_writer(root.clone(), uid);
+        writer.recover();
+        let hour = now_minute() / 60;
+        let seg = root.join("daemon").join(segment_name(hour));
+        // Seed a torn tail so append repairs and records a truncated gap.
+        fs::write(&seg, format!("m {} {{\"v\":1", now_minute())).unwrap();
+        writer.write_record(heartbeat_record(now_minute(), 1));
+        assert!(
+            writer
+                .gaps
+                .iter()
+                .any(|(p, _, _, r)| *p == Partition::Daemon && *r == "truncated"),
+            "tail repair must record truncated gap in metadata"
+        );
+
+        // Unremovable 64 MiB segment in a read-only private partition refuses writes
+        // and records loss without blocking.
+        let locked_dir = root.join("w-locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let big_file = locked_dir.join(segment_name(hour));
+        let f = fs::File::create(&big_file).unwrap();
+        f.set_len(RETENTION_BYTES).unwrap();
+        drop(f);
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        writer.retained_bytes = RETENTION_BYTES;
+        let before_lost = writer.lost.len();
+        writer.write_record(heartbeat_record(now_minute(), 2));
+        let degraded = writer.health.lock().unwrap().state == "degraded";
+        let lost_after = writer.lost.len();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            lost_after > before_lost && degraded,
+            "unfreeable cap pressure must degrade and record loss without blocking (lost={lost_after}, degraded={degraded})"
+        );
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_14d_synthetic_history_60m_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let daemon_dir = root.join("daemon");
+        let ws_dirs = [root.join("w-aaaa"), root.join("w-bbbb"), root.join("w-cccc")];
+        fs::create_dir_all(&daemon_dir).unwrap();
+        fs::set_permissions(&daemon_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for ws in &ws_dirs {
+            fs::create_dir_all(ws).unwrap();
+            fs::set_permissions(ws, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let now_min = now_minute();
+        let now_hour = now_min / 60;
+        let hours = 14 * 24u64;
+        for h in (now_hour - hours + 1)..=now_hour {
+            let mut d_buf = String::with_capacity(4096);
+            for m in 0..60u64 {
+                let min = h * 60 + m;
+                d_buf.push_str(&format!("m {min} {{\"v\":1,\"overflow\":false}}\n"));
+            }
+            fs::write(daemon_dir.join(segment_name(h)), d_buf).unwrap();
+            for ws in &ws_dirs {
+                let mut w_buf = String::with_capacity(2048);
+                for m in (0..60u64).step_by(10) {
+                    let min = h * 60 + m;
+                    w_buf.push_str(&format!(
+                        "m {min} {{\"v\":1,\"source\":\"peer\",\"agent\":\"coder\",\"overflow\":false,\"turns\":1}}\n"
+                    ));
+                }
+                fs::write(ws.join(segment_name(h)), w_buf).unwrap();
+            }
+        }
+        let mut writer = test_writer(root.clone(), uid);
+        writer.recover();
+        let t0 = Instant::now();
+        let page = writer
+            .page_first(
+                Partition::Daemon,
+                None,
+                None,
+                None,
+                Some(now_min - 60),
+                Some(now_min),
+                Some(60),
+            )
+            .expect("60m query");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let vm_hwm_kb: u64 = status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0);
+        println!(
+            "HISTORY_BENCH | hours={hours} partitions=4 rows={} elapsed_ms={elapsed_ms:.2} vm_hwm_kb={vm_hwm_kb}",
+            page.rows.len()
+        );
+        assert_eq!(page.rows.len(), 60);
+        assert!(elapsed_ms < 50.0, "60m history took {elapsed_ms:.2} ms >= 50 ms");
+        assert!(
+            vm_hwm_kb < 20_480,
+            "60m history peak RSS {vm_hwm_kb} KiB >= 20480 KiB"
         );
     }
 }

@@ -28,6 +28,7 @@ pub(crate) mod engine;
 pub(crate) mod export;
 pub(crate) mod history;
 pub(crate) mod journal;
+mod json_de;
 
 pub(crate) use history::BOUNDS as HISTOGRAM_BOUNDS;
 
@@ -841,7 +842,6 @@ impl Collector {
         let samples = supervisor.sample();
         let sampled = Instant::now();
         let minute = unix_minute_of(now);
-        let mut closed = false;
         let mut records: Vec<history::Record> = Vec::new();
         {
             let mut state = lock(&self.state);
@@ -857,16 +857,12 @@ impl Collector {
                 Some(open) if open < minute => {
                     records = close_minute(&mut state, open);
                     state.open_minute = Some(minute);
-                    closed = true;
                 }
                 Some(_) => {}
             }
             for record in records.drain(..) {
                 self.submit_record(&mut state, record);
             }
-        }
-        if closed {
-            self.history.prune();
         }
     }
 
@@ -1349,6 +1345,7 @@ impl Collector {
     }
 
     /// One history page as a reply value.
+    #[inline(never)]
     pub(crate) fn history(&self, query: history::Query) -> Result<Value, history::HistoryError> {
         let page = self.history.query(query)?;
         let workspace = match &page.key {
@@ -1382,6 +1379,53 @@ impl Collector {
             "findings": findings,
             "cursor": page.cursor,
         }))
+    }
+
+    /// Encodes one non-analyst history reply directly from the page's
+    /// single-pass pre-serialized rows and findings.
+    #[inline(never)]
+    pub(crate) fn history_frame(
+        &self,
+        id: u64,
+        query: history::Query,
+    ) -> Result<String, history::HistoryError> {
+        let page = self.history.query(query)?;
+        let workspace = match &page.key {
+            None => Value::Null,
+            Some(key) => json!({
+                "key": key,
+                "label": page.label.clone().unwrap_or_default(),
+            }),
+        };
+        let ws_json = serde_json::to_string(&workspace).unwrap_or_else(|_| "null".to_owned());
+        let cursor_json = match &page.cursor {
+            None => "null".to_owned(),
+            Some(token) => serde_json::to_string(token).unwrap_or_else(|_| "null".to_owned()),
+        };
+        let rows_len: usize = page.encoded_rows.iter().map(|s| s.len() + 1).sum();
+        let findings_len: usize = page.encoded_findings.iter().map(|s| s.len() + 1).sum();
+        let mut out = String::with_capacity(128 + ws_json.len() + cursor_json.len() + rows_len + findings_len);
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{{\"id\":{id},\"ok\":{{\"v\":1,\"workspace\":{ws_json},\"from\":{},\"to\":{},\"rows\":[",
+            page.from, page.to
+        );
+        for (idx, row) in page.encoded_rows.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(row);
+        }
+        out.push_str("],\"findings\":[");
+        for (idx, finding) in page.encoded_findings.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(finding);
+        }
+        let _ = writeln!(out, "],\"cursor\":{cursor_json}}}}}");
+        Ok(out)
     }
 
     /// The analyst projection of the scoped snapshot: labels that name

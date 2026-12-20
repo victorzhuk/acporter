@@ -17,20 +17,20 @@
 //! truncated or deleted.
 
 use std::cmp::Ordering as Cmp;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
-};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+use super::json_de;
 
 use crate::telemetry::history::{EventPosition, check_private_dir, ensure_private_dir};
 use crate::telemetry::rfc3339;
@@ -44,20 +44,24 @@ const MAX_LINE: usize = 64 << 10;
 const JOURNAL_BYTES: u64 = 64 << 20;
 /// Closed segments older than this are pruned.
 const RETENTION_MS: u64 = 3 * 24 * 60 * 60 * 1000;
-/// The idle tick runs the pending-gap flush and the prune.
+/// The idle tick runs the pending-gap flush and the prune when loss or a
+/// pending gap needs retry.
 const IDLE_TICK: Duration = Duration::from_secs(1);
+/// Maximum sleep interval for a healthy idle writer in production.
+const PROD_IDLE_CEILING: Duration = Duration::from_secs(60);
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
 /// Millis since the epoch, so tests can roll the clock back and forward.
 pub(crate) type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// The production queue, line, byte and retention limits.
+/// The production queue, line, byte, retention, and idle-sleep limits.
 #[derive(Debug, Clone)]
 pub(crate) struct Caps {
     pub(crate) queue: usize,
     pub(crate) max_line: usize,
     pub(crate) journal_bytes: u64,
     pub(crate) retention_ms: u64,
+    pub(crate) idle_ceiling: Duration,
 }
 
 impl Caps {
@@ -66,6 +70,7 @@ impl Caps {
         max_line: MAX_LINE,
         journal_bytes: JOURNAL_BYTES,
         retention_ms: RETENTION_MS,
+        idle_ceiling: PROD_IDLE_CEILING,
     };
 }
 
@@ -132,12 +137,152 @@ pub(crate) enum Command {
     Stop,
 }
 
+struct QueueState {
+    buf: VecDeque<Command>,
+    cap: usize,
+    closed: bool,
+    loss_dirty: bool,
+}
+
+struct CommandQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+enum Wake {
+    Command(Command),
+    Loss,
+    Timeout,
+    Disconnected,
+}
+
+impl CommandQueue {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState {
+                buf: VecDeque::with_capacity(cap.min(256)),
+                cap,
+                closed: false,
+                loss_dirty: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn try_send(&self, cmd: Command) -> Result<(), TrySendError<Command>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(TrySendError::Disconnected(cmd));
+        }
+        if state.buf.len() >= state.cap {
+            return Err(TrySendError::Full(cmd));
+        }
+        state.buf.push_back(cmd);
+        drop(state);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn notify_loss(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.loss_dirty = true;
+        drop(state);
+        self.cv.notify_all();
+    }
+
+    fn wait_space(&self, deadline: Instant) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.buf.len() < state.cap || state.closed {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let _ = self.cv.wait_timeout(state, deadline - now);
+    }
+}
+
+pub(crate) struct CommandReceiver {
+    queue: Arc<CommandQueue>,
+}
+
+impl CommandReceiver {
+    pub(crate) fn try_recv(&self) -> Result<Command, TryRecvError> {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cmd) = state.buf.pop_front() {
+            drop(state);
+            self.queue.cv.notify_all();
+            Ok(cmd)
+        } else if state.closed {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Command, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(cmd) = state.buf.pop_front() {
+                drop(state);
+                self.queue.cv.notify_all();
+                return Ok(cmd);
+            }
+            if state.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            state = self
+                .queue
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn wait_next(&self, timeout: Duration) -> Wake {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(cmd) = state.buf.pop_front() {
+                drop(state);
+                self.queue.cv.notify_all();
+                return Wake::Command(cmd);
+            }
+            if state.loss_dirty {
+                state.loss_dirty = false;
+                return Wake::Loss;
+            }
+            if state.closed {
+                return Wake::Disconnected;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Wake::Timeout;
+            }
+            state = self
+                .queue
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
 /// Producer-side bookkeeping under the collector's order lock: the queue
 /// sender, the last enqueued sequence and the drops waiting for their gap
 /// envelope. `closed` is set under this same lock before the writer's Stop
 /// is queued, so no publish can enqueue behind it.
 struct Producer {
-    commands: SyncSender<Command>,
+    commands: Arc<CommandQueue>,
     last_seq: Option<u64>,
     pending_lost: u64,
     closed: bool,
@@ -170,6 +315,28 @@ impl Producer {
     }
 }
 
+/// Verified timestamp bounds of a closed segment bound to its exact file
+/// identity, size, and modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedBounds {
+    max_at_ms: u64,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl VerifiedBounds {
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        metadata.dev() == self.dev
+            && metadata.ino() == self.ino
+            && metadata.len() == self.len
+            && metadata.mtime() == self.mtime_sec
+            && metadata.mtime_nsec() == self.mtime_nsec
+    }
+}
+
 /// The shared scan view of the journal: its directory, its owner and
 /// the committed prefix the writer publishes as it extends the newest
 /// segment. The prefix is one coherent `(segment, bytes)` pair under a
@@ -179,6 +346,7 @@ struct ScanState {
     root: Option<PathBuf>,
     uid: u32,
     prefix: Mutex<(u64, u64)>,
+    bounds: Mutex<Vec<(u64, VerifiedBounds)>>,
 }
 
 impl ScanState {
@@ -194,6 +362,29 @@ impl ScanState {
     fn sample(&self) -> (u64, u64) {
         *self.prefix.lock().expect("journal prefix")
     }
+
+    fn get_bound(&self, segment_ms: u64) -> Option<VerifiedBounds> {
+        let bounds = self.bounds.lock().expect("journal bounds");
+        bounds
+            .binary_search_by_key(&segment_ms, |(ms, _)| *ms)
+            .ok()
+            .map(|i| bounds[i].1)
+    }
+
+    fn set_bound(&self, segment_ms: u64, bound: VerifiedBounds) {
+        let mut bounds = self.bounds.lock().expect("journal bounds");
+        match bounds.binary_search_by_key(&segment_ms, |(ms, _)| *ms) {
+            Ok(i) => bounds[i].1 = bound,
+            Err(i) => bounds.insert(i, (segment_ms, bound)),
+        }
+    }
+
+    fn remove_bound(&self, segment_ms: u64) {
+        let mut bounds = self.bounds.lock().expect("journal bounds");
+        if let Ok(i) = bounds.binary_search_by_key(&segment_ms, |(ms, _)| *ms) {
+            bounds.remove(i);
+        }
+    }
 }
 
 pub(crate) struct Journal {
@@ -208,6 +399,8 @@ pub(crate) struct Journal {
     /// The writer's completion signal, so the stop wait shares the stop
     /// deadline instead of an unbounded join.
     done: Mutex<Option<Receiver<()>>>,
+    #[cfg(test)]
+    emission_opens: AtomicU64,
 }
 
 impl Journal {
@@ -232,12 +425,16 @@ impl Journal {
         caps: Caps,
         clock: Clock,
         spawn_writer: bool,
-    ) -> (Arc<Journal>, Option<Receiver<Command>>) {
-        let (commands, incoming) = sync_channel(caps.queue);
+    ) -> (Arc<Journal>, Option<CommandReceiver>) {
+        let commands = CommandQueue::new(caps.queue);
+        let incoming = CommandReceiver {
+            queue: Arc::clone(&commands),
+        };
         let scan = Arc::new(ScanState {
             root: dir.clone(),
             uid,
             prefix: Mutex::new((0, 0)),
+            bounds: Mutex::new(Vec::new()),
         });
         let available = Arc::new(AtomicBool::new(dir.is_some()));
         let status = Arc::new(Mutex::new(Status {
@@ -270,6 +467,11 @@ impl Journal {
             last_seq: None,
             last_segment_ms: 0,
             rolled_back: false,
+            segments: Vec::new(),
+            retained_bytes: 0,
+            last_safety_check: Instant::now(),
+            #[cfg(test)]
+            prune_sweeps: 0,
         };
         if writer.scan.root.is_none() {
             writer.mark_unavailable(None);
@@ -291,6 +493,8 @@ impl Journal {
             max_line,
             handle: Mutex::new(handle),
             done: Mutex::new(Some(writer_done)),
+            #[cfg(test)]
+            emission_opens: AtomicU64::new(0),
         });
         (journal, pending_incoming)
     }
@@ -307,27 +511,23 @@ impl Journal {
         let line = observation.to_string();
         let mut producer = self.producer.lock().expect("journal producer");
         if producer.closed {
-            // Shutdown holds this same lock and has already queued the
-            // writer's Stop, so no line may follow it. The late loss joins
-            // the pending gap, which the writer still drains when it sits
-            // behind a Stop it is yet to process.
             self.dropped.fetch_add(1, Ordering::Relaxed);
             producer.pending_lost = producer.pending_lost.saturating_add(1);
-            producer.flush();
+            if !producer.flush() {
+                producer.commands.notify_loss();
+            }
             return;
         }
         if line.len() + 1 > self.max_line {
-            // The oversized line never enters the queue, so the ordered
-            // loss keeps naming the last line that did.
             self.dropped.fetch_add(1, Ordering::Relaxed);
             producer.pending_lost = producer.pending_lost.saturating_add(1);
+            producer.commands.notify_loss();
             return;
         }
         if !producer.flush() {
-            // The gap for the older loss is still stuck in a full queue, so
-            // this line must not overtake it: record the line as lost too.
             self.dropped.fetch_add(1, Ordering::Relaxed);
             producer.pending_lost = producer.pending_lost.saturating_add(1);
+            producer.commands.notify_loss();
             let mut status = self.status.lock().expect("journal status");
             if status.state != "unavailable" {
                 status.state = "degraded";
@@ -340,6 +540,7 @@ impl Journal {
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 producer.pending_lost = producer.pending_lost.saturating_add(1);
+                producer.commands.notify_loss();
                 let mut status = self.status.lock().expect("journal status");
                 if status.state != "unavailable" {
                     status.state = "degraded";
@@ -377,7 +578,8 @@ impl Journal {
             // never enqueue behind the writer's stop command.
             producer.closed = true;
             while !producer.flush() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
+                let queue = Arc::clone(&producer.commands);
+                queue.wait_space(deadline);
             }
             let mut delivered = false;
             if handle.is_some() {
@@ -385,7 +587,8 @@ impl Journal {
                     match producer.commands.try_send(Command::Stop) {
                         Ok(()) => break true,
                         Err(TrySendError::Full(_)) if Instant::now() < deadline => {
-                            thread::sleep(Duration::from_millis(10));
+                            let queue = Arc::clone(&producer.commands);
+                            queue.wait_space(deadline);
                         }
                         Err(_) => break false,
                     }
@@ -435,7 +638,7 @@ impl Journal {
         uid: u32,
         caps: Caps,
         clock: Clock,
-    ) -> (Arc<Journal>, Receiver<Command>) {
+    ) -> (Arc<Journal>, CommandReceiver) {
         let (journal, incoming) = Self::build(instance.to_owned(), dir, uid, caps, clock, false);
         (journal, incoming.expect("the journal receiver"))
     }
@@ -520,36 +723,117 @@ impl Journal {
             lost_sum: 0,
             lost_unknown: false,
         };
+        let mut scanned_ids: Vec<(u64, (u64, u64))> = Vec::new();
         for (ms, path) in segments.iter().rev() {
             if *ms > prefix.0 {
                 continue;
             }
             let cap = (*ms == prefix.0).then_some(prefix.1);
+            // Only closed segments with verified metadata and max_at_ms < from are skipped.
+            if cap.is_none()
+                && let Ok(meta) = fs::symlink_metadata(path)
+                && let Some(bound) = self.scan.get_bound(*ms)
+            {
+                if bound.matches(&meta) {
+                    if bound.max_at_ms < request.from {
+                        continue;
+                    }
+                } else {
+                    self.scan.remove_bound(*ms);
+                }
+            }
             // A failed segment scan is reported rather than skipped, so a
             // replay never silently hides rows behind an IO error.
-            scan_segment(path, self.scan.uid, cap, MAX_LINE, |offset, bytes| {
+            let id = scan_segment(path, self.scan.uid, cap, MAX_LINE, &mut |offset, bytes| {
                 accum.line(*ms, offset, bytes, request);
             })
             .map_err(|_| ReplayError::Unavailable)?;
+            scanned_ids.push((*ms, id));
         }
         if accum.matched < request.floor {
             return Err(ReplayError::ExpiredCursor);
         }
         let mut kept: Vec<Candidate> = accum.heap.into_vec();
         kept.sort_unstable_by(|a, b| key_newer(a.key(), b.key()));
-        // Rows are re-read, projected and accounted at their true encoded
-        // size, so the emitted array and its envelope provably fit one
-        // frame.
+        // Group emission reads by segment and open at most one independent fd
+        // per segment, keeping final path identity verification fail-closed.
+        let mut by_segment: Vec<(u64, usize)> = kept
+            .iter()
+            .enumerate()
+            .map(|(idx, candidate)| (candidate.segment_ms, idx))
+            .collect();
+        by_segment.sort_unstable_by_key(|&(ms, idx)| (ms, kept[idx].offset));
+        let mut projected: Vec<Option<Value>> = vec![None; kept.len()];
+        for group in by_segment.chunk_by(|a, b| a.0 == b.0) {
+            let segment_ms = group[0].0;
+            let Some(expected_id) = scanned_ids
+                .iter()
+                .find(|&&(ms, _)| ms == segment_ms)
+                .map(|&(_, id)| id)
+            else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            let path = root.join(segment_name(segment_ms));
+            let Some(pre_meta) = fs::symlink_metadata(&path).ok() else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            if !segment_accepted(&pre_meta, self.scan.uid)
+                || (pre_meta.dev(), pre_meta.ino()) != expected_id
+            {
+                return Err(ReplayError::ExpiredCursor);
+            }
+            let Ok(mut file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&path)
+            else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            #[cfg(test)]
+            {
+                self.emission_opens.fetch_add(1, Ordering::Relaxed);
+            }
+            let Some(open_meta) = file.metadata().ok() else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            if !segment_accepted(&open_meta, self.scan.uid)
+                || (open_meta.dev(), open_meta.ino()) != expected_id
+            {
+                return Err(ReplayError::ExpiredCursor);
+            }
+            let file_len = open_meta.len();
+            for &(_, idx) in group {
+                let candidate = &kept[idx];
+                let end = candidate
+                    .offset
+                    .saturating_add(candidate.len as u64)
+                    .saturating_add(1);
+                if file_len < end {
+                    return Err(ReplayError::ExpiredCursor);
+                }
+                let Some(raw) = read_candidate_from_file(&mut file, candidate) else {
+                    return Err(ReplayError::ExpiredCursor);
+                };
+                let Some(row) = project_event(raw, request) else {
+                    return Err(ReplayError::ExpiredCursor);
+                };
+                projected[idx] = Some(row);
+            }
+            let Some(post_meta) = fs::symlink_metadata(&path).ok() else {
+                return Err(ReplayError::ExpiredCursor);
+            };
+            if !segment_accepted(&post_meta, self.scan.uid)
+                || (post_meta.dev(), post_meta.ino()) != expected_id
+            {
+                return Err(ReplayError::ExpiredCursor);
+            }
+        }
         let mut rows: Vec<Value> = Vec::new();
         let mut used = 0usize;
         let mut position: Option<EventPosition> = None;
         let budget = crate::ipc::page_budget();
-        for candidate in &kept {
-            let path = root.join(segment_name(candidate.segment_ms));
-            let Some(raw) = read_line_at(&path, self.scan.uid, candidate) else {
-                return Err(ReplayError::ExpiredCursor);
-            };
-            let Some(row) = project_event(raw, request) else {
+        for (idx, candidate) in kept.iter().enumerate() {
+            let Some(row) = projected[idx].take() else {
                 return Err(ReplayError::ExpiredCursor);
             };
             let cost = crate::ipc::page_bytes(&row.to_string());
@@ -582,12 +866,14 @@ impl Journal {
 
 /// One open segment and the bytes already in it.
 struct Active {
+    name_ms: u64,
     path: PathBuf,
     file: File,
     /// The clock value this segment belongs to; rotation decisions use it,
     /// while the file name stays monotonic so names never collide.
     stamp_ms: u64,
     bytes: u64,
+    max_at_ms: Option<u64>,
 }
 
 struct Writer {
@@ -617,26 +903,64 @@ struct Writer {
     last_segment_ms: u64,
     /// A clock rollback rotates once, then waits for the clock to catch up.
     rolled_back: bool,
+    segments: Vec<(u64, PathBuf, u64)>,
+    retained_bytes: u64,
+    last_safety_check: Instant,
+    #[cfg(test)]
+    prune_sweeps: u64,
 }
 
 impl Writer {
-    fn serve(mut self, incoming: Receiver<Command>) {
+    fn next_wait(&self) -> Duration {
+        let mut wait = self.caps.idle_ceiling;
+        let has_producer_loss = self.producer.lock().expect("journal producer").pending_lost > 0;
+        if self.pending_gap.is_some() || has_producer_loss {
+            wait = wait.min(IDLE_TICK);
+        }
+        let now = (self.clock)();
+        let oldest = self
+            .segments
+            .first()
+            .map(|(ms, _, _)| *ms)
+            .into_iter()
+            .chain(self.active.as_ref().map(|a| a.stamp_ms))
+            .min();
+        if let Some(oldest_ms) = oldest {
+            let expires_at = oldest_ms.saturating_add(self.caps.retention_ms);
+            if expires_at <= now {
+                wait = wait.min(Duration::from_millis(1));
+            } else {
+                wait = wait.min(Duration::from_millis(expires_at - now));
+            }
+        }
+        wait
+    }
+
+    fn serve(mut self, incoming: CommandReceiver) {
         self.recover();
         loop {
-            match incoming.recv_timeout(IDLE_TICK) {
-                Ok(Command::Line { line, seq }) => self.write_line(&line, seq),
-                Ok(Command::Gap { after_seq, lost }) => self.receive_gap(after_seq, lost),
-                Ok(Command::Stop) => {
+            let timeout = self.next_wait();
+            match incoming.wait_next(timeout) {
+                Wake::Command(Command::Line { line, seq }) => self.write_line(&line, seq),
+                Wake::Command(Command::Gap { after_seq, lost }) => {
+                    self.receive_gap(after_seq, lost)
+                }
+                Wake::Command(Command::Stop) => {
                     self.drain(&incoming);
                     break;
                 }
-                Err(RecvTimeoutError::Timeout) => self.tick(),
-                Err(RecvTimeoutError::Disconnected) => {
+                Wake::Loss => {
+                    self.producer.lock().expect("journal producer").flush();
+                    self.flush_pending();
+                }
+                Wake::Timeout => self.tick(),
+                Wake::Disconnected => {
                     self.drain(&incoming);
                     break;
                 }
             }
         }
+        self.rotate();
         self.prune((self.clock)(), 0);
         // The stop path waits on this signal with a deadline instead of an
         // unbounded join.
@@ -788,7 +1112,15 @@ impl Writer {
 
     /// Writes everything already queued, in the order gaps and lines
     /// arrived.
-    fn drain(&mut self, incoming: &Receiver<Command>) {
+    fn drain(&mut self, incoming: &CommandReceiver) {
+        while let Ok(command) = incoming.try_recv() {
+            match command {
+                Command::Line { line, seq } => self.write_line(&line, seq),
+                Command::Gap { after_seq, lost } => self.receive_gap(after_seq, lost),
+                Command::Stop => {}
+            }
+        }
+        self.producer.lock().expect("journal producer").flush();
         while let Ok(command) = incoming.try_recv() {
             match command {
                 Command::Line { line, seq } => self.write_line(&line, seq),
@@ -799,27 +1131,30 @@ impl Writer {
         self.flush_pending();
     }
 
-    /// Appends one line, rotating first when the hour rolled, the clock
-    /// moved backward, or the segment would cross the byte cap. The
-    /// incoming bytes are reserved against every safe segment before the
-    /// write: after a rotation the closed segment joins the prunable set,
-    /// the oldest closed segments go first, and a line that cannot fit is
-    /// refused, so bursts without an idle tick still keep the caps.
+    /// Appends one line using in-memory segment/byte tracking on the fast path,
+    /// rotating and pruning only on hour rollover, rollback, expiry, cap
+    /// pressure, or the safety-check ceiling.
     fn append(&mut self, line: &str) -> bool {
         let now = (self.clock)();
         let size = line.len() as u64 + 1;
+        let line_at_ms = parse_at_ms(line);
         if !self.open_segment(now, now) {
             return false;
         }
+        let cutoff = now.saturating_sub(self.caps.retention_ms);
         let behind = self
             .active
             .as_ref()
             .is_some_and(|active| now < active.stamp_ms);
-        let rotates = behind && !self.rolled_back
+        let rotates = (behind && !self.rolled_back)
             || self.active.as_ref().is_some_and(|active| {
-                active.bytes + size > self.caps.journal_bytes
+                active.bytes.saturating_add(size) > self.caps.journal_bytes
                     || now / HOUR_MS != active.stamp_ms / HOUR_MS
             });
+        let needs_prune = self.active.as_ref().is_some_and(|active| active.stamp_ms < cutoff)
+            || self.segments.first().is_some_and(|(ms, _, _)| *ms < cutoff)
+            || self.retained_bytes.saturating_add(size) > self.caps.journal_bytes
+            || self.last_safety_check.elapsed() >= self.caps.idle_ceiling;
         if rotates {
             self.rotate();
             if !self.prune(now, size) {
@@ -828,12 +1163,10 @@ impl Writer {
             if !self.open_segment(now, now) {
                 return false;
             }
-        } else {
+        } else if needs_prune {
             if !self.prune(now, size) {
                 return false;
             }
-            // The prune may have aged the active segment out; a fresh one
-            // carries the write.
             if self.active.is_none() && !self.open_segment(now, now) {
                 return false;
             }
@@ -850,39 +1183,71 @@ impl Writer {
         };
         match write {
             Ok(()) => {
-                let active = self.active.as_mut().expect("the active segment");
-                active.bytes += size;
+                let (name_ms, new_bytes) = {
+                    let active = self.active.as_mut().expect("the active segment");
+                    active.bytes = active.bytes.saturating_add(size);
+                    if let Some(at_ms) = line_at_ms {
+                        active.max_at_ms = Some(active.max_at_ms.map_or(at_ms, |m| m.max(at_ms)));
+                    }
+                    (active.name_ms, active.bytes)
+                };
+                self.update_segment_len(name_ms, new_bytes);
+                self.retained_bytes = self.retained_bytes.saturating_add(size);
                 self.scan.add_bytes(size);
                 let mut status = self.status.lock().expect("journal status");
-                status.retained_bytes += size;
+                status.retained_bytes = self.retained_bytes;
                 if status.state == "degraded" {
                     status.state = "ok";
                 }
                 true
             }
             Err(_) => {
-                // A partial write may have landed bytes: account for what
-                // the descriptor reports, then rotate before the next
-                // append so it never continues in a broken segment.
                 if let Some(active) = self.active.as_ref() {
                     let pre = active.bytes;
+                    let name_ms = active.name_ms;
                     if let Ok(metadata) = active.file.metadata() {
-                        let partial = metadata.len().saturating_sub(pre);
+                        let actual = metadata.len();
+                        let partial = actual.saturating_sub(pre);
                         if partial > 0 {
-                            self.status.lock().expect("journal status").retained_bytes += partial;
+                            self.update_segment_len(name_ms, actual);
+                            self.retained_bytes = self.retained_bytes.saturating_add(partial);
+                            self.status.lock().expect("journal status").retained_bytes =
+                                self.retained_bytes;
                             self.scan.add_bytes(partial);
                         }
                     }
                 }
-                self.active = None;
+                self.rotate();
                 self.note_error("write_failed");
                 false
             }
         }
     }
 
+    fn update_segment_len(&mut self, name_ms: u64, len: u64) {
+        if let Some((_, _, slot)) = self.segments.iter_mut().find(|(ms, _, _)| *ms == name_ms) {
+            *slot = len;
+        }
+    }
+
     fn rotate(&mut self) {
-        self.active = None;
+        if let Some(active) = self.active.take()
+            && let Some(max_at_ms) = active.max_at_ms
+            && let Ok(meta) = active.file.metadata()
+            && segment_accepted(&meta, self.scan.uid)
+        {
+            self.scan.set_bound(
+                active.name_ms,
+                VerifiedBounds {
+                    max_at_ms,
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    len: meta.len(),
+                    mtime_sec: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                },
+            );
+        }
     }
 
     /// Opens the next segment: the recovered one first, then
@@ -948,18 +1313,26 @@ impl Writer {
             return false;
         }
         let bytes = metadata.len();
+        self.scan.remove_bound(name_ms);
+        if let Some((_, _, slot)) = self.segments.iter_mut().find(|(ms, _, _)| *ms == name_ms) {
+            *slot = bytes;
+        } else {
+            self.segments.push((name_ms, path.clone(), bytes));
+            self.segments.sort_unstable_by_key(|(ms, _, _)| *ms);
+        }
+        self.retained_bytes = self.segments.iter().map(|(_, _, len)| *len).sum();
         self.active = Some(Active {
+            name_ms,
             path,
             file,
             stamp_ms: stamp,
             bytes,
+            max_at_ms: None,
         });
         self.scan.publish(name_ms, bytes);
         let mut status = self.status.lock().expect("journal status");
-        status.retained_from = Some(match status.retained_from {
-            Some(from) => from.min(name_ms),
-            None => name_ms,
-        });
+        status.retained_bytes = self.retained_bytes;
+        status.retained_from = self.segments.first().map(|(ms, _, _)| *ms);
         true
     }
 
@@ -976,6 +1349,11 @@ impl Writer {
         let Some(root) = self.scan.root.clone() else {
             return true;
         };
+        #[cfg(test)]
+        {
+            self.prune_sweeps = self.prune_sweeps.saturating_add(1);
+        }
+        self.last_safety_check = Instant::now();
         match fs::symlink_metadata(&root) {
             Ok(metadata) if check_private_dir(&metadata, self.scan.uid).is_ok() => {}
             Ok(_) => {
@@ -1007,6 +1385,7 @@ impl Writer {
                     continue;
                 };
                 if !segment_accepted(&metadata, self.scan.uid) {
+                    self.scan.remove_bound(ms);
                     continue;
                 }
                 if active_path.as_ref() == Some(&path) {
@@ -1014,6 +1393,7 @@ impl Writer {
                     continue;
                 }
                 if ms < cutoff && fs::remove_file(&path).is_ok() {
+                    self.scan.remove_bound(ms);
                     if self.reopen.as_ref() == Some(&ms) {
                         self.reopen = None;
                     }
@@ -1032,6 +1412,7 @@ impl Writer {
             }
             let (ms, path, len) = retained[index].clone();
             if fs::remove_file(&path).is_ok() {
+                self.scan.remove_bound(ms);
                 if self.reopen.as_ref() == Some(&ms) {
                     self.reopen = None;
                 }
@@ -1041,9 +1422,11 @@ impl Writer {
                 index += 1;
             }
         }
+        self.segments = retained;
+        self.retained_bytes = total;
         let mut status = self.status.lock().expect("journal status");
         status.retained_bytes = total;
-        status.retained_from = retained.first().map(|(ms, _, _)| *ms);
+        status.retained_from = self.segments.first().map(|(ms, _, _)| *ms);
         total + incoming <= self.caps.journal_bytes
     }
 
@@ -1099,7 +1482,7 @@ fn read_tail(path: &Path, uid: u32) -> Option<Tail> {
     let mut last_seq = None;
     let mut complete = false;
     let mut saw_line = false;
-    let scanned = scan_lines(&mut reader, MAX_LINE, |_offset, bytes| {
+    let scanned = scan_lines(&mut reader, MAX_LINE, &mut |_offset, bytes| {
         saw_line = true;
         complete = true;
         let text = String::from_utf8_lossy(bytes);
@@ -1135,7 +1518,7 @@ fn read_tail(path: &Path, uid: u32) -> Option<Tail> {
 fn scan_lines<R: BufRead>(
     reader: &mut R,
     max: usize,
-    mut line: impl FnMut(u64, &[u8]),
+    line: &mut dyn FnMut(u64, &[u8]),
 ) -> std::io::Result<bool> {
     let mut held: Vec<u8> = Vec::new();
     let mut overflow = false;
@@ -1319,9 +1702,110 @@ struct Accum {
     lost_unknown: bool,
 }
 
+struct ScanLine {
+    at_ms: u64,
+    kind: Option<String>,
+    instance: Option<String>,
+    seq: Option<u64>,
+    workspace: Option<String>,
+    source: Option<String>,
+    agent: Option<String>,
+    controller: Option<String>,
+    worker: Option<u64>,
+    lost: Option<u64>,
+}
+
+fn parse_scan_line(text: &str) -> Option<ScanLine> {
+    let mut at_ms = None;
+    let mut kind = None;
+    let mut instance = None;
+    let mut seq = None;
+    let mut workspace = None;
+    let mut source = None;
+    let mut agent = None;
+    let mut controller = None;
+    let mut worker = None;
+    let mut lost = None;
+    let ok = json_de::parse_object(text, &mut |key, r| {
+        match key {
+            "atMs" => at_ms = r.scalar()?.as_u64(),
+            "kind" => kind = r.scalar()?.into_str(),
+            "instance" => instance = r.scalar()?.into_str(),
+            "seq" => seq = r.scalar()?.as_u64(),
+            "workspace" => workspace = r.scalar()?.into_str(),
+            "source" => source = r.scalar()?.into_str(),
+            "agent" => agent = r.scalar()?.into_str(),
+            "controller" => controller = r.scalar()?.into_str(),
+            "worker" => worker = r.scalar()?.as_u64(),
+            "measure" => {
+                let _ = r.map(&mut |mk, inner| {
+                    if mk == "lost" {
+                        lost = inner.scalar()?.as_u64();
+                    } else {
+                        inner.ignore()?;
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => r.ignore()?,
+        }
+        Ok(())
+    });
+    ok.then_some(at_ms.map(|at_ms| ScanLine {
+        at_ms,
+        kind,
+        instance,
+        seq,
+        workspace,
+        source,
+        agent,
+        controller,
+        worker,
+        lost,
+    }))
+    .flatten()
+}
+
+fn parse_at_ms(text: &str) -> Option<u64> {
+    parse_scan_line(text).map(|row| row.at_ms)
+}
+
+fn scan_matches(row: &ScanLine, request: &ReplayRequest) -> bool {
+    let present = |field: &Option<String>, want: &Option<String>| -> bool {
+        match want {
+            None => true,
+            Some(want) => field.as_deref() == Some(want.as_str()),
+        }
+    };
+    let label = |field: &Option<String>, safe: &dyn Fn(&str) -> bool, want: &Option<String>| -> bool {
+        match want {
+            None => true,
+            Some(want) => match field.as_deref() {
+                Some(text) if kept_label(text, safe) => text == want.as_str(),
+                _ => false,
+            },
+        }
+    };
+    if !present(&row.workspace, &request.key)
+        || !label(&row.source, &super::safe_source, &request.source)
+        || !label(&row.agent, &safe_agent, &request.agent)
+        || !label(&row.controller, &safe_controller, &request.controller)
+        || !present(&row.instance, &request.instance)
+        || !present(&row.kind, &request.kind)
+    {
+        return false;
+    }
+    if let Some(worker) = request.worker
+        && row.worker != Some(worker)
+    {
+        return false;
+    }
+    true
+}
+
 impl Accum {
-    /// Examines one complete segment line at its true start offset. An
-    /// unusable or non-matching line is skipped without allocating.
+    /// Examines one complete segment line at its true start offset using a
+    /// streaming visitor without allocating a `serde_json::Value` tree.
     fn line(&mut self, segment_ms: u64, offset: u64, bytes: &[u8], request: &ReplayRequest) {
         if bytes.is_empty() {
             return;
@@ -1329,38 +1813,31 @@ impl Accum {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
-        let Ok(value) = serde_json::from_str::<Value>(text.trim_end()) else {
+        let Some(row) = parse_scan_line(text.trim_end()) else {
             return;
         };
-        let Some(at_ms) = value.get("atMs").and_then(Value::as_u64) else {
-            return;
-        };
-        if at_ms < request.from || at_ms >= request.to {
+        if row.at_ms < request.from || row.at_ms >= request.to {
             return;
         }
         // Gap coverage counts every gap of the window even when the row
-        // filters would hide the envelope itself. An envelope carries no
-        // workspace identity, so the count discloses none.
-        if value.get("kind").and_then(Value::as_str) == Some("gap") {
+        // filters would hide the envelope itself.
+        if row.kind.as_deref() == Some("gap") {
             self.gaps += 1;
-            match value.get("measure").and_then(|measure| measure.get("lost")) {
-                Some(lost) => match lost.as_u64() {
-                    Some(count) => self.lost_sum += count,
-                    None => self.lost_unknown = true,
-                },
+            match row.lost {
+                Some(count) => self.lost_sum += count,
                 None => self.lost_unknown = true,
             }
         }
-        if !row_matches(&value, request) {
+        if !scan_matches(&row, request) {
             return;
         }
-        let Some(instance) = value.get("instance").and_then(Value::as_str) else {
+        let Some(instance) = row.instance else {
             return;
         };
         let candidate = Candidate {
-            at_ms,
-            instance: instance.to_owned(),
-            seq: value.get("seq").and_then(Value::as_u64),
+            at_ms: row.at_ms,
+            instance,
+            seq: row.seq,
             segment_ms,
             offset,
             len: bytes.len(),
@@ -1368,8 +1845,6 @@ impl Accum {
         if let Some(resume) = &request.resume
             && key_newer(candidate.key(), resume.key()) != Cmp::Greater
         {
-            // At or above the resume position: already emitted by the
-            // page that stored it.
             return;
         }
         self.matched += 1;
@@ -1407,8 +1882,8 @@ fn scan_segment(
     uid: u32,
     cap: Option<u64>,
     max_line: usize,
-    line: impl FnMut(u64, &[u8]),
-) -> std::io::Result<()> {
+    line: &mut dyn FnMut(u64, &[u8]),
+) -> std::io::Result<(u64, u64)> {
     if !segment_accepted(&fs::symlink_metadata(path)?, uid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1419,32 +1894,21 @@ fn scan_segment(
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
-    if !segment_accepted(&file.metadata()?, uid) {
+    let meta = file.metadata()?;
+    if !segment_accepted(&meta, uid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "unsafe segment",
         ));
     }
+    let id = (meta.dev(), meta.ino());
     let mut reader = BufReader::with_capacity(READ_BUF, file.take(cap.unwrap_or(u64::MAX)));
     scan_lines(&mut reader, max_line, line)?;
-    Ok(())
+    Ok(id)
 }
 
-/// Re-reads one candidate for emission: the segment is re-vetted, the
-/// line is re-parsed and its key must match, so a pruned, replaced or
-/// torn line fails the page instead of emitting foreign content.
-fn read_line_at(path: &Path, uid: u32, candidate: &Candidate) -> Option<Value> {
-    if !segment_accepted(&fs::symlink_metadata(path).ok()?, uid) {
-        return None;
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !segment_accepted(&file.metadata().ok()?, uid) {
-        return None;
-    }
+/// Reads and verifies one candidate line from an already-vetted segment fd.
+fn read_candidate_from_file(file: &mut File, candidate: &Candidate) -> Option<Value> {
     file.seek(SeekFrom::Start(candidate.offset)).ok()?;
     let mut bytes = vec![0u8; candidate.len];
     file.read_exact(&mut bytes).ok()?;
@@ -1740,10 +2204,11 @@ mod tests {
     use std::ffi::CString;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
 
@@ -2155,10 +2620,10 @@ mod tests {
         fs::write(&path, body).expect("the segment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("the mode");
         let mut lines = 0;
-        scan_segment(&path, uid(), None, MAX_LINE, |_offset, _bytes| lines += 1)
+        scan_segment(&path, uid(), None, MAX_LINE, &mut |_offset, _bytes| lines += 1)
             .expect("the accepted segment");
         assert_eq!(lines, 1);
-        let err = scan_segment(&path, uid() ^ 1, None, MAX_LINE, |_, _| {
+        let err = scan_segment(&path, uid() ^ 1, None, MAX_LINE, &mut |_, _| {
             panic!("a segment with a mismatched owner must not be read");
         })
         .expect_err("the segment owner differs from the journal owner");
@@ -2167,7 +2632,7 @@ mod tests {
         // scan fails with it instead of returning a clean partial page.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("the mode");
         assert!(
-            scan_segment(&path, uid(), None, MAX_LINE, |_offset, _bytes| panic!(
+            scan_segment(&path, uid(), None, MAX_LINE, &mut |_offset, _bytes| panic!(
                 "no line may be read behind a failed check"
             ))
             .is_err()
@@ -2335,6 +2800,7 @@ mod tests {
             max_line: 64 << 10,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         }
     }
 
@@ -2389,6 +2855,10 @@ mod tests {
             last_seq: None,
             last_segment_ms: 0,
             rolled_back: false,
+            segments: Vec::new(),
+            retained_bytes: 0,
+            last_safety_check: Instant::now(),
+            prune_sweeps: 0,
         }
     }
 
@@ -2600,6 +3070,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: 256,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -2651,6 +3122,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: 512,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -2781,6 +3253,7 @@ mod tests {
             max_line: 128,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -2821,6 +3294,7 @@ mod tests {
             max_line: 128,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -2882,6 +3356,7 @@ mod tests {
             max_line: 64 << 10,
             journal_bytes: 128,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -2918,6 +3393,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, incoming) = Journal::producer_only(
             INSTANCE,
@@ -2979,6 +3455,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, incoming) = Journal::producer_only(
             INSTANCE,
@@ -3025,6 +3502,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -3245,6 +3723,7 @@ mod tests {
             // oldest closed segment must make room.
             journal_bytes: 240,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, _incoming) = Journal::producer_only(
             INSTANCE,
@@ -3304,6 +3783,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: 200,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, _incoming) = Journal::producer_only(
             INSTANCE,
@@ -3425,6 +3905,7 @@ mod tests {
             max_line: 128,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, incoming) = Journal::producer_only(
             INSTANCE,
@@ -3560,6 +4041,7 @@ mod tests {
             max_line: 4096,
             journal_bytes: u64::MAX / 2,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, incoming) = Journal::producer_only(
             INSTANCE,
@@ -3643,6 +4125,7 @@ mod tests {
             max_line: 64 << 10,
             journal_bytes: 4096,
             retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_millis(50),
         };
         let (journal, _incoming) = Journal::producer_only(
             INSTANCE,
@@ -3718,6 +4201,7 @@ mod tests {
             max_line: 64 << 10,
             journal_bytes: u64::MAX / 2,
             retention_ms: 3_600_000,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal = Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, clock);
         journal.publish(&observation(1, base));
@@ -3760,6 +4244,7 @@ mod tests {
             max_line: 64 << 10,
             journal_bytes: u64::MAX / 2,
             retention_ms: 3_600_000,
+            idle_ceiling: Duration::from_millis(50),
         };
         let journal =
             Journal::start_for_test(INSTANCE, Some(root.clone()), uid(), caps, real_clock());
@@ -3854,5 +4339,181 @@ mod tests {
         let page = journal.replay(&req).expect("replay succeeds");
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0]["controller"], json!("zcode"));
+    }
+
+    #[test]
+    fn fast_path_append_skips_prune_sweeps_and_bounds_emission_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("journal");
+        let caps = Caps {
+            queue: 256,
+            max_line: 64 << 10,
+            journal_bytes: 16 << 20,
+            retention_ms: 3_600_000,
+            idle_ceiling: Duration::from_secs(60),
+        };
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let (journal, _rx) = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            caps.clone(),
+            Arc::new(|| 1_000_000),
+        );
+        let mut writer = Writer {
+            instance: INSTANCE.to_owned(),
+            scan: Arc::clone(&journal.scan),
+            caps,
+            clock: Arc::new(|| 1_000_000),
+            available: Arc::clone(&journal.available),
+            status: Arc::clone(&journal.status),
+            dropped: Arc::clone(&journal.dropped),
+            producer: Arc::clone(&journal.producer),
+            done: done_tx,
+            unavailable: false,
+            active: None,
+            reopen: None,
+            pending_gap: None,
+            last_seq: None,
+            last_segment_ms: 0,
+            rolled_back: false,
+            segments: Vec::new(),
+            retained_bytes: 0,
+            last_safety_check: Instant::now(),
+            prune_sweeps: 0,
+        };
+        writer.recover();
+        let sweeps_after_recover = writer.prune_sweeps;
+        for seq in 1..=20 {
+            writer.write_line(&row(seq, 1_000_000 + seq, "turn_ended", json!("ws")).to_string(), Some(seq));
+        }
+        assert_eq!(
+            writer.prune_sweeps, sweeps_after_recover,
+            "in-hour appends below cap must skip full directory prune sweeps"
+        );
+        writer.rotate();
+        let bound = journal
+            .scan
+            .get_bound(1_000_000)
+            .expect("closed segment publishes verified bounds");
+        assert_eq!(bound.max_at_ms, 1_000_020);
+        drop(writer);
+
+        // Seed 2,000 rows across 4 segments and verify emission opens each touched segment once.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().join("journal");
+        fs::create_dir_all(&root2).unwrap();
+        fs::set_permissions(&root2, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut seg_rows: [Vec<Value>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for seq in 1..=2000u64 {
+            let s = ((seq - 1) / 500) as usize;
+            seg_rows[s].push(row(seq, 10_000 + seq, "tool_call", Value::Null));
+        }
+        for (i, rows) in seg_rows.iter().enumerate() {
+            seed_segment(&root2, 10_000 + i as u64 * 1000, rows);
+        }
+        let replay_journal = Journal::producer_only(
+            INSTANCE,
+            Some(root2),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        replay_journal.seed_prefix(13_000, 1 << 22);
+        let mut req = replay_request(2000);
+        req.from = 10_000;
+        req.to = 20_000;
+        let page = replay_journal.replay(&req).expect("2000-row replay succeeds");
+        let opens = replay_journal.emission_opens.load(Ordering::Relaxed);
+        assert!(
+            (1..=4).contains(&opens),
+            "emission must open each distinct segment at most once, got {opens}"
+        );
+        assert!(!page.rows.is_empty());
+        println!(
+            "REPLAY_OPENS | rows={} limit=2000 segments=4 emission_opens={opens}",
+            page.rows.len()
+        );
+    }
+
+    #[test]
+    fn replay_verifies_closed_bounds_and_rejects_tamper_and_stale_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("journal");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let old_path = root.join(segment_name(1000));
+        seed_segment(&root, 1000, &[row(1, 5000, "tool_call", Value::Null)]);
+        seed_segment(&root, 2000, &[row(2, 6000, "tool_call", Value::Null)]);
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root.clone()),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        let meta = fs::symlink_metadata(&old_path).unwrap();
+        // Seed stale bound claiming max_at_ms = 100 while file actually holds 5000,
+        // with matching metadata -> skipped; modifying file length invalidates bound.
+        journal.scan.set_bound(
+            1000,
+            super::VerifiedBounds {
+                max_at_ms: 100,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len() + 1,
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+            },
+        );
+        journal.seed_prefix(2000, 1 << 20);
+        let mut req = replay_request(10);
+        req.from = 4000;
+        req.to = 7000;
+        let page = journal.replay(&req).expect("stale bound invalidated and scanned");
+        assert_eq!(page.rows.len(), 2);
+        assert!(
+            journal.scan.get_bound(1000).is_none(),
+            "mismatched bound must be removed"
+        );
+    }
+
+    #[test]
+    fn writer_condvar_wakes_immediately_on_oversized_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let caps = Caps {
+            queue: 4,
+            max_line: 128,
+            journal_bytes: u64::MAX / 2,
+            retention_ms: u64::MAX / 2,
+            idle_ceiling: Duration::from_secs(60),
+        };
+        let journal = Journal::start_for_test(
+            INSTANCE,
+            Some(dir.path().join("journal")),
+            uid(),
+            caps,
+            real_clock(),
+        );
+        let big = json!({
+            "kind": "tool_call",
+            "atMs": now_ms(),
+            "instance": INSTANCE,
+            "seq": 1,
+            "padding": "x".repeat(256),
+        });
+        journal.publish(&big);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while journal.health().gaps < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            journal.health().gaps >= 1,
+            "oversized loss must wake writer immediately despite 60s idle_ceiling: {:?}",
+            journal.health()
+        );
+        journal.stop();
     }
 }

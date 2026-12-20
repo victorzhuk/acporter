@@ -2908,17 +2908,15 @@ fn history_cursor_expires_after_retention_prunes_its_page() {
 
     // Fill the retention budget so the smallest hour (H-2) is pruned.
     let s_h1 = hour_bytes(&root, h - 1);
-    let s_h = hour_bytes(&root, h);
     let sparse_len = RETENTION_BYTES
         .saturating_sub(s_h1)
-        .saturating_sub(s_h)
         .saturating_sub(16384);
     assert!(
         sparse_len > 16384,
         "the sparse segment would be too small: {sparse_len}"
     );
     seed_sparse_segment(
-        &root.join(&ws_partition).join(format!("seg-{h}.jsonl")),
+        &root.join("daemon").join(format!("seg-{h}.jsonl")),
         sparse_len,
         &gap_line(0, 1, "uncovered"),
     );
