@@ -214,7 +214,7 @@ fn turn(
     output: Output,
 ) -> Result<(), (i32, String)> {
     let op = client
-        .request(request)
+        .request_with_progress(request, io::stderr().is_terminal())
         .map_err(|error| (1, error.to_string()))?;
     let mut tty = Tty::open();
     let deadline = Instant::now() + TURN;

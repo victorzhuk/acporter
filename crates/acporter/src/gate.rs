@@ -5,8 +5,8 @@ use std::{
     fs::File,
     io::{self, Read},
     os::fd::AsFd,
-    os::unix::process::ExitStatusExt,
-    process::{self, Command},
+    os::unix::process::CommandExt,
+    process::Command,
     str,
 };
 
@@ -55,22 +55,11 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             command.env(name, value);
         }
     }
-    let mut child = command.spawn().map_err(|error| {
-        (
-            1,
-            format!("gate: cannot start {}: {error}", program.to_string_lossy()),
-        )
-    })?;
-    let status = child.wait().map_err(|error| {
-        (
-            1,
-            format!(
-                "gate: cannot wait for {}: {error}",
-                program.to_string_lossy()
-            ),
-        )
-    })?;
-    exit_with(&status)
+    let error = command.exec();
+    Err((
+        1,
+        format!("gate: cannot start {}: {error}", program.to_string_lossy()),
+    ))
 }
 
 type Selection<'a> = Result<(Vec<OsString>, &'a OsString, &'a [OsString]), (i32, String)>;
@@ -208,16 +197,4 @@ fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
 
 fn unexpected_release() -> (i32, String) {
     (1, "gate: unexpected release".to_string())
-}
-
-fn exit_with(status: &process::ExitStatus) -> Result<(), (i32, String)> {
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(1);
-    if code == 0 {
-        Ok(())
-    } else {
-        process::exit(code);
-    }
 }

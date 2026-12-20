@@ -12,7 +12,7 @@ use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,12 +137,24 @@ pub enum Frame {
 
 struct Inner {
     stream: UnixStream,
-    writer: Mutex<()>,
+    writer: Mutex<bool>,
+    writer_cv: Condvar,
     ops: Mutex<HashMap<u64, Arc<OpShared>>>,
     next_id: AtomicU64,
     dead: AtomicBool,
     /// Set when the client drops; the demux thread then exits.
     shutdown: AtomicBool,
+}
+
+struct WriterGuard<'a> {
+    inner: &'a Inner,
+}
+
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        *self.inner.writer.lock().unwrap() = false;
+        self.inner.writer_cv.notify_one();
+    }
 }
 
 impl Inner {
@@ -160,22 +172,24 @@ impl Inner {
             return Err(Failure::Closed);
         }
         let timed_out = || Failure::Io(io::Error::from(io::ErrorKind::TimedOut));
-        let _writer = match deadline {
-            None => self.writer.lock().unwrap(),
-            Some(deadline) => loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(timed_out());
+        let mut busy = self.writer.lock().unwrap();
+        while *busy {
+            match deadline {
+                None => {
+                    busy = self.writer_cv.wait(busy).unwrap();
                 }
-                match self.writer.try_lock() {
-                    Ok(writer) => break writer,
-                    Err(TryLockError::Poisoned(error)) => panic!("{error}"),
-                    Err(TryLockError::WouldBlock) => {
-                        thread::sleep(remaining.min(Duration::from_millis(5)));
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(timed_out());
                     }
+                    busy = self.writer_cv.wait_timeout(busy, remaining).unwrap().0;
                 }
-            },
-        };
+            }
+        }
+        *busy = true;
+        drop(busy);
+        let _guard = WriterGuard { inner: self };
         if self.dead.load(Ordering::Acquire) {
             return Err(Failure::Closed);
         }
@@ -237,6 +251,8 @@ pub struct Client {
     fleets: bool,
     // True only when the daemon's hello announced `earlyHandle: true`.
     early_handle: bool,
+    // True only when the daemon's hello announced `progressOptOut: true`.
+    progress_opt_out: bool,
 }
 
 /// The parsed hello reply.
@@ -247,6 +263,7 @@ struct Hello {
     spawn_agent: bool,
     fleets: bool,
     early_handle: bool,
+    progress_opt_out: bool,
 }
 
 /// The refusal text for an agent spawn or catalog listing against a daemon
@@ -379,6 +396,8 @@ impl Client {
         let fleets = ok.get("fleets") == Some(&Value::Bool(true));
         // The early session announcement follows the same pattern.
         let early_handle = ok.get("earlyHandle") == Some(&Value::Bool(true));
+        // Progress opt-out follows the same exact boolean pattern.
+        let progress_opt_out = ok.get("progressOptOut") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
             Some(build) if !build.is_empty() => Ok(Hello {
                 build: build.to_owned(),
@@ -387,6 +406,7 @@ impl Client {
                 spawn_agent,
                 fleets,
                 early_handle,
+                progress_opt_out,
             }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -405,7 +425,8 @@ impl Client {
         stream.set_read_timeout(None).map_err(ConnectError::Io)?;
         let inner = Arc::new(Inner {
             stream,
-            writer: Mutex::new(()),
+            writer: Mutex::new(false),
+            writer_cv: Condvar::new(),
             ops: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             dead: AtomicBool::new(false),
@@ -421,6 +442,7 @@ impl Client {
             spawn_agent: hello.spawn_agent,
             fleets: hello.fleets,
             early_handle: hello.early_handle,
+            progress_opt_out: hello.progress_opt_out,
         })
     }
 
@@ -440,6 +462,11 @@ impl Client {
         self.early_handle
     }
 
+    /// True only when the daemon's hello announced `progressOptOut: true`.
+    pub fn progress_opt_out(&self) -> bool {
+        self.progress_opt_out
+    }
+
     /// False once the connection failed or the client dropped.
     pub fn is_alive(&self) -> bool {
         !self.inner.dead.load(Ordering::Acquire)
@@ -451,8 +478,16 @@ impl Client {
     /// before any frame is written, when the daemon's hello did not
     /// announce the matching capability.
     pub fn request(&self, request: Request) -> Result<Op, Failure> {
+        self.request_with_progress(request, true)
+    }
+
+    /// Submits a request, emitting `"progress": false` only when `progress` is
+    /// `false` on `Spawn` or `Send` against a daemon advertising
+    /// `progressOptOut: true`.
+    pub fn request_with_progress(&self, request: Request, progress: bool) -> Result<Op, Failure> {
         self.require(&request).map_err(Failure::Io)?;
-        self.submit(|id| request.frame(id))
+        let wire_progress = progress || !self.progress_opt_out;
+        self.submit(|id| request.frame_with_progress(id, wire_progress))
     }
 
     /// One `status` or `close` round trip. The catalog listing shares the
@@ -1011,7 +1046,10 @@ mod tests {
         let op = client.request(status_request()).unwrap();
 
         thread::scope(|scope| {
-            let locked = client.inner.writer.lock().unwrap();
+            *client.inner.writer.lock().unwrap() = true;
+            let locked = WriterGuard {
+                inner: &client.inner,
+            };
             let (done, result) = std::sync::mpsc::channel();
             let client = &client;
             let worker = scope.spawn(move || {
@@ -2049,5 +2087,56 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(100));
         handshake.join().unwrap();
+    }
+
+    #[test]
+    fn progress_opt_out_capability_is_exact_and_omitted_for_legacy_daemons() {
+        for (reply, expected) in [
+            (
+                ipc::hello_reply_with(ipc::REVISION, false, false, false, false, false, true),
+                true,
+            ),
+            (
+                r#"{"ok":{"revision":1,"build":"b","progressOptOut":"true"}}"#.to_owned() + "\n",
+                false,
+            ),
+            (
+                ipc::hello_reply(ipc::REVISION, false, false, false, false, false),
+                false,
+            ),
+        ] {
+            let (a, b) = UnixStream::pair().expect("pair");
+            let peer = thread::spawn(move || {
+                let mut reader = FrameReader::new(&b).unwrap();
+                let _ = reader.read_frame().unwrap();
+                ipc::write_frame(&b, &reply).unwrap();
+                let sent = reader.read_frame().unwrap().unwrap();
+                let val: Value = serde_json::from_str(&sent).unwrap();
+                let _ = ipc::write_frame(
+                    &b,
+                    &format!("{{\"id\":{},\"ok\":{{\"stopReason\":\"end_turn\",\"answer\":\"\"}}}}\n", val["id"]),
+                );
+                val
+            });
+            let client = Client::from_stream(a, Duration::from_secs(5)).expect("connected");
+            assert_eq!(client.progress_opt_out(), expected);
+            let op = client
+                .request_with_progress(
+                    Request::Send {
+                        cwd: "/w".into(),
+                        handle: "h".into(),
+                        prompt: "hi".into(),
+                    },
+                    false,
+                )
+                .unwrap();
+            let _ = op.next(Duration::from_secs(2)).unwrap();
+            let seen = peer.join().unwrap();
+            if expected {
+                assert_eq!(seen["progress"], serde_json::json!(false));
+            } else {
+                assert!(seen.get("progress").is_none());
+            }
+        }
     }
 }

@@ -61,7 +61,8 @@ pub fn read(path: &Path) -> Result<String, Reason> {
     if filled == 0 {
         return Err(Reason::Empty);
     }
-    String::from_utf8(bytes[..filled].to_vec()).map_err(|_| Reason::NotUtf8)
+    bytes.truncate(filled);
+    String::from_utf8(bytes).map_err(|_| Reason::NotUtf8)
 }
 
 /// An owned descriptor adopted from one successful `open` family call;

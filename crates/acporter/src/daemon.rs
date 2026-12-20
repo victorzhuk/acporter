@@ -3,7 +3,7 @@
 //! with per-operation threads, so a blocked reader never blocks a turn and
 //! progress frames always reach their caller.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +23,7 @@ use session::peer;
 use session::registry::{Binding, ControllerConfig, Fleet, Pick, Registry};
 use session::supervisor::{
     Config, Fault, Limits, Spawn, Status, Supervisor, TurnTelemetry, TurnToken,
+    canonical_workspace,
 };
 
 use crate::endpoint::{Endpoint, current_uid};
@@ -35,8 +36,11 @@ use crate::telemetry::{
 const MAX_IN_FLIGHT: usize = 64;
 /// How long a spawn result stays open for a claim before the daemon closes it.
 const CLAIM_TTL: Duration = Duration::from_secs(5);
-/// The poll interval of a pending permission decision.
-const PERMISSION_TICK: Duration = Duration::from_millis(20);
+/// Wait slice for a pending permission decision so polled cancellation and
+/// connection death remain prompt without busy-spinning.
+const PERMISSION_SLICE: Duration = Duration::from_millis(50);
+/// Trailing coalesce window for rapid `Update::Thought` bursts.
+const THOUGHT_COALESCE: Duration = Duration::from_millis(150);
 const SHUTDOWN: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
@@ -120,22 +124,33 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         collector,
         unclaimed: Mutex::new(Unclaimed {
             entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
         }),
+        thought_flusher: ThoughtFlusher::start(),
         connections: Arc::new(AtomicUsize::new(0)),
         next_connection: AtomicU64::new(1),
     });
     let sweeper = Arc::clone(&shared);
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_secs(1));
-            if sweeper.supervisor.is_stopping() {
+    let sweeper_stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let sweeper_stop_thread = Arc::clone(&sweeper_stop);
+    let sweeper_handle = thread::spawn(move || {
+        let (mutex, cv) = &*sweeper_stop_thread;
+        let mut stopped = lock(mutex);
+        while !*stopped {
+            let (next, _) = cv
+                .wait_timeout(stopped, Duration::from_secs(1))
+                .unwrap_or_else(PoisonError::into_inner);
+            stopped = next;
+            if *stopped || sweeper.supervisor.is_stopping() {
                 break;
             }
+            drop(stopped);
             sweeper.expire_unclaimed();
             sweeper.supervisor.reap();
             sweeper
                 .collector
                 .sample(&sweeper.supervisor, SystemTime::now());
+            stopped = lock(mutex);
         }
     });
 
@@ -246,6 +261,13 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         thread::spawn(move || connection.serve());
     }
     drop(endpoint.listener);
+    {
+        let (mutex, cv) = &*sweeper_stop;
+        *lock(mutex) = true;
+        cv.notify_all();
+    }
+    let _ = sweeper_handle.join();
+    shared.thought_flusher.stop();
     let stopped = shared.supervisor.stop(Instant::now() + SHUTDOWN);
     shared.collector.stop();
     restore_signal_pipe();
@@ -337,6 +359,7 @@ struct Shared {
     /// reaper and the connection sweeps close every entry and leave a
     /// tombstone only while their close runs.
     unclaimed: Mutex<Unclaimed>,
+    thought_flusher: ThoughtFlusher,
     connections: Arc<AtomicUsize>,
     next_connection: AtomicU64,
 }
@@ -391,6 +414,9 @@ impl Shared {
 /// The unclaimed spawn results.
 struct Unclaimed {
     entries: HashMap<String, Claim>,
+    /// Expired handles waiting for reaper pool capacity while their
+    /// `Claim::Reaped` tombstones prevent adoption.
+    pending_reap: VecDeque<String>,
 }
 
 /// A live claim window, or the tombstone the reaper or a connection sweep
@@ -432,7 +458,6 @@ impl Shared {
         if connection.dead.load(Ordering::Acquire) {
             return false;
         }
-        let workspace = workspace.canonicalize().unwrap_or(workspace);
         registry.entries.insert(
             handle.to_owned(),
             Claim::Live(Entry {
@@ -477,9 +502,41 @@ impl Shared {
         self.reclaim_matching(|entry| entry.connection == connection, false);
     }
 
-    fn expire_unclaimed(&self) {
+    fn expire_unclaimed(self: &Arc<Self>) {
         let now = Instant::now();
-        self.reclaim_matching(|entry| entry.deadline <= now, true);
+        let mut batch = {
+            let mut registry = lock(&self.unclaimed);
+            let due = registry.take_for_reclaim(|entry| entry.deadline <= now);
+            registry.pending_reap.extend(due);
+            std::mem::take(&mut registry.pending_reap)
+        };
+        while let Some(handle) = batch.pop_front() {
+            let weak = Arc::downgrade(self);
+            let handle_done = handle.clone();
+            let enqueued = self
+                .supervisor
+                .enqueue_unclaimed_reap(handle.clone(), move |outcome| {
+                    if outcome.is_ok() {
+                        eprintln!("acporter: reclaimed an unclaimed session");
+                    }
+                    if let Some(shared) = weak.upgrade() {
+                        let mut registry = lock(&shared.unclaimed);
+                        if matches!(registry.entries.get(&handle_done), Some(Claim::Reaped)) {
+                            registry.entries.remove(&handle_done);
+                        }
+                    }
+                });
+            if !enqueued {
+                batch.push_front(handle);
+                break;
+            }
+        }
+        if !batch.is_empty() {
+            let mut registry = lock(&self.unclaimed);
+            for handle in batch.into_iter().rev() {
+                registry.pending_reap.push_front(handle);
+            }
+        }
     }
 
     fn reclaim_matching(&self, matches: impl Fn(&Entry) -> bool, announce: bool) {
@@ -547,6 +604,296 @@ impl Drop for Guard {
     }
 }
 
+struct ThoughtBuf {
+    live: bool,
+    buf: String,
+    buf_chars: usize,
+    deadline: Option<Instant>,
+    last_emit: Option<Instant>,
+}
+
+struct ThoughtSlot {
+    buf: Mutex<ThoughtBuf>,
+}
+
+impl ThoughtSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(ThoughtBuf {
+                live: true,
+                buf: String::new(),
+                buf_chars: 0,
+                deadline: None,
+                last_emit: None,
+            }),
+        })
+    }
+}
+
+type FlusherJob = Box<dyn FnOnce() + Send>;
+
+struct FlusherState {
+    stopping: bool,
+    next_seq: u64,
+    queue: BTreeMap<(Instant, u64), FlusherJob>,
+}
+
+/// Single daemon-wide timer thread that flushes trailing buffered `Thought`
+/// chunks once their coalesce window elapses. Lock order is always
+/// `ThoughtSlot::buf` -> `Op::labels` -> `Connection::writer`;
+/// `ThoughtFlusher::state` is a leaf lock.
+struct ThoughtFlusher {
+    state: Arc<(Mutex<FlusherState>, Condvar)>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl ThoughtFlusher {
+    fn start() -> Self {
+        let state = Arc::new((
+            Mutex::new(FlusherState {
+                stopping: false,
+                next_seq: 0,
+                queue: BTreeMap::new(),
+            }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("thought-flusher".to_owned())
+            .spawn(move || Self::run(&shared))
+            .expect("spawn thought flusher");
+        Self {
+            state,
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    fn schedule(&self, deadline: Instant, job: FlusherJob) {
+        let (mutex, cv) = &*self.state;
+        let mut state = lock(mutex);
+        if state.stopping {
+            return;
+        }
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        state.queue.insert((deadline, seq), job);
+        cv.notify_one();
+    }
+
+    fn run(shared: &(Mutex<FlusherState>, Condvar)) {
+        let (mutex, cv) = shared;
+        loop {
+            let job = {
+                let mut state = lock(mutex);
+                loop {
+                    if state.stopping {
+                        state.queue.clear();
+                        return;
+                    }
+                    let Some((&(deadline, _), _)) = state.queue.iter().next() else {
+                        state = cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if deadline <= now {
+                        let (_, job) = state.queue.pop_first().expect("non-empty queue");
+                        break job;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = next;
+                }
+            };
+            job();
+        }
+    }
+
+    fn stop(&self) {
+        {
+            let (mutex, cv) = &*self.state;
+            let mut state = lock(mutex);
+            state.stopping = true;
+            state.queue.clear();
+            cv.notify_all();
+        }
+        if let Some(handle) = lock(&self.worker).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn route_update(
+    progress: bool,
+    update: Update,
+    on_thought: impl FnOnce(String),
+    on_other: impl FnOnce(Update),
+) {
+    if !progress {
+        return;
+    }
+    match update {
+        Update::Message { .. } => {}
+        Update::Thought { text } => on_thought(text),
+        other => on_other(other),
+    }
+}
+
+fn emit_thought_chunk(connection: &Connection, op: &Op, id: u64, text: &str) {
+    if let Some(frame) = ipc::update(
+        id,
+        &Update::Thought {
+            text: text.to_owned(),
+        },
+    ) {
+        let _ = connection.write(&frame, op.class());
+    }
+}
+
+fn push_thought(connection: &Arc<Connection>, op: &Arc<Op>, id: u64, raw: &str, now: Instant) {
+    let conn_weak = Arc::downgrade(connection);
+    let op_weak = Arc::downgrade(op);
+    push_thought_with(
+        &connection.shared.thought_flusher,
+        &op.thought,
+        raw,
+        now,
+        |text| emit_thought_chunk(connection, op, id, text),
+        move || {
+            let (Some(connection), Some(op)) = (conn_weak.upgrade(), op_weak.upgrade()) else {
+                return;
+            };
+            flush_thought_if_due_with(&op.thought, Instant::now(), |text| {
+                emit_thought_chunk(&connection, &op, id, text);
+            });
+        },
+    );
+}
+
+fn push_thought_with(
+    flusher: &ThoughtFlusher,
+    thought: &ThoughtSlot,
+    raw: &str,
+    now: Instant,
+    mut emit: impl FnMut(&str),
+    on_due: impl FnOnce() + Send + 'static,
+) {
+    let chunk: &str = match raw.char_indices().nth(ipc::UPDATE_TEXT_CUT) {
+        Some((byte, _)) => &raw[..byte],
+        None => raw,
+    };
+    if chunk.is_empty() {
+        return;
+    }
+    let chunk_chars = chunk.chars().count();
+    let mut schedule_at = None;
+    {
+        let mut slot = lock(&thought.buf);
+        if !slot.live {
+            return;
+        }
+        let idle = slot
+            .last_emit
+            .is_none_or(|last| now.saturating_duration_since(last) >= THOUGHT_COALESCE);
+        if slot.buf.is_empty() && idle {
+            emit(chunk);
+            slot.last_emit = Some(now);
+            slot.deadline = None;
+            return;
+        }
+        if slot.buf_chars + chunk_chars > ipc::UPDATE_TEXT_CUT {
+            let pending = std::mem::take(&mut slot.buf);
+            slot.buf_chars = 0;
+            slot.deadline = None;
+            emit(&pending);
+            slot.last_emit = Some(now);
+        }
+        slot.buf.push_str(chunk);
+        slot.buf_chars += chunk_chars;
+        if slot.buf_chars == ipc::UPDATE_TEXT_CUT {
+            let pending = std::mem::take(&mut slot.buf);
+            slot.buf_chars = 0;
+            slot.deadline = None;
+            emit(&pending);
+            slot.last_emit = Some(now);
+        } else if slot.deadline.is_none() {
+            let deadline = now + THOUGHT_COALESCE;
+            slot.deadline = Some(deadline);
+            schedule_at = Some(deadline);
+        }
+    }
+    if let Some(deadline) = schedule_at {
+        flusher.schedule(deadline, Box::new(on_due));
+    }
+}
+
+fn flush_thought_if_due_with(thought: &ThoughtSlot, now: Instant, mut emit: impl FnMut(&str)) {
+    let mut slot = lock(&thought.buf);
+    if !slot.live || slot.buf.is_empty() || slot.deadline.is_none_or(|deadline| now < deadline) {
+        return;
+    }
+    let pending = std::mem::take(&mut slot.buf);
+    slot.buf_chars = 0;
+    slot.deadline = None;
+    emit(&pending);
+    slot.last_emit = Some(now);
+}
+
+fn flush_thought_now(connection: &Connection, op: &Op, id: u64, now: Instant) {
+    flush_thought_now_with(&op.thought, now, |text| {
+        emit_thought_chunk(connection, op, id, text);
+    });
+}
+
+fn flush_thought_now_with(thought: &ThoughtSlot, now: Instant, mut emit: impl FnMut(&str)) {
+    let mut slot = lock(&thought.buf);
+    if !slot.live || slot.buf.is_empty() {
+        slot.deadline = None;
+        return;
+    }
+    let pending = std::mem::take(&mut slot.buf);
+    slot.buf_chars = 0;
+    slot.deadline = None;
+    emit(&pending);
+    slot.last_emit = Some(now);
+}
+
+fn finish_thought(connection: &Connection, op: &Op, id: u64, flush: bool, now: Instant) {
+    finish_thought_with(&op.thought, flush, now, |text| {
+        emit_thought_chunk(connection, op, id, text);
+    });
+}
+
+fn finish_thought_with(
+    thought: &ThoughtSlot,
+    flush: bool,
+    now: Instant,
+    mut emit: impl FnMut(&str),
+) {
+    let mut slot = lock(&thought.buf);
+    if !flush {
+        slot.live = false;
+        slot.buf.clear();
+        slot.buf_chars = 0;
+        slot.deadline = None;
+        return;
+    }
+    let should_emit = slot.live && !slot.buf.is_empty();
+    let pending = if should_emit {
+        std::mem::take(&mut slot.buf)
+    } else {
+        slot.buf.clear();
+        String::new()
+    };
+    slot.live = false;
+    slot.buf_chars = 0;
+    slot.deadline = None;
+    if should_emit {
+        emit(&pending);
+        slot.last_emit = Some(now);
+    }
+}
+
 /// The correlated work of one operation id.
 struct Op {
     kind: Kind,
@@ -559,6 +906,8 @@ struct Op {
     token: Arc<TurnToken>,
     abort: AtomicBool,
     action: Mutex<Option<Pending>>,
+    action_cv: Condvar,
+    thought: Arc<ThoughtSlot>,
     /// The handle a spawn announced before its first turn, set once; a
     /// claim of that handle on this connection stays busy while the spawn
     /// still runs.
@@ -611,9 +960,24 @@ impl Op {
             token: Arc::new(TurnToken::new()),
             abort: AtomicBool::new(false),
             action: Mutex::new(None),
+            action_cv: Condvar::new(),
+            thought: ThoughtSlot::new(),
             announced: OnceLock::new(),
             registered: AtomicBool::new(false),
         }
+    }
+
+    fn cancel_thought(&self) {
+        let mut slot = lock(&self.thought.buf);
+        slot.live = false;
+        slot.buf.clear();
+        slot.buf_chars = 0;
+        slot.deadline = None;
+    }
+
+    fn wake_action(&self) {
+        let _pending = lock(&self.action);
+        self.action_cv.notify_all();
     }
 
     /// True while this op announced `handle` and the spawn has not
@@ -703,10 +1067,18 @@ impl Connection {
         };
         match reader.read_frame() {
             Ok(Some(line)) => match parse_line(&line) {
-                Ok(Input::Hello { versions }) if versions.contains(&ipc::REVISION) => {
+                Ok((Input::Hello { versions }, _)) if versions.contains(&ipc::REVISION) => {
                     if self
                         .write(
-                            &ipc::hello_reply(ipc::REVISION, true, true, true, true, true),
+                            &ipc::hello_reply_with(
+                                ipc::REVISION,
+                                true,
+                                true,
+                                true,
+                                true,
+                                true,
+                                true,
+                            ),
                             Class::Handshake,
                         )
                         .is_err()
@@ -714,7 +1086,7 @@ impl Connection {
                         return self.end();
                     }
                 }
-                Ok(Input::Hello { .. }) => {
+                Ok((Input::Hello { .. }, _)) => {
                     let _ = self.write(
                         &ipc::error(
                             None,
@@ -771,36 +1143,41 @@ impl Connection {
             }
             let bytes = (line.len() + 1) as u64;
             match parse_line(&line) {
-                Ok(Input::Request(id, request)) => {
-                    self.count_request(&request, bytes);
-                    self.request(id, request);
+                Ok((Input::Request(id, request), progress)) => {
+                    let canonical = request_canonical_cwd(&request);
+                    self.count_request(&request, canonical.as_deref(), bytes);
+                    self.request(id, request, canonical, progress);
                 }
-                Ok(Input::Decision {
-                    id,
-                    action,
-                    decision,
-                }) => {
+                Ok((
+                    Input::Decision {
+                        id,
+                        action,
+                        decision,
+                    },
+                    _,
+                )) => {
                     let class = self.op_class_of(id).unwrap_or(Class::Unclassified);
                     self.count_class(&class, bytes);
                     self.decision(id, &action, decision);
                 }
-                Ok(Input::Cancel { id }) => {
+                Ok((Input::Cancel { id }, _)) => {
                     let class = self.op_class_of(id).unwrap_or(Class::Unclassified);
                     self.count_class(&class, bytes);
                     self.cancel(id);
                 }
-                Ok(Input::Claim { id, cwd, handle }) => {
+                Ok((Input::Claim { id, cwd, handle }, _)) => {
+                    let canonical = canonical_workspace(Path::new(&cwd)).ok();
                     let class = Class::Workload {
                         op: Operation::Claim,
-                        key: self.workspace_key_of(Some(&cwd)),
+                        key: self.workspace_key_canonical(canonical.as_deref()),
                         source: None,
                         agent: None,
                         controller: None,
                     };
                     self.count_class(&class, bytes);
-                    self.claim(id, cwd.as_str(), handle.as_str(), class);
+                    self.claim(id, cwd.as_str(), canonical.as_deref(), handle.as_str(), class);
                 }
-                Ok(Input::Hello { .. }) => {
+                Ok((Input::Hello { .. }, _)) => {
                     self.count_unclassified(bytes);
                     self.refuse("the hello must be the first frame", Class::Unclassified);
                     return self.end();
@@ -870,15 +1247,23 @@ impl Connection {
         &self,
         handle: &str,
         workspace: &Path,
+        canonical: Option<&Path>,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        match self.shared.supervisor.session_labels(handle, workspace) {
+        let labels = match canonical {
+            Some(path) => self.shared.supervisor.session_labels_canonical(handle, path),
+            None => self.shared.supervisor.session_labels(handle, workspace),
+        };
+        match labels {
             Some((source, agent, controller)) => (Some(source), agent, controller),
             None => (None, None, None),
         }
     }
 
-    fn workspace_key_of_path(&self, path: &Path) -> Option<String> {
-        path.to_str().and_then(|s| self.workspace_key_of(Some(s)))
+    fn workspace_key_canonical(&self, canonical: Option<&Path>) -> Option<String> {
+        canonical.map(|path| match self.shared.collector.scope_canonical(path) {
+            Scope::Workspace { key, .. } => key,
+            Scope::Daemon => unreachable!(),
+        })
     }
 
     fn resolve_worker_class(
@@ -897,10 +1282,10 @@ impl Connection {
         let class = match &resolved {
             Ok((handle, workspace)) => {
                 let (source, agent, controller) =
-                    self.resolved_session_labels(handle, workspace);
+                    self.resolved_session_labels(handle, workspace, Some(workspace));
                 Class::Workload {
                     op,
-                    key: self.workspace_key_of_path(workspace),
+                    key: self.workspace_key_canonical(Some(workspace)),
                     source,
                     agent,
                     controller,
@@ -920,7 +1305,7 @@ impl Connection {
     /// Inbound lengths of one request; the read operations count nothing.
     /// Worker labels are resolved before accounting so `Close`/`Kill` retain
     /// their session identity even after the worker exits.
-    fn count_request(&self, request: &Request, bytes: u64) {
+    fn count_request(&self, request: &Request, canonical: Option<&Path>, bytes: u64) {
         match request {
             Request::Snapshot { .. }
             | Request::AnalystSnapshot { .. }
@@ -930,22 +1315,20 @@ impl Connection {
             | Request::Observe { .. }
             | Request::Agents { .. }
             | Request::Reload => {}
-            Request::Status { cwd, .. } => {
+            Request::Status { .. } => {
                 let class = Class::Workload {
                     op: Operation::Status,
-                    key: self.workspace_key_of(Some(cwd)),
+                    key: self.workspace_key_canonical(canonical),
                     source: None,
                     agent: None,
                     controller: None,
                 };
                 self.count_class(&class, bytes);
             }
-            Request::Spawn {
-                cwd, source, agent, ..
-            } => {
+            Request::Spawn { source, agent, .. } => {
                 let class = Class::Workload {
                     op: Operation::Spawn,
-                    key: self.workspace_key_of(Some(cwd)),
+                    key: self.workspace_key_canonical(canonical),
                     source: source
                         .as_deref()
                         .and_then(|source| self.known_source(source)),
@@ -956,10 +1339,10 @@ impl Connection {
             }
             Request::Send { cwd, handle, .. } => {
                 let (source, agent, controller) =
-                    self.resolved_session_labels(handle, Path::new(cwd));
+                    self.resolved_session_labels(handle, Path::new(cwd), canonical);
                 let class = Class::Workload {
                     op: Operation::Send,
-                    key: self.workspace_key_of(Some(cwd)),
+                    key: self.workspace_key_canonical(canonical),
                     source,
                     agent,
                     controller,
@@ -968,10 +1351,10 @@ impl Connection {
             }
             Request::Close { cwd, handle } => {
                 let (source, agent, controller) =
-                    self.resolved_session_labels(handle, Path::new(cwd));
+                    self.resolved_session_labels(handle, Path::new(cwd), canonical);
                 let class = Class::Workload {
                     op: Operation::Close,
-                    key: self.workspace_key_of(Some(cwd)),
+                    key: self.workspace_key_canonical(canonical),
                     source,
                     agent,
                     controller,
@@ -1356,7 +1739,7 @@ impl Connection {
         }
     }
 
-    fn request(self: &Arc<Self>, id: u64, request: Request) {
+    fn request(self: &Arc<Self>, id: u64, request: Request, canonical: Option<PathBuf>, progress: bool) {
         let refusal_class = match &request {
             Request::Agents { .. }
             | Request::Observe { .. }
@@ -1542,16 +1925,13 @@ impl Connection {
             Request::Status { cwd, handle } => {
                 let class = Class::Workload {
                     op: Operation::Status,
-                    key: self.workspace_key_of(Some(&cwd)),
+                    key: self.workspace_key_canonical(canonical.as_deref()),
                     source: None,
                     agent: None,
                     controller: None,
                 };
-                let reply = match self
-                    .shared
-                    .supervisor
-                    .status(Path::new(&cwd), handle.as_deref())
-                {
+                let target = canonical.as_deref().unwrap_or_else(|| Path::new(&cwd));
+                let reply = match self.shared.supervisor.status(target, handle.as_deref()) {
                     Ok(entries) => ipc::ok(
                         id,
                         ipc::status_reply(entries.into_iter().map(entry_frame).collect()),
@@ -1653,7 +2033,7 @@ impl Connection {
                 fleet,
                 prompt,
             } => {
-                let key = self.workspace_key_of(Some(&cwd));
+                let key = self.workspace_key_canonical(canonical.as_deref());
                 let spawn = match agent.clone() {
                     Some(name) => Spawn::Agent {
                         name,
@@ -1673,7 +2053,7 @@ impl Connection {
                         prompt,
                         controller: self.controller.clone(),
                     },
-                    PathBuf::from(cwd),
+                    canonical.unwrap_or_else(|| PathBuf::from(cwd)),
                     None,
                     key,
                     known,
@@ -1686,15 +2066,15 @@ impl Connection {
                 handle,
                 prompt,
             } => {
-                let key = self.workspace_key_of(Some(&cwd));
+                let key = self.workspace_key_canonical(canonical.as_deref());
                 let (source, agent, controller) =
-                    self.resolved_session_labels(&handle, Path::new(&cwd));
+                    self.resolved_session_labels(&handle, Path::new(&cwd), canonical.as_deref());
                 (
                     Kind::Send {
                         handle: handle.clone(),
                         prompt,
                     },
-                    PathBuf::from(cwd),
+                    canonical.unwrap_or_else(|| PathBuf::from(cwd)),
                     Some(handle),
                     key,
                     source,
@@ -1703,14 +2083,14 @@ impl Connection {
                 )
             }
             Request::Close { cwd, handle } => {
-                let key = self.workspace_key_of(Some(&cwd));
+                let key = self.workspace_key_canonical(canonical.as_deref());
                 let (source, agent, controller) =
-                    self.resolved_session_labels(&handle, Path::new(&cwd));
+                    self.resolved_session_labels(&handle, Path::new(&cwd), canonical.as_deref());
                 (
                     Kind::Close {
                         handle: handle.clone(),
                     },
-                    PathBuf::from(cwd),
+                    canonical.unwrap_or_else(|| PathBuf::from(cwd)),
                     Some(handle),
                     key,
                     source,
@@ -1733,7 +2113,7 @@ impl Connection {
             return;
         };
         let connection = Arc::clone(self);
-        thread::spawn(move || connection.operate(id, op));
+        thread::spawn(move || connection.operate(id, op, progress));
     }
 
     /// Admit an operation within the per-connection budget.
@@ -1810,7 +2190,7 @@ impl Connection {
         false
     }
 
-    fn claim(&self, id: u64, cwd: &str, handle: &str, class: Class) {
+    fn claim(&self, id: u64, cwd: &str, canonical: Option<&Path>, handle: &str, class: Class) {
         if self.duplicate(id, Class::Unclassified) {
             return;
         }
@@ -1828,10 +2208,11 @@ impl Connection {
             let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), class);
             return;
         }
+        let target = canonical.unwrap_or_else(|| Path::new(cwd));
         let reply = if announced && !registry.entries.contains_key(handle) {
             fault_frame(id, &Fault::Busy)
         } else {
-            match self.shared.supervisor.status(Path::new(cwd), Some(handle)) {
+            match self.shared.supervisor.status(target, Some(handle)) {
                 Ok(_) => {
                     registry.entries.remove(handle);
                     ipc::ok(id, json!({}))
@@ -1852,15 +2233,23 @@ impl Connection {
         let Some(op) = lock(&self.ops).get(&id).cloned() else {
             return;
         };
+        op.cancel_thought();
         match &op.kind {
-            Kind::Spawn { .. } => op.abort.store(true, Ordering::Release),
+            Kind::Spawn { .. } => {
+                op.abort.store(true, Ordering::Release);
+                op.wake_action();
+            }
             Kind::Send { handle, .. } => {
                 let _ = self
                     .shared
                     .supervisor
                     .cancel_with_token(handle, &op.workspace, &op.token);
+                op.wake_action();
             }
-            Kind::Observe => op.abort.store(true, Ordering::Release),
+            Kind::Observe => {
+                op.abort.store(true, Ordering::Release);
+                op.wake_action();
+            }
             Kind::Close { .. } => {}
         }
     }
@@ -1874,6 +2263,7 @@ impl Connection {
                     match pending.as_mut() {
                         Some(pending) if pending.id == action && pending.decision.is_none() => {
                             pending.decision = Some(decision.clone());
+                            op.action_cv.notify_all();
                             (ipc::accepted(id, action), op.class())
                         }
                         _ => (rejected_action(id, action), op.class()),
@@ -1892,9 +2282,11 @@ impl Connection {
         self.kill();
         let ops: Vec<Arc<Op>> = lock(&self.ops).drain().map(|(_, op)| op).collect();
         for op in ops {
+            op.cancel_thought();
             match &op.kind {
                 Kind::Spawn { .. } | Kind::Send { .. } | Kind::Observe => {
-                    op.abort.store(true, Ordering::Release)
+                    op.abort.store(true, Ordering::Release);
+                    op.wake_action();
                 }
                 Kind::Close { .. } => {}
             }
@@ -1902,11 +2294,12 @@ impl Connection {
         self.shared.drop_connection(self.id);
     }
 
-    fn operate(self: Arc<Self>, id: u64, op: Arc<Op>) {
+    fn operate(self: Arc<Self>, id: u64, op: Arc<Op>, progress: bool) {
         let mut sink = IpcSink {
             connection: Arc::clone(&self),
             op: Arc::clone(&op),
             id,
+            progress,
             deadline_passed: false,
         };
         let outcome = if op.abort.load(Ordering::Acquire) {
@@ -1984,8 +2377,16 @@ impl Connection {
                     .shared
                     .register(self.as_ref(), &handle, op.workspace.clone());
                 if !published {
+                    finish_thought(self.as_ref(), &op, id, false, Instant::now());
                     let _ = self.shared.supervisor.close_unclaimed(&handle);
                 } else {
+                    finish_thought(
+                        self.as_ref(),
+                        &op,
+                        id,
+                        stop_reason != "cancelled",
+                        Instant::now(),
+                    );
                     // A failed write closes the connection. Its disconnect sweep
                     // and explicit claims share the same ownership decision.
                     let _ = self.write(
@@ -2006,15 +2407,30 @@ impl Connection {
                 answer,
                 telemetry,
             } => {
+                finish_thought(
+                    self.as_ref(),
+                    &op,
+                    id,
+                    stop_reason != "cancelled",
+                    Instant::now(),
+                );
                 let _ = self.write(
                     &ipc::turn_reply(id, None, &stop_reason, &answer, telemetry.as_ref()),
                     op.class(),
                 );
             }
             Terminal::Closed => {
+                finish_thought(self.as_ref(), &op, id, true, Instant::now());
                 let _ = self.write(&ipc::ok(id, json!({})), op.class());
             }
             Terminal::Fault(fault) => {
+                finish_thought(
+                    self.as_ref(),
+                    &op,
+                    id,
+                    !matches!(fault, Fault::Cancelled),
+                    Instant::now(),
+                );
                 let _ = self.write(&fault_frame(id, &fault), op.class());
             }
         }
@@ -2119,12 +2535,23 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_line(line: &str) -> Result<Input, &'static str> {
+fn request_canonical_cwd(request: &Request) -> Option<PathBuf> {
+    let cwd = match request {
+        Request::Status { cwd, .. }
+        | Request::Spawn { cwd, .. }
+        | Request::Send { cwd, .. }
+        | Request::Close { cwd, .. } => cwd,
+        _ => return None,
+    };
+    canonical_workspace(Path::new(cwd)).ok()
+}
+
+fn parse_line(line: &str) -> Result<(Input, bool), &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "request must be a JSON object")?;
-    if value["op"] == "spawn" && ipc::repeated_key(line) {
+    if value.get("op").and_then(Value::as_str) == Some("spawn") && ipc::repeated_key(line) {
         return Err("a spawn field repeats");
     }
-    ipc::parse(&value)
+    ipc::parse_with_progress(&value)
 }
 
 /// Writes the frame bytes in bounded steps and counts the bytes that
@@ -2353,6 +2780,7 @@ struct IpcSink {
     connection: Arc<Connection>,
     op: Arc<Op>,
     id: u64,
+    progress: bool,
     deadline_passed: bool,
 }
 
@@ -2375,12 +2803,21 @@ impl TurnSink for IpcSink {
     }
 
     fn update(&mut self, update: Update) {
-        if let Some(frame) = ipc::update(self.id, &update) {
-            let _ = self.connection.write(&frame, self.op.class());
-        }
+        route_update(
+            self.progress,
+            update,
+            |text| push_thought(&self.connection, &self.op, self.id, &text, Instant::now()),
+            |other| {
+                flush_thought_now(&self.connection, &self.op, self.id, Instant::now());
+                if let Some(frame) = ipc::update(self.id, &other) {
+                    let _ = self.connection.write(&frame, self.op.class());
+                }
+            },
+        );
     }
 
     fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
+        flush_thought_now(&self.connection, &self.op, self.id, Instant::now());
         self.decide(request, cancelled)
     }
 
@@ -2390,9 +2827,9 @@ impl TurnSink for IpcSink {
 }
 
 impl IpcSink {
-    /// Announces the pending action, then polls for the client's decision, a
-    /// cancelled turn, a dead connection, or the deadline. Whichever fires
-    /// first is recorded as the action's outcome.
+    /// Announces the pending action, then waits on the action condvar for the
+    /// client's decision, a cancelled turn, a dead connection, or the deadline.
+    /// Whichever fires first is recorded as the action's outcome.
     fn decide(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
         self.deadline_passed = false;
         let Some(action) = session::random_hex(16) else {
@@ -2410,10 +2847,10 @@ impl IpcSink {
             return decision;
         }
         let deadline = Instant::now() + budget;
+        let mut stored = lock(&self.op.action);
         loop {
             // The client's decision and the deadline fallback land in one
             // section, so exactly one of them wins the action.
-            let mut stored = lock(&self.op.action);
             match stored.as_mut() {
                 Some(pending) if pending.id == action => {
                     if let Some(decision) = pending.decision.clone() {
@@ -2426,17 +2863,23 @@ impl IpcSink {
                         pending.decision = Some(Decision::Cancel);
                         break Decision::Cancel;
                     }
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         self.deadline_passed = true;
                         let decision = request.decline();
                         pending.decision = Some(decision.clone());
                         break decision;
                     }
+                    let wait = (deadline - now).min(PERMISSION_SLICE);
+                    let (next, _) = self
+                        .op
+                        .action_cv
+                        .wait_timeout(stored, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    stored = next;
                 }
                 _ => break Decision::Cancel,
             }
-            drop(stored);
-            thread::sleep(PERMISSION_TICK);
         }
     }
 
@@ -2447,6 +2890,7 @@ impl IpcSink {
             && pending.decision.is_none()
         {
             pending.decision = Some(decision.clone());
+            self.op.action_cv.notify_all();
         }
     }
 }
@@ -2945,6 +3389,316 @@ mod tests {
         assert!(source.chars().count() < slack);
         assert!(measured_of(&multibyte) > ipc::MAX_FRAME);
         assert!(catalog_overflow(&multibyte).is_some());
+    }
+
+    #[test]
+    fn progress_opt_out_suppresses_all_update_kinds() {
+        let mut thoughts = 0;
+        let mut others = 0;
+        let updates = [
+            Update::Thought {
+                text: "thinking".into(),
+            },
+            Update::ToolCall {
+                id: "c1".into(),
+                title: Some("read".into()),
+                kind: None,
+                status: Some("in_progress".into()),
+            },
+            Update::Other {
+                kind: "plan".into(),
+            },
+            Update::Message {
+                text: "answer".into(),
+            },
+        ];
+        for update in updates {
+            route_update(false, update, |_| thoughts += 1, |_| others += 1);
+        }
+        assert_eq!((thoughts, others), (0, 0));
+
+        route_update(
+            true,
+            Update::Thought { text: "a".into() },
+            |_| thoughts += 1,
+            |_| others += 1,
+        );
+        route_update(
+            true,
+            Update::Other {
+                kind: "plan".into(),
+            },
+            |_| thoughts += 1,
+            |_| others += 1,
+        );
+        route_update(
+            true,
+            Update::Message {
+                text: "answer".into(),
+            },
+            |_| thoughts += 1,
+            |_| others += 1,
+        );
+        assert_eq!((thoughts, others), (1, 1));
+    }
+
+    #[test]
+    fn thought_leading_edge_coalesces_two_chunks_and_flushes_after_pause() {
+        let flusher = ThoughtFlusher::start();
+        let slot = ThoughtSlot::new();
+        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let start = Instant::now();
+
+        let emitted_timer = Arc::clone(&emitted);
+        let weak_slot = Arc::downgrade(&slot);
+        push_thought_with(
+            &flusher,
+            &slot,
+            "first",
+            start,
+            |text| lock(&emitted).push(text.to_owned()),
+            move || {
+                if let Some(slot) = weak_slot.upgrade() {
+                    flush_thought_if_due_with(&slot, Instant::now(), |text| {
+                        lock(&emitted_timer).push(text.to_owned());
+                    });
+                }
+            },
+        );
+        assert_eq!(*lock(&emitted), vec!["first".to_owned()]);
+
+        let emitted_timer = Arc::clone(&emitted);
+        let weak_slot = Arc::downgrade(&slot);
+        push_thought_with(
+            &flusher,
+            &slot,
+            "second",
+            start + Duration::from_millis(5),
+            |text| lock(&emitted).push(text.to_owned()),
+            move || {
+                if let Some(slot) = weak_slot.upgrade() {
+                    flush_thought_if_due_with(&slot, Instant::now(), |text| {
+                        lock(&emitted_timer).push(text.to_owned());
+                    });
+                }
+            },
+        );
+        assert_eq!(*lock(&emitted), vec!["first".to_owned()]);
+
+        let wait_until = Instant::now() + Duration::from_millis(500);
+        while lock(&emitted).len() < 2 && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        flusher.stop();
+        assert_eq!(*lock(&emitted), vec!["first".to_owned(), "second".to_owned()]);
+    }
+
+    #[test]
+    fn thought_multibyte_split_sync_flush_cancel_and_id_reuse() {
+        let flusher = ThoughtFlusher::start();
+        let emitted: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+
+        let slot = ThoughtSlot::new();
+        let chunk_a = "é".repeat(200);
+        let chunk_b = "é".repeat(100);
+        push_thought_with(
+            &flusher,
+            &slot,
+            "lead",
+            t0,
+            |text| lock(&emitted).push((1, text.to_owned())),
+            || {},
+        );
+        let emitted_timer = Arc::clone(&emitted);
+        let weak_slot = Arc::downgrade(&slot);
+        push_thought_with(
+            &flusher,
+            &slot,
+            &chunk_a,
+            t0 + Duration::from_millis(5),
+            |text| lock(&emitted).push((1, text.to_owned())),
+            move || {
+                if let Some(slot) = weak_slot.upgrade() {
+                    flush_thought_if_due_with(&slot, Instant::now(), |text| {
+                        lock(&emitted_timer).push((1, text.to_owned()));
+                    });
+                }
+            },
+        );
+        push_thought_with(
+            &flusher,
+            &slot,
+            &chunk_b,
+            t0 + Duration::from_millis(10),
+            |text| lock(&emitted).push((1, text.to_owned())),
+            || {},
+        );
+        flush_thought_now_with(&slot, t0 + Duration::from_millis(15), |text| {
+            lock(&emitted).push((1, text.to_owned()));
+        });
+        assert_eq!(
+            *lock(&emitted),
+            vec![
+                (1, "lead".to_owned()),
+                (1, chunk_a.clone()),
+                (1, chunk_b.clone()),
+            ]
+        );
+        assert!(
+            lock(&emitted)
+                .iter()
+                .all(|(_, s)| s.chars().count() <= ipc::UPDATE_TEXT_CUT)
+        );
+
+        let cancelled = ThoughtSlot::new();
+        let emitted_cancel = Arc::clone(&emitted);
+        let weak_cancel = Arc::downgrade(&cancelled);
+        push_thought_with(
+            &flusher,
+            &cancelled,
+            "ok",
+            t0,
+            |text| lock(&emitted).push((2, text.to_owned())),
+            || {},
+        );
+        push_thought_with(
+            &flusher,
+            &cancelled,
+            "drop-me",
+            t0 + Duration::from_millis(5),
+            |text| lock(&emitted).push((2, text.to_owned())),
+            move || {
+                if let Some(slot) = weak_cancel.upgrade() {
+                    flush_thought_if_due_with(&slot, Instant::now(), |text| {
+                        lock(&emitted_cancel).push((2, text.to_owned()));
+                    });
+                }
+            },
+        );
+        finish_thought_with(&cancelled, false, t0 + Duration::from_millis(10), |text| {
+            lock(&emitted).push((2, text.to_owned()));
+        });
+
+        let old_id7 = ThoughtSlot::new();
+        let emitted_old = Arc::clone(&emitted);
+        let weak_old = Arc::downgrade(&old_id7);
+        push_thought_with(
+            &flusher,
+            &old_id7,
+            "old-lead",
+            t0,
+            |text| lock(&emitted).push((7, text.to_owned())),
+            || {},
+        );
+        push_thought_with(
+            &flusher,
+            &old_id7,
+            "old-tail",
+            t0 + Duration::from_millis(5),
+            |text| lock(&emitted).push((7, text.to_owned())),
+            move || {
+                if let Some(slot) = weak_old.upgrade() {
+                    flush_thought_if_due_with(&slot, Instant::now(), |text| {
+                        lock(&emitted_old).push((7, text.to_owned()));
+                    });
+                }
+            },
+        );
+        finish_thought_with(&old_id7, true, t0 + Duration::from_millis(10), |text| {
+            lock(&emitted).push((7, text.to_owned()));
+        });
+        let new_id7 = ThoughtSlot::new();
+        push_thought_with(
+            &flusher,
+            &new_id7,
+            "new-lead",
+            t0 + Duration::from_millis(11),
+            |text| lock(&emitted).push((7, text.to_owned())),
+            || {},
+        );
+
+        thread::sleep(Duration::from_millis(220));
+        flusher.stop();
+        assert_eq!(
+            *lock(&emitted),
+            vec![
+                (1, "lead".to_owned()),
+                (1, chunk_a),
+                (1, chunk_b),
+                (2, "ok".to_owned()),
+                (7, "old-lead".to_owned()),
+                (7, "old-tail".to_owned()),
+                (7, "new-lead".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_line_rejects_escaped_spawn_and_nested_duplicates() {
+        let escaped_dup = r#"{"id":1,"\u006fp":"\u0073pawn","cwd":"/tmp","source":"peer","prompt":"hi","prompt":"dup"}"#;
+        assert_eq!(parse_line(escaped_dup), Err("a spawn field repeats"));
+
+        let nested_dup = r#"{"id":2,"op":"\u0073pawn","cwd":"/tmp","source":"peer","prompt":"hi","extra":{"a":1,"a":2}}"#;
+        assert_eq!(parse_line(nested_dup), Err("a spawn field repeats"));
+
+        let non_spawn_progress = r#"{"id":3,"op":"send","cwd":"/tmp","handle":"h1","prompt":"hi","progress":false}"#;
+        let (input, progress) = parse_line(non_spawn_progress).expect("send with progress=false");
+        assert!(!progress);
+        assert!(matches!(input, Input::Request(3, Request::Send { .. })));
+
+        let status_with_progress = r#"{"id":4,"op":"status","cwd":"/tmp","progress":false}"#;
+        assert!(parse_line(status_with_progress).is_err());
+    }
+
+    #[test]
+    fn unclaimed_reap_tombstone_blocks_adoption_and_retries_after_saturation() {
+        let now = Instant::now();
+        let mut unclaimed = Unclaimed {
+            entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
+        };
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 1,
+                deadline: now - Duration::from_secs(1),
+            }),
+        );
+        unclaimed.entries.insert(
+            "h2".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 2,
+                deadline: now + Duration::from_secs(60),
+            }),
+        );
+
+        let due = unclaimed.take_for_reclaim(|entry| entry.deadline <= now);
+        assert_eq!(due, vec!["h1".to_owned()]);
+        unclaimed.pending_reap.extend(due);
+        assert!(matches!(unclaimed.entries.get("h1"), Some(Claim::Reaped)));
+
+        let raced = unclaimed.take_for_reclaim(|entry| entry.connection == 1);
+        assert!(raced.is_empty(), "tombstone must not be re-claimed");
+
+        let mut batch = std::mem::take(&mut unclaimed.pending_reap);
+        let handle = batch.pop_front().expect("queued handle");
+        batch.push_front(handle);
+        for item in batch.into_iter().rev() {
+            unclaimed.pending_reap.push_front(item);
+        }
+        assert_eq!(unclaimed.pending_reap, VecDeque::from(["h1".to_owned()]));
+        assert!(matches!(unclaimed.entries.get("h1"), Some(Claim::Reaped)));
+
+        let retry = unclaimed.pending_reap.pop_front().expect("retry handle");
+        assert_eq!(retry, "h1");
+        if matches!(unclaimed.entries.get(&retry), Some(Claim::Reaped)) {
+            unclaimed.entries.remove(&retry);
+        }
+        assert!(!unclaimed.entries.contains_key("h1"));
+        assert!(matches!(unclaimed.entries.get("h2"), Some(Claim::Live(_))));
     }
 }
 

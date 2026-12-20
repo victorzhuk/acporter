@@ -679,6 +679,24 @@ struct Site {
     text: String,
 }
 
+#[derive(Default)]
+struct ClientSlot {
+    client: Option<Arc<Client>>,
+    connecting: bool,
+}
+
+struct ConnectGuard<'a> {
+    slot: &'a Mutex<ClientSlot>,
+    cv: &'a Condvar,
+}
+
+impl Drop for ConnectGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.lock().unwrap().connecting = false;
+        self.cv.notify_all();
+    }
+}
+
 struct Server {
     workspace: Result<PathBuf, String>,
     socket: PathBuf,
@@ -687,7 +705,8 @@ struct Server {
     /// carries it and reports its own refusal.
     fleet: Option<String>,
     identity: Identity,
-    client: Mutex<Option<Arc<Client>>>,
+    client: Mutex<ClientSlot>,
+    client_cv: Condvar,
     out: mpsc::SyncSender<Output>,
     inflight: AtomicUsize,
     next_live: AtomicU64,
@@ -739,7 +758,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         socket,
         fleet,
         identity: IDENTITY,
-        client: Mutex::new(None),
+        client: Mutex::new(ClientSlot::default()),
+        client_cv: Condvar::new(),
         out: stdout_writer(),
         inflight: AtomicUsize::new(0),
         next_live: AtomicU64::new(0),
@@ -1509,7 +1529,7 @@ fn turn_call(
             return tool_failure(server, id, context.modern, "daemon_unavailable", &message);
         }
     };
-    let op = match client.request(request) {
+    let op = match client.request_with_progress(request, context.progress_token.is_some()) {
         Ok(op) => Arc::new(op),
         Err(failure) => {
             return tool_failure(
@@ -2184,24 +2204,41 @@ fn connected(server: &Server) -> Result<Arc<Client>, String> {
 /// A concurrent handshake may supply this connection. Waiting for it
 /// consumes the same deadline as opening a connection ourselves.
 fn connected_until(server: &Server, deadline: Instant) -> Result<Arc<Client>, String> {
-    let mut guard = loop {
+    let mut slot = server
+        .client
+        .lock()
+        .map_err(|_| CLOSED_MESSAGE.to_owned())?;
+    loop {
+        if let Some(client) = slot.client.as_ref().filter(|client| client.is_alive()) {
+            return Ok(Arc::clone(client));
+        }
+        if !slot.connecting {
+            slot.connecting = true;
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TIMEOUT_MESSAGE.to_owned());
         }
-        match server.client.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(CLOSED_MESSAGE.to_owned()),
-            Err(std::sync::TryLockError::WouldBlock) => thread::sleep(POLL.min(remaining)),
-        }
-    };
-    if let Some(client) = guard.as_ref().filter(|client| client.is_alive()) {
-        return Ok(Arc::clone(client));
+        slot = server
+            .client_cv
+            .wait_timeout(slot, remaining)
+            .map_err(|_| CLOSED_MESSAGE.to_owned())?
+            .0;
     }
+    drop(slot);
+    let _guard = ConnectGuard {
+        slot: &server.client,
+        cv: &server.client_cv,
+    };
     let client = Arc::new(
         Client::connect_bounded(&server.socket, deadline).map_err(|error| error.to_string())?,
     );
-    *guard = Some(Arc::clone(&client));
+    server
+        .client
+        .lock()
+        .map_err(|_| CLOSED_MESSAGE.to_owned())?
+        .client = Some(Arc::clone(&client));
     Ok(client)
 }
 
@@ -4100,7 +4137,8 @@ mod tests {
             socket,
             fleet,
             identity: IDENTITY,
-            client: Mutex::new(None),
+            client: Mutex::new(ClientSlot::default()),
+            client_cv: Condvar::new(),
             out: stdout_writer(),
             inflight: AtomicUsize::new(0),
             next_live: AtomicU64::new(0),
@@ -4115,5 +4153,16 @@ mod tests {
             elicitations: Mutex::new(HashMap::new()),
             disconnected: AtomicBool::new(false),
         })
+    }
+
+    #[test]
+    fn spawn_arguments_repeat_catches_escaped_names_and_nested_duplicates() {
+        let escaped = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acp_\u0073pawn","arguments":{"meta":{"a":1,"\u0061":2}}}}"#;
+        let msg: Value = serde_json::from_str(escaped).unwrap();
+        assert!(spawn_arguments_repeat(&msg, escaped));
+
+        let unrelated = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acp_send","arguments":{"prompt":"acp_spawn","a":1,"a":2}}}"#;
+        let unrelated_msg: Value = serde_json::from_str(unrelated).unwrap();
+        assert!(!spawn_arguments_repeat(&unrelated_msg, unrelated));
     }
 }

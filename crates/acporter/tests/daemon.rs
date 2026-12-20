@@ -257,13 +257,13 @@ fn wait_one_active_worker(daemon: &Daemon) -> String {
     unit_name(&dirs[0])
 }
 
-/// The `linger` fixture leaves a shell and its `sleep` in the unit cgroup
-/// next to the worker process.
+/// The `linger` fixture leaves its `sleep` child in the unit cgroup next to
+/// the worker process once `acporter gate` replaces itself via `exec`.
 fn wait_for_descendants(cgroup: &Path) -> bool {
     let procs = cgroup.join("cgroup.procs");
     wait_until(Duration::from_secs(10), || {
         fs::read_to_string(&procs)
-            .is_ok_and(|text| text.lines().filter(|line| !line.trim().is_empty()).count() >= 3)
+            .is_ok_and(|text| text.lines().filter(|line| !line.trim().is_empty()).count() >= 2)
     })
 }
 
@@ -4764,4 +4764,144 @@ fn workspace_and_prompt_limits_enforce_without_fallback() {
             CALL,
         )
         .unwrap();
+}
+
+#[ignore]
+#[test]
+fn progress_opt_out_and_off_sweeper_reap_keep_daemon_responsive() {
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+    let daemon = Daemon::start(&[], &[], &[]);
+    let client = crate_client_of(&daemon);
+    assert!(
+        client.progress_opt_out(),
+        "daemon hello must advertise progressOptOut: true"
+    );
+
+    let t0 = Instant::now();
+    let op_off = client
+        .request_with_progress(
+            Request::Spawn {
+                cwd: cwd.clone(),
+                source: Some("peer".into()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "flood 50".into(),
+            },
+            false,
+        )
+        .expect("opt-out spawn submits");
+    let mut started_ms = None;
+    let mut opt_out_updates = 0usize;
+    let handle = loop {
+        match op_off
+            .next(TURN)
+            .expect("opt-out frame")
+            .expect("opt-out completes")
+        {
+            acporter_client::client::Frame::Started { .. } => {
+                started_ms = Some(t0.elapsed().as_millis());
+            }
+            acporter_client::client::Frame::Update(_) => opt_out_updates += 1,
+            acporter_client::client::Frame::Ok(value) => {
+                break value["handle"].as_str().expect("spawn handle").to_owned();
+            }
+            other => panic!("unexpected opt-out frame: {other:?}"),
+        }
+    };
+    let total_ms = t0.elapsed().as_millis();
+    assert_eq!(opt_out_updates, 0, "progress=false must emit 0 update frames");
+
+    let op_on = client
+        .request_with_progress(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+                prompt: "flood 50".into(),
+            },
+            true,
+        )
+        .expect("opt-in send submits");
+    let mut opt_in_updates = 0usize;
+    loop {
+        match op_on
+            .next(TURN)
+            .expect("opt-in frame")
+            .expect("opt-in completes")
+        {
+            acporter_client::client::Frame::Update(_) => opt_in_updates += 1,
+            acporter_client::client::Frame::Ok(_) => break,
+            other => panic!("unexpected opt-in frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        opt_in_updates, 50,
+        "240-char chunks exceed 256 combined, so opt-in delivers all 50 intact"
+    );
+    println!(
+        "PROGRESS_OPT_OUT | cold_start_ms={:?} total_ms={total_ms} opt_out_updates={opt_out_updates} opt_in_updates={opt_in_updates}",
+        started_ms
+    );
+
+    client
+        .call(
+            Request::Close {
+                cwd: cwd.clone(),
+                handle,
+            },
+            CALL,
+        )
+        .unwrap();
+
+    // Verify a SIGTERM-ignoring worker being reclaimed does not stall status/snapshot.
+    let linger_client = crate_client_of(&daemon);
+    let linger_op = linger_client
+        .request_with_progress(
+            Request::Spawn {
+                cwd: cwd.clone(),
+                source: Some("peer".into()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "linger".into(),
+            },
+            false,
+        )
+        .expect("linger spawn submits");
+    let linger_started = loop {
+        match linger_op
+            .next(TURN)
+            .expect("linger frame")
+            .expect("linger started")
+        {
+            acporter_client::client::Frame::Started { .. } => break true,
+            acporter_client::client::Frame::Update(_) => continue,
+            other => panic!("unexpected linger frame: {other:?}"),
+        }
+    };
+    assert!(linger_started);
+    let drop_thread = thread::spawn(move || {
+        drop(linger_op);
+        drop(linger_client);
+    });
+    let probe_start = Instant::now();
+    client
+        .call(
+            Request::Status {
+                cwd,
+                handle: None,
+            },
+            CALL,
+        )
+        .expect("status stays responsive");
+    client
+        .call(Request::Snapshot { cwd: None }, CALL)
+        .expect("snapshot stays responsive");
+    assert!(
+        probe_start.elapsed() < Duration::from_secs(2),
+        "status/snapshot stalled during linger teardown: {:?}",
+        probe_start.elapsed()
+    );
+    drop_thread.join().unwrap();
 }

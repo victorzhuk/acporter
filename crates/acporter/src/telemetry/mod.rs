@@ -555,8 +555,36 @@ pub(crate) struct CollectorRuntime {
     controllers: Option<session::registry::ControllerConfig>,
 }
 
+struct WorkerAtomics {
+    last_activity_ns: AtomicU64,
+    acp_in_bytes: AtomicU64,
+    acp_in_frames: AtomicU64,
+    acp_in_events: AtomicU64,
+    acp_out_bytes: AtomicU64,
+    acp_out_frames: AtomicU64,
+    acp_out_events: AtomicU64,
+}
+
+impl Default for WorkerAtomics {
+    fn default() -> Self {
+        Self {
+            last_activity_ns: AtomicU64::new(0),
+            acp_in_bytes: AtomicU64::new(0),
+            acp_in_frames: AtomicU64::new(0),
+            acp_in_events: AtomicU64::new(0),
+            acp_out_bytes: AtomicU64::new(0),
+            acp_out_frames: AtomicU64::new(0),
+            acp_out_events: AtomicU64::new(0),
+        }
+    }
+}
+
 pub(crate) struct Collector {
     state: Mutex<State>,
+    /// Lock order: `state` outer, `worker_atomics` inner. Hot-path
+    /// `Fact::Activity` and `Fact::Transfer` take shared read access only.
+    worker_atomics: RwLock<HashMap<WorkerId, Arc<WorkerAtomics>>>,
+    epoch: Instant,
     publish: Mutex<()>,
     subscribers: Mutex<Vec<Subscriber>>,
     next_subscriber: AtomicU64,
@@ -609,6 +637,8 @@ impl Collector {
         });
         let collector = Arc::new(Self {
             state: Mutex::new(State::default()),
+            worker_atomics: RwLock::new(HashMap::new()),
+            epoch: Instant::now(),
             publish: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
             next_subscriber: AtomicU64::new(0),
@@ -668,16 +698,28 @@ impl Collector {
     pub(crate) fn scope(&self, cwd: Option<&str>) -> Result<Scope, ()> {
         let (scope, canonical) = Self::canonical_scope(cwd)?;
         if let (Scope::Workspace { key, label }, Some(path)) = (&scope, canonical) {
-            let workspaces = self.history.workspaces();
-            let known = {
-                let table = lock(&workspaces);
-                table.contains_key(key)
-            };
-            if !known {
-                self.history.register(key, &path, label);
-            }
+            self.register_workspace(key, &path, label);
         }
         Ok(scope)
+    }
+
+    /// Registers and scopes an already-canonicalized workspace directory.
+    pub(crate) fn scope_canonical(&self, canonical: &Path) -> Scope {
+        let key = workspace_key(canonical);
+        let label = workspace_label(canonical);
+        self.register_workspace(&key, canonical, &label);
+        Scope::Workspace { key, label }
+    }
+
+    fn register_workspace(&self, key: &str, canonical: &Path, label: &str) {
+        let workspaces = self.history.workspaces();
+        let known = {
+            let table = lock(&workspaces);
+            table.contains_key(key)
+        };
+        if !known {
+            self.history.register(key, canonical, label);
+        }
     }
 
     /// The pure half of scope resolution, carrying the canonical path so
@@ -803,6 +845,7 @@ impl Collector {
         let mut records: Vec<history::Record> = Vec::new();
         {
             let mut state = lock(&self.state);
+            self.drain_worker_atomics_locked(&mut state, None, false);
             for (worker, memory, cpu) in samples {
                 if let Some(entry) = state.workers.get_mut(&worker) {
                     update_resources(&mut entry.resource, memory, cpu, sampled);
@@ -1037,7 +1080,8 @@ impl Collector {
         let exporter = self.export_health_json();
         let runtime = self.runtime();
         let (sample_age, sampled_at, members) = {
-            let state = lock(&self.state);
+            let mut state = lock(&self.state);
+            self.drain_worker_atomics_locked(&mut state, None, false);
             let members = self.snapshot_state(&state, &runtime, key_filter.as_deref());
             let sample_age = state
                 .last_sample
@@ -1417,7 +1461,8 @@ impl Collector {
 
     /// The cumulative metric batch of one export interval.
     pub(crate) fn export_batch(&self, now: SystemTime) -> export::Batch {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
+        self.drain_worker_atomics_locked(&mut state, None, false);
         let mut metrics = Vec::new();
         let mut traffic_sums: BTreeMap<(Option<String>, Operation, Link, Way), Traffic> =
             BTreeMap::new();
@@ -1635,6 +1680,133 @@ impl Collector {
                         attempt += 1;
                     }
                     _ => break,
+                }
+            }
+        }
+    }
+
+    fn drain_worker_atomics_locked(
+        &self,
+        state: &mut State,
+        only: Option<WorkerId>,
+        remove: bool,
+    ) {
+        let mut map = self
+            .worker_atomics
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let drain_one = |state: &mut State, worker: WorkerId, atomics: &WorkerAtomics| {
+            let ns = atomics.last_activity_ns.load(Ordering::Relaxed);
+            let in_bytes = atomics.acp_in_bytes.swap(0, Ordering::Relaxed);
+            let in_frames = atomics.acp_in_frames.swap(0, Ordering::Relaxed);
+            let in_events = atomics.acp_in_events.swap(0, Ordering::Relaxed);
+            let out_bytes = atomics.acp_out_bytes.swap(0, Ordering::Relaxed);
+            let out_frames = atomics.acp_out_frames.swap(0, Ordering::Relaxed);
+            let out_events = atomics.acp_out_events.swap(0, Ordering::Relaxed);
+            let context = state.workers.get_mut(&worker).map(|entry| {
+                if ns > 0 {
+                    let at = self.epoch + Duration::from_nanos(ns);
+                    if entry.last_activity.is_none_or(|prev| at > prev) {
+                        entry.last_activity = Some(at);
+                    }
+                }
+                entry.traffic_in.bytes += in_bytes;
+                entry.traffic_in.frames += in_frames;
+                entry.traffic_out.bytes += out_bytes;
+                entry.traffic_out.frames += out_frames;
+                (
+                    entry.key.clone(),
+                    entry.source.clone(),
+                    entry.agent.clone(),
+                    entry.controller.clone(),
+                    entry.op,
+                )
+            });
+            if let Some((key, source, agent, controller, op)) = context {
+                let key = attribute(state, key);
+                for (way, bytes, frames, events) in [
+                    (Way::In, in_bytes, in_frames, in_events),
+                    (Way::Out, out_bytes, out_frames, out_events),
+                ] {
+                    if events == 0 && bytes == 0 && frames == 0 {
+                        continue;
+                    }
+                    let traffic_key = TrafficKey {
+                        key: key.clone(),
+                        source: source.clone(),
+                        op,
+                        link: Link::Acp,
+                        way,
+                    };
+                    let amount = Traffic { bytes, frames };
+                    let cumulative = state.traffic.entry(traffic_key).or_default();
+                    cumulative.bytes += amount.bytes;
+                    cumulative.frames += amount.frames;
+                    record_minute_traffic_events(
+                        state,
+                        &key,
+                        &source,
+                        agent.as_deref(),
+                        controller.as_deref(),
+                        Link::Acp,
+                        way,
+                        amount,
+                        events.max(1),
+                    );
+                }
+            }
+        };
+        match only {
+            Some(worker) => {
+                if remove {
+                    if let Some(atomics) = map.remove(&worker) {
+                        drain_one(state, worker, &atomics);
+                    }
+                } else if let Some(atomics) = map.get(&worker) {
+                    drain_one(state, worker, atomics);
+                }
+            }
+            None => {
+                for (&worker, atomics) in map.iter() {
+                    drain_one(state, worker, atomics);
+                }
+            }
+        }
+    }
+
+    fn record_activity_atomic(&self, worker: WorkerId) {
+        let ns = self.epoch.elapsed().as_nanos().clamp(1, u64::MAX as u128) as u64;
+        let map = self
+            .worker_atomics
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(atomics) = map.get(&worker) {
+            atomics.last_activity_ns.fetch_max(ns, Ordering::Relaxed);
+        }
+    }
+
+    fn record_transfer_atomic(
+        &self,
+        worker: WorkerId,
+        direction: Direction,
+        bytes: u64,
+        frames: u64,
+    ) {
+        let map = self
+            .worker_atomics
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(atomics) = map.get(&worker) {
+            match direction {
+                Direction::In => {
+                    atomics.acp_in_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    atomics.acp_in_frames.fetch_add(frames, Ordering::Relaxed);
+                    atomics.acp_in_events.fetch_add(1, Ordering::Relaxed);
+                }
+                Direction::Out => {
+                    atomics.acp_out_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    atomics.acp_out_frames.fetch_add(frames, Ordering::Relaxed);
+                    atomics.acp_out_events.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -2164,6 +2336,17 @@ fn admit_minute_bucket(
     agent: Option<&str>,
     controller: Option<&str>,
 ) -> MinuteKey {
+    admit_minute_bucket_n(state, key, source, agent, controller, 1)
+}
+
+fn admit_minute_bucket_n(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    events: u64,
+) -> MinuteKey {
     let tuple: LabelTuple = (
         source.clone(),
         agent.map(str::to_owned),
@@ -2177,12 +2360,12 @@ fn admit_minute_bucket(
                 tuples.insert(tuple.clone());
                 (Some(key.clone()), tuple.0, tuple.1, tuple.2, false)
             } else {
-                state.coverage.labels += 1;
+                state.coverage.labels += events;
                 let overflow = state
                     .minute_groups
                     .entry((Some(key.clone()), None, None, None, true))
                     .or_default();
-                overflow.coverage_labels += 1;
+                overflow.coverage_labels += events;
                 (Some(key.clone()), None, None, None, true)
             }
         }
@@ -2200,18 +2383,33 @@ fn record_minute_traffic(
     way: Way,
     amount: Traffic,
 ) {
-    minute_update(state, key, source, agent, controller, |group| {
-        let target_link = match link {
-            Link::Ipc => &mut group.traffic.ipc,
-            Link::Acp => &mut group.traffic.acp,
-        };
-        let target_dir = match way {
-            Way::In => &mut target_link.inbound,
-            Way::Out => &mut target_link.outbound,
-        };
-        target_dir.bytes += amount.bytes;
-        target_dir.frames += amount.frames;
-    });
+    record_minute_traffic_events(state, key, source, agent, controller, link, way, amount, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_minute_traffic_events(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    link: Link,
+    way: Way,
+    amount: Traffic,
+    events: u64,
+) {
+    let bucket = admit_minute_bucket_n(state, key, source, agent, controller, events);
+    let group = state.minute_groups.entry(bucket).or_default();
+    let target_link = match link {
+        Link::Ipc => &mut group.traffic.ipc,
+        Link::Acp => &mut group.traffic.acp,
+    };
+    let target_dir = match way {
+        Way::In => &mut target_link.inbound,
+        Way::Out => &mut target_link.outbound,
+    };
+    target_dir.bytes += amount.bytes;
+    target_dir.frames += amount.frames;
 }
 
 /// Applies one labeled sample to the cumulative group and to its minute
@@ -2246,14 +2444,29 @@ fn sample_update(
 
 impl Observer for Collector {
     fn fact(&self, fact: Fact) {
+        match fact {
+            Fact::Activity { worker } => {
+                self.record_activity_atomic(worker);
+                return;
+            }
+            Fact::Transfer {
+                worker,
+                direction,
+                bytes,
+                frames,
+            } => {
+                self.record_transfer_atomic(worker, direction, bytes, frames);
+                return;
+            }
+            _ => {}
+        }
         let mut observation: Option<(Value, Option<String>)> = None;
         let mut detections: Vec<Detection> = Vec::new();
         {
             let mut state = lock(&self.state);
             match fact {
                 Fact::Capacity { workspace } => {
-                    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
-                    let key = attribute(&mut state, Some(workspace_key(&canonical)));
+                    let key = attribute(&mut state, Some(workspace_key(&workspace)));
                     let index = Rejection::Capacity.index();
                     sample_update(&mut state, &key, &None, None, None, |group| {
                         group.rejections[index] += 1;
@@ -2297,17 +2510,20 @@ impl Observer for Collector {
                     agent,
                 } => {
                     let runtime = self.runtime();
-                    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
-                    let key = attribute(&mut state, Some(workspace_key(&canonical)));
+                    let key = attribute(&mut state, Some(workspace_key(&workspace)));
                     let source = runtime
                         .known_sources
                         .contains(source.as_str())
                         .then_some(source);
+                    self.worker_atomics
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(worker, Arc::new(WorkerAtomics::default()));
                     state.workers.insert(
                         worker,
                         Worker {
                             key: key.clone(),
-                            label: key.as_ref().map(|_| workspace_label(&canonical)),
+                            label: key.as_ref().map(|_| workspace_label(&workspace)),
                             source: source.clone(),
                             controller: controller.clone(),
                             model: None,
@@ -2411,6 +2627,8 @@ impl Observer for Collector {
                     warm,
                     prompt_bytes,
                 } => {
+                    // Drain pending ACP transfers under the previous op before switching.
+                    self.drain_worker_atomics_locked(&mut state, Some(worker), false);
                     let (key, source, agent, controller) = worker_context(&state, worker);
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Busy;
@@ -2622,11 +2840,7 @@ impl Observer for Collector {
                     }
                     observation = Some((value, workspace));
                 }
-                Fact::Activity { worker } => {
-                    if let Some(entry) = state.workers.get_mut(&worker) {
-                        entry.last_activity = Some(Instant::now());
-                    }
-                }
+                Fact::Activity { .. } | Fact::Transfer { .. } => {}
                 Fact::Backpressure { worker, turn } => {
                     let (key, source, agent, controller) = worker_context(&state, worker);
                     sample_update(
@@ -2660,6 +2874,7 @@ impl Observer for Collector {
                     outcome,
                     answer_bytes,
                 } => {
+                    self.drain_worker_atomics_locked(&mut state, Some(worker), false);
                     state.loops.turn_ended(worker);
                     let (key, source, agent, controller) = worker_context(&state, worker);
                     let ms = elapsed.as_secs_f64() * 1000.0;
@@ -2706,6 +2921,7 @@ impl Observer for Collector {
                     expected,
                     exit,
                 } => {
+                    self.drain_worker_atomics_locked(&mut state, Some(worker), true);
                     state.loops.turn_ended(worker);
                     let (key, source, agent, controller) = state
                         .workers
@@ -2786,56 +3002,6 @@ impl Observer for Collector {
                     value["outcome"] = json!(detect::phase_name(phase));
                     observation = Some((value, key));
                 }
-                Fact::Transfer {
-                    worker,
-                    direction,
-                    bytes,
-                    frames,
-                } => {
-                    let context = state.workers.get_mut(&worker).map(|entry| {
-                        let slot = match direction {
-                            Direction::In => &mut entry.traffic_in,
-                            Direction::Out => &mut entry.traffic_out,
-                        };
-                        slot.bytes += bytes;
-                        slot.frames += frames;
-                        (
-                            entry.key.clone(),
-                            entry.source.clone(),
-                            entry.agent.clone(),
-                            entry.controller.clone(),
-                            entry.op,
-                        )
-                    });
-                    if let Some((key, source, agent, controller, op)) = context {
-                        let way = match direction {
-                            Direction::In => Way::In,
-                            Direction::Out => Way::Out,
-                        };
-                        let key = attribute(&mut state, key);
-                        let traffic_key = TrafficKey {
-                            key: key.clone(),
-                            source: source.clone(),
-                            op,
-                            link: Link::Acp,
-                            way,
-                        };
-                        let amount = Traffic { bytes, frames };
-                        let cumulative = state.traffic.entry(traffic_key).or_default();
-                        cumulative.bytes += amount.bytes;
-                        cumulative.frames += amount.frames;
-                        record_minute_traffic(
-                            &mut state,
-                            &key,
-                            &source,
-                            agent.as_deref(),
-                            controller.as_deref(),
-                            Link::Acp,
-                            way,
-                            amount,
-                        );
-                    }
-                }
                 Fact::Fallback {
                     workspace,
                     agent,
@@ -2843,8 +3009,7 @@ impl Observer for Collector {
                     to_source,
                     reason,
                 } => {
-                    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
-                    let key = attribute(&mut state, Some(workspace_key(&canonical)));
+                    let key = attribute(&mut state, Some(workspace_key(&workspace)));
                     let mut value = observation_base(
                         "fallback",
                         key.as_deref(),
@@ -5366,7 +5531,10 @@ mod tests {
             .as_secs()
             / 60
             - 2;
-        let records = close_minute(&mut lock(&collector.state), minute);
+        let mut state = lock(&collector.state);
+        collector.drain_worker_atomics_locked(&mut state, None, false);
+        let records = close_minute(&mut state, minute);
+        drop(state);
         let ws_records: Vec<_> = records
             .iter()
             .filter_map(|r| match r {
@@ -5564,6 +5732,97 @@ mod tests {
             all_m1.traffic.ipc.inbound.bytes,
             MINUTE_TUPLES as u64 + 50,
             "unfiltered heartbeat counts labeled + overflow exactly once"
+        );
+    }
+
+    #[test]
+    fn atomic_acp_transfers_drain_exactly_across_close_partial_and_overflow() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("canonical");
+        for i in 0..MINUTE_TUPLES {
+            collector.traffic(
+                Link::Ipc,
+                Way::In,
+                Operation::Spawn,
+                Some(&key),
+                Some(&format!("s{i}")),
+                Some("coder"),
+                Some("zcode"),
+                Traffic {
+                    bytes: 1,
+                    frames: 1,
+                },
+            );
+        }
+        // Use `"peer"` with a distinct agent so the 64th tuple routes into overflow.
+        let overflow_worker = 999;
+        collector.fact(Fact::Starting {
+            worker: overflow_worker,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: Some("zcode".into()),
+            agent: Some("overflow-agent".into()),
+        });
+        let writer_a = {
+            let c = Arc::clone(&collector);
+            thread::spawn(move || {
+                for _ in 0..50 {
+                    c.fact(Fact::Activity {
+                        worker: overflow_worker,
+                    });
+                    c.fact(Fact::Transfer {
+                        worker: overflow_worker,
+                        direction: Direction::In,
+                        bytes: 10,
+                        frames: 1,
+                    });
+                }
+            })
+        };
+        let writer_b = {
+            let c = Arc::clone(&collector);
+            thread::spawn(move || {
+                for _ in 0..20 {
+                    // Partial write adds bytes without a complete frame.
+                    c.fact(Fact::Transfer {
+                        worker: overflow_worker,
+                        direction: Direction::Out,
+                        bytes: 7,
+                        frames: 0,
+                    });
+                }
+            })
+        };
+        for _ in 0..10 {
+            let _ = collector.snapshot(&Scope::Daemon);
+        }
+        writer_a.join().unwrap();
+        writer_b.join().unwrap();
+        collector.fact(Fact::Closed {
+            worker: overflow_worker,
+            expected: true,
+            exit: session::observe::Exit::default(),
+        });
+        let records = close_minute(&mut lock(&collector.state), 300);
+        let ov = records
+            .iter()
+            .find_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Workspace(_),
+                    body,
+                    ..
+                } if body.overflow => Some(body.as_ref()),
+                _ => None,
+            })
+            .expect("overflow bucket");
+        assert_eq!(ov.traffic.acp.inbound.bytes, 500);
+        assert_eq!(ov.traffic.acp.inbound.frames, 50);
+        assert_eq!(ov.traffic.acp.outbound.bytes, 140);
+        assert_eq!(ov.traffic.acp.outbound.frames, 0);
+        assert_eq!(
+            ov.coverage_labels, 72,
+            "overflow counts Starting + 50 in + 20 out + Closed regardless of snapshot cadence"
         );
     }
 }

@@ -311,7 +311,9 @@ fn idle_session_closes_after_its_ttl() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         bench.supervisor.reap();
-        if bench.supervisor.status(ws.path(), None).unwrap().is_empty() {
+        if bench.supervisor.status(ws.path(), None).unwrap().is_empty()
+            && fs::read_dir(bench.state.path()).unwrap().count() == 0
+        {
             break;
         }
         assert!(
@@ -2943,7 +2945,10 @@ fn a_qualified_read_only_agent_never_writes_or_gets_approval() {
     fs::create_dir_all(ws.path().join("nested")).unwrap();
     fs::write(ws.path().join("nested/old.txt"), "old").unwrap();
     let bench = setup_agent(
-        Limits::default(),
+        Limits {
+            review_max_rounds: 0,
+            ..Limits::default()
+        },
         &[
             ("ACP_PEER_CONTROLS", MODE_CONTROL),
             (
@@ -3067,7 +3072,10 @@ fn a_qualified_read_only_bundle_with_extras_and_body_stays_confined() {
         source_table("codex"),
     );
     let bench = setup_agent(
-        Limits::default(),
+        Limits {
+            review_max_rounds: 0,
+            ..Limits::default()
+        },
         &[
             ("ACP_PEER_CONTROLS", controls),
             ("ACP_PEER_SYSTEM_PROMPT", "1"),
@@ -5073,8 +5081,12 @@ exec '{}' "$@"
     fs::remove_file(tools.path().join("fail")).unwrap();
     bench.supervisor.reap();
     bench.supervisor.reap();
-    assert_eq!(closed(), 1);
-    assert_eq!(fs::read_dir(bench.state.path()).unwrap().count(), 0);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            closed() == 1 && fs::read_dir(bench.state.path()).unwrap().count() == 0
+        }),
+        "reaper pool did not finish retry close in 5s"
+    );
     let replacement = spawn().unwrap().handle.unwrap();
     bench.supervisor.close(&replacement, ws.path()).unwrap();
 }

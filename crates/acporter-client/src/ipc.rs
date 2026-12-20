@@ -92,7 +92,7 @@ const EVENTS_FIELDS: [&str; 14] = [
 ];
 const WORKER_MESSAGE: &str = "worker must be a positive integer";
 const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
-const UPDATE_TEXT_CUT: usize = 256;
+pub const UPDATE_TEXT_CUT: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -204,9 +204,22 @@ pub enum Request {
 
 /// `Err` carries the message of an `invalid_request` frame.
 pub fn parse(frame: &Value) -> Result<Input, &'static str> {
+    parse_with_progress(frame).map(|(input, _)| input)
+}
+
+/// Parses one frame plus its optional `progress` flag (default `true`).
+/// `progress` is accepted only as a boolean on `spawn` and `send`.
+pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str> {
     let object = frame.as_object().ok_or("request must be a JSON object")?;
     let op = object.get("op").and_then(Value::as_str).ok_or(OP_MESSAGE)?;
-    match op {
+    let progress = match object.get("progress") {
+        None => true,
+        Some(value) if matches!(op, "spawn" | "send") => {
+            value.as_bool().ok_or("progress must be a boolean")?
+        }
+        Some(_) => return Err("progress is supported only on spawn and send"),
+    };
+    let input = match op {
         "hello" => Ok(Input::Hello {
             versions: versions_of(object)?,
         }),
@@ -272,7 +285,8 @@ pub fn parse(frame: &Value) -> Result<Input, &'static str> {
             handle: string_of(object, "handle", "handle must be a string")?,
         }),
         _ => Err(OP_MESSAGE),
-    }
+    }?;
+    Ok((input, progress))
 }
 
 /// The refusal message for a `fleet` field that names no valid fleet.
@@ -601,6 +615,28 @@ pub fn hello_reply(
     fleets: bool,
     early_handle: bool,
 ) -> String {
+    hello_reply_with(
+        revision,
+        spawn_role,
+        worker_control,
+        spawn_agent,
+        fleets,
+        early_handle,
+        false,
+    )
+}
+
+/// Non-breaking `hello_reply` variant that also advertises `progressOptOut`.
+#[allow(clippy::too_many_arguments)]
+pub fn hello_reply_with(
+    revision: u64,
+    spawn_role: bool,
+    worker_control: bool,
+    spawn_agent: bool,
+    fleets: bool,
+    early_handle: bool,
+    progress_opt_out: bool,
+) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
         ok["spawnRole"] = json!(true);
@@ -616,6 +652,9 @@ pub fn hello_reply(
     }
     if early_handle {
         ok["earlyHandle"] = json!(true);
+    }
+    if progress_opt_out {
+        ok["progressOptOut"] = json!(true);
     }
     line(&json!({ "ok": ok }))
 }
@@ -786,6 +825,58 @@ fn history_frame(id: u64, op: &str, read: &HistoryFields) -> String {
 }
 
 impl Request {
+    /// Encodes this request, emitting `"progress": false` only when
+    /// `progress` is `false` on `Spawn` or `Send`.
+    pub fn frame_with_progress(&self, id: u64, progress: bool) -> String {
+        if progress {
+            return self.frame(id);
+        }
+        match self {
+            Request::Spawn {
+                cwd,
+                source,
+                role,
+                agent,
+                fleet,
+                prompt,
+            } => {
+                let mut frame = json!({
+                    "id": id,
+                    "op": "spawn",
+                    "cwd": cwd,
+                    "prompt": prompt,
+                    "progress": false,
+                });
+                if let Some(source) = source {
+                    frame["source"] = json!(source);
+                }
+                if let Some(role) = role {
+                    frame["role"] = json!(role);
+                }
+                if let Some(agent) = agent {
+                    frame["agent"] = json!(agent);
+                }
+                if let Some(fleet) = fleet {
+                    frame["fleet"] = json!(fleet);
+                }
+                line(&frame)
+            }
+            Request::Send {
+                cwd,
+                handle,
+                prompt,
+            } => line(&json!({
+                "id": id,
+                "op": "send",
+                "cwd": cwd,
+                "handle": handle,
+                "prompt": prompt,
+                "progress": false,
+            })),
+            _ => self.frame(id),
+        }
+    }
+
     /// The client frame for this request under the operation id.
     pub fn frame(&self, id: u64) -> String {
         match self {
@@ -1194,6 +1285,8 @@ fn line(value: &Value) -> String {
 pub struct FrameReader {
     stream: UnixStream,
     buffer: Vec<u8>,
+    /// Start offset of unread bytes (`head <= scanned <= buffer.len()`).
+    head: usize,
     /// Bytes of `buffer` already searched for a newline.
     scanned: usize,
     /// Bytes of complete frames refused as not UTF-8.
@@ -1205,6 +1298,7 @@ impl FrameReader {
         Ok(Self {
             stream: stream.try_clone()?,
             buffer: Vec::new(),
+            head: 0,
             scanned: 0,
             unread: 0,
         })
@@ -1229,28 +1323,49 @@ impl FrameReader {
         self.read_frame_until(Some(deadline))
     }
 
+    fn compact(&mut self) {
+        if self.head == self.buffer.len() {
+            self.buffer.clear();
+            self.head = 0;
+            self.scanned = 0;
+        } else if self.head > 0 && self.head >= self.buffer.len() / 2 {
+            let len = self.buffer.len() - self.head;
+            self.buffer.copy_within(self.head.., 0);
+            self.buffer.truncate(len);
+            self.scanned = self.scanned.saturating_sub(self.head);
+            self.head = 0;
+        }
+    }
+
     fn read_frame_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<String>> {
         loop {
             if let Some(end) = self.newline() {
-                if end > MAX_FRAME {
+                let len = end - self.head;
+                if len > MAX_FRAME {
                     return Err(io::Error::new(ErrorKind::InvalidInput, "frame too large"));
                 }
-                let frame = self.buffer.drain(..end).collect::<Vec<u8>>();
-                self.buffer.remove(0);
-                self.scanned = 0;
-                let frame_text = match String::from_utf8(frame) {
+                let slice = self.buffer[self.head..end].to_vec();
+                self.head = end + 1;
+                self.scanned = self.head;
+                if self.head == self.buffer.len() {
+                    self.buffer.clear();
+                    self.head = 0;
+                    self.scanned = 0;
+                }
+                let frame_text = match String::from_utf8(slice) {
                     Ok(text) => text,
                     Err(_) => {
-                        self.unread += u64::try_from(end + 1).unwrap_or(u64::MAX);
+                        self.unread += u64::try_from(len + 1).unwrap_or(u64::MAX);
                         return Err(io::Error::new(ErrorKind::InvalidData, "frame is not UTF-8"));
                     }
                 };
                 return Ok(Some(frame_text));
             }
             self.scanned = self.buffer.len();
-            if self.buffer.len() > MAX_FRAME {
+            if self.buffer.len() - self.head > MAX_FRAME {
                 return Err(io::Error::new(ErrorKind::InvalidInput, "frame too large"));
             }
+            self.compact();
             let mut chunk = [0u8; 8192];
             match self.read_chunk(deadline, &mut chunk) {
                 Ok(0) => return Ok(None),
@@ -1282,19 +1397,23 @@ impl FrameReader {
     pub fn skip_line(&mut self) -> io::Result<()> {
         loop {
             if let Some(end) = self.newline() {
-                self.buffer.drain(..=end);
-                self.scanned = 0;
+                self.head = end + 1;
+                self.scanned = self.head;
+                self.compact();
                 return Ok(());
             }
             self.scanned = self.buffer.len();
-            if self.buffer.len() > MAX_FRAME {
+            if self.buffer.len() - self.head > MAX_FRAME {
                 self.buffer.clear();
+                self.head = 0;
                 self.scanned = 0;
             }
+            self.compact();
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     self.buffer.clear();
+                    self.head = 0;
                     self.scanned = 0;
                     return Ok(());
                 }
@@ -1308,9 +1427,10 @@ impl FrameReader {
     /// Bytes the daemon never counted as frames: refused non-UTF-8 frames
     /// plus any partial line buffered at EOF. Reading resets both.
     pub fn uncounted(&mut self) -> usize {
-        let uncounted = self.unread as usize + self.buffer.len();
+        let uncounted = self.unread as usize + (self.buffer.len() - self.head);
         self.unread = 0;
         self.buffer.clear();
+        self.head = 0;
         self.scanned = 0;
         uncounted
     }
@@ -2972,6 +3092,51 @@ mod properties {
 
     /// Every reply written as one line comes back as the same value, in
     /// order, and the stream ends exactly after the last one.
+    #[test]
+    fn progress_opt_out_validates_types_and_operations() {
+        let spawn = json!({"id": 1, "op": "spawn", "cwd": "/w", "source": "peer", "prompt": "hi"});
+        assert!(parse_with_progress(&spawn).unwrap().1);
+        let mut spawn_false = spawn.clone();
+        spawn_false["progress"] = json!(false);
+        assert!(!parse_with_progress(&spawn_false).unwrap().1);
+        let mut spawn_true = spawn.clone();
+        spawn_true["progress"] = json!(true);
+        assert!(parse_with_progress(&spawn_true).unwrap().1);
+        let mut spawn_bad = spawn;
+        spawn_bad["progress"] = json!("no");
+        assert!(parse_with_progress(&spawn_bad).is_err());
+
+        let send_false = json!({"id": 2, "op": "send", "cwd": "/w", "handle": "h", "prompt": "hi", "progress": false});
+        assert!(!parse_with_progress(&send_false).unwrap().1);
+        let status_bad = json!({"id": 3, "op": "status", "cwd": "/w", "progress": false});
+        assert!(parse_with_progress(&status_bad).is_err());
+
+        // frame_with_progress omits progress unless false on Spawn/Send.
+        let req_spawn = Request::Spawn {
+            cwd: "/w".into(),
+            source: Some("peer".into()),
+            role: None,
+            agent: None,
+            fleet: None,
+            prompt: "hi".into(),
+        };
+        let encoded_false: Value = serde_json::from_str(&req_spawn.frame_with_progress(1, false)).unwrap();
+        assert_eq!(encoded_false["progress"], json!(false));
+        let encoded_true: Value = serde_json::from_str(&req_spawn.frame_with_progress(1, true)).unwrap();
+        assert!(encoded_true.get("progress").is_none());
+        let req_status = Request::Status {
+            cwd: "/w".into(),
+            handle: None,
+        };
+        let encoded_status: Value = serde_json::from_str(&req_status.frame_with_progress(2, false)).unwrap();
+        assert!(encoded_status.get("progress").is_none());
+        // Escaped op name still decodes as spawn and trips repeated_key.
+        let escaped = r#"{"id":1,"\u006fp":"\u0073pawn","cwd":"/w","source":"peer","prompt":"a","prompt":"b"}"#;
+        let val: Value = serde_json::from_str(escaped).unwrap();
+        assert!(matches!(parse(&val), Ok(Input::Request(_, Request::Spawn { .. }))));
+        assert!(repeated_key(escaped));
+    }
+
     #[test]
     fn written_frames_read_back_as_the_same_replies() {
         let report = check(&Config::default().tests(200), replies, |replies| {

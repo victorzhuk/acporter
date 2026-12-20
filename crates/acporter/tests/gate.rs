@@ -641,3 +641,63 @@ fn values_with_a_multibyte_name_boundary() {
         "the 64-byte name reached the worker"
     );
 }
+
+#[test]
+fn gate_execs_preserving_pid_stdin_and_native_sigkill_status() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Worker inherits gate PID and receives bytes queued immediately after release.
+    let mut cmd = gate(&["gate", "--", "/bin/sh", "-c", "echo $$; cat"]);
+    test_environment(&mut cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let gate_pid = child.id();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"go\nafter-release\n").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next(),
+        Some(gate_pid.to_string().as_str()),
+        "worker must exec in place with the gate PID: {stdout}"
+    );
+    assert_eq!(lines.next(), Some("after-release"));
+
+    // SIGKILL on the worker delivers native signal 9 instead of exit 137.
+    let mut cmd = gate(&["gate", "--", "/bin/sleep", "30"]);
+    test_environment(&mut cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.id();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    // Wait briefly until exec replaces the gate process with sleep.
+    let comm_path = format!("/proc/{pid}/comm");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if fs::read_to_string(&comm_path)
+            .map(|s| s.trim() == "sleep")
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read_to_string(&comm_path).unwrap_or_default().trim(),
+        "sleep",
+        "gate never exec'd into sleep"
+    );
+    // SAFETY: pid belongs to our spawned child and has not been waited on yet.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), None, "expected killed status, got {status}");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+}

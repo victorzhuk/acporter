@@ -590,15 +590,20 @@ fn permission_deadline_is_a_finding_and_an_observation() {
     assert_eq!(
         fields,
         [
+            "agent",
             "at",
+            "atMs",
+            "controller",
+            "instance",
             "kind",
             "measure",
             "outcome",
             "seq",
             "source",
             "tool",
-            "workspace",
-            "worker"
+            "turn",
+            "worker",
+            "workspace"
         ]
         .into_iter()
         .collect(),

@@ -5,11 +5,10 @@ use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,8 +21,8 @@ pub const RECLAIM_LIMIT: usize = 64;
 
 const CGROUP_FS: &str = "/sys/fs/cgroup";
 pub(crate) const CONTROL_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const WAIT_ACTIVE_SLEEP: Duration = Duration::from_millis(20);
+const WAIT_ACTIVE_BACKOFF_MS: [u64; 4] = [2, 5, 10, 20];
+const PIDFD_FALLBACK_SLICE_MS: i32 = 10;
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 const SHOW_DEADLINE: Duration = Duration::from_secs(10);
 const LIST_DEADLINE: Duration = Duration::from_secs(30);
@@ -166,12 +165,30 @@ fn set_nonblocking(pipe: &(impl Read + AsRawFd)) -> io::Result<()> {
 }
 
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
+const DRAIN_QUANTUM: usize = 64 * 1024;
 
-fn drain(pipe: impl Read + AsRawFd, deadline: Instant) -> io::Result<String> {
-    set_nonblocking(&pipe)?;
-    let mut pipe = pipe;
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 8192];
+pub(crate) fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: `pidfd_open` takes scalar arguments; a negative return reports
+    // unsupported/unavailable kernel support and falls back to `try_wait`.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd` is a fresh owned descriptor returned by `pidfd_open`.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    }
+}
+
+fn drain_nonblocking(
+    pipe: &mut Option<impl Read>,
+    buffer: &mut Vec<u8>,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(());
+    };
+    let mut drained = 0usize;
     loop {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -179,44 +196,185 @@ fn drain(pipe: impl Read + AsRawFd, deadline: Instant) -> io::Result<String> {
                 "tool output deadline exceeded",
             ));
         }
-        match pipe.read(&mut chunk) {
-            Ok(0) => return Ok(String::from_utf8_lossy(&buffer).into_owned()),
-            Ok(n) if buffer.len() + n <= OUTPUT_CAP => buffer.extend_from_slice(&chunk[..n]),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "systemctl output exceeds 4 MiB",
-                ));
+        match reader.read(chunk) {
+            Ok(0) => {
+                *pipe = None;
+                return Ok(());
+            }
+            Ok(n) => {
+                if buffer.len() + n > OUTPUT_CAP {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "systemctl output exceeds 4 MiB",
+                    ));
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                drained += n;
+                if drained >= DRAIN_QUANTUM {
+                    return Ok(());
+                }
             }
             Err(source) if source.kind() == ErrorKind::Interrupted => {}
-            Err(source) if source.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(
-                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
+            Err(source) if source.kind() == ErrorKind::WouldBlock => return Ok(()),
             Err(source) => return Err(source),
         }
     }
 }
 
-/// Maps a late or failed output reader onto the tool errors.
-fn collected(
-    recv: &Receiver<io::Result<String>>,
+fn run_command_polled(
+    command: &mut Command,
+    tool: &'static str,
+    args_text: String,
     deadline: Instant,
-    args: &str,
-) -> Result<String, ManagerError> {
-    let deadline_error = || ManagerError::Deadline {
-        tool: "systemctl",
-        args: args.to_string(),
+    allow_pidfd: bool,
+) -> Result<(String, String, ExitStatus), ManagerError> {
+    let mut child = command
+        .spawn()
+        .map_err(|source| ManagerError::Io { source })?;
+    let fail_kill = |child: &mut Child, error: ManagerError| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(error)
     };
-    match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(out)) => Ok(out),
-        Ok(Err(source)) if source.kind() == ErrorKind::TimedOut => Err(deadline_error()),
-        Ok(Err(source)) => Err(ManagerError::Io { source }),
-        Err(RecvTimeoutError::Timeout) => Err(deadline_error()),
-        Err(RecvTimeoutError::Disconnected) => Err(ManagerError::Io {
-            source: io::Error::new(ErrorKind::BrokenPipe, "the output reader did not finish"),
-        }),
+    let Some(stdout_pipe) = child.stdout.take() else {
+        return fail_kill(
+            &mut child,
+            ManagerError::Io {
+                source: io::Error::new(ErrorKind::InvalidData, "stdout is not piped"),
+            },
+        );
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        return fail_kill(
+            &mut child,
+            ManagerError::Io {
+                source: io::Error::new(ErrorKind::InvalidData, "stderr is not piped"),
+            },
+        );
+    };
+    if let Err(source) = set_nonblocking(&stdout_pipe) {
+        return fail_kill(&mut child, ManagerError::Io { source });
+    }
+    if let Err(source) = set_nonblocking(&stderr_pipe) {
+        return fail_kill(&mut child, ManagerError::Io { source });
+    }
+    let mut stdout = Some(stdout_pipe);
+    let mut stderr = Some(stderr_pipe);
+    let mut pidfd = allow_pidfd.then(|| open_pidfd(child.id())).flatten();
+    let mut status: Option<ExitStatus> = None;
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Err(source) = drain_nonblocking(&mut stdout, &mut out_buf, &mut chunk, deadline) {
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return if source.kind() == ErrorKind::TimedOut {
+                Err(ManagerError::Deadline {
+                    tool,
+                    args: args_text,
+                })
+            } else {
+                Err(ManagerError::Io { source })
+            };
+        }
+        if let Err(source) = drain_nonblocking(&mut stderr, &mut err_buf, &mut chunk, deadline) {
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return if source.kind() == ErrorKind::TimedOut {
+                Err(ManagerError::Deadline {
+                    tool,
+                    args: args_text,
+                })
+            } else {
+                Err(ManagerError::Io { source })
+            };
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exited)) => {
+                    status = Some(exited);
+                    pidfd = None;
+                }
+                Ok(None) => {}
+                Err(source) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ManagerError::Io { source });
+                }
+            }
+        }
+        if let Some(exited) = status
+            && stdout.is_none()
+            && stderr.is_none()
+        {
+            if !exited.success() {
+                return Err(ManagerError::Failed {
+                    tool,
+                    args: args_text,
+                    status: exited,
+                });
+            }
+            return Ok((
+                String::from_utf8_lossy(&out_buf).into_owned(),
+                String::from_utf8_lossy(&err_buf).into_owned(),
+                exited,
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(ManagerError::Deadline {
+                tool,
+                args: args_text,
+            });
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let timeout_ms = if status.is_some() || pidfd.is_some() {
+            remaining_ms.max(1)
+        } else {
+            remaining_ms.clamp(1, PIDFD_FALLBACK_SLICE_MS)
+        };
+        // SAFETY: `fds` points to 3 valid `pollfd` entries with `-1` for absent slots.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let source = io::Error::last_os_error();
+            if source.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(ManagerError::Io { source });
+        }
     }
 }
 
@@ -373,6 +531,7 @@ impl Manager {
 
     pub fn wait_active(&self, unit: &str, deadline: Instant) -> Result<PathBuf, UnitEvent> {
         let began = Instant::now();
+        let mut step = 0usize;
         loop {
             if Instant::now() >= deadline {
                 return Err(UnitEvent::Timeout);
@@ -391,9 +550,9 @@ impl Manager {
             if info.load == "not-found" && began.elapsed() >= REGISTRATION_GRACE {
                 return Err(UnitEvent::Failed);
             }
-            thread::sleep(
-                WAIT_ACTIVE_SLEEP.min(deadline.saturating_duration_since(Instant::now())),
-            );
+            let delay = Duration::from_millis(WAIT_ACTIVE_BACKOFF_MS[step]);
+            step = (step + 1).min(WAIT_ACTIVE_BACKOFF_MS.len() - 1);
+            thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -542,75 +701,7 @@ impl Manager {
         for (name, value) in &self.control_env {
             command.env(name, value);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|source| ManagerError::Io { source })?;
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ManagerError::Io {
-                source: io::Error::new(ErrorKind::InvalidData, "stdout is not piped"),
-            });
-        };
-        let Some(stderr) = child.stderr.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ManagerError::Io {
-                source: io::Error::new(ErrorKind::InvalidData, "stderr is not piped"),
-            });
-        };
-        let (out_send, out_recv) = std::sync::mpsc::channel();
-        let (err_send, err_recv) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let _ = out_send.send(drain(stdout, deadline));
-        });
-        thread::spawn(move || {
-            let _ = err_send.send(drain(stderr, deadline));
-        });
-        let args_text = args.join(" ");
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if Instant::now() >= deadline {
-                        return Err(ManagerError::Deadline {
-                            tool: "systemctl",
-                            args: args_text,
-                        });
-                    }
-                    // A process holding a pipe open cannot hang the wait:
-                    // the readers stop at the deadline and the failure
-                    // surfaces.
-                    let out = collected(&out_recv, deadline, &args_text)?;
-                    let err = collected(&err_recv, deadline, &args_text)?;
-                    if !status.success() {
-                        return Err(ManagerError::Failed {
-                            tool: "systemctl",
-                            args: args_text,
-                            status,
-                        });
-                    }
-                    return Ok((out, err, status));
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(ManagerError::Deadline {
-                            tool: "systemctl",
-                            args: args_text,
-                        });
-                    }
-                    thread::sleep(
-                        POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                }
-                Err(source) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ManagerError::Io { source });
-                }
-            }
-        }
+        run_command_polled(&mut command, "systemctl", args.join(" "), deadline, true)
     }
 }
 
@@ -645,12 +736,85 @@ mod tests {
 
     #[test]
     fn output_is_bounded_even_while_reads_keep_succeeding() {
-        let file = tempfile::tempfile().unwrap();
-        file.set_len((OUTPUT_CAP + 1) as u64).unwrap();
-        let err = drain(file.try_clone().unwrap(), Instant::now()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::TimedOut);
-        let err = drain(file, Instant::now() + Duration::from_secs(2)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "head -c 4194305 /dev/zero",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let err = run_command_polled(
+            &mut command,
+            "systemctl",
+            "flood".into(),
+            Instant::now() + Duration::from_secs(5),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ManagerError::Io { source } if source.kind() == ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn polled_command_handles_deadline_pressure_hangup_and_pidfd_fallback() {
+        for allow_pidfd in [true, false] {
+            // Simultaneous stdout + stderr pressure past pipe buffer size.
+            let mut both = Command::new("/bin/sh");
+            both.args([
+                "-c",
+                "head -c 262144 /dev/zero | tr '\\0' a; head -c 262144 /dev/zero | tr '\\0' b >&2",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            let (out, err, status) = run_command_polled(
+                &mut both,
+                "systemctl",
+                "both".into(),
+                Instant::now() + Duration::from_secs(5),
+                allow_pidfd,
+            )
+            .expect("both streams drain");
+            assert!(status.success());
+            assert_eq!(out.len(), 262_144);
+            assert_eq!(err.len(), 262_144);
+
+            // Deadline kills and reaps a sleeping process promptly.
+            let mut slow = Command::new("/bin/sleep");
+            slow.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let started = Instant::now();
+            let err = run_command_polled(
+                &mut slow,
+                "systemctl",
+                "sleep".into(),
+                Instant::now() + Duration::from_millis(80),
+                allow_pidfd,
+            )
+            .unwrap_err();
+            assert!(matches!(err, ManagerError::Deadline { .. }));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+
+        // Hangup with buffered output before exit completes cleanly.
+        let mut hup = Command::new("/bin/sh");
+        hup.args(["-c", "printf 'hello'; exec 1>&-; sleep 0.02"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (out, _, status) = run_command_polled(
+            &mut hup,
+            "systemctl",
+            "hup".into(),
+            Instant::now() + Duration::from_secs(5),
+            true,
+        )
+        .expect("buffered bytes survive hangup");
+        assert!(status.success());
+        assert_eq!(out, "hello");
     }
 
     #[test]

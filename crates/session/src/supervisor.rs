@@ -5,11 +5,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1001,18 +1002,281 @@ struct RuntimeConfig {
     limits: Limits,
 }
 
-pub struct Supervisor {
+const REAPER_WORKERS: usize = 4;
+const REAPER_QUEUE: usize = 64;
+
+struct FencedObserver {
+    stopped: RwLock<bool>,
+    inner: Arc<dyn Observer>,
+}
+
+impl FencedObserver {
+    fn new(inner: Arc<dyn Observer>) -> Self {
+        Self {
+            stopped: RwLock::new(false),
+            inner,
+        }
+    }
+
+    fn fence(&self) {
+        *self.stopped.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
+impl Observer for FencedObserver {
+    fn fact(&self, fact: Fact) {
+        let stopped = self.stopped.read().unwrap_or_else(PoisonError::into_inner);
+        if *stopped {
+            return;
+        }
+        self.inner.fact(fact);
+    }
+}
+
+struct CloseCore {
     manager: Manager,
     runtime: RwLock<Arc<RuntimeConfig>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    observer: Arc<FencedObserver>,
+    log: Log,
+}
+
+impl CloseCore {
+    fn runtime(&self) -> Arc<RuntimeConfig> {
+        Arc::clone(&self.runtime.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn finish_close(
+        &self,
+        session: &Session,
+        control: Option<&Control>,
+        expected: bool,
+    ) -> Result<UnitExit, ManagerError> {
+        let ended = self.shutdown(session, control).inspect_err(|error| {
+            (self.log)(&format!("worker {} stop failed ({error})", session.unit));
+            *lock(&session.phase) = Phase::RetryClose { expected };
+        })?;
+        self.observer.fact(Fact::Closed {
+            worker: session.worker,
+            expected,
+            exit: ended.exit,
+        });
+        lock(&self.sessions).remove(&session.handle);
+        Ok(ended)
+    }
+
+    fn close_unclaimed(&self, handle: &str) -> Result<(), Fault> {
+        let session = lock(&self.sessions)
+            .get(handle)
+            .cloned()
+            .ok_or(Fault::UnknownHandle)?;
+        let launching = lock(&session.launching);
+        let control = session.claim_close(false)?;
+        drop(launching);
+        self.finish_close(&session, control.as_deref(), true)?;
+        Ok(())
+    }
+
+    fn shutdown(
+        &self,
+        session: &Session,
+        control: Option<&Control>,
+    ) -> Result<UnitExit, ManagerError> {
+        if let Some(control) = control {
+            control.closing.store(true, Ordering::Release);
+            let session_id = lock(&control.acp_session).clone();
+            if let Some(session_id) = session_id {
+                control.agent.cancel_unordered(&session_id);
+            }
+            control.agent.close_input();
+            control.agent.wait_end(self.runtime().limits.close_grace);
+        }
+        let stopped = self.manager.stop(&session.unit);
+        if let Some(control) = control {
+            join_waiter(control);
+        }
+        stopped?;
+        let info = self.manager.show(&session.unit).unwrap_or_default();
+        if info.active == "failed" {
+            self.manager.reset_failed(&session.unit);
+        }
+        let outcome = unit_outcome(&info);
+        (self.log)(&format!("worker {} ended ({outcome})", session.unit));
+        match fs::remove_dir_all(&session.state_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(ManagerError::Io { source }),
+        }
+        Ok(UnitExit {
+            outcome,
+            exit: unit_exit(&info),
+        })
+    }
+}
+
+type ReaperJob = Box<dyn FnOnce() + Send>;
+
+struct ReaperState {
+    queue: VecDeque<ReaperJob>,
+    reserved: usize,
+    active: usize,
+    closed: bool,
+}
+
+struct ReaperPool {
+    state: Mutex<ReaperState>,
+    cv: Condvar,
+    idle_cv: Condvar,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+struct ReaperPermit<'a> {
+    pool: &'a ReaperPool,
+    submitted: bool,
+}
+
+impl ReaperPermit<'_> {
+    fn submit(mut self, job: ReaperJob) {
+        self.submitted = true;
+        let mut state = lock(&self.pool.state);
+        state.reserved -= 1;
+        if state.closed {
+            return;
+        }
+        state.queue.push_back(job);
+        drop(state);
+        self.pool.cv.notify_one();
+    }
+}
+
+impl Drop for ReaperPermit<'_> {
+    fn drop(&mut self) {
+        if !self.submitted {
+            let mut state = lock(&self.pool.state);
+            state.reserved -= 1;
+            if state.reserved == 0 && state.active == 0 && state.queue.is_empty() {
+                self.pool.idle_cv.notify_all();
+            }
+        }
+    }
+}
+
+impl ReaperPool {
+    fn new(workers_count: usize) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            state: Mutex::new(ReaperState {
+                queue: VecDeque::new(),
+                reserved: 0,
+                active: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+            workers: Mutex::new(Vec::new()),
+        });
+        let mut handles = Vec::with_capacity(workers_count);
+        for index in 0..workers_count {
+            let shared = Arc::clone(&pool);
+            let handle = thread::Builder::new()
+                .name(format!("reaper-{index}"))
+                .spawn(move || shared.run_worker())
+                .expect("spawn reaper worker");
+            handles.push(handle);
+        }
+        *lock(&pool.workers) = handles;
+        pool
+    }
+
+    fn run_worker(&self) {
+        loop {
+            let job = {
+                let mut state = lock(&self.state);
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        state.active += 1;
+                        break job;
+                    }
+                    if state.closed {
+                        if state.active == 0 && state.reserved == 0 {
+                            self.idle_cv.notify_all();
+                        }
+                        return;
+                    }
+                    state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            job();
+            let mut state = lock(&self.state);
+            state.active -= 1;
+            if state.active == 0 && state.queue.is_empty() && state.reserved == 0 {
+                self.idle_cv.notify_all();
+            }
+        }
+    }
+
+    fn try_reserve_cap(&self, cap: usize) -> Option<ReaperPermit<'_>> {
+        let mut state = lock(&self.state);
+        if state.closed || state.queue.len() + state.reserved >= cap {
+            return None;
+        }
+        state.reserved += 1;
+        Some(ReaperPermit {
+            pool: self,
+            submitted: false,
+        })
+    }
+
+    fn try_reserve(&self) -> Option<ReaperPermit<'_>> {
+        self.try_reserve_cap(REAPER_QUEUE)
+    }
+
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        drop(state);
+        self.cv.notify_all();
+        self.idle_cv.notify_all();
+    }
+
+    fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut state = lock(&self.state);
+        while state.active > 0 || !state.queue.is_empty() || state.reserved > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            state = self
+                .idle_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    fn join_all(&self) {
+        let handles: Vec<_> = lock(&self.workers).drain(..).collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub struct Supervisor {
+    core: Arc<CloseCore>,
+    reaper: Arc<ReaperPool>,
     state_root: PathBuf,
     search_path: OsString,
     inherited: Inherited,
-    log: Log,
-    observer: Arc<dyn Observer>,
     next_worker: AtomicU64,
     stopping: AtomicBool,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
     review_budget: ReviewBudget,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.reaper.close();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1024,6 +1288,11 @@ fn turn_elapsed(control: &Control) -> Duration {
         Some(began) => began.elapsed(),
         None => Duration::ZERO,
     }
+}
+
+/// Canonicalizes an absolute existing directory path for workspace scoping.
+pub fn canonical_workspace(path: &Path) -> Result<PathBuf, Fault> {
+    canonical_dir(path)
 }
 
 fn canonical_dir(path: &Path) -> Result<PathBuf, Fault> {
@@ -1045,7 +1314,8 @@ enum ReleaseFailure {
     Cancelled,
 }
 
-const RELEASE_SLICE: Duration = Duration::from_millis(10);
+const RELEASE_POLL_SLICE_MS: i32 = 50;
+const REAP_BACKOFF_MS: [u64; 4] = [2, 5, 10, 20];
 const STOP_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 fn write_release(
@@ -1101,7 +1371,20 @@ fn write_all(
             Ok(count) => rest = &rest[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(RELEASE_SLICE);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ReleaseFailure::Expired);
+                }
+                let slice = remaining
+                    .as_millis()
+                    .clamp(1, RELEASE_POLL_SLICE_MS as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: stdin.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` references `stdin` which remains open for the call.
+                let _ = unsafe { libc::poll(&mut pfd, 1, slice) };
             }
             Err(error) => return Err(ReleaseFailure::Pipe(error)),
         }
@@ -1109,15 +1392,41 @@ fn write_all(
     Ok(())
 }
 
-/// Waits up to 2 seconds for the `systemd-run` wrapper, then kills it, so no
-/// child of this process stays unreaped.
+/// Waits up to 2 seconds for the `systemd-run` wrapper via `pidfd_open` +
+/// `poll(2)` (with adaptive backoff fallback), then kills and reaps it.
 fn reap_child(child: &mut Child) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut pidfd = crate::manager::open_pidfd(child.id());
+    let mut step = 0usize;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) | Err(_) => {
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                if let Some(fd) = pidfd.as_ref() {
+                    let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                    let mut pfd = libc::pollfd {
+                        fd: fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to valid `pidfd` owned for this function.
+                    let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+                    if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                        pidfd = None;
+                    }
+                } else {
+                    let delay = Duration::from_millis(REAP_BACKOFF_MS[step]);
+                    step = (step + 1).min(REAP_BACKOFF_MS.len() - 1);
+                    thread::sleep(delay.min(remaining));
+                }
+            }
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return;
@@ -1561,23 +1870,27 @@ impl Supervisor {
             registry,
             limits,
         });
-        Ok(Supervisor {
+        let core = Arc::new(CloseCore {
             manager,
             runtime: RwLock::new(runtime),
+            sessions: Mutex::new(HashMap::new()),
+            observer: Arc::new(FencedObserver::new(observer)),
+            log,
+        });
+        Ok(Supervisor {
+            core,
+            reaper: ReaperPool::new(REAPER_WORKERS),
             state_root,
             search_path,
             inherited,
-            log,
-            observer,
             next_worker: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
-            sessions: Mutex::new(HashMap::new()),
             review_budget,
         })
     }
 
     fn runtime(&self) -> Arc<RuntimeConfig> {
-        Arc::clone(&self.runtime.read().unwrap_or_else(PoisonError::into_inner))
+        self.core.runtime()
     }
 
     pub fn limits(&self) -> Limits {
@@ -1592,12 +1905,12 @@ impl Supervisor {
             registry,
             limits,
         });
-        *self.runtime.write().unwrap_or_else(PoisonError::into_inner) = next;
+        *self.core.runtime.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     /// The `.service` unit of this daemon when it runs under the user manager.
     pub fn daemon_unit(&self) -> Option<&str> {
-        self.manager.daemon_unit()
+        self.core.manager.daemon_unit()
     }
 
     /// Whether a caller control group is one of this supervisor's workers
@@ -1605,8 +1918,8 @@ impl Supervisor {
     /// sub-cgroup of a worker unit matches and a longer sibling name does
     /// not.
     pub fn owns_worker(&self, control_group: &str) -> bool {
-        let caller = self.manager.cgroup_path(control_group);
-        let sessions = lock(&self.sessions);
+        let caller = self.core.manager.cgroup_path(control_group);
+        let sessions = lock(&self.core.sessions);
         sessions.values().any(|session| {
             session
                 .cgroup
@@ -1615,9 +1928,6 @@ impl Supervisor {
         })
     }
 
-    /// Resolves a snapshot worker id to its handle and workspace. A
-    /// workspace argument scopes the lookup: the worker must live in that
-    /// directory, so a board launched elsewhere cannot address it.
     /// Returns the registered session's `(source, agent, controller)` labels
     /// when `handle` belongs to canonical `workspace`.
     pub fn session_labels(
@@ -1626,10 +1936,19 @@ impl Supervisor {
         workspace: &Path,
     ) -> Option<(String, Option<String>, Option<String>)> {
         let workspace = canonical_dir(workspace).ok()?;
-        let sessions = lock(&self.sessions);
+        self.session_labels_canonical(handle, &workspace)
+    }
+
+    /// Same as `session_labels` when the caller already canonicalized `workspace`.
+    pub fn session_labels_canonical(
+        &self,
+        handle: &str,
+        canonical_workspace: &Path,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        let sessions = lock(&self.core.sessions);
         let session = sessions
             .get(handle)
-            .filter(|session| session.workspace == workspace)?;
+            .filter(|session| session.workspace == canonical_workspace)?;
         Some((
             session.source.clone(),
             session.agent.clone(),
@@ -1646,7 +1965,7 @@ impl Supervisor {
             Some(path) => Some(canonical_dir(path)?),
             None => None,
         };
-        let sessions = lock(&self.sessions);
+        let sessions = lock(&self.core.sessions);
         let session = sessions
             .values()
             .find(|session| session.worker == worker)
@@ -1774,7 +2093,7 @@ impl Supervisor {
         }
         let mut rejected = false;
         {
-            let sessions = lock(&self.sessions);
+            let sessions = lock(&self.core.sessions);
             let starting = sessions.values().filter(|s| s.is_starting()).count();
             let in_workspace = sessions
                 .values()
@@ -1791,7 +2110,7 @@ impl Supervisor {
             }
         }
         if rejected {
-            self.observer.fact(Fact::Capacity {
+            self.core.observer.fact(Fact::Capacity {
                 workspace: workspace.clone(),
             });
             return Err(Fault::Capacity);
@@ -1813,7 +2132,7 @@ impl Supervisor {
                         if let (Some(agent_name), Some(index)) =
                             (candidate.agent.as_deref(), candidate.index)
                         {
-                            (self.log)(&format!(
+                            (self.core.log)(&format!(
                                 "agent {agent_name} skipped binding {index} ({}): body {}",
                                 source_label(&candidate.source),
                                 reason.as_str(),
@@ -1867,14 +2186,14 @@ impl Supervisor {
                             );
                         }
                         if let Some(agent_name) = &candidate.agent {
-                            self.observer.fact(Fact::Fallback {
+                            self.core.observer.fact(Fact::Fallback {
                                 workspace: workspace.clone(),
                                 agent: agent_name.clone(),
                                 from_source: candidate.source.clone(),
                                 to_source: next.to_owned(),
                                 reason: fault.code().to_owned(),
                             });
-                            (self.log)(&format!(
+                            (self.core.log)(&format!(
                                 "agent {agent_name} failed over from {} to {} ({})",
                                 source_label(&candidate.source),
                                 source_label(next),
@@ -1970,11 +2289,11 @@ impl Supervisor {
             memory_swap_max: runtime.limits.memory_swap_max,
             tasks_max: runtime.limits.tasks_max,
             stop_timeout: runtime.limits.stop_timeout,
-            bind_to: self.manager.daemon_unit().map(str::to_string),
+            bind_to: self.core.manager.daemon_unit().map(str::to_string),
             workspace: workspace.to_path_buf(),
             read_only: resolved.read_only.then(|| workspace.to_path_buf()),
             inaccessible: if resolved.read_only {
-                vec![self.manager.user_runtime_dir()]
+                vec![self.core.manager.user_runtime_dir()]
             } else {
                 Vec::new()
             },
@@ -2004,7 +2323,7 @@ impl Supervisor {
         let mut capacity = false;
         let mut budget_stamp: Option<(String, SystemTime)> = None;
         {
-            let mut sessions = lock(&self.sessions);
+            let mut sessions = lock(&self.core.sessions);
             if self.is_stopping() {
                 return Err(no_budget(Fault::Cancelled));
             }
@@ -2086,21 +2405,21 @@ impl Supervisor {
             }
         }
         if capacity {
-            self.observer.fact(Fact::Capacity {
+            self.core.observer.fact(Fact::Capacity {
                 workspace: workspace.to_path_buf(),
             });
             return Err(no_budget(Fault::Capacity));
         }
         let with_budget = |fault: Fault| (fault, budget_stamp.clone());
         let launched = Instant::now();
-        self.observer.fact(Fact::Starting {
+        self.core.observer.fact(Fact::Starting {
             worker,
             source: resolved.source.clone(),
             workspace: workspace.to_path_buf(),
             controller: controller.map(str::to_owned),
             agent: resolved.agent.clone(),
         });
-        let mut child = match self.manager.start(&unit, &gate_argv, &env, &plan) {
+        let mut child = match self.core.manager.start(&unit, &gate_argv, &env, &plan) {
             Ok(child) => child,
             Err(error) => {
                 self.release(&session, false);
@@ -2117,12 +2436,13 @@ impl Supervisor {
         let start_deadline = Instant::now() + runtime.limits.start_timeout;
         let cgroup = loop {
             match self
+                .core
                 .manager
                 .wait_active(&unit, start_deadline.min(Instant::now() + START_SLICE))
             {
                 Ok(cgroup) => break cgroup,
                 Err(UnitEvent::Failed) => {
-                    let info = self.manager.show(&unit).unwrap_or_default();
+                    let info = self.core.manager.show(&unit).unwrap_or_default();
                     reap_child(&mut child);
                     let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
                     self.release(&session, false);
@@ -2134,7 +2454,7 @@ impl Supervisor {
                         detail.push_str(": ");
                         detail.push_str(&diagnostic);
                     }
-                    (self.log)(&detail);
+                    (self.core.log)(&detail);
                     if resolved.read_only && namespace_setup_failed(&info) {
                         return Err(with_budget(Fault::Isolation {
                             prerequisite: "the worker unit could not set up its namespace \
@@ -2158,14 +2478,14 @@ impl Supervisor {
                         let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
                         self.release(&session, false);
                         if !diagnostic.is_empty() {
-                            (self.log)(&format!("worker {unit} start timed out: {diagnostic}"));
+                            (self.core.log)(&format!("worker {unit} start timed out: {diagnostic}"));
                         }
                         return Err(with_budget(Fault::Timeout));
                     }
                 }
             }
         };
-        let cgroup_dir = self.manager.cgroup_path(cgroup.to_string_lossy().as_ref());
+        let cgroup_dir = self.core.manager.cgroup_path(cgroup.to_string_lossy().as_ref());
         if let Err(reason) = verify_limits(&cgroup_dir, &runtime.limits) {
             self.release(&session, false);
             reap_child(&mut child);
@@ -2184,7 +2504,7 @@ impl Supervisor {
             && let Err(prerequisite) = verify_inaccessible(
                 Path::new("/proc"),
                 &cgroup_dir,
-                &self.manager.user_runtime_dir(),
+                &self.core.manager.user_runtime_dir(),
             )
         {
             self.release(&session, false);
@@ -2205,7 +2525,7 @@ impl Supervisor {
                 return Err(with_budget(Fault::Cancelled));
             }
             Err(ReleaseFailure::Pipe(error)) => {
-                (self.log)(&format!("cannot release the worker gate: {error}"));
+                (self.core.log)(&format!("cannot release the worker gate: {error}"));
                 self.release(&session, false);
                 reap_child(&mut child);
                 return Err(with_budget(Fault::StartFailed {
@@ -2222,7 +2542,7 @@ impl Supervisor {
         }
         let turn = Arc::new(AtomicU64::new(0));
         let transfers: observe::TransferSink = {
-            let observer = Arc::clone(&self.observer);
+            let observer = Arc::clone(&self.core.observer);
             let turn = Arc::clone(&turn);
             Arc::new(move |transfer: observe::Transfer| {
                 if transfer.direction == Direction::Out && transfer.retries > 0 {
@@ -2323,7 +2643,7 @@ impl Supervisor {
                 }
                 let ready = launched.elapsed();
                 ready_ms = Some(ready.as_millis() as u64);
-                self.observer.fact(Fact::Ready {
+                self.core.observer.fact(Fact::Ready {
                     worker,
                     elapsed: ready,
                     identity,
@@ -2347,7 +2667,7 @@ impl Supervisor {
                 }));
             }
         }
-        (self.log)(&format!(
+        (self.core.log)(&format!(
             "worker {unit} started as {}",
             sanitize_diagnostic(&resolved.source)
         ));
@@ -2361,7 +2681,7 @@ impl Supervisor {
             control.begin_turn();
             *phase = Phase::Busy;
         }
-        self.observer.fact(Fact::TurnBegan {
+        self.core.observer.fact(Fact::TurnBegan {
             worker,
             turn: control.turn(),
             warm: false,
@@ -2438,7 +2758,7 @@ impl Supervisor {
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
         let (session, control, busy) = {
-            let sessions = lock(&self.sessions);
+            let sessions = lock(&self.core.sessions);
             if self.is_stopping() {
                 return Err(Fault::Cancelled);
             }
@@ -2500,10 +2820,10 @@ impl Supervisor {
             (session, control, busy)
         };
         if let Some(worker) = busy {
-            self.observer.fact(Fact::Busy { worker });
+            self.core.observer.fact(Fact::Busy { worker });
             return Err(Fault::Busy);
         }
-        self.observer.fact(Fact::TurnBegan {
+        self.core.observer.fact(Fact::TurnBegan {
             worker: control.worker,
             turn: control.turn(),
             warm: true,
@@ -2568,7 +2888,7 @@ impl Supervisor {
     ) -> Result<(), Fault> {
         let workspace = canonical_dir(workspace)?;
         let (control, cancellation) = {
-            let sessions = lock(&self.sessions);
+            let sessions = lock(&self.core.sessions);
             let session = sessions
                 .get(handle)
                 .filter(|session| session.workspace == workspace)
@@ -2607,7 +2927,7 @@ impl Supervisor {
 
     pub fn close(&self, handle: &str, workspace: &Path) -> Result<(), Fault> {
         let workspace = canonical_dir(workspace)?;
-        let session = lock(&self.sessions)
+        let session = lock(&self.core.sessions)
             .get(handle)
             .filter(|session| session.workspace == workspace)
             .cloned()
@@ -2617,11 +2937,24 @@ impl Supervisor {
 
     /// Reclaims a spawn result owned by the daemon even if its workspace moved.
     pub fn close_unclaimed(&self, handle: &str) -> Result<(), Fault> {
-        let session = lock(&self.sessions)
-            .get(handle)
-            .cloned()
-            .ok_or(Fault::UnknownHandle)?;
-        self.close_session(&session)
+        self.core.close_unclaimed(handle)
+    }
+
+    /// Enqueues an unclaimed session close onto the bounded reaper pool
+    /// without blocking. Returns `false` if the pool is full or closing.
+    pub fn enqueue_unclaimed_reap<F>(&self, handle: String, done: F) -> bool
+    where
+        F: FnOnce(Result<(), Fault>) + Send + 'static,
+    {
+        let Some(permit) = self.reaper.try_reserve() else {
+            return false;
+        };
+        let core = Arc::clone(&self.core);
+        permit.submit(Box::new(move || {
+            let outcome = core.close_unclaimed(&handle);
+            done(outcome);
+        }));
+        true
     }
 
     fn close_session(&self, session: &Session) -> Result<(), Fault> {
@@ -2636,7 +2969,7 @@ impl Supervisor {
         let workspace = canonical_dir(workspace)?;
         let mut rows = Vec::new();
         {
-            let sessions = lock(&self.sessions);
+            let sessions = lock(&self.core.sessions);
             for session in sessions.values() {
                 if session.workspace != workspace {
                     continue;
@@ -2694,11 +3027,18 @@ impl Supervisor {
             .collect())
     }
 
-    /// Retries pending stops and closes sessions past the idle deadline.
+    /// Retries pending stops and closes sessions past the idle deadline on
+    /// the bounded reaper pool without blocking the caller.
     pub fn reap(&self) {
         let limits = self.runtime().limits.clone();
-        let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        let sessions: Vec<_> = lock(&self.core.sessions).values().cloned().collect();
         for session in sessions {
+            if self.is_stopping() {
+                return;
+            }
+            let Some(permit) = self.reaper.try_reserve() else {
+                return;
+            };
             let (control, expected) = {
                 let mut phase = lock(&session.phase);
                 if self.is_stopping() {
@@ -2711,14 +3051,15 @@ impl Supervisor {
                 });
                 let expected = match *phase {
                     Phase::RetryClose { expected } => expected,
-                    Phase::Idle { since } if since.elapsed() >= ttl => {
-                        true
-                    }
+                    Phase::Idle { since } if since.elapsed() >= ttl => true,
                     _ => continue,
                 };
                 (session.begin_close(&mut phase), expected)
             };
-            let _ = self.finish_close(&session, control.as_deref(), expected);
+            let core = Arc::clone(&self.core);
+            permit.submit(Box::new(move || {
+                let _ = core.finish_close(&session, control.as_deref(), expected);
+            }));
         }
     }
 
@@ -2726,11 +3067,14 @@ impl Supervisor {
         self.stopping.load(Ordering::Acquire)
     }
 
-    /// Closes admission and waits for every owned session under one deadline.
+    /// Closes admission, drains the bounded reaper pool, and stops every
+    /// owned session under one deadline. On timeout, late observer callbacks
+    /// are fenced before returning so telemetry teardown cannot race.
     pub fn stop(self: &Arc<Self>, deadline: Instant) -> Result<(), Fault> {
         let sessions = {
-            let sessions = lock(&self.sessions);
+            let sessions = lock(&self.core.sessions);
             self.stopping.store(true, Ordering::Release);
+            self.reaper.close();
             sessions.values().cloned().collect::<Vec<_>>()
         };
         let count = sessions.len();
@@ -2748,9 +3092,17 @@ impl Supervisor {
             match results.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => outcome = Err(error),
-                Err(_) => return Err(Fault::Timeout),
+                Err(_) => {
+                    self.core.observer.fence();
+                    return Err(Fault::Timeout);
+                }
             }
         }
+        if !self.reaper.wait_idle(deadline) {
+            self.core.observer.fence();
+            return Err(Fault::Timeout);
+        }
+        self.reaper.join_all();
         outcome
     }
 
@@ -2769,8 +3121,10 @@ impl Supervisor {
                     }
                     STOP_RETRY_DELAY
                 }
-                Err(_) if !lock(&self.sessions).contains_key(&session.handle) => return Ok(()),
-                Err(_) => RELEASE_SLICE,
+                Err(_) if !lock(&self.core.sessions).contains_key(&session.handle) => {
+                    return Ok(());
+                }
+                Err(_) => Duration::from_millis(10),
             };
             thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -2793,7 +3147,7 @@ impl Supervisor {
         let mut assembler = Assembler {
             inner: sink,
             control,
-            observer: Arc::clone(&self.observer),
+            observer: Arc::clone(&self.core.observer) as Arc<dyn Observer>,
             worker: control.worker,
             answer: String::new(),
         };
@@ -2827,14 +3181,14 @@ impl Supervisor {
         // Classify before the match consumes the result.
         let outcome = outcome_of(&result, control, &abort);
         if matches!(&result, Err(AcpError::Timeout)) {
-            self.observer.fact(Fact::Deadline {
+            self.core.observer.fact(Fact::Deadline {
                 worker: control.worker,
                 turn: control.turn(),
                 phase: DeadlinePhase::Turn,
                 elapsed: turn_elapsed(control),
             });
         }
-        self.observer.fact(Fact::TurnEnded {
+        self.core.observer.fact(Fact::TurnEnded {
             worker: control.worker,
             turn: control.turn(),
             elapsed: turn_elapsed(control),
@@ -2944,7 +3298,7 @@ impl Supervisor {
     /// control group. A failed read is `None`, never a zero.
     pub fn sample(&self) -> Vec<(WorkerId, Option<u64>, Option<u64>)> {
         let targets: Vec<(WorkerId, PathBuf)> = {
-            let sessions = lock(&self.sessions);
+            let sessions = lock(&self.core.sessions);
             sessions
                 .values()
                 .filter_map(|session| {
@@ -2969,7 +3323,7 @@ impl Supervisor {
 
     /// Reports one expired startup deadline.
     fn startup_deadline(&self, worker: WorkerId, turn: u64, launched: Instant) {
-        self.observer.fact(Fact::Deadline {
+        self.core.observer.fact(Fact::Deadline {
             worker,
             turn,
             phase: DeadlinePhase::Startup,
@@ -2982,7 +3336,7 @@ impl Supervisor {
     /// concurrent close reports the unit state without stopping it.
     fn release(&self, session: &Arc<Session>, expected: bool) -> String {
         let Ok(control) = session.claim_close(false) else {
-            let info = self.manager.show(&session.unit).unwrap_or_default();
+            let info = self.core.manager.show(&session.unit).unwrap_or_default();
             return UnitExit::of(&info).outcome;
         };
         match self.finish_close(session, control.as_deref(), expected) {
@@ -2997,53 +3351,7 @@ impl Supervisor {
         control: Option<&Control>,
         expected: bool,
     ) -> Result<UnitExit, ManagerError> {
-        let ended = self.shutdown(session, control).inspect_err(|error| {
-            (self.log)(&format!("worker {} stop failed ({error})", session.unit));
-            *lock(&session.phase) = Phase::RetryClose { expected };
-        })?;
-        self.observer.fact(Fact::Closed {
-            worker: session.worker,
-            expected,
-            exit: ended.exit,
-        });
-        lock(&self.sessions).remove(&session.handle);
-        Ok(ended)
-    }
-
-    fn shutdown(
-        &self,
-        session: &Session,
-        control: Option<&Control>,
-    ) -> Result<UnitExit, ManagerError> {
-        if let Some(control) = control {
-            control.closing.store(true, Ordering::Release);
-            let session_id = lock(&control.acp_session).clone();
-            if let Some(session_id) = session_id {
-                control.agent.cancel_unordered(&session_id);
-            }
-            control.agent.close_input();
-            control.agent.wait_end(self.runtime().limits.close_grace);
-        }
-        let stopped = self.manager.stop(&session.unit);
-        if let Some(control) = control {
-            join_waiter(control);
-        }
-        stopped?;
-        let info = self.manager.show(&session.unit).unwrap_or_default();
-        if info.active == "failed" {
-            self.manager.reset_failed(&session.unit);
-        }
-        let outcome = unit_outcome(&info);
-        (self.log)(&format!("worker {} ended ({outcome})", session.unit));
-        match fs::remove_dir_all(&session.state_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(ManagerError::Io { source }),
-        }
-        Ok(UnitExit {
-            outcome,
-            exit: unit_exit(&info),
-        })
+        self.core.finish_close(session, control, expected)
     }
 }
 
@@ -3696,5 +4004,46 @@ mod tests {
             track_tool_call(&mut keys, "call-1", Some("execute"), Some("completed")),
             None
         );
+    }
+
+    #[test]
+    fn reaper_pool_bounds_queue_and_fenced_observer_blocks_late_facts() {
+        let pool = ReaperPool::new(1);
+        let (tx, rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first = pool.try_reserve_cap(1).expect("first slot");
+        first.submit(Box::new(move || {
+            let _ = tx.send(());
+            let _ = release_rx.recv();
+        }));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = pool.try_reserve_cap(1).expect("queued slot");
+        second.submit(Box::new(|| {}));
+        assert!(
+            pool.try_reserve_cap(1).is_none(),
+            "queue full must fail nonblocking"
+        );
+        assert!(
+            !pool.wait_idle(Instant::now() + Duration::from_millis(30)),
+            "wait_idle must time out while a reaper job is still running"
+        );
+        let _ = release_tx.send(());
+        pool.close();
+        assert!(pool.wait_idle(Instant::now() + Duration::from_secs(2)));
+        pool.join_all();
+
+        struct CountingObserver(AtomicU64);
+        impl Observer for CountingObserver {
+            fn fact(&self, _: Fact) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let inner = Arc::new(CountingObserver(AtomicU64::new(0)));
+        let fenced = FencedObserver::new(Arc::clone(&inner) as Arc<dyn Observer>);
+        fenced.fact(Fact::Activity { worker: 1 });
+        assert_eq!(inner.0.load(Ordering::Relaxed), 1);
+        fenced.fence();
+        fenced.fact(Fact::Activity { worker: 1 });
+        assert_eq!(inner.0.load(Ordering::Relaxed), 1);
     }
 }

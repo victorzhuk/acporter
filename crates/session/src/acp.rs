@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ const QUEUE: usize = 16;
 const DIAGNOSTIC_BYTES: usize = 4096;
 const MESSAGE_CUT: usize = 200;
 const TICK: Duration = Duration::from_millis(100);
-const WRITE_RETRY: Duration = Duration::from_millis(10);
+const POLL_SLICE: Duration = Duration::from_millis(50);
 const SHORT_WRITE_BUDGET: Duration = Duration::from_secs(1);
 
 /// The one ACP version this client requests and accepts.
@@ -293,11 +293,14 @@ struct PendingCancel {
 
 pub struct Agent {
     shared: Arc<Shared>,
-    stdin: Mutex<Option<ChildStdin>>,
-    frames: Mutex<()>,
+    stdin: Mutex<Option<Arc<ChildStdin>>>,
+    frames: Mutex<bool>,
+    frames_cv: Condvar,
     /// Orders the turn cancel against the current turn's prompt frame.
     cancel_gate: Mutex<CancelGate>,
     desynced: AtomicBool,
+    rx_busy: Mutex<bool>,
+    rx_cv: Condvar,
     rx: Mutex<Receiver<Event>>,
     next_id: AtomicU64,
     transfers: TransferSink,
@@ -334,10 +337,13 @@ impl Agent {
         spawn_stderr_reader(shared.clone(), stderr);
         Ok(Agent {
             shared,
-            stdin: Mutex::new(Some(stdin)),
-            frames: Mutex::new(()),
+            stdin: Mutex::new(Some(Arc::new(stdin))),
+            frames: Mutex::new(false),
+            frames_cv: Condvar::new(),
             cancel_gate: Mutex::new(CancelGate::default()),
             desynced: AtomicBool::new(false),
+            rx_busy: Mutex::new(false),
+            rx_cv: Condvar::new(),
             rx: Mutex::new(receiver),
             next_id: AtomicU64::new(1),
             transfers,
@@ -740,28 +746,15 @@ impl Agent {
         result
     }
 
-    // The whole frame holds this lock, so no other writer can splice bytes
-    // into a partially written JSON line. `close_input` never takes it and
-    // stays free to drop the pipe while a frame waits.
+    // The whole frame holds this logical lock, so no other writer can splice
+    // bytes into a partially written JSON line. `close_input` never takes it
+    // and stays free to drop the pipe while a frame waits.
     fn lock_frame(
         &self,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<MutexGuard<'_, ()>, AcpError> {
-        loop {
-            match self.frames.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
-                Err(TryLockError::WouldBlock) => {}
-            }
-            if cancelled() {
-                return Err(AcpError::Closed);
-            }
-            if Instant::now() >= deadline {
-                return Err(AcpError::Timeout);
-            }
-            std::thread::sleep(WRITE_RETRY);
-        }
+    ) -> Result<FlagGuard<'_>, AcpError> {
+        acquire_flag(&self.frames, &self.frames_cv, deadline, cancelled)
     }
 
     fn write_frame(
@@ -774,9 +767,8 @@ impl Agent {
         cancel_turn: Option<u64>,
     ) -> Result<Instant, AcpError> {
         // The write can block on a backpressured worker: cancellation and
-        // the deadline are polled before every attempt, so a blocked
-        // startup write ends as a timeout or a cancelled call instead of
-        // an I/O failure.
+        // the deadline are polled before every attempt and between bounded
+        // `POLLOUT` waits (<= 50 ms), so a blocked write interrupts promptly.
         loop {
             if cancelled() {
                 return Err(AcpError::Closed);
@@ -784,8 +776,8 @@ impl Agent {
             if Instant::now() >= deadline {
                 return Err(AcpError::Timeout);
             }
-            let (attempt, started) = {
-                let mut guard = self.stdin.lock().unwrap();
+            let (attempt, started, pipe_for_poll) = {
+                let guard = self.stdin.lock().unwrap();
                 // Admission can invalidate a cancel while it waits on the pipe.
                 // A frame with bytes already written must still finish in order.
                 let gate = cancel_turn
@@ -799,14 +791,22 @@ impl Agent {
                 }
                 // A fast reply can arrive before the write syscall returns.
                 let started = Instant::now();
-                let attempt = match guard.as_mut() {
-                    Some(worker) => worker.write(&line[*written..]),
-                    None => Err(io::Error::new(
-                        ErrorKind::BrokenPipe,
-                        "the worker input is closed",
-                    )),
-                };
-                (attempt, started)
+                match guard.as_ref() {
+                    Some(worker) => {
+                        let attempt = (&**worker).write(&line[*written..]);
+                        let poll_fd = matches!(&attempt, Err(error) if error.kind() == ErrorKind::WouldBlock)
+                            .then(|| Arc::clone(worker));
+                        (attempt, started, poll_fd)
+                    }
+                    None => (
+                        Err(io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            "the worker input is closed",
+                        )),
+                        started,
+                        None,
+                    ),
+                }
             };
             match attempt {
                 Ok(0) => {
@@ -825,7 +825,25 @@ impl Agent {
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     *retries += 1;
-                    std::thread::sleep(WRITE_RETRY);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(AcpError::Timeout);
+                    }
+                    let slice = remaining
+                        .min(POLL_SLICE)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as i32;
+                    if let Some(pipe) = pipe_for_poll {
+                        // Holding `pipe: Arc<ChildStdin>` keeps the raw fd open
+                        // for the whole `poll(2)` call without holding `self.stdin`.
+                        let mut pfd = libc::pollfd {
+                            fd: pipe.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        // SAFETY: `pfd` points to one valid `pollfd` whose fd stays alive in `pipe`.
+                        let _ = unsafe { libc::poll(&mut pfd, 1, slice) };
+                    }
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(source) => return Err(AcpError::Io { source }),
@@ -843,7 +861,8 @@ impl Agent {
     ) -> Result<Value, AcpError> {
         let deadline = Instant::now() + timeout;
         let id = self.next_id();
-        let rx = self.lock_receiver(deadline, cancelled)?;
+        let _rx_flag = acquire_flag(&self.rx_busy, &self.rx_cv, deadline, cancelled)?;
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
         self.drain(&rx, sink, deadline, cancelled)?;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let written = self.write_message(&request, deadline, cancelled, None)?;
@@ -888,27 +907,7 @@ impl Agent {
         }
     }
 
-    /// Claims the worker's receive queue within the turn deadline.
-    fn lock_receiver(
-        &self,
-        deadline: Instant,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<MutexGuard<'_, Receiver<Event>>, AcpError> {
-        loop {
-            match self.rx.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
-                Err(TryLockError::WouldBlock) => {}
-            }
-            if cancelled() {
-                return Err(AcpError::Closed);
-            }
-            if Instant::now() >= deadline {
-                return Err(AcpError::Timeout);
-            }
-            std::thread::sleep(WRITE_RETRY);
-        }
-    }
+    // No separate lock_receiver helper needed: acquire_flag handles cancellation and deadline.
 
     /// Drops stale notifications and replies so they cannot reach this sink.
     fn drain(
@@ -1315,6 +1314,42 @@ fn spawn_stderr_reader(shared: Arc<Shared>, stderr: ChildStderr) {
             }
         }
     });
+}
+
+struct FlagGuard<'a> {
+    flag: &'a Mutex<bool>,
+    cv: &'a Condvar,
+}
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        *self.flag.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.cv.notify_one();
+    }
+}
+
+fn acquire_flag<'a>(
+    flag: &'a Mutex<bool>,
+    cv: &'a Condvar,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FlagGuard<'a>, AcpError> {
+    let mut busy = flag.lock().unwrap_or_else(|e| e.into_inner());
+    while *busy {
+        if cancelled() {
+            return Err(AcpError::Closed);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AcpError::Timeout);
+        }
+        busy = cv
+            .wait_timeout(busy, remaining.min(POLL_SLICE))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    *busy = true;
+    Ok(FlagGuard { flag, cv })
 }
 
 #[cfg(test)]
@@ -2491,5 +2526,46 @@ mod selection_tests {
             {"id": "reasoning_effort", "currentValue": "low"}
         ]});
         assert!(!bundle_confirmed(&mixed, &pair));
+    }
+
+    #[test]
+    fn cancelled_interrupts_blocked_pipe_write_under_200ms() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let agent = Agent::from_child(&mut child, Arc::new(|_| {})).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancelled);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            trigger.store(true, Ordering::Release);
+        });
+        // Larger than typical 64 KiB Linux pipe buffer so write blocks on WouldBlock.
+        let payload = vec![b'x'; 512 * 1024];
+        let mut written = 0;
+        let mut retries = 0;
+        let started = Instant::now();
+        let result = agent.write_frame(
+            &payload,
+            &mut written,
+            &mut retries,
+            Instant::now() + Duration::from_secs(5),
+            &|| cancelled.load(Ordering::Acquire),
+            None,
+        );
+        let elapsed = started.elapsed();
+        killer.join().unwrap();
+        agent.close_input();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(matches!(result, Err(AcpError::Closed)), "got {result:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "blocked write took {elapsed:?} to cancel"
+        );
     }
 }
