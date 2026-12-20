@@ -328,7 +328,7 @@ fn prompt_turn(
                                 "toolCallId": format!("call_{}", index % 4),
                                 "title": "Tool",
                                 "kind": "execute",
-                                "status": if index % 2 == 0 { "completed" } else { "pending" },
+                                "status": if (index / 4) % 2 == 0 { "completed" } else { "pending" },
                             },
                         },
                     }),

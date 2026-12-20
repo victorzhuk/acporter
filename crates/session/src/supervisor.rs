@@ -39,6 +39,11 @@ pub struct Limits {
     pub memory_swap_max: u64,
     pub tasks_max: u64,
     pub max_sessions: usize,
+    pub max_per_workspace: Option<usize>,
+    /// Maximum UTF-8 bytes allowed for a user prompt. Values configured in
+    /// `registry.toml` above `ipc::MAX_FRAME` (`1 MiB`) remain capped on the
+    /// wire at `MAX_FRAME` before reaching the supervisor.
+    pub max_prompt_bytes: Option<usize>,
     pub max_pending_starts: usize,
     pub max_connections: usize,
     pub session_idle_ttl: Duration,
@@ -71,6 +76,8 @@ impl Default for Limits {
             memory_swap_max: 0,
             tasks_max: 512,
             max_sessions: 16,
+            max_per_workspace: None,
+            max_prompt_bytes: None,
             max_pending_starts: 4,
             max_connections: 64,
             session_idle_ttl: Duration::from_secs(15 * 60),
@@ -94,6 +101,12 @@ impl Limits {
     pub fn apply_registry(&mut self, limits: &RegistryLimits, budgets: &RegistryBudgets) {
         if let Some(v) = limits.max_sessions {
             self.max_sessions = v;
+        }
+        if let Some(v) = limits.max_per_workspace {
+            self.max_per_workspace = Some(v);
+        }
+        if let Some(v) = limits.max_prompt_bytes {
+            self.max_prompt_bytes = Some(v);
         }
         if let Some(v) = limits.idle_ttl_secs {
             self.session_idle_ttl = Duration::from_secs(v);
@@ -440,6 +453,8 @@ pub enum Fault {
     Launch(#[from] LaunchError),
     #[error("the session limit is reached")]
     Capacity,
+    #[error("the prompt exceeds the configured limit of {limit} bytes")]
+    PromptTooLarge { limit: usize },
     #[error("the session is running a turn")]
     Busy,
     #[error("no session matches this handle in the workspace")]
@@ -503,6 +518,7 @@ impl Fault {
             }
             Fault::Launch(_) => "launch_failed",
             Fault::Capacity => "capacity",
+            Fault::PromptTooLarge { .. } => "prompt_too_large",
             Fault::Busy => "busy",
             Fault::UnknownHandle => "unknown_handle",
             Fault::UnknownWorker => "unknown_worker",
@@ -623,6 +639,7 @@ struct Plan {
 struct Tool {
     key: u32,
     kind: Option<ToolKind>,
+    last_status: Option<ToolStatus>,
 }
 
 /// The outcome and exit record of one authoritative stop.
@@ -718,6 +735,47 @@ impl Control {
     }
 }
 
+/// Updates the per-turn tool map for one `Update::ToolCall` notification and
+/// returns the telemetry triple when the tool is new, learns its kind, or
+/// changes status; duplicate ticks with unchanged status are suppressed.
+fn track_tool_call(
+    keys: &mut HashMap<String, Tool>,
+    id: &str,
+    kind: Option<&str>,
+    status: Option<&str>,
+) -> Option<(u32, ToolKind, ToolStatus)> {
+    let next_status = ToolStatus::of(status);
+    match keys.get_mut(id) {
+        Some(tool) => {
+            let kind_changed = tool.kind.is_none() && kind.is_some();
+            if kind_changed {
+                tool.kind = Some(ToolKind::of(kind));
+            }
+            let status_changed = tool.last_status != Some(next_status);
+            tool.last_status = Some(next_status);
+            (kind_changed || status_changed)
+                .then_some((tool.key, tool.kind.unwrap_or(ToolKind::Unknown), next_status))
+        }
+        None => {
+            if keys.len() >= TOOL_CAP {
+                Some((0, ToolKind::Unknown, next_status))
+            } else {
+                let key = keys.len() as u32 + 1;
+                let parsed_kind = kind.map(|name| ToolKind::of(Some(name)));
+                keys.insert(
+                    id.to_owned(),
+                    Tool {
+                        key,
+                        kind: parsed_kind,
+                        last_status: Some(next_status),
+                    },
+                );
+                Some((key, parsed_kind.unwrap_or(ToolKind::Unknown), next_status))
+            }
+        }
+    }
+}
+
 /// Forwards sink events, accumulates the answer within `MAX_ANSWER`, and
 /// turns overflow into an immediate turn cancel. A read-only worker's
 /// permission request is refused without reaching the client.
@@ -754,34 +812,19 @@ impl TurnSink for Assembler<'_> {
             id, kind, status, ..
         } = &update
         {
-            let (key, remembered) = {
+            let tracked = {
                 let mut keys = lock(&self.control.tool_keys);
-                match keys.get_mut(id) {
-                    Some(tool) => {
-                        if tool.kind.is_none() && kind.is_some() {
-                            tool.kind = Some(ToolKind::of(kind.as_deref()));
-                        }
-                        (tool.key, tool.kind)
-                    }
-                    None => {
-                        if keys.len() >= TOOL_CAP {
-                            (0, None)
-                        } else {
-                            let key = keys.len() as u32 + 1;
-                            let kind = kind.as_deref().map(|name| ToolKind::of(Some(name)));
-                            keys.insert(id.clone(), Tool { key, kind });
-                            (key, kind)
-                        }
-                    }
-                }
+                track_tool_call(&mut keys, id, kind.as_deref(), status.as_deref())
             };
-            self.observer.fact(Fact::ToolCall {
-                worker: self.worker,
-                turn: self.control.turn(),
-                key,
-                kind: remembered.unwrap_or(ToolKind::Unknown),
-                status: ToolStatus::of(status.as_deref()),
-            });
+            if let Some((key, kind, status)) = tracked {
+                self.observer.fact(Fact::ToolCall {
+                    worker: self.worker,
+                    turn: self.control.turn(),
+                    key,
+                    kind,
+                    status,
+                });
+            }
         }
         self.inner.update(update);
     }
@@ -845,8 +888,13 @@ impl TurnSink for Assembler<'_> {
 
 type ReviewKey = (PathBuf, String, String);
 
+struct BudgetEntry {
+    window: Duration,
+    stamps: VecDeque<SystemTime>,
+}
+
 struct ReviewBudget {
-    rounds: Mutex<HashMap<ReviewKey, VecDeque<SystemTime>>>,
+    rounds: Mutex<HashMap<ReviewKey, BudgetEntry>>,
     reset_file: PathBuf,
 }
 
@@ -873,34 +921,56 @@ impl ReviewBudget {
         let reset_at = fs::metadata(&self.reset_file)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
         let key: ReviewKey = (
             workspace.to_path_buf(),
             controller.unwrap_or("default").to_owned(),
             agent.to_owned(),
         );
         let mut map = lock(&self.rounds);
-        let entry = map.entry(key).or_default();
-        while let Some(&front) = entry.front() {
+        // Sweep dormant keys with their own window so a shorter window on
+        // another admission never truncates an unrelated controller's budget.
+        map.retain(|_, existing| {
+            let entry_cutoff = now
+                .checked_sub(existing.window)
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            while let Some(&front) = existing.stamps.front() {
+                if front < entry_cutoff || reset_at.is_some_and(|mark| front <= mark) {
+                    existing.stamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !existing.stamps.is_empty()
+        });
+        let cutoff = now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH);
+        let entry = map.entry(key.clone()).or_insert_with(|| BudgetEntry {
+            window,
+            stamps: VecDeque::new(),
+        });
+        entry.window = window;
+        while let Some(&front) = entry.stamps.front() {
             let expired = front < cutoff || reset_at.is_some_and(|mark| front <= mark);
             if expired {
-                entry.pop_front();
+                entry.stamps.pop_front();
             } else {
                 break;
             }
         }
-        if entry.len() >= max_rounds {
+        if entry.stamps.len() >= max_rounds {
             let mins = window.as_secs().div_ceil(60);
+            let count = entry.stamps.len();
+            if count == 0 {
+                map.remove(&key);
+            }
             return Err(Fault::BudgetExceeded {
                 reason: format!(
-                    "review budget exceeded for `{agent}` ({}/{max_rounds} rounds in {mins}m); \
+                    "review budget exceeded for `{agent}` ({count}/{max_rounds} rounds in {mins}m); \
                      escalate remaining findings to the user instead of looping (reset with `touch {}`)",
-                    entry.len(),
                     self.reset_file.display()
                 ),
             });
         }
-        entry.push_back(now);
+        entry.stamps.push_back(now);
         Ok(())
     }
 
@@ -911,10 +981,16 @@ impl ReviewBudget {
             agent.to_owned(),
         );
         let mut map = lock(&self.rounds);
-        if let Some(entry) = map.get_mut(&key)
-            && let Some(pos) = entry.iter().rposition(|t| *t == stamp)
-        {
-            entry.remove(pos);
+        let remove = if let Some(entry) = map.get_mut(&key) {
+            if let Some(pos) = entry.stamps.iter().rposition(|t| *t == stamp) {
+                entry.stamps.remove(pos);
+            }
+            entry.stamps.is_empty()
+        } else {
+            false
+        };
+        if remove {
+            map.remove(&key);
         }
     }
 }
@@ -1542,6 +1618,25 @@ impl Supervisor {
     /// Resolves a snapshot worker id to its handle and workspace. A
     /// workspace argument scopes the lookup: the worker must live in that
     /// directory, so a board launched elsewhere cannot address it.
+    /// Returns the registered session's `(source, agent, controller)` labels
+    /// when `handle` belongs to canonical `workspace`.
+    pub fn session_labels(
+        &self,
+        handle: &str,
+        workspace: &Path,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        let workspace = canonical_dir(workspace).ok()?;
+        let sessions = lock(&self.sessions);
+        let session = sessions
+            .get(handle)
+            .filter(|session| session.workspace == workspace)?;
+        Some((
+            session.source.clone(),
+            session.agent.clone(),
+            session.controller.clone(),
+        ))
+    }
+
     pub fn worker_session(
         &self,
         worker: WorkerId,
@@ -1672,12 +1767,25 @@ impl Supervisor {
         }
         let workspace = canonical_dir(workspace)?;
         let runtime = self.runtime();
+        if let Some(limit) = runtime.limits.max_prompt_bytes
+            && prompt.len() > limit
+        {
+            return Err(Fault::PromptTooLarge { limit });
+        }
         let mut rejected = false;
         {
             let sessions = lock(&self.sessions);
             let starting = sessions.values().filter(|s| s.is_starting()).count();
+            let in_workspace = sessions
+                .values()
+                .filter(|s| s.workspace == workspace)
+                .count();
             if starting >= runtime.limits.max_pending_starts
                 || sessions.len() >= runtime.limits.max_sessions
+                || runtime
+                    .limits
+                    .max_per_workspace
+                    .is_some_and(|max| in_workspace >= max)
             {
                 rejected = true;
             }
@@ -1901,8 +2009,16 @@ impl Supervisor {
                 return Err(no_budget(Fault::Cancelled));
             }
             let starting = sessions.values().filter(|s| s.is_starting()).count();
+            let in_workspace = sessions
+                .values()
+                .filter(|s| s.workspace == workspace)
+                .count();
             if starting >= runtime.limits.max_pending_starts
                 || sessions.len() >= runtime.limits.max_sessions
+                || runtime
+                    .limits
+                    .max_per_workspace
+                    .is_some_and(|max| in_workspace >= max)
             {
                 capacity = true;
             } else {
@@ -2331,6 +2447,12 @@ impl Supervisor {
                 .filter(|session| session.workspace == workspace)
                 .cloned()
                 .ok_or(Fault::UnknownHandle)?;
+            let runtime = self.runtime();
+            if let Some(limit) = runtime.limits.max_prompt_bytes
+                && prompt.len() > limit
+            {
+                return Err(Fault::PromptTooLarge { limit });
+            }
             let control = lock(&session.control).clone().ok_or(Fault::UnknownHandle)?;
             let mut busy = None;
             {
@@ -2345,7 +2467,6 @@ impl Supervisor {
                             return Err(Fault::Cancelled);
                         }
                         if session.read_only {
-                            let runtime = self.runtime();
                             let agent_name = session
                                 .agent
                                 .as_deref()
@@ -3426,6 +3547,84 @@ mod tests {
     }
 
     #[test]
+    fn review_budget_sweeps_dormant_keys_by_own_window_and_prunes_rollback() {
+        let state = tempfile::tempdir().unwrap();
+        let budget = ReviewBudget::new(state.path());
+        let ws_a = Path::new("/tmp/ws-a");
+        let ws_b = Path::new("/tmp/ws-b");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let short_window = Duration::from_secs(60);
+        let long_window = Duration::from_secs(3600);
+
+        budget
+            .check_and_record(ws_a, Some("agy"), "review-short", 2, short_window, t0)
+            .unwrap();
+        budget
+            .check_and_record(ws_a, Some("droid"), "review-long", 1, long_window, t0)
+            .unwrap();
+        assert_eq!(lock(&budget.rounds).len(), 2);
+
+        // An admission in another workspace with a short window expires the
+        // short-window entry without shortening droid's longer window.
+        let t1 = t0 + Duration::from_secs(120);
+        budget
+            .check_and_record(ws_b, Some("agy"), "review-other", 2, short_window, t1)
+            .unwrap();
+        {
+            let map = lock(&budget.rounds);
+            assert!(
+                !map.contains_key(&(ws_a.to_path_buf(), "agy".into(), "review-short".into()))
+            );
+            assert!(
+                map.contains_key(&(ws_a.to_path_buf(), "droid".into(), "review-long".into()))
+            );
+            assert!(
+                map.contains_key(&(ws_b.to_path_buf(), "agy".into(), "review-other".into()))
+            );
+        }
+        // droid's 1-round long window is still enforced.
+        assert_eq!(
+            budget
+                .check_and_record(ws_a, Some("droid"), "review-long", 1, long_window, t1)
+                .unwrap_err()
+                .code(),
+            "budget_exceeded"
+        );
+        // Rollback removes the empty key entirely.
+        budget.rollback(ws_b, Some("agy"), "review-other", t1);
+        assert!(
+            !lock(&budget.rounds)
+                .contains_key(&(ws_b.to_path_buf(), "agy".into(), "review-other".into()))
+        );
+    }
+
+    #[test]
+    fn limits_apply_registry_sets_workspace_and_prompt_limits_and_no_fallback() {
+        let mut limits = Limits::default();
+        let reg_limits = RegistryLimits {
+            max_per_workspace: Some(2),
+            max_prompt_bytes: Some(128),
+            ..RegistryLimits::default()
+        };
+        limits.apply_registry(&reg_limits, &RegistryBudgets::default());
+        assert_eq!(limits.max_per_workspace, Some(2));
+        assert_eq!(limits.max_prompt_bytes, Some(128));
+        assert_eq!(
+            Fault::PromptTooLarge { limit: 128 }.code(),
+            "prompt_too_large"
+        );
+        let all = [
+            FallbackTrigger::StartFailed,
+            FallbackTrigger::WorkerError,
+            FallbackTrigger::Timeout,
+        ];
+        assert!(!fault_matches_triggers(
+            &Fault::PromptTooLarge { limit: 128 },
+            &all
+        ));
+    }
+
+    #[test]
     fn fallback_trigger_matching_never_masks_budget_isolation_or_cancel() {
         let all = [
             FallbackTrigger::StartFailed,
@@ -3466,5 +3665,36 @@ mod tests {
         assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 1, window, t0).is_ok());
         budget.rollback(ws, Some("agy"), "review-arch", t0);
         assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 1, window, t0 + Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn track_tool_call_coalesces_duplicate_status_ticks() {
+        let mut keys = HashMap::new();
+        assert_eq!(
+            track_tool_call(&mut keys, "call-1", None, Some("pending")),
+            Some((1, ToolKind::Unknown, ToolStatus::Pending))
+        );
+        assert_eq!(
+            track_tool_call(&mut keys, "call-1", None, Some("pending")),
+            None
+        );
+        assert_eq!(
+            track_tool_call(&mut keys, "call-1", Some("execute"), Some("in_progress")),
+            Some((1, ToolKind::Execute, ToolStatus::Other))
+        );
+        for _ in 0..50 {
+            assert_eq!(
+                track_tool_call(&mut keys, "call-1", Some("execute"), Some("in_progress")),
+                None
+            );
+        }
+        assert_eq!(
+            track_tool_call(&mut keys, "call-1", Some("execute"), Some("completed")),
+            Some((1, ToolKind::Execute, ToolStatus::Completed))
+        );
+        assert_eq!(
+            track_tool_call(&mut keys, "call-1", Some("execute"), Some("completed")),
+            None
+        );
     }
 }

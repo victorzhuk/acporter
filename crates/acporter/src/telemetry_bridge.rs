@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -283,6 +283,7 @@ fn daemon_message(code: &str) -> &'static str {
 struct Server {
     socket: PathBuf,
     legacy: Legacy,
+    client: Option<Client>,
     out: io::Stdout,
 }
 
@@ -295,6 +296,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let mut server = Server {
         socket,
         legacy: Legacy::default(),
+        client: None,
         out: io::stdout(),
     };
     serve(&mut server)
@@ -423,7 +425,7 @@ fn oversized_id() -> McpError {
 }
 
 fn modern_request(
-    server: &Server,
+    server: &mut Server,
     method: &str,
     params: &Value,
 ) -> Result<Value, McpError> {
@@ -473,10 +475,10 @@ fn legacy_request(
     }
 }
 
-/// One tool call: validation first, then one bounded daemon read. A
-/// failed scoped read is returned as its own error; it never retries
-/// without the scope.
-fn call(server: &Server, params: &Value) -> Result<Value, McpError> {
+/// One tool call: validation first, then one bounded daemon read on the
+/// persistent connection. A disconnected cursor-free call retries once
+/// within the original deadline; cursor continuations never replay.
+fn call(server: &mut Server, params: &Value) -> Result<Value, McpError> {
     let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
         return Err(McpError::invalid_params("name is required"));
     };
@@ -499,20 +501,52 @@ fn call(server: &Server, params: &Value) -> Result<Value, McpError> {
             data: Some(json!({"code": "invalid_arguments"})),
         });
     }
+    let has_cursor = arguments.contains_key("cursor");
     let request = tool_request(tool, &arguments);
-    let client = match Client::connect(&server.socket, CALL) {
-        Ok(client) => client,
-        Err(_) => return Err(daemon_failure("daemon_unavailable", UNAVAILABLE_MESSAGE)),
-    };
-    match client.call(request, CALL) {
-        Ok(ok) => Ok(mcp::envelope(&IDENTITY, is_modern_params(params), &ok, false)),
-        Err(CallError::Fault { code, .. }) => {
-            let code = read_code(&code);
-            Err(daemon_failure(code, daemon_message(code)))
+    let deadline = Instant::now() + CALL;
+    let modern = is_modern_params(params);
+    let mut attempts = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            server.client = None;
+            return Err(daemon_failure("daemon_timeout", TIMEOUT_MESSAGE));
         }
-        Err(CallError::Timeout) => Err(daemon_failure("daemon_timeout", TIMEOUT_MESSAGE)),
-        Err(CallError::Closed) | Err(CallError::Io(_)) => {
-            Err(daemon_failure("daemon_unavailable", UNAVAILABLE_MESSAGE))
+        if !server.client.as_ref().is_some_and(Client::is_alive) {
+            server.client = None;
+            match Client::connect(&server.socket, remaining) {
+                Ok(client) => server.client = Some(client),
+                Err(_) => return Err(daemon_failure("daemon_unavailable", UNAVAILABLE_MESSAGE)),
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            server.client = None;
+            return Err(daemon_failure("daemon_timeout", TIMEOUT_MESSAGE));
+        }
+        let result = server
+            .client
+            .as_ref()
+            .expect("client initialized")
+            .call(request.clone(), remaining);
+        match result {
+            Ok(ok) => return Ok(mcp::envelope(&IDENTITY, modern, &ok, false)),
+            Err(CallError::Fault { code, .. }) => {
+                let code = read_code(&code);
+                return Err(daemon_failure(code, daemon_message(code)));
+            }
+            Err(CallError::Timeout) => {
+                server.client = None;
+                return Err(daemon_failure("daemon_timeout", TIMEOUT_MESSAGE));
+            }
+            Err(CallError::Closed) | Err(CallError::Io(_)) => {
+                server.client = None;
+                if !has_cursor && attempts == 0 {
+                    attempts += 1;
+                    continue;
+                }
+                return Err(daemon_failure("daemon_unavailable", UNAVAILABLE_MESSAGE));
+            }
         }
     }
 }

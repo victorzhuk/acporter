@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,8 +33,10 @@ const SETUP_READ_MAX: usize = 64 * 1024;
 const CONNECT: Duration = Duration::from_secs(2);
 const CALL: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
-const TICK: Duration = Duration::from_millis(50);
-const SNAPSHOT_PERIOD: Duration = Duration::from_secs(1);
+const DEBOUNCE: Duration = Duration::from_millis(75);
+const IDLE_RECONCILE: Duration = Duration::from_secs(30);
+const EVENT_QUEUE_CAP: usize = 256;
+const OBSERVE_WAIT: Duration = Duration::from_secs(60);
 
 pub(crate) fn run(name: &str, args: &[OsString]) -> Result<(), (i32, String)> {
     if name == "swarm" {
@@ -126,17 +128,108 @@ fn call_error(error: CallError) -> (i32, String) {
     (1, format!("daemon request failed: {error}"))
 }
 
+enum WatchEvent {
+    Observation { conn: u64, value: Value },
+    ObserveEnded(u64),
+    Snapshot { conn: u64, seq: u64, value: Value },
+    SnapshotEnded { conn: u64, seq: u64 },
+    StdinEof,
+}
+
+fn is_lifecycle_observation(kind: &str) -> bool {
+    matches!(
+        kind,
+        "worker_started"
+            | "worker_ready"
+            | "turn_started"
+            | "turn_ended"
+            | "permission_wait"
+            | "permission_decided"
+            | "worker_closed"
+    )
+}
+
+fn spawn_observe_forwarder(op: Op, conn: u64, tx: mpsc::SyncSender<WatchEvent>) {
+    thread::spawn(move || {
+        loop {
+            match op.next(OBSERVE_WAIT) {
+                Ok(Some(Frame::Observation(value))) => {
+                    if tx.send(WatchEvent::Observation { conn, value }).is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(Frame::Error { .. })) => {
+                    let _ = tx.send(WatchEvent::ObserveEnded(conn));
+                    return;
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(Failure::Closed | Failure::Io(_)) => {
+                    let _ = tx.send(WatchEvent::ObserveEnded(conn));
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_snapshot_forwarder(op: Op, conn: u64, seq: u64, tx: mpsc::SyncSender<WatchEvent>) {
+    thread::spawn(move || {
+        loop {
+            match op.next(CALL) {
+                Ok(Some(Frame::Ok(value))) => {
+                    let _ = tx.send(WatchEvent::Snapshot { conn, seq, value });
+                    return;
+                }
+                Ok(Some(Frame::Error { .. })) | Ok(None) => {
+                    let _ = tx.send(WatchEvent::SnapshotEnded { conn, seq });
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Err(Failure::Closed | Failure::Io(_)) => {
+                    let _ = tx.send(WatchEvent::SnapshotEnded { conn, seq });
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn request_snapshot(
+    client: &Client,
+    conn: u64,
+    seq: u64,
+    tx: &mpsc::SyncSender<WatchEvent>,
+) -> Option<(u64, Instant)> {
+    let op = client.request(Request::Snapshot { cwd: None }).ok()?;
+    spawn_snapshot_forwarder(op, conn, seq, tx.clone());
+    Some((seq, Instant::now() + CALL))
+}
+
+fn wait_reconnect_or_eof(rx: &mpsc::Receiver<WatchEvent>, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match rx.recv_timeout(left) {
+            Ok(WatchEvent::StdinEof) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+        }
+    }
+}
+
 /// Streams documents until stdin closes: a full document on every
-/// (re)connect and resync, deltas after it. The sidecar restarts the
-/// watcher when a delta does not follow what it holds, so every gap falls
-/// back to a full document.
+/// (re)connect and resync, deltas after it. Lifecycle observations trigger
+/// debounced snapshot refreshes; idle watches reconcile every 30 seconds.
 fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
     let daemon_id = daemon_swarm_id();
-    thread::spawn(|| {
+    let (tx, rx) = mpsc::sync_channel::<WatchEvent>(EVENT_QUEUE_CAP);
+    let stdin_tx = tx.clone();
+    thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = [0_u8; 4096];
-        // Non-EOF input stays ignored; only stdin EOF (or an unusable
-        // stdin) ends the watcher.
         loop {
             match stdin.read(&mut buf) {
                 Ok(0) => break,
@@ -145,86 +238,138 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
                 Ok(_) => {}
             }
         }
-        process::exit(0);
+        let _ = stdin_tx.send(WatchEvent::StdinEof);
     });
     let mut watcher = Watcher::new(id.to_owned(), daemon_id);
     let mut client: Option<Client> = None;
-    let mut observe: Option<Op> = None;
-    let mut snapshot: Option<Op> = None;
-    let mut last_snapshot = Instant::now() - SNAPSHOT_PERIOD;
+    let mut conn_id = 0u64;
+    let mut min_gen = 0u64;
+    let mut in_flight: Option<(u64, Instant)> = None;
+    let mut debounce_due: Option<Instant> = None;
+    let mut pending_refresh = false;
+    let mut next_reconcile = Instant::now() + IDLE_RECONCILE;
     let mut out = io::stdout().lock();
     loop {
         if !client.as_ref().is_some_and(Client::is_alive) {
             client = None;
-            observe = None;
-            snapshot = None;
+            in_flight = None;
+            debounce_due = None;
+            pending_refresh = false;
             match Client::connect(socket, CONNECT) {
                 Ok(stream) => {
+                    conn_id += 1;
                     watcher.require_snapshot();
-                    observe = stream.request(Request::Observe { cwd: None }).ok();
+                    let Ok(observe_op) = stream.request(Request::Observe { cwd: None }) else {
+                        if wait_reconnect_or_eof(&rx, RETRY) {
+                            return Ok(());
+                        }
+                        continue;
+                    };
+                    spawn_observe_forwarder(observe_op, conn_id, tx.clone());
+                    min_gen += 1;
+                    in_flight = request_snapshot(&stream, conn_id, min_gen, &tx);
+                    if in_flight.is_none() {
+                        if wait_reconnect_or_eof(&rx, RETRY) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    next_reconcile = Instant::now() + IDLE_RECONCILE;
                     client = Some(stream);
                 }
-                Err(_) => thread::sleep(RETRY),
-            }
-            continue;
-        }
-        let mut observe_dead = false;
-        if let Some(op) = observe.as_ref() {
-            loop {
-                match op.next(Duration::ZERO) {
-                    Ok(Some(Frame::Observation(value))) => {
-                        if watcher.observation(&value) {
-                            // Only a request sent after the gap can resync the roster.
-                            snapshot = None;
-                        }
+                Err(_) => {
+                    if wait_reconnect_or_eof(&rx, RETRY) {
+                        return Ok(());
                     }
-                    Ok(Some(Frame::Error { .. })) => {
-                        observe_dead = true;
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(Failure::Closed | Failure::Io(_)) => {
-                        observe_dead = true;
-                        break;
-                    }
+                    continue;
                 }
             }
-        }
-        if observe_dead {
-            observe = None;
-        }
-        if last_snapshot.elapsed() >= SNAPSHOT_PERIOD && snapshot.is_none() {
-            last_snapshot = Instant::now();
-            if let Some(client) = client.as_ref() {
-                snapshot = client.request(Request::Snapshot { cwd: None }).ok();
-            }
-        }
-        let mut snapshot_dead = false;
-        if let Some(op) = snapshot.as_ref() {
-            match op.next(Duration::ZERO) {
-                Ok(Some(Frame::Ok(value))) => {
-                    watcher.apply(&value);
-                    snapshot = None;
-                }
-                Ok(Some(Frame::Error { .. })) => snapshot_dead = true,
-                Ok(Some(_)) => {}
-                Ok(None) => snapshot_dead = last_snapshot.elapsed() >= CALL,
-                Err(Failure::Closed | Failure::Io(_)) => snapshot_dead = true,
-            }
-        }
-        if snapshot_dead {
-            snapshot = None;
-        }
-        if observe_dead || snapshot_dead {
-            client = None;
         }
         if let Some(doc) = watcher.take_emit()
             && write_line(&mut out, &doc).is_err()
         {
-            process::exit(0);
+            return Ok(());
         }
-        thread::sleep(TICK);
+        let now = Instant::now();
+        if let Some((_, deadline)) = in_flight
+            && now >= deadline
+        {
+            client = None;
+            continue;
+        }
+        if in_flight.is_none()
+            && (debounce_due.is_some_and(|at| now >= at) || now >= next_reconcile)
+        {
+            debounce_due = None;
+            pending_refresh = false;
+            min_gen += 1;
+            if let Some(stream) = client.as_ref() {
+                in_flight = request_snapshot(stream, conn_id, min_gen, &tx);
+                if in_flight.is_none() {
+                    client = None;
+                    continue;
+                }
+            }
+            next_reconcile = now + IDLE_RECONCILE;
+            continue;
+        }
+        let mut wake_at = next_reconcile;
+        if let Some(at) = debounce_due {
+            wake_at = wake_at.min(at);
+        }
+        if let Some((_, deadline)) = in_flight {
+            wake_at = wake_at.min(deadline);
+        }
+        let wait = wake_at.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(WatchEvent::StdinEof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(());
+            }
+            Ok(WatchEvent::Observation { conn, value }) if conn == conn_id => {
+                let kind = value["kind"].as_str().unwrap_or_default();
+                let heard = watcher.hears(kind, &value);
+                if watcher.observation(&value) {
+                    min_gen += 1;
+                    debounce_due = None;
+                    pending_refresh = false;
+                    if let Some(stream) = client.as_ref() {
+                        in_flight = request_snapshot(stream, conn_id, min_gen, &tx);
+                        if in_flight.is_none() {
+                            client = None;
+                        }
+                    }
+                    next_reconcile = Instant::now() + IDLE_RECONCILE;
+                } else if heard && is_lifecycle_observation(kind) {
+                    if in_flight.is_some() {
+                        pending_refresh = true;
+                    } else if debounce_due.is_none() {
+                        debounce_due = Some(Instant::now() + DEBOUNCE);
+                    }
+                }
+            }
+            Ok(WatchEvent::ObserveEnded(conn)) if conn == conn_id => {
+                client = None;
+            }
+            Ok(WatchEvent::Snapshot { conn, seq, value })
+                if conn == conn_id && seq >= min_gen =>
+            {
+                watcher.apply(&value);
+                in_flight = None;
+                next_reconcile = Instant::now() + IDLE_RECONCILE;
+                if pending_refresh {
+                    pending_refresh = false;
+                    if debounce_due.is_none() {
+                        debounce_due = Some(Instant::now() + DEBOUNCE);
+                    }
+                }
+            }
+            Ok(WatchEvent::SnapshotEnded { conn, seq })
+                if conn == conn_id && seq >= min_gen =>
+            {
+                client = None;
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 

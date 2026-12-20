@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -373,6 +373,7 @@ struct Aggregate {
     workers_closed: u64,
     coverage_labels: u64,
     coverage_tools: u64,
+    traffic: history::TrafficBody,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +487,7 @@ struct Worker {
     traffic_in: Traffic,
     traffic_out: Traffic,
     resource: ResourceState,
+    runtime: Arc<CollectorRuntime>,
 }
 
 #[derive(Debug, Default)]
@@ -518,10 +520,7 @@ struct State {
     minute_groups: BTreeMap<MinuteKey, Aggregate>,
     /// Labeled tuples of the open minute, per workspace key.
     minute_tuples: BTreeMap<String, BTreeSet<LabelTuple>>,
-    /// Distinct terminal tool keys of the open minute.
-    minute_tools: BTreeSet<(WorkerId, u64, u32)>,
     traffic: BTreeMap<TrafficKey, Traffic>,
-    minute_traffic: BTreeMap<TrafficKey, Traffic>,
     coverage: Coverage,
     open_minute: Option<u64>,
     last_sample: Option<(Instant, SystemTime)>,
@@ -548,6 +547,14 @@ struct ExportHealth {
     last_error: Option<String>,
 }
 
+pub(crate) struct CollectorRuntime {
+    known_sources: BTreeSet<String>,
+    approval: IdentityApproval,
+    limits: Limits,
+    #[allow(dead_code)]
+    controllers: Option<session::registry::ControllerConfig>,
+}
+
 pub(crate) struct Collector {
     state: Mutex<State>,
     publish: Mutex<()>,
@@ -556,15 +563,13 @@ pub(crate) struct Collector {
     seq: AtomicU64,
     history: Arc<history::History>,
     journal: Arc<journal::Journal>,
-    limits: Limits,
     instance: String,
     started: SystemTime,
     settings: Telemetry,
     export: Mutex<ExportHealth>,
-    known_sources: BTreeSet<String>,
     engines: Arc<engine::Engines>,
     engine_findings: Mutex<Receiver<engine::EngineFinding>>,
-    approval: IdentityApproval,
+    runtime: RwLock<Arc<CollectorRuntime>>,
 }
 
 pub(crate) fn export_endpoint(settings: &Telemetry) -> Result<Option<export::Endpoint>, String> {
@@ -596,6 +601,12 @@ impl Collector {
         let engines = engine::Engines::start(&settings.detectors, findings);
         let journal = journal::Journal::start(history.instance(), journal_dir, uid);
         known_sources.retain(|source| safe_source(source));
+        let runtime = Arc::new(CollectorRuntime {
+            known_sources,
+            approval,
+            limits,
+            controllers: None,
+        });
         let collector = Arc::new(Self {
             state: Mutex::new(State::default()),
             publish: Mutex::new(()),
@@ -605,14 +616,12 @@ impl Collector {
             instance: history.instance().to_owned(),
             history,
             journal,
-            limits,
             started: SystemTime::now(),
             settings,
             export: Mutex::new(ExportHealth::default()),
-            known_sources,
             engines,
             engine_findings: Mutex::new(engine_findings),
-            approval,
+            runtime: RwLock::new(runtime),
         });
         if let Some(endpoint) = endpoint {
             let exporter = Arc::clone(&collector);
@@ -621,6 +630,29 @@ impl Collector {
                 .spawn(move || exporter.export_loop(endpoint));
         }
         Ok(collector)
+    }
+
+    pub(crate) fn runtime(&self) -> Arc<CollectorRuntime> {
+        Arc::clone(&self.runtime.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Atomically replaces reloadable telemetry configuration. Export mode,
+    /// endpoint, and detector processes stay restart-only.
+    pub(crate) fn reload(
+        &self,
+        mut known_sources: BTreeSet<String>,
+        approval: IdentityApproval,
+        limits: Limits,
+        controllers: Option<session::registry::ControllerConfig>,
+    ) {
+        known_sources.retain(|source| safe_source(source));
+        let next = Arc::new(CollectorRuntime {
+            known_sources,
+            approval,
+            limits,
+            controllers,
+        });
+        *self.runtime.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     /// Resolves a read scope without registering it. Analyst reads use
@@ -706,6 +738,7 @@ impl Collector {
     }
 
     /// Counts one wire transfer of lengths only.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn traffic(
         &self,
         link: Link,
@@ -713,26 +746,29 @@ impl Collector {
         op: Operation,
         key: Option<&str>,
         source: Option<&str>,
+        agent: Option<&str>,
+        controller: Option<&str>,
         amount: Traffic,
     ) {
-        // A path-shaped source label is not a registry name; the sample
-        // stays and counts as unattributed.
+        // Invalid labels are stripped at the boundary; the sample stays and
+        // counts as unattributed for that label slot.
         let source = source.filter(|source| safe_source(source));
+        let agent = agent.filter(|agent| journal::safe_agent(agent));
+        let controller = controller.filter(|controller| journal::safe_controller(controller));
         let mut state = lock(&self.state);
         let key = attribute(&mut state, key.map(str::to_owned));
+        let source = source.map(str::to_owned);
         let traffic_key = TrafficKey {
-            key,
-            source: source.map(str::to_owned),
+            key: key.clone(),
+            source: source.clone(),
             op,
             link,
             way,
         };
-        let cumulative = state.traffic.entry(traffic_key.clone()).or_default();
+        let cumulative = state.traffic.entry(traffic_key).or_default();
         cumulative.bytes += amount.bytes;
         cumulative.frames += amount.frames;
-        let minute = state.minute_traffic.entry(traffic_key).or_default();
-        minute.bytes += amount.bytes;
-        minute.frames += amount.frames;
+        record_minute_traffic(&mut state, &key, &source, agent, controller, link, way, amount);
     }
 
     /// Counts a refused request at the daemon boundary.
@@ -999,9 +1035,10 @@ impl Collector {
             "journal": self.journal.health().value(),
         });
         let exporter = self.export_health_json();
+        let runtime = self.runtime();
         let (sample_age, sampled_at, members) = {
             let state = lock(&self.state);
-            let members = self.snapshot_state(&state, key_filter.as_deref());
+            let members = self.snapshot_state(&state, &runtime, key_filter.as_deref());
             let sample_age = state
                 .last_sample
                 .as_ref()
@@ -1022,7 +1059,7 @@ impl Collector {
         object.insert("sampledAt".into(), sampled_at.unwrap_or(Value::Null));
         object.insert("sampleAgeMs".into(), sample_age.unwrap_or(Value::Null));
         object.insert("scope".into(), scope_json);
-        object.insert("limits".into(), self.limits_json());
+        object.insert("limits".into(), Self::limits_json(&runtime.limits));
         object.extend(members);
         object.insert("history".into(), history);
         object.insert("exporter".into(), exporter);
@@ -1031,7 +1068,12 @@ impl Collector {
     }
 
     /// The state-derived snapshot members, computed under one lock.
-    fn snapshot_state(&self, state: &State, key_filter: Option<&str>) -> Map<String, Value> {
+    fn snapshot_state(
+        &self,
+        state: &State,
+        runtime: &CollectorRuntime,
+        key_filter: Option<&str>,
+    ) -> Map<String, Value> {
         let in_scope = |key: &Option<String>| match key_filter {
             Some(wanted) => key.as_deref() == Some(wanted),
             None => true,
@@ -1197,7 +1239,7 @@ impl Collector {
         );
         object.insert(
             "sources".into(),
-            json!(self.known_sources.iter().collect::<Vec<_>>()),
+            json!(runtime.known_sources.iter().collect::<Vec<_>>()),
         );
         if key_filter.is_none() {
             let table_lock = self.history.workspaces();
@@ -1225,17 +1267,17 @@ impl Collector {
         object
     }
 
-    fn limits_json(&self) -> Value {
+    fn limits_json(limits: &Limits) -> Value {
         json!({
-            "maxSessions": self.limits.max_sessions,
-            "maxPendingStarts": self.limits.max_pending_starts,
-            "maxConnections": self.limits.max_connections,
-            "memoryMax": self.limits.memory_max,
-            "memorySwapMax": self.limits.memory_swap_max,
-            "tasksMax": self.limits.tasks_max,
-            "startTimeoutMs": self.limits.start_timeout.as_millis() as u64,
-            "turnTimeoutMs": self.limits.turn_timeout.as_millis() as u64,
-            "permissionTimeoutMs": self.limits.permission_timeout.as_millis() as u64,
+            "maxSessions": limits.max_sessions,
+            "maxPendingStarts": limits.max_pending_starts,
+            "maxConnections": limits.max_connections,
+            "memoryMax": limits.memory_max,
+            "memorySwapMax": limits.memory_swap_max,
+            "tasksMax": limits.tasks_max,
+            "startTimeoutMs": limits.start_timeout.as_millis() as u64,
+            "turnTimeoutMs": limits.turn_timeout.as_millis() as u64,
+            "permissionTimeoutMs": limits.permission_timeout.as_millis() as u64,
         })
     }
 
@@ -1713,69 +1755,35 @@ fn partition_of(key: &Option<String>) -> history::Partition {
     }
 }
 
-/// The minute body of one bucket, with its traffic keys merged in. Traffic
-/// always lands in the plain `(key, source)` bucket, so labeled buckets
-/// carry none; sparse pairs redirected past [`MINUTE_TUPLES`] merge into
-/// the one overflow bucket instead.
-#[allow(clippy::too_many_arguments)]
-fn bucket_body(
-    key: &Option<String>,
-    source: &Option<String>,
-    agent: &Option<String>,
-    controller: &Option<String>,
-    overflow: bool,
-    aggregate: Option<&Aggregate>,
-    traffic: &BTreeMap<TrafficKey, Traffic>,
-    redirected: &BTreeSet<GroupKey>,
-) -> history::MinuteBody {
+/// The minute body of one admitted bucket, combining its aggregate counters
+/// and any ACP/IPC traffic recorded under the exact same bucket key.
+fn bucket_body(bucket: &MinuteKey, aggregate: &Aggregate) -> history::MinuteBody {
+    let (_, source, agent, controller, overflow) = bucket;
     let mut body = history::MinuteBody {
         source: source.clone(),
         agent: agent.clone(),
         controller: controller.clone(),
-        overflow,
+        overflow: *overflow,
+        turns: aggregate.turns,
+        cold: aggregate.cold.clone(),
+        first_answer: aggregate.first_answer.clone(),
+        turn: aggregate.turn.clone(),
+        permission: aggregate.permission.clone(),
+        rejections: aggregate.rejections,
+        backpressure: aggregate.backpressure,
+        tools: aggregate.tools.clone(),
+        decisions: aggregate.decisions,
+        prompt_bytes: aggregate.prompt_bytes,
+        answer_bytes: aggregate.answer_bytes,
+        workers_started: aggregate.workers_started,
+        workers_closed: aggregate.workers_closed,
+        coverage_labels: aggregate.coverage_labels,
+        coverage_tools: aggregate.coverage_tools,
+        traffic: aggregate.traffic,
         ..Default::default()
     };
-    if let Some(aggregate) = aggregate {
-        body.turns = aggregate.turns;
-        for (outcome, count) in &aggregate.outcomes {
-            body.outcomes.insert((*outcome).to_owned(), *count);
-        }
-        body.cold = aggregate.cold.clone();
-        body.first_answer = aggregate.first_answer.clone();
-        body.turn = aggregate.turn.clone();
-        body.permission = aggregate.permission.clone();
-        body.rejections = aggregate.rejections;
-        body.backpressure = aggregate.backpressure;
-        body.tools = aggregate.tools.clone();
-        body.decisions = aggregate.decisions;
-        body.prompt_bytes = aggregate.prompt_bytes;
-        body.answer_bytes = aggregate.answer_bytes;
-        body.workers_started = aggregate.workers_started;
-        body.workers_closed = aggregate.workers_closed;
-        body.coverage_labels = aggregate.coverage_labels;
-        body.coverage_tools = aggregate.coverage_tools;
-    }
-    if agent.is_none() && controller.is_none() {
-        for (entry, amount) in traffic {
-            let takes = if overflow {
-                entry.key == *key && redirected.contains(&(entry.key.clone(), entry.source.clone()))
-            } else {
-                entry.key == *key && entry.source == *source
-            };
-            if !takes {
-                continue;
-            }
-            let link = match entry.link {
-                Link::Ipc => &mut body.traffic.ipc,
-                Link::Acp => &mut body.traffic.acp,
-            };
-            let dir = match entry.way {
-                Way::In => &mut link.inbound,
-                Way::Out => &mut link.outbound,
-            };
-            dir.bytes += amount.bytes;
-            dir.frames += amount.frames;
-        }
+    for (outcome, count) in &aggregate.outcomes {
+        body.outcomes.insert((*outcome).to_owned(), *count);
     }
     body
 }
@@ -1809,93 +1817,22 @@ fn minute_body_is_zero(body: &history::MinuteBody) -> bool {
 fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
     let mut heartbeat = history::MinuteBody::default();
     let mut records = Vec::new();
-    let covered: BTreeSet<GroupKey> = state
-        .minute_groups
-        .keys()
-        .filter(|bucket| bucket.2.is_none() && bucket.3.is_none() && !bucket.4)
-        .map(|bucket| (bucket.0.clone(), bucket.1.clone()))
-        .collect();
-    // Sparse traffic pairs count against the same labeled-tuple cap:
-    // pairs past it merge their bytes into the one overflow bucket and
-    // coverage records the redirect.
-    let mut plain_pairs: BTreeSet<GroupKey> = BTreeSet::new();
-    let mut redirected: BTreeSet<GroupKey> = BTreeSet::new();
-    let traffic_pairs: BTreeSet<GroupKey> = state
-        .minute_traffic
-        .keys()
-        .map(|entry| (entry.key.clone(), entry.source.clone()))
-        .collect();
-    for pair in traffic_pairs {
-        if covered.contains(&pair) {
-            continue;
-        }
-        let Some(key) = pair.0.clone() else {
-            plain_pairs.insert(pair);
-            continue;
-        };
-        let tuple: LabelTuple = (pair.1.clone(), None, None);
-        let tuples = state.minute_tuples.entry(key).or_default();
-        if tuples.contains(&tuple) || tuples.len() < MINUTE_TUPLES {
-            tuples.insert(tuple);
-            plain_pairs.insert(pair);
-        } else {
-            state.coverage.labels += 1;
-            state
-                .minute_groups
-                .entry((pair.0.clone(), None, None, None, true))
-                .or_default()
-                .coverage_labels += 1;
-            redirected.insert(pair);
-        }
-    }
     for (bucket, aggregate) in &state.minute_groups {
-        let (key, source, agent, controller, overflow) = bucket;
-        let body = bucket_body(
-            key,
-            source,
-            agent,
-            controller,
-            *overflow,
-            Some(aggregate),
-            &state.minute_traffic,
-            &redirected,
-        );
+        let body = bucket_body(bucket, aggregate);
         heartbeat.merge(&body);
+        let (key, source, agent, controller, _) = bucket;
         if key.is_some() && !minute_body_is_zero(&body) {
             records.push(history::Record::Minute {
                 minute,
                 partition: partition_of(key),
                 body: Box::new(body),
             });
-        } else if key.is_none() && source.is_some() && !minute_body_is_zero(&body) {
+        } else if key.is_none()
+            && (source.is_some() || agent.is_some() || controller.is_some())
+            && !minute_body_is_zero(&body)
+        {
             // Exact filters never read the heartbeat, so the labels it
             // sums persist beside it as their own daemon records.
-            records.push(history::Record::Minute {
-                minute,
-                partition: history::Partition::Daemon,
-                body: Box::new(body),
-            });
-        }
-    }
-    for pair in &plain_pairs {
-        let body = bucket_body(
-            &pair.0,
-            &pair.1,
-            &None,
-            &None,
-            false,
-            None,
-            &state.minute_traffic,
-            &redirected,
-        );
-        heartbeat.merge(&body);
-        if pair.0.is_some() && !minute_body_is_zero(&body) {
-            records.push(history::Record::Minute {
-                minute,
-                partition: partition_of(&pair.0),
-                body: Box::new(body),
-            });
-        } else if pair.0.is_none() && pair.1.is_some() && !minute_body_is_zero(&body) {
             records.push(history::Record::Minute {
                 minute,
                 partition: history::Partition::Daemon,
@@ -1912,9 +1849,7 @@ fn close_minute(state: &mut State, minute: u64) -> Vec<history::Record> {
         },
     );
     state.minute_groups.clear();
-    state.minute_traffic.clear();
     state.minute_tuples.clear();
-    state.minute_tools.clear();
     records
 }
 
@@ -2218,25 +2153,24 @@ fn group_update(
     update(state.groups.entry(group_key).or_default());
 }
 
-/// Applies one labeled sample to the cumulative group and to its minute
-/// bucket. A workspace sample whose label tuple is new past
-/// [`MINUTE_TUPLES`] lands in the reserved overflow bucket instead and
-/// coverage records the redirect.
-fn minute_update(
+/// Admits one labeled tuple into the open minute's per-workspace budget.
+/// Past [`MINUTE_TUPLES`] distinct tuples in a workspace-minute, the sample
+/// redirects to the shared overflow bucket and increments `coverage.labels`
+/// once.
+fn admit_minute_bucket(
     state: &mut State,
     key: &Option<String>,
     source: &Option<String>,
     agent: Option<&str>,
     controller: Option<&str>,
-    update: impl Fn(&mut Aggregate),
-) {
+) -> MinuteKey {
     let tuple: LabelTuple = (
         source.clone(),
         agent.map(str::to_owned),
         controller.map(str::to_owned),
     );
-    let bucket = match key {
-        None => (None, tuple.0, None, None, false),
+    match key {
+        None => (None, tuple.0, tuple.1, tuple.2, false),
         Some(key) => {
             let tuples = state.minute_tuples.entry(key.clone()).or_default();
             if tuples.contains(&tuple) || tuples.len() < MINUTE_TUPLES {
@@ -2252,7 +2186,47 @@ fn minute_update(
                 (Some(key.clone()), None, None, None, true)
             }
         }
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_minute_traffic(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    link: Link,
+    way: Way,
+    amount: Traffic,
+) {
+    minute_update(state, key, source, agent, controller, |group| {
+        let target_link = match link {
+            Link::Ipc => &mut group.traffic.ipc,
+            Link::Acp => &mut group.traffic.acp,
+        };
+        let target_dir = match way {
+            Way::In => &mut target_link.inbound,
+            Way::Out => &mut target_link.outbound,
+        };
+        target_dir.bytes += amount.bytes;
+        target_dir.frames += amount.frames;
+    });
+}
+
+/// Applies one labeled sample to the cumulative group and to its minute
+/// bucket. A workspace sample whose label tuple is new past
+/// [`MINUTE_TUPLES`] lands in the reserved overflow bucket instead and
+/// coverage records the redirect.
+fn minute_update(
+    state: &mut State,
+    key: &Option<String>,
+    source: &Option<String>,
+    agent: Option<&str>,
+    controller: Option<&str>,
+    update: impl Fn(&mut Aggregate),
+) {
+    let bucket = admit_minute_bucket(state, key, source, agent, controller);
     update(state.minute_groups.entry(bucket).or_default());
 }
 
@@ -2322,9 +2296,10 @@ impl Observer for Collector {
                     controller,
                     agent,
                 } => {
+                    let runtime = self.runtime();
                     let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
                     let key = attribute(&mut state, Some(workspace_key(&canonical)));
-                    let source = self
+                    let source = runtime
                         .known_sources
                         .contains(source.as_str())
                         .then_some(source);
@@ -2358,6 +2333,7 @@ impl Observer for Collector {
                             traffic_in: Traffic::default(),
                             traffic_out: Traffic::default(),
                             resource: ResourceState::default(),
+                            runtime,
                         },
                     );
                     sample_update(
@@ -2404,10 +2380,11 @@ impl Observer for Collector {
                     if let Some(entry) = state.workers.get_mut(&worker) {
                         entry.state = WorkerState::Idle;
                         let origin = source.as_deref().unwrap_or("");
+                        let approval = &entry.runtime.approval;
                         let approved = |slot: IdentitySlot, label: &Option<String>| {
                             label
                                 .clone()
-                                .filter(|name| self.approval.allows_label(origin, slot, name))
+                                .filter(|name| approval.allows_label(origin, slot, name))
                         };
                         entry.model = approved(IdentitySlot::Model, &identity.model);
                         entry.role = approved(IdentitySlot::Role, &identity.role);
@@ -2567,43 +2544,52 @@ impl Observer for Collector {
                     status,
                 } => {
                     let (workspace, source, agent, controller) = worker_context(&state, worker);
-                    if let Some(entry) = state.workers.get_mut(&worker) {
-                        if matches!(status, ToolStatus::Completed | ToolStatus::Failed)
-                            && key != 0
-                            && entry.active_turn == Some(turn)
-                            && entry.turn_tools.len() < TURN_TOOL_KEYS
-                            && entry.turn_tools.insert(key)
-                        {
-                            let name =
-                                format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
-                            *entry.tools.entry(name).or_default() += 1;
-                        }
-                    }
-                    if status != ToolStatus::Pending {
-                        if key == 0 {
-                            sample_update(
-                                &mut state,
-                                &workspace,
-                                &source,
-                                agent.as_deref(),
-                                controller.as_deref(),
-                                |group| {
-                                    group.coverage_tools += 1;
-                                },
-                            );
-                        } else if state.minute_tools.insert((worker, turn, key)) {
-                            let name =
-                                format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
-                            sample_update(
-                                &mut state,
-                                &workspace,
-                                &source,
-                                agent.as_deref(),
-                                controller.as_deref(),
-                                |group| {
-                                    *group.tools.entry(name.clone()).or_default() += 1;
-                                },
-                            );
+                    if matches!(status, ToolStatus::Completed | ToolStatus::Failed) {
+                        let count_decision = state.workers.get_mut(&worker).and_then(|entry| {
+                            if entry.active_turn != Some(turn) {
+                                return None;
+                            }
+                            if key == 0 {
+                                Some(true)
+                            } else if entry.turn_tools.len() < TURN_TOOL_KEYS
+                                && entry.turn_tools.insert(key)
+                            {
+                                let name =
+                                    format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                                *entry.tools.entry(name.clone()).or_default() += 1;
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        });
+                        match count_decision {
+                            Some(true) => {
+                                sample_update(
+                                    &mut state,
+                                    &workspace,
+                                    &source,
+                                    agent.as_deref(),
+                                    controller.as_deref(),
+                                    |group| {
+                                        group.coverage_tools += 1;
+                                    },
+                                );
+                            }
+                            Some(false) => {
+                                let name =
+                                    format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                                sample_update(
+                                    &mut state,
+                                    &workspace,
+                                    &source,
+                                    agent.as_deref(),
+                                    controller.as_deref(),
+                                    |group| {
+                                        *group.tools.entry(name.clone()).or_default() += 1;
+                                    },
+                                );
+                            }
+                            None => {}
                         }
                     }
                     let mut value = observation_base(
@@ -2770,13 +2756,14 @@ impl Observer for Collector {
                     elapsed,
                 } => {
                     let (key, source, agent, controller) = worker_context(&state, worker);
+                    let limits = self.runtime().limits.clone();
                     let limit = match phase {
-                        DeadlinePhase::Startup => self.limits.start_timeout,
-                        DeadlinePhase::Turn => self.limits.turn_timeout,
-                        DeadlinePhase::Permission => self.limits.permission_timeout,
+                        DeadlinePhase::Startup => limits.start_timeout,
+                        DeadlinePhase::Turn => limits.turn_timeout,
+                        DeadlinePhase::Permission => limits.permission_timeout,
                     };
                     detections.push((
-                        detect::deadline(phase, elapsed, &self.limits, worker),
+                        detect::deadline(phase, elapsed, &limits, worker),
                         key.clone(),
                         source.clone(),
                         agent.clone(),
@@ -2805,38 +2792,48 @@ impl Observer for Collector {
                     bytes,
                     frames,
                 } => {
-                    let context = state
-                        .workers
-                        .get_mut(&worker)
-                        .map(|entry| {
-                            let slot = match direction {
-                                Direction::In => &mut entry.traffic_in,
-                                Direction::Out => &mut entry.traffic_out,
-                            };
-                            slot.bytes += bytes;
-                            slot.frames += frames;
-                            (entry.key.clone(), entry.source.clone(), entry.op)
-                        });
-                    if let Some((key, source, op)) = context {
+                    let context = state.workers.get_mut(&worker).map(|entry| {
+                        let slot = match direction {
+                            Direction::In => &mut entry.traffic_in,
+                            Direction::Out => &mut entry.traffic_out,
+                        };
+                        slot.bytes += bytes;
+                        slot.frames += frames;
+                        (
+                            entry.key.clone(),
+                            entry.source.clone(),
+                            entry.agent.clone(),
+                            entry.controller.clone(),
+                            entry.op,
+                        )
+                    });
+                    if let Some((key, source, agent, controller, op)) = context {
                         let way = match direction {
                             Direction::In => Way::In,
                             Direction::Out => Way::Out,
                         };
                         let key = attribute(&mut state, key);
                         let traffic_key = TrafficKey {
-                            key,
-                            source,
+                            key: key.clone(),
+                            source: source.clone(),
                             op,
                             link: Link::Acp,
                             way,
                         };
                         let amount = Traffic { bytes, frames };
-                        let cumulative = state.traffic.entry(traffic_key.clone()).or_default();
+                        let cumulative = state.traffic.entry(traffic_key).or_default();
                         cumulative.bytes += amount.bytes;
                         cumulative.frames += amount.frames;
-                        let minute = state.minute_traffic.entry(traffic_key).or_default();
-                        minute.bytes += amount.bytes;
-                        minute.frames += amount.frames;
+                        record_minute_traffic(
+                            &mut state,
+                            &key,
+                            &source,
+                            agent.as_deref(),
+                            controller.as_deref(),
+                            Link::Acp,
+                            way,
+                            amount,
+                        );
                     }
                 }
                 Fact::Fallback {
@@ -3240,6 +3237,8 @@ mod tests {
             Operation::Spawn,
             Some(&key),
             Some("peer"),
+            None,
+            None,
             Traffic {
                 bytes: 100,
                 frames: 1,
@@ -3251,6 +3250,8 @@ mod tests {
             Operation::Spawn,
             Some(&key),
             Some("peer"),
+            None,
+            None,
             Traffic {
                 bytes: 10,
                 frames: 1,
@@ -3262,6 +3263,8 @@ mod tests {
             Operation::Send,
             Some(&key),
             Some("peer"),
+            None,
+            None,
             Traffic {
                 bytes: 50,
                 frames: 2,
@@ -3271,6 +3274,8 @@ mod tests {
             Link::Ipc,
             Way::In,
             Operation::Status,
+            None,
+            None,
             None,
             None,
             Traffic {
@@ -3329,6 +3334,8 @@ mod tests {
             Operation::Spawn,
             Some(&key),
             Some("bin/acp"),
+            None,
+            None,
             Traffic {
                 bytes: 90,
                 frames: 3,
@@ -3421,6 +3428,8 @@ mod tests {
             Operation::Spawn,
             Some(&key),
             Some("peer"),
+            None,
+            None,
             Traffic {
                 bytes: 100,
                 frames: 1,
@@ -4287,14 +4296,14 @@ mod tests {
             (None, Some("peer".to_owned()), None, None, false),
             unattributed,
         );
-        state.minute_traffic.insert(
-            TrafficKey {
-                key: None,
-                source: None,
-                op: Operation::Status,
-                link: Link::Ipc,
-                way: Way::In,
-            },
+        record_minute_traffic(
+            &mut state,
+            &None,
+            &None,
+            None,
+            None,
+            Link::Ipc,
+            Way::In,
             Traffic {
                 bytes: 5,
                 frames: 1,
@@ -4802,28 +4811,28 @@ mod tests {
             );
         }
         for source in ["sparse-a", "sparse-b"] {
-            state.minute_traffic.insert(
-                TrafficKey {
-                    key: key.clone(),
-                    source: Some(source.into()),
-                    op: Operation::Status,
-                    link: Link::Ipc,
-                    way: Way::In,
-                },
+            record_minute_traffic(
+                &mut state,
+                &key,
+                &Some(source.into()),
+                None,
+                None,
+                Link::Ipc,
+                Way::In,
                 Traffic {
                     bytes: 100,
                     frames: 2,
                 },
             );
         }
-        state.minute_traffic.insert(
-            TrafficKey {
-                key: key.clone(),
-                source: Some("s0".into()),
-                op: Operation::Status,
-                link: Link::Ipc,
-                way: Way::In,
-            },
+        record_minute_traffic(
+            &mut state,
+            &key,
+            &Some("s0".into()),
+            None,
+            None,
+            Link::Ipc,
+            Way::In,
             Traffic {
                 bytes: 7,
                 frames: 1,
@@ -5080,6 +5089,481 @@ mod tests {
             safe["scope"]["label"],
             json!("*"),
             "the real generation keeps its sentinel: {safe}"
+        );
+    }
+
+    #[test]
+    fn collector_reload_updates_sources_limits_and_preserves_existing_worker_approval() {
+        let history = history::History::spawn(None, 0);
+        let collector = Collector::start(
+            Telemetry::default(),
+            Limits::default(),
+            history,
+            BTreeSet::from(["peer".to_owned()]),
+            None,
+            0,
+            IdentityApproval::default(),
+        )
+        .expect("collector starts");
+        let (dir, _key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical.clone(),
+            controller: Some("zcode".into()),
+            agent: Some("coder".into()),
+        });
+        let reg_dir = tempfile::tempdir().expect("tempdir");
+        let reg_path = reg_dir.path().join("registry.toml");
+        std::fs::write(
+            &reg_path,
+            concat!(
+                "[sources.fx]\n",
+                "command = \"fx\"\n",
+                "[[agent]]\n",
+                "name = \"coder\"\n",
+                "description = \"Coder.\"\n",
+                "[[agent.bind]]\n",
+                "source = \"fx\"\n",
+                "set = [{ id = \"model\", value = \"glm-5\" }]\n",
+            ),
+        )
+        .expect("registry writes");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            reg_dir.path().metadata().expect("stat").uid()
+        };
+        let reg = session::registry::Registry::load(&reg_path, uid).expect("registry loads");
+        let next_limits = Limits {
+            max_sessions: 42,
+            ..Limits::default()
+        };
+        collector.reload(
+            BTreeSet::from(["peer".to_owned(), "fx".to_owned()]),
+            IdentityApproval::from_registry(&reg),
+            next_limits,
+            None,
+        );
+        // Existing worker keeps its starting approval (empty), so fx/glm-5 is not approved for worker 1.
+        collector.fact(Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(10),
+            identity: WorkerIdentity {
+                model: Some("glm-5".into()),
+                ..WorkerIdentity::default()
+            },
+            read_only: false,
+        });
+        // New worker started after reload sees the new source and approval.
+        collector.fact(Fact::Starting {
+            worker: 2,
+            source: "fx".into(),
+            workspace: canonical,
+            controller: Some("zcode".into()),
+            agent: Some("coder".into()),
+        });
+        collector.fact(Fact::Ready {
+            worker: 2,
+            elapsed: Duration::from_millis(10),
+            identity: WorkerIdentity {
+                model: Some("glm-5".into()),
+                ..WorkerIdentity::default()
+            },
+            read_only: false,
+        });
+        let snap = collector.snapshot(&Scope::Daemon);
+        assert_eq!(snap["sources"], json!(["fx", "peer"]));
+        assert_eq!(snap["limits"]["maxSessions"], json!(42));
+        let workers = snap["workers"].as_array().expect("workers");
+        let w1 = workers.iter().find(|w| w["id"] == 1).unwrap();
+        let w2 = workers.iter().find(|w| w["id"] == 2).unwrap();
+        assert_eq!(w1["model"], Value::Null);
+        assert_eq!(w2["source"], json!("fx"));
+        assert_eq!(w2["model"], json!("glm-5"));
+        assert_eq!(snap["limits"].as_object().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn minute_tools_count_terminal_outcomes_only_and_dedupe_across_rollover() {
+        let collector = noop_collector();
+        let (dir, _key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: Some("zcode".into()),
+            agent: Some("coder".into()),
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 1,
+            warm: false,
+            prompt_bytes: 0,
+        });
+        // Repeated in_progress updates must not consume the minute slot.
+        for _ in 0..3 {
+            collector.fact(Fact::ToolCall {
+                worker: 1,
+                turn: 1,
+                key: 1,
+                kind: ToolKind::Execute,
+                status: ToolStatus::Other,
+            });
+        }
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 1,
+            kind: ToolKind::Execute,
+            status: ToolStatus::Completed,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 0,
+            kind: ToolKind::Read,
+            status: ToolStatus::Failed,
+        });
+        // Stale turn is ignored.
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 99,
+            key: 2,
+            kind: ToolKind::Edit,
+            status: ToolStatus::Failed,
+        });
+        let records = close_minute(&mut lock(&collector.state), 100);
+        let ws = records
+            .iter()
+            .find_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Workspace(_),
+                    body,
+                    ..
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .expect("workspace record");
+        assert_eq!(ws.tools.get("execute.completed"), Some(&1));
+        assert_eq!(ws.tools.get("execute.other"), None);
+        assert_eq!(ws.tools.get("edit.failed"), None);
+        assert_eq!(ws.coverage_tools, 1);
+
+        // Duplicate terminal after rollover adds nothing.
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 1,
+            key: 1,
+            kind: ToolKind::Execute,
+            status: ToolStatus::Completed,
+        });
+        let after = close_minute(&mut lock(&collector.state), 101);
+        let hb = after
+            .iter()
+            .find_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Daemon,
+                    body,
+                    ..
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(hb.tools.is_empty());
+
+        // Next turn may reuse key 1.
+        collector.fact(Fact::TurnEnded {
+            worker: 1,
+            turn: 1,
+            elapsed: Duration::from_millis(5),
+            permissions: Duration::ZERO,
+            outcome: Outcome::EndTurn,
+            answer_bytes: 0,
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 2,
+            warm: true,
+            prompt_bytes: 0,
+        });
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 2,
+            key: 1,
+            kind: ToolKind::Read,
+            status: ToolStatus::Failed,
+        });
+        let reused = close_minute(&mut lock(&collector.state), 102);
+        let ws2 = reused
+            .iter()
+            .find_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Workspace(_),
+                    body,
+                    ..
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(ws2.tools.get("read.failed"), Some(&1));
+    }
+
+    #[test]
+    fn labeled_traffic_combines_acp_and_ipc_without_double_counting_and_respects_overflow() {
+        let collector = noop_collector();
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: Some("zcode".into()),
+            agent: Some("coder".into()),
+        });
+        collector.fact(Fact::Transfer {
+            worker: 1,
+            direction: Direction::In,
+            bytes: 120,
+            frames: 2,
+        });
+        collector.traffic(
+            Link::Ipc,
+            Way::Out,
+            Operation::Send,
+            Some(&key),
+            Some("peer"),
+            Some("coder"),
+            Some("zcode"),
+            Traffic {
+                bytes: 80,
+                frames: 1,
+            },
+        );
+        // Partial write with frames == 0 retains bytes.
+        collector.traffic(
+            Link::Ipc,
+            Way::Out,
+            Operation::Send,
+            Some(&key),
+            Some("peer"),
+            Some("coder"),
+            Some("zcode"),
+            Traffic {
+                bytes: 15,
+                frames: 0,
+            },
+        );
+        let minute = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs()
+            / 60
+            - 2;
+        let records = close_minute(&mut lock(&collector.state), minute);
+        let ws_records: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Workspace(_),
+                    body,
+                    ..
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ws_records.len(), 1, "one combined minute record");
+        let ws = ws_records[0];
+        assert_eq!(ws.agent.as_deref(), Some("coder"));
+        assert_eq!(ws.controller.as_deref(), Some("zcode"));
+        assert_eq!(ws.traffic.acp.inbound.bytes, 120);
+        assert_eq!(ws.traffic.acp.inbound.frames, 2);
+        assert_eq!(ws.traffic.ipc.outbound.bytes, 95);
+        assert_eq!(ws.traffic.ipc.outbound.frames, 1);
+
+        let hb = records
+            .iter()
+            .find_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Daemon,
+                    body,
+                    ..
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hb.traffic.acp.inbound.bytes, 120);
+        assert_eq!(hb.traffic.ipc.outbound.bytes, 95);
+        assert_eq!(hb.traffic.ipc.outbound.frames, 1);
+
+        // Persist records into History and verify agent/controller filters
+        // and unfiltered totals match without double-counting, while overflow
+        // records stay excluded from exact-label queries.
+        use std::os::unix::fs::MetadataExt;
+        let hist_dir = tempfile::tempdir().expect("temp history dir");
+        let uid = std::fs::metadata(hist_dir.path()).expect("stat").uid();
+        let hist = history::History::spawn(Some(hist_dir.path().join("telemetry")), uid);
+        for record in records {
+            assert!(hist.submit(record));
+        }
+
+        // 64th tuple routes straight into overflow once.
+        let mut state = State::default();
+        let wkey = Some(key.clone());
+        for i in 0..MINUTE_TUPLES {
+            record_minute_traffic(
+                &mut state,
+                &wkey,
+                &Some(format!("s{i}")),
+                Some("coder"),
+                Some("zcode"),
+                Link::Ipc,
+                Way::In,
+                Traffic {
+                    bytes: 1,
+                    frames: 1,
+                },
+            );
+        }
+        record_minute_traffic(
+            &mut state,
+            &wkey,
+            &Some("overflow-src".into()),
+            Some("coder"),
+            Some("zcode"),
+            Link::Ipc,
+            Way::In,
+            Traffic {
+                bytes: 50,
+                frames: 1,
+            },
+        );
+        assert_eq!(state.coverage.labels, 1);
+        let overflow_records = close_minute(&mut state, minute + 1);
+        let ov = overflow_records
+            .iter()
+            .find_map(|r| match r {
+                history::Record::Minute {
+                    partition: history::Partition::Workspace(_),
+                    body,
+                    ..
+                } if body.overflow => Some(body.as_ref()),
+                _ => None,
+            })
+            .expect("overflow bucket");
+        assert_eq!(ov.traffic.ipc.inbound.bytes, 50);
+        assert_eq!(ov.coverage_labels, 1);
+        for record in overflow_records {
+            assert!(hist.submit(record));
+        }
+
+        let by_agent = hist
+            .query(history::Query::First {
+                partition: history::Partition::Daemon,
+                source: None,
+                agent: Some("coder".into()),
+                controller: None,
+                from: Some(minute),
+                to: Some(minute + 2),
+                limit: Some(10),
+            })
+            .expect("agent query");
+        let agent_row = by_agent
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                history::Row::Data {
+                    minute: m, body, ..
+                } if *m == minute => Some(body),
+                _ => None,
+            })
+            .expect("agent row");
+        assert_eq!(agent_row.traffic.acp.inbound.bytes, 120);
+        assert_eq!(agent_row.traffic.acp.inbound.frames, 2);
+        assert_eq!(agent_row.traffic.ipc.outbound.bytes, 95);
+        assert_eq!(agent_row.traffic.ipc.outbound.frames, 1);
+        let ov_agent_row = by_agent
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                history::Row::Data {
+                    minute: m, body, ..
+                } if *m == minute + 1 => Some(body),
+                _ => None,
+            })
+            .expect("overflow minute agent row");
+        assert_eq!(
+            ov_agent_row.traffic.ipc.inbound.bytes, MINUTE_TUPLES as u64,
+            "exact agent filter must exclude overflow bucket bytes"
+        );
+
+        let by_ctrl = hist
+            .query(history::Query::First {
+                partition: history::Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: Some("zcode".into()),
+                from: Some(minute),
+                to: Some(minute + 2),
+                limit: Some(10),
+            })
+            .expect("controller query");
+        let ctrl_row = by_ctrl
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                history::Row::Data {
+                    minute: m, body, ..
+                } if *m == minute => Some(body),
+                _ => None,
+            })
+            .expect("controller row");
+        assert_eq!(ctrl_row.traffic.acp.inbound.bytes, 120);
+        assert_eq!(ctrl_row.traffic.ipc.outbound.bytes, 95);
+
+        let all = hist
+            .query(history::Query::First {
+                partition: history::Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(minute),
+                to: Some(minute + 2),
+                limit: Some(10),
+            })
+            .expect("unfiltered query");
+        let all_m0 = all
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                history::Row::Data {
+                    minute: m, body, ..
+                } if *m == minute => Some(body),
+                _ => None,
+            })
+            .expect("unfiltered minute 0");
+        assert_eq!(all_m0.traffic.acp.inbound.bytes, 120);
+        assert_eq!(all_m0.traffic.ipc.outbound.bytes, 95);
+        let all_m1 = all
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                history::Row::Data {
+                    minute: m, body, ..
+                } if *m == minute + 1 => Some(body),
+                _ => None,
+            })
+            .expect("unfiltered minute 1");
+        assert_eq!(
+            all_m1.traffic.ipc.inbound.bytes,
+            MINUTE_TUPLES as u64 + 50,
+            "unfiltered heartbeat counts labeled + overflow exactly once"
         );
     }
 }

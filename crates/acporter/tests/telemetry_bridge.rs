@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +43,7 @@ struct Fake {
     _dir: tempfile::TempDir,
     requests: Arc<Mutex<Vec<Value>>>,
     connections: Arc<Mutex<usize>>,
+    streams: Arc<Mutex<Vec<UnixStream>>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -49,6 +51,9 @@ struct Fake {
 impl Drop for Fake {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        for stream in self.streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -83,18 +88,24 @@ fn fake_daemon(script: Vec<(&'static str, Scripted)>) -> Fake {
     let queue = Arc::new(Mutex::new(queue));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let connections = Arc::new(Mutex::new(0usize));
+    let streams: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let server_stop = Arc::clone(&stop);
     let server_requests = Arc::clone(&requests);
     let server_connections = Arc::clone(&connections);
+    let server_streams = Arc::clone(&streams);
     let handle = thread::spawn(move || {
+        let mut workers = Vec::new();
         while !server_stop.load(Ordering::Relaxed) {
             match listener.accept() {
-                // One thread per connection, so several one-shot CLI
-                // reads are served and the stop check keeps running.
                 Ok((stream, _)) => {
                     *server_connections.lock().unwrap() += 1;
-                    serve(stream, Arc::clone(&queue), Arc::clone(&server_requests));
+                    if let Ok(cloned) = stream.try_clone() {
+                        server_streams.lock().unwrap().push(cloned);
+                    }
+                    let queue = Arc::clone(&queue);
+                    let reqs = Arc::clone(&server_requests);
+                    workers.push(thread::spawn(move || serve(stream, queue, reqs)));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -102,11 +113,18 @@ fn fake_daemon(script: Vec<(&'static str, Scripted)>) -> Fake {
                 Err(_) => break,
             }
         }
+        for stream in server_streams.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
     });
     Fake {
         _dir: dir,
         requests,
         connections,
+        streams,
         stop,
         handle: Some(handle),
     }
@@ -626,7 +644,7 @@ fn tool_calls_map_to_one_scoped_daemon_frame() {
         "the default from is one hour before the explicit to"
     );
     assert_eq!(requests[4]["to"], json!(5_000_000_000u64));
-    assert_eq!(fake.connections(), 5, "one connection per call, no reuse");
+    assert_eq!(fake.connections(), 1, "one persistent connection reused");
     drop(bridge);
     drop(fake);
 }
@@ -947,7 +965,7 @@ fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
         "the continuation carries no window: {:?}",
         requests[1]
     );
-    assert_eq!(fake.connections(), 2, "one connection per page");
+    assert_eq!(fake.connections(), 1, "one persistent connection reused across pages");
 
     // Both pages traverse without duplication.
     let mut seqs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -1029,4 +1047,162 @@ fn oversized_ids_are_refused_with_null_before_any_contact() {
     assert_eq!(fake.connections(), 1, "refusals never connect");
     drop(bridge);
     drop(fake);
+}
+
+#[test]
+fn reconnects_once_on_cursor_free_disconnect_and_never_replays_cursor() {
+    let dir = private_dir();
+    let sock = dir.path().join("acporter.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_conns = Arc::clone(&connections);
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let server_reqs = Arc::clone(&requests);
+    let server = thread::spawn(move || {
+        // Connection 1: answer first call, then close before second call's reply.
+        let (s1, _) = listener.accept().unwrap();
+        server_conns.fetch_add(1, Ordering::SeqCst);
+        let mut r1 = BufReader::new(&s1);
+        let mut w1 = BufWriter::new(&s1);
+        let mut line = String::new();
+        r1.read_line(&mut line).unwrap();
+        writeln!(w1, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#).unwrap();
+        w1.flush().unwrap();
+        line.clear();
+        r1.read_line(&mut line).unwrap();
+        let req1: Value = serde_json::from_str(line.trim()).unwrap();
+        server_reqs.lock().unwrap().push(req1.clone());
+        writeln!(w1, "{{\"id\":{},\"ok\":{{\"scope\":{{}}}}}}", req1["id"]).unwrap();
+        w1.flush().unwrap();
+        line.clear();
+        if r1.read_line(&mut line).unwrap() > 0 {
+            let req2: Value = serde_json::from_str(line.trim()).unwrap();
+            server_reqs.lock().unwrap().push(req2);
+        }
+        drop(r1);
+        drop(w1);
+        drop(s1);
+
+        // Connection 2: serves retry of cursor-free read, then answers fault,
+        // then drops on cursor continuation (must NOT trigger connection 3).
+        let (s2, _) = listener.accept().unwrap();
+        server_conns.fetch_add(1, Ordering::SeqCst);
+        let mut r2 = BufReader::new(&s2);
+        let mut w2 = BufWriter::new(&s2);
+        line.clear();
+        r2.read_line(&mut line).unwrap();
+        writeln!(w2, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#).unwrap();
+        w2.flush().unwrap();
+        line.clear();
+        r2.read_line(&mut line).unwrap();
+        let req3: Value = serde_json::from_str(line.trim()).unwrap();
+        server_reqs.lock().unwrap().push(req3.clone());
+        writeln!(w2, "{{\"id\":{},\"ok\":{{\"scope\":{{}}}}}}", req3["id"]).unwrap();
+        w2.flush().unwrap();
+        line.clear();
+        r2.read_line(&mut line).unwrap();
+        let req4: Value = serde_json::from_str(line.trim()).unwrap();
+        server_reqs.lock().unwrap().push(req4.clone());
+        writeln!(
+            w2,
+            "{{\"id\":{},\"error\":{{\"code\":\"invalid_workspace\",\"message\":\"no\"}}}}",
+            req4["id"]
+        )
+        .unwrap();
+        w2.flush().unwrap();
+        line.clear();
+        if r2.read_line(&mut line).unwrap() > 0 {
+            let req5: Value = serde_json::from_str(line.trim()).unwrap();
+            server_reqs.lock().unwrap().push(req5);
+        }
+        drop(r2);
+        drop(w2);
+        drop(s2);
+
+        // Connection 3: fresh independent call after lost continuation succeeds.
+        let (s3, _) = listener.accept().unwrap();
+        server_conns.fetch_add(1, Ordering::SeqCst);
+        let mut r3 = BufReader::new(&s3);
+        let mut w3 = BufWriter::new(&s3);
+        line.clear();
+        r3.read_line(&mut line).unwrap();
+        writeln!(w3, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#).unwrap();
+        w3.flush().unwrap();
+        line.clear();
+        r3.read_line(&mut line).unwrap();
+        let req6: Value = serde_json::from_str(line.trim()).unwrap();
+        server_reqs.lock().unwrap().push(req6.clone());
+        writeln!(w3, "{{\"id\":{},\"ok\":{{\"scope\":{{}}}}}}", req6["id"]).unwrap();
+        w3.flush().unwrap();
+    });
+
+    let mut bridge = start_bridge(dir.path());
+    let ok1 = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    assert_eq!(ok1["result"]["structuredContent"], json!({"scope": {}}));
+
+    let ok2 = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    assert_eq!(ok2["result"]["structuredContent"], json!({"scope": {}}));
+
+    let fault = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_history", "arguments": {"cwd": "/missing"}}),
+    );
+    assert_eq!(fault["error"]["data"]["code"], json!("invalid_workspace"));
+
+    let lost_cursor = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_events", "arguments": {"cursor": "single-use"}}),
+    );
+    assert_eq!(
+        lost_cursor["error"]["data"]["code"],
+        json!("daemon_unavailable")
+    );
+
+    let ok3 = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    assert_eq!(ok3["result"]["structuredContent"], json!({"scope": {}}));
+
+    drop(bridge);
+    server.join().unwrap();
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    let reqs = requests.lock().unwrap();
+    assert_eq!(
+        reqs.iter().filter(|r| r.get("cursor").is_some()).count(),
+        1,
+        "cursor continuation must never replay: {reqs:?}"
+    );
+}
+
+#[test]
+fn second_consecutive_disconnect_fails_without_third_attempt() {
+    let dir = private_dir();
+    let sock = dir.path().join("acporter.sock");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_conns = Arc::clone(&connections);
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            server_conns.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(&stream);
+            let mut writer = BufWriter::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writeln!(writer, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#).unwrap();
+            writer.flush().unwrap();
+            line.clear();
+            let _ = reader.read_line(&mut line);
+        }
+    });
+
+    let mut bridge = start_bridge(dir.path());
+    let failed = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    assert_eq!(failed["error"]["data"]["code"], json!("daemon_unavailable"));
+
+    drop(bridge);
+    server.join().unwrap();
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "cursor-free call retries once and stops after second disconnect"
+    );
 }

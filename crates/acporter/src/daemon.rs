@@ -75,6 +75,12 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         approval,
     )
     .map_err(|error| (1, format!("cannot start telemetry: {error}")))?;
+    collector.reload(
+        known_sources.clone(),
+        session::supervisor::IdentityApproval::from_registry(&registry),
+        limits.clone(),
+        controllers.clone(),
+    );
     let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
     let manager =
         Manager::connect(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
@@ -102,6 +108,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         uid,
         base_limits,
         supervisor,
+        reload_lock: Mutex::new(()),
+        publish_gate: RwLock::new(()),
         live: RwLock::new(Arc::new(LiveConfig {
             limits,
             catalog: unscoped,
@@ -321,6 +329,8 @@ struct Shared {
     uid: u32,
     base_limits: Limits,
     supervisor: Arc<Supervisor>,
+    reload_lock: Mutex<()>,
+    publish_gate: RwLock<()>,
     live: RwLock<Arc<LiveConfig>>,
     collector: Arc<Collector>,
     /// Spawn results written but not claimed yet, keyed by handle. The
@@ -333,33 +343,42 @@ struct Shared {
 
 impl Shared {
     fn live(&self) -> Arc<LiveConfig> {
+        let _gate = self.publish_gate.read().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Reloads the user registry and drop-ins off-lock, validates the catalog,
-    /// and atomically swaps live config for future spawns and queries. On error
-    /// the live configuration stays untouched.
+    /// and atomically swaps live config, supervisor, and collector together
+    /// for future spawns and queries. On error the live configuration stays
+    /// untouched.
     fn reload(&self) -> Result<Value, String> {
+        let _reloading = lock(&self.reload_lock);
         let registry = Registry::load_user(|name| std::env::var_os(name), self.uid)
             .map_err(|error| error.to_string())?;
         let unscoped = validated_catalog(&registry)?;
         let fleets = build_fleets(&registry);
         let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
         let controllers = registry.controllers().cloned();
+        let approval = session::supervisor::IdentityApproval::from_registry(&registry);
         let mut limits = self.base_limits.clone();
         limits.apply_registry(registry.limits(), registry.budgets());
         let agent_count = registry.agents().count();
         let source_count = known_sources.len();
         let fleet_count = fleets.len();
-        self.supervisor.reload(registry, limits.clone());
         let next = Arc::new(LiveConfig {
-            limits,
+            limits: limits.clone(),
             catalog: unscoped,
             fleets,
-            known_sources,
-            controllers,
+            known_sources: known_sources.clone(),
+            controllers: controllers.clone(),
         });
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
+        {
+            let _gate = self.publish_gate.write().unwrap_or_else(PoisonError::into_inner);
+            self.collector
+                .reload(known_sources, approval, limits.clone(), controllers);
+            self.supervisor.reload(registry, limits);
+            *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
+        }
         Ok(json!({
             "reloaded": true,
             "agents": agent_count,
@@ -499,6 +518,8 @@ enum Class {
         op: Operation,
         key: Option<String>,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
     },
 }
 
@@ -531,7 +552,7 @@ struct Op {
     kind: Kind,
     workspace: PathBuf,
     key: Option<String>,
-    source: Option<String>,
+    labels: Mutex<(Option<String>, Option<String>, Option<String>)>,
     /// The operation's cancellation token: the supervisor refuses its
     /// admission or ends exactly its own turn, so a cancel of one
     /// operation never lands on another.
@@ -574,12 +595,19 @@ struct Pending {
 }
 
 impl Op {
-    fn new(kind: Kind, workspace: PathBuf, key: Option<String>, source: Option<String>) -> Op {
+    fn new(
+        kind: Kind,
+        workspace: PathBuf,
+        key: Option<String>,
+        source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
+    ) -> Op {
         Op {
             kind,
             workspace,
             key,
-            source,
+            labels: Mutex::new((source, agent, controller)),
             token: Arc::new(TurnToken::new()),
             abort: AtomicBool::new(false),
             action: Mutex::new(None),
@@ -600,23 +628,19 @@ impl Op {
 
     /// The class the operation's frames count under.
     fn class(&self) -> Class {
-        match &self.kind {
-            Kind::Spawn { .. } => Class::Workload {
-                op: Operation::Spawn,
-                key: self.key.clone(),
-                source: self.source.clone(),
-            },
-            Kind::Send { .. } => Class::Workload {
-                op: Operation::Send,
-                key: self.key.clone(),
-                source: None,
-            },
-            Kind::Close { .. } => Class::Workload {
-                op: Operation::Close,
-                key: self.key.clone(),
-                source: None,
-            },
-            Kind::Observe => Class::Observation,
+        let op = match &self.kind {
+            Kind::Spawn { .. } => Operation::Spawn,
+            Kind::Send { .. } => Operation::Send,
+            Kind::Close { .. } => Operation::Close,
+            Kind::Observe => return Class::Observation,
+        };
+        let (source, agent, controller) = lock(&self.labels).clone();
+        Class::Workload {
+            op,
+            key: self.key.clone(),
+            source,
+            agent,
+            controller,
         }
     }
 }
@@ -770,6 +794,8 @@ impl Connection {
                         op: Operation::Claim,
                         key: self.workspace_key_of(Some(&cwd)),
                         source: None,
+                        agent: None,
+                        controller: None,
                     };
                     self.count_class(&class, bytes);
                     self.claim(id, cwd.as_str(), handle.as_str(), class);
@@ -797,6 +823,8 @@ impl Connection {
                 Operation::Unclassified,
                 None,
                 None,
+                None,
+                None,
                 Traffic { bytes, frames: 0 },
             );
         }
@@ -809,6 +837,8 @@ impl Connection {
             Operation::Unclassified,
             None,
             None,
+            None,
+            None,
             Traffic { bytes, frames: 1 },
         );
     }
@@ -817,18 +847,79 @@ impl Connection {
         match class {
             Class::Handshake | Class::Observation => {}
             Class::Unclassified => self.count_unclassified(bytes),
-            Class::Workload { op, key, source } => self.shared.collector.traffic(
+            Class::Workload {
+                op,
+                key,
+                source,
+                agent,
+                controller,
+            } => self.shared.collector.traffic(
                 Link::Ipc,
                 Way::In,
                 *op,
                 key.as_deref(),
                 source.as_deref(),
+                agent.as_deref(),
+                controller.as_deref(),
                 Traffic { bytes, frames: 1 },
             ),
         }
     }
 
+    fn resolved_session_labels(
+        &self,
+        handle: &str,
+        workspace: &Path,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        match self.shared.supervisor.session_labels(handle, workspace) {
+            Some((source, agent, controller)) => (Some(source), agent, controller),
+            None => (None, None, None),
+        }
+    }
+
+    fn workspace_key_of_path(&self, path: &Path) -> Option<String> {
+        path.to_str().and_then(|s| self.workspace_key_of(Some(s)))
+    }
+
+    fn resolve_worker_class(
+        &self,
+        op: Operation,
+        worker: u64,
+        cwd: Option<&str>,
+    ) -> (
+        Result<(String, PathBuf), Fault>,
+        Class,
+    ) {
+        let resolved = self
+            .shared
+            .supervisor
+            .worker_session(worker, cwd.map(Path::new));
+        let class = match &resolved {
+            Ok((handle, workspace)) => {
+                let (source, agent, controller) =
+                    self.resolved_session_labels(handle, workspace);
+                Class::Workload {
+                    op,
+                    key: self.workspace_key_of_path(workspace),
+                    source,
+                    agent,
+                    controller,
+                }
+            }
+            Err(_) => Class::Workload {
+                op,
+                key: self.workspace_key_of(cwd),
+                source: None,
+                agent: None,
+                controller: None,
+            },
+        };
+        (resolved, class)
+    }
+
     /// Inbound lengths of one request; the read operations count nothing.
+    /// Worker labels are resolved before accounting so `Close`/`Kill` retain
+    /// their session identity even after the worker exits.
     fn count_request(&self, request: &Request, bytes: u64) {
         match request {
             Request::Snapshot { .. }
@@ -844,57 +935,62 @@ impl Connection {
                     op: Operation::Status,
                     key: self.workspace_key_of(Some(cwd)),
                     source: None,
+                    agent: None,
+                    controller: None,
                 };
                 self.count_class(&class, bytes);
             }
-            Request::Spawn { cwd, source, .. } => {
+            Request::Spawn {
+                cwd, source, agent, ..
+            } => {
                 let class = Class::Workload {
                     op: Operation::Spawn,
                     key: self.workspace_key_of(Some(cwd)),
                     source: source
                         .as_deref()
                         .and_then(|source| self.known_source(source)),
+                    agent: agent.clone(),
+                    controller: self.controller.clone(),
                 };
                 self.count_class(&class, bytes);
             }
-            Request::Send { cwd, .. } => {
+            Request::Send { cwd, handle, .. } => {
+                let (source, agent, controller) =
+                    self.resolved_session_labels(handle, Path::new(cwd));
                 let class = Class::Workload {
                     op: Operation::Send,
                     key: self.workspace_key_of(Some(cwd)),
-                    source: None,
+                    source,
+                    agent,
+                    controller,
                 };
                 self.count_class(&class, bytes);
             }
-            Request::Close { cwd, .. } => {
+            Request::Close { cwd, handle } => {
+                let (source, agent, controller) =
+                    self.resolved_session_labels(handle, Path::new(cwd));
                 let class = Class::Workload {
                     op: Operation::Close,
                     key: self.workspace_key_of(Some(cwd)),
-                    source: None,
+                    source,
+                    agent,
+                    controller,
                 };
                 self.count_class(&class, bytes);
             }
-            Request::Interrupt { cwd, .. } => {
-                let class = Class::Workload {
-                    op: Operation::Interrupt,
-                    key: self.workspace_key_of(cwd.as_deref()),
-                    source: None,
-                };
+            Request::Interrupt { cwd, worker } => {
+                let (_, class) =
+                    self.resolve_worker_class(Operation::Interrupt, *worker, cwd.as_deref());
                 self.count_class(&class, bytes);
             }
-            Request::Kill { cwd, .. } => {
-                let class = Class::Workload {
-                    op: Operation::Close,
-                    key: self.workspace_key_of(cwd.as_deref()),
-                    source: None,
-                };
+            Request::Kill { cwd, worker } => {
+                let (_, class) =
+                    self.resolve_worker_class(Operation::Close, *worker, cwd.as_deref());
                 self.count_class(&class, bytes);
             }
-            Request::Message { cwd, .. } => {
-                let class = Class::Workload {
-                    op: Operation::Send,
-                    key: self.workspace_key_of(cwd.as_deref()),
-                    source: None,
-                };
+            Request::Message { cwd, worker, .. } => {
+                let (_, class) =
+                    self.resolve_worker_class(Operation::Send, *worker, cwd.as_deref());
                 self.count_class(&class, bytes);
             }
         }
@@ -1286,7 +1382,7 @@ impl Connection {
             &request,
             Request::Send { .. } | Request::Close { .. } | Request::Message { .. }
         );
-        let (kind, workspace, handle, key, source) = match request {
+        let (kind, workspace, handle, key, source, agent, controller) = match request {
             Request::Agents { fleet } => {
                 let live = self.shared.live();
                 let reply = match fleet.as_deref() {
@@ -1425,8 +1521,17 @@ impl Connection {
                     }
                 };
                 let workspace = cwd.map(PathBuf::from).unwrap_or_default();
-                let Some(op) = self.open(id, Kind::Observe, workspace, None, None, None, false)
-                else {
+                let Some(op) = self.open(
+                    id,
+                    Kind::Observe,
+                    workspace,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                ) else {
                     self.shared.collector.unsubscribe(subscriber);
                     return;
                 };
@@ -1439,6 +1544,8 @@ impl Connection {
                     op: Operation::Status,
                     key: self.workspace_key_of(Some(&cwd)),
                     source: None,
+                    agent: None,
+                    controller: None,
                 };
                 let reply = match self
                     .shared
@@ -1455,16 +1562,9 @@ impl Connection {
                 return;
             }
             Request::Interrupt { cwd, worker } => {
-                let class = Class::Workload {
-                    op: Operation::Interrupt,
-                    key: self.workspace_key_of(cwd.as_deref()),
-                    source: None,
-                };
-                let reply = match self
-                    .shared
-                    .supervisor
-                    .worker_session(worker, cwd.as_deref().map(Path::new))
-                {
+                let (resolved, class) =
+                    self.resolve_worker_class(Operation::Interrupt, worker, cwd.as_deref());
+                let reply = match resolved {
                     Ok((handle, workspace)) => {
                         match self.shared.supervisor.cancel(&handle, &workspace) {
                             Ok(()) => ipc::ok(id, json!({})),
@@ -1477,23 +1577,25 @@ impl Connection {
                 return;
             }
             Request::Kill { cwd, worker } => {
-                let resolved = self
-                    .shared
-                    .supervisor
-                    .worker_session(worker, cwd.as_deref().map(Path::new));
+                let (resolved, class) =
+                    self.resolve_worker_class(Operation::Close, worker, cwd.as_deref());
                 let (handle, workspace) = match resolved {
                     Ok(resolved) => resolved,
                     Err(fault) => {
-                        let class = Class::Workload {
-                            op: Operation::Close,
-                            key: self.workspace_key_of(cwd.as_deref()),
-                            source: None,
-                        };
                         let _ = self.write(&fault_frame(id, &fault), class);
                         return;
                     }
                 };
-                let key = self.workspace_key_of(cwd.as_deref());
+                let Class::Workload {
+                    key,
+                    source,
+                    agent,
+                    controller,
+                    ..
+                } = class
+                else {
+                    unreachable!()
+                };
                 (
                     Kind::Close {
                         handle: handle.clone(),
@@ -1501,7 +1603,9 @@ impl Connection {
                     workspace,
                     Some(handle),
                     key,
-                    None,
+                    source,
+                    agent,
+                    controller,
                 )
             }
             Request::Message {
@@ -1509,23 +1613,25 @@ impl Connection {
                 worker,
                 prompt,
             } => {
-                let resolved = self
-                    .shared
-                    .supervisor
-                    .worker_session(worker, cwd.as_deref().map(Path::new));
+                let (resolved, class) =
+                    self.resolve_worker_class(Operation::Send, worker, cwd.as_deref());
                 let (handle, workspace) = match resolved {
                     Ok(resolved) => resolved,
                     Err(fault) => {
-                        let class = Class::Workload {
-                            op: Operation::Send,
-                            key: self.workspace_key_of(cwd.as_deref()),
-                            source: None,
-                        };
                         let _ = self.write(&fault_frame(id, &fault), class);
                         return;
                     }
                 };
-                let key = self.workspace_key_of(cwd.as_deref());
+                let Class::Workload {
+                    key,
+                    source,
+                    agent,
+                    controller,
+                    ..
+                } = class
+                else {
+                    unreachable!()
+                };
                 (
                     Kind::Send {
                         handle: handle.clone(),
@@ -1534,7 +1640,9 @@ impl Connection {
                     workspace,
                     Some(handle),
                     key,
-                    None,
+                    source,
+                    agent,
+                    controller,
                 )
             }
             Request::Spawn {
@@ -1546,7 +1654,7 @@ impl Connection {
                 prompt,
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
-                let spawn = match agent {
+                let spawn = match agent.clone() {
                     Some(name) => Spawn::Agent {
                         name,
                         source,
@@ -1569,6 +1677,8 @@ impl Connection {
                     None,
                     key,
                     known,
+                    agent,
+                    self.controller.clone(),
                 )
             }
             Request::Send {
@@ -1577,6 +1687,8 @@ impl Connection {
                 prompt,
             } => {
                 let key = self.workspace_key_of(Some(&cwd));
+                let (source, agent, controller) =
+                    self.resolved_session_labels(&handle, Path::new(&cwd));
                 (
                     Kind::Send {
                         handle: handle.clone(),
@@ -1585,11 +1697,15 @@ impl Connection {
                     PathBuf::from(cwd),
                     Some(handle),
                     key,
-                    None,
+                    source,
+                    agent,
+                    controller,
                 )
             }
             Request::Close { cwd, handle } => {
                 let key = self.workspace_key_of(Some(&cwd));
+                let (source, agent, controller) =
+                    self.resolved_session_labels(&handle, Path::new(&cwd));
                 (
                     Kind::Close {
                         handle: handle.clone(),
@@ -1597,7 +1713,9 @@ impl Connection {
                     PathBuf::from(cwd),
                     Some(handle),
                     key,
-                    None,
+                    source,
+                    agent,
+                    controller,
                 )
             }
         };
@@ -1607,6 +1725,8 @@ impl Connection {
             workspace,
             key,
             source,
+            agent,
+            controller,
             handle.as_deref(),
             check_busy_window,
         ) else {
@@ -1617,6 +1737,7 @@ impl Connection {
     }
 
     /// Admit an operation within the per-connection budget.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &self,
         id: u64,
@@ -1624,6 +1745,8 @@ impl Connection {
         workspace: PathBuf,
         key: Option<String>,
         source: Option<String>,
+        agent: Option<String>,
+        controller: Option<String>,
         handle: Option<&str>,
         check_busy_window: bool,
     ) -> Option<Arc<Op>> {
@@ -1651,7 +1774,7 @@ impl Connection {
         // still inserting, and a finished spawn result must never be
         // reclaimed from its new owner. Adoption stays inside the workspace
         // that owns the session.
-        let op = Arc::new(Op::new(kind, workspace, key, source));
+        let op = Arc::new(Op::new(kind, workspace, key, source, agent, controller));
         // A send or a close of a handle this connection's unfinished spawn
         // announced would adopt nothing: the registry gets its entry only
         // when the spawn registers, so the reaper could reclaim the session
@@ -2037,10 +2160,22 @@ fn counted_write(
 /// operation, unclassified traffic in the daemon scope, handshake and
 /// observation frames counting nothing.
 fn report_out(collector: &Collector, class: &Class, written: usize, complete: bool) {
-    let (op, key, source) = match class {
+    let (op, key, source, agent, controller) = match class {
         Class::Handshake | Class::Observation => return,
-        Class::Unclassified => (Operation::Unclassified, None, None),
-        Class::Workload { op, key, source } => (*op, key.as_deref(), source.as_deref()),
+        Class::Unclassified => (Operation::Unclassified, None, None, None, None),
+        Class::Workload {
+            op,
+            key,
+            source,
+            agent,
+            controller,
+        } => (
+            *op,
+            key.as_deref(),
+            source.as_deref(),
+            agent.as_deref(),
+            controller.as_deref(),
+        ),
     };
     collector.traffic(
         Link::Ipc,
@@ -2048,6 +2183,8 @@ fn report_out(collector: &Collector, class: &Class, written: usize, complete: bo
         op,
         key,
         source,
+        agent,
+        controller,
         Traffic {
             bytes: written as u64,
             frames: u64::from(complete),
@@ -2221,6 +2358,15 @@ struct IpcSink {
 
 impl TurnSink for IpcSink {
     fn started(&mut self, session: &SessionStarted) {
+        // Record winning labels before emitting `Started`, so `Started`,
+        // `Update`, `Permission`, and terminal frames follow fallback.
+        if let Kind::Spawn { controller, .. } = &self.op.kind {
+            *lock(&self.op.labels) = (
+                self.connection.known_source(session.source),
+                session.agent.map(str::to_owned),
+                controller.clone(),
+            );
+        }
         // The record precedes the write so a claim racing the frame finds
         // the announcement.
         let _ = self.op.announced.set(session.handle.to_owned());
@@ -2339,6 +2485,8 @@ mod tests {
             op: Operation::Spawn,
             key: None,
             source: None,
+            agent: None,
+            controller: None,
         };
         let (written, result) = counted_write(frame.as_bytes(), &mut mine, &|| {});
         assert!(result.is_err(), "the reader closing breaks the write");
@@ -2393,6 +2541,8 @@ mod tests {
             op: Operation::Spawn,
             key: None,
             source: None,
+            agent: None,
+            controller: None,
         }));
         assert!(counts_backpressure(&Class::Unclassified));
         assert!(!counts_backpressure(&Class::Handshake));

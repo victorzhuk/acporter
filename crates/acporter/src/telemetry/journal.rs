@@ -1501,13 +1501,6 @@ const OUTCOMES: [&str; 11] = [
 const TOOL_KINDS: [&str; 5] = ["read", "edit", "execute", "other", "unknown"];
 const TOOL_STATUSES: [&str; 4] = ["pending", "completed", "failed", "other"];
 
-/// The controller hosts `session::peer` attributes from `/proc`; the set
-/// is closed, so a historical record replays without a current
-/// registration.
-const CONTROLLERS: [&str; 8] = [
-    "codex", "agy", "omp", "dsh", "pi", "gemini", "tern", "droid",
-];
-
 /// The `u64 | null` projection of a stored field; another type fails the
 /// row.
 fn number_or_null(value: Option<&Value>) -> Option<Value> {
@@ -1553,16 +1546,18 @@ fn label_or_null(value: Option<&Value>, safe: impl Fn(&str) -> bool) -> Option<V
 
 /// The agent name shape of `session::registry`: lower-case words with
 /// digits and dashes, at most 64 characters.
-fn safe_agent(name: &str) -> bool {
+pub(super) fn safe_agent(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
         && name.chars().count() <= 64
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// The controller vocabulary of `session::peer`.
-fn safe_controller(text: &str) -> bool {
-    CONTROLLERS.contains(&text)
+/// Safe controller identifier (`[a-z][a-z0-9-]{0,63}`), accepting configured
+/// hosts such as `zcode` across reloads while rejecting paths, spaces,
+/// controls, and oversized strings.
+pub(super) fn safe_controller(text: &str) -> bool {
+    safe_agent(text)
 }
 
 /// Whether one stored or projected row satisfies the request's scope and
@@ -2013,16 +2008,30 @@ mod tests {
             json!({ "key": 7, "kind": "read", "status": "completed" })
         );
 
-        // Path-like, malformed and foreign labels null out; the row
+        // Path-like, malformed and non-slug labels null out; the row
         // itself stays.
         let mut hostile = row(4, 1011, "tool_call", Value::Null);
         hostile["source"] = json!("/home/zhuk/secret");
         hostile["agent"] = json!("Not An Agent");
-        hostile["controller"] = json!("mystery-host");
+        hostile["controller"] = json!("/usr/bin/host");
         let projected = project_event(hostile, &replay_request(10)).expect("the row");
         assert_eq!(projected["source"], Value::Null);
         assert_eq!(projected["agent"], Value::Null);
         assert_eq!(projected["controller"], Value::Null);
+
+        for bad in ["Mystery Host", "ctrl\u{0007}", "9host", &"a".repeat(65)] {
+            let mut non_slug = row(4, 1011, "tool_call", Value::Null);
+            non_slug["controller"] = json!(bad);
+            let projected = project_event(non_slug, &replay_request(10)).expect("the row");
+            assert_eq!(projected["controller"], Value::Null, "rejected {bad:?}");
+        }
+
+        let mut configured = row(4, 1011, "tool_call", Value::Null);
+        configured["controller"] = json!("zcode");
+        let mut req = replay_request(10);
+        req.controller = Some("zcode".to_owned());
+        let projected = project_event(configured, &req).expect("zcode survives replay");
+        assert_eq!(projected["controller"], json!("zcode"));
 
         let mut control = row(5, 1012, "tool_call", Value::Null);
         control["source"] = json!("log\u{0007}\u{001b}[31m");
@@ -3819,5 +3828,31 @@ mod tests {
             Some(super::Tail::Truncated { last_seq: Some(7) }),
             "an oversized unterminated tail stays a crash tail"
         );
+    }
+
+    #[test]
+    fn replay_preserves_and_filters_configured_zcode_controller() {
+        let (_dir, root) = private_root();
+        let mut zcode_row = row(1, 1010, "tool_call", Value::Null);
+        zcode_row["controller"] = json!("zcode");
+        let mut other_row = row(2, 1020, "tool_call", Value::Null);
+        other_row["controller"] = json!("codex");
+        let mut bad_row = row(3, 1030, "tool_call", Value::Null);
+        bad_row["controller"] = json!("/usr/bin/host");
+        seed_segment(&root, 1000, &[zcode_row, other_row, bad_row]);
+        let journal = Journal::producer_only(
+            INSTANCE,
+            Some(root),
+            uid(),
+            stable_caps(),
+            real_clock(),
+        )
+        .0;
+        journal.seed_prefix(1000, 1 << 20);
+        let mut req = replay_request(10);
+        req.controller = Some("zcode".to_owned());
+        let page = journal.replay(&req).expect("replay succeeds");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["controller"], json!("zcode"));
     }
 }

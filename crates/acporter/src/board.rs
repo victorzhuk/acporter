@@ -695,14 +695,52 @@ impl Model {
             && self.rows.iter().any(|row| row.id == binding.worker)
     }
 
-    fn tick(&mut self, now: Instant) {
+    fn next_due(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |at: Option<Instant>| {
+            if let Some(at) = at {
+                earliest = Some(earliest.map_or(at, |best| best.min(at)));
+            }
+        };
+        if !self.connected {
+            consider(self.next_connect);
+            return earliest;
+        }
+        if !self.pending_snapshot {
+            consider(self.next_snapshot);
+        }
+        if self.due_control.is_some() {
+            return Some(now);
+        }
+        if !self.pending_feed {
+            if self.feed_cursor.is_some() && self.feed_pages < FEED_MAX_PAGES {
+                return Some(now);
+            }
+            consider(self.next_feed);
+        }
+        if !self.pending_page {
+            if self.want_page.is_some() {
+                return Some(now);
+            }
+            if self.view == View::History && self.page_kind == PageKind::Newest {
+                consider(self.next_page);
+            }
+        }
+        earliest
+    }
+
+    fn tick(&mut self, now: Instant) -> bool {
+        let prev_stale = self.stale_for.map(|d| d.as_secs());
         self.stale_for = if self.connected {
             None
         } else {
             self.last_live
                 .map(|at| now.checked_duration_since(at).unwrap_or_default())
         };
+        let next_stale = self.stale_for.map(|d| d.as_secs());
+        let prev_rate = self.rate;
         self.rate = self.turns_per_minute(now);
+        prev_stale != next_stale || prev_rate != self.rate
     }
 
     /// Applies one accepted snapshot and reports whether it replaced the
@@ -2524,8 +2562,24 @@ impl Model {
     }
 }
 
+fn feed_request(cwd: Option<String>, cursor: Option<String>) -> Request {
+    let limit = cursor.is_none().then_some(60);
+    Request::History {
+        cwd,
+        workspace: None,
+        source: None,
+        agent: None,
+        controller: None,
+        from: None,
+        to: None,
+        cursor,
+        limit,
+    }
+}
+
 /// One pass of the board loop: drain the replies, connect and send the due
-/// requests, poll one slice and draw.
+/// requests, draw when dirty, and poll dynamically until the next eligible
+/// timer or input.
 fn drive(
     screen: &mut Screen,
     cwd: Option<String>,
@@ -2538,36 +2592,65 @@ fn drive(
         .expect("the terminal lives for the whole session");
     let mut link = Link::new(socket);
     let mut model = Model::new(all);
+    let mut dirty = true;
     loop {
         let now = Instant::now();
         // The replies are drained before any queued request is written, so
         // an observable disconnect or instance change revokes the queued
         // control instead of writing it to a dead or replaced backend.
-        link.drain(&mut model, now);
+        if link.drain(&mut model, now) {
+            dirty = true;
+        }
         for demand in model.due_requests(now) {
             match demand {
                 Demand::Connect => link.connect(&mut model, now),
                 demand => link.send(&mut model, demand, cwd.clone(), Instant::now()),
             }
+            dirty = true;
         }
-        let quit = match event::poll(WAKE) {
-            Ok(true) => match event::read() {
+        if model.tick(Instant::now()) {
+            dirty = true;
+        }
+        if dirty {
+            terminal
+                .draw(|frame| model.render(frame))
+                .map_err(terminal_error)?;
+            dirty = false;
+        }
+        let now = Instant::now();
+        let cap = if link.has_in_flight() {
+            WAKE
+        } else {
+            Duration::from_secs(1)
+        };
+        let wait = model
+            .next_due(now)
+            .map_or(cap, |due| cap.min(due.saturating_duration_since(now)));
+        let mut pending = match event::poll(wait) {
+            Ok(ready) => ready,
+            Err(error) => return Err(terminal_error(error)),
+        };
+        while pending {
+            let quit = match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    dirty = true;
                     model.handle(key) == Action::Quit
+                }
+                Ok(Event::Resize(_, _)) => {
+                    dirty = true;
+                    false
                 }
                 Ok(_) => false,
                 Err(error) => return Err(terminal_error(error)),
-            },
-            Ok(false) => false,
-            Err(error) => return Err(terminal_error(error)),
-        };
-        if quit {
-            return Ok(());
+            };
+            if quit {
+                return Ok(());
+            }
+            pending = match event::poll(Duration::ZERO) {
+                Ok(ready) => ready,
+                Err(error) => return Err(terminal_error(error)),
+            };
         }
-        model.tick(now);
-        terminal
-            .draw(|frame| model.render(frame))
-            .map_err(terminal_error)?;
     }
 }
 
@@ -2619,6 +2702,13 @@ impl Link {
             page_generation: 0,
             control: None,
         }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        self.snapshot.is_some()
+            || self.feed.is_some()
+            || self.page.is_some()
+            || self.control.is_some()
     }
 
     fn connect(&mut self, model: &mut Model, now: Instant) {
@@ -2686,17 +2776,7 @@ impl Link {
         if let Demand::Feed = demand {
             // The Main findings feed always reads the launch scope: the
             // workspace board names its directory, `--all` reads all.
-            let request = Request::History {
-                cwd,
-                workspace: None,
-                source: None,
-                agent: None,
-                controller: None,
-                from: None,
-                to: None,
-                cursor: model.feed_cursor.clone(),
-                limit: Some(60),
-            };
+            let request = feed_request(cwd, model.feed_cursor.clone());
             match client.request(request) {
                 Ok(op) => {
                     self.feed_generation = model.control_generation;
@@ -2763,12 +2843,14 @@ impl Link {
     /// accepted snapshot that replaces the daemon instance retires the
     /// old instance's control op before any of its frames render or
     /// block a fresh one.
-    fn drain(&mut self, model: &mut Model, now: Instant) {
+    fn drain(&mut self, model: &mut Model, now: Instant) -> bool {
+        let mut changed = false;
         if let Some((op, deadline)) = self.snapshot.take() {
             if now >= deadline {
                 model.pending_snapshot = false;
                 model.snapshot_error = Some("snapshot timed out".to_owned());
                 model.snapshot_invalid();
+                changed = true;
             } else {
                 match op.next(Duration::ZERO) {
                     Ok(Some(Reply::Ok(value))) => {
@@ -2776,13 +2858,18 @@ impl Link {
                         if model.apply_snapshot(&value, now) {
                             self.control = None;
                         }
+                        changed = true;
                     }
                     Ok(Some(Reply::Error { message, .. })) => {
                         model.pending_snapshot = false;
                         model.snapshot_refused(&message);
+                        changed = true;
                     }
                     Ok(Some(_)) | Ok(None) => self.snapshot = Some((op, deadline)),
-                    Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+                    Err(Failure::Closed | Failure::Io(_)) => {
+                        self.failed(model);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2793,6 +2880,7 @@ impl Link {
         {
             self.feed = None;
             model.pending_feed = false;
+            changed = true;
         }
         if self.feed.is_some() {
             let op = self.feed.take().expect("the feed op is pending");
@@ -2800,13 +2888,18 @@ impl Link {
                 Ok(Some(Reply::Ok(value))) => {
                     model.pending_feed = false;
                     model.apply_feed(self.feed_generation, &value);
+                    changed = true;
                 }
                 Ok(Some(Reply::Error { message, .. })) => {
                     model.pending_feed = false;
                     model.feed_fault(&message);
+                    changed = true;
                 }
                 Ok(Some(_)) | Ok(None) => self.feed = Some(op),
-                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+                Err(Failure::Closed | Failure::Io(_)) => {
+                    self.failed(model);
+                    changed = true;
+                }
             }
         }
         if self.control.is_some() {
@@ -2820,6 +2913,7 @@ impl Link {
                     Ok(Some(Reply::Update(value))) => {
                         model.activity = Some(activity_text(&value));
                         self.control = Some((binding, kind, op));
+                        changed = true;
                     }
                     Ok(Some(Reply::Permission {
                         action, request, ..
@@ -2829,11 +2923,13 @@ impl Link {
                             let note = "permission declined (approve via CLI)".to_owned();
                             model.permission_note = Some((binding.worker, note.clone()));
                             model.control_note = Some((binding.worker, note));
+                            changed = true;
                         }
                         self.control = Some((binding, kind, op));
                     }
                     Ok(Some(Reply::Ok(value))) => {
                         model.control_target = None;
+                        changed = true;
                         match kind {
                             ControlKind::Message => {
                                 let stop = value
@@ -2870,6 +2966,7 @@ impl Link {
                     }
                     Ok(Some(Reply::Error { message, .. })) => {
                         model.control_target = None;
+                        changed = true;
                         let note = compose_note(
                             &mut model.permission_note,
                             format!("control failed: {}", clean(&message)),
@@ -2880,6 +2977,7 @@ impl Link {
                     Err(Failure::Closed | Failure::Io(_)) => {
                         model.control_target = None;
                         self.failed(model);
+                        changed = true;
                     }
                 }
             }
@@ -2891,6 +2989,7 @@ impl Link {
         {
             self.page = None;
             model.pending_page = false;
+            changed = true;
         }
         if self.page.is_some() {
             let op = self.page.take().expect("the op is pending");
@@ -2898,15 +2997,21 @@ impl Link {
                 Ok(Some(Reply::Ok(value))) => {
                     model.pending_page = false;
                     model.apply_page(self.page_generation, &value);
+                    changed = true;
                 }
                 Ok(Some(Reply::Error { code, message })) => {
                     model.pending_page = false;
                     model.page_fault(&code, &message);
+                    changed = true;
                 }
                 Ok(Some(_)) | Ok(None) => self.page = Some(op),
-                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+                Err(Failure::Closed | Failure::Io(_)) => {
+                    self.failed(model);
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     fn failed(&mut self, model: &mut Model) {
@@ -5827,5 +5932,48 @@ mod tests {
         assert!(text.contains("WORKSPACE"), "{text}");
         assert!(text.contains(">7"), "{text}");
         assert!(!text.contains("needs at least"), "{text}");
+    }
+
+    #[test]
+    fn feed_continuation_omits_limit_and_validates_with_ipc_parse() {
+        let initial = feed_request(None, None);
+        let init_val: serde_json::Value =
+            serde_json::from_str(&initial.frame(1)).expect("initial frame parses");
+        assert_eq!(init_val["limit"], json!(60));
+        assert!(crate::ipc::parse(&init_val).is_ok());
+
+        let cont = feed_request(None, Some("tok-1".to_owned()));
+        let cont_val: serde_json::Value =
+            serde_json::from_str(&cont.frame(2)).expect("continuation frame parses");
+        assert_eq!(cont_val["cursor"], json!("tok-1"));
+        assert!(cont_val.get("from").is_none());
+        assert!(cont_val.get("to").is_none());
+        assert!(cont_val.get("limit").is_none());
+        assert!(crate::ipc::parse(&cont_val).is_ok());
+    }
+
+    #[test]
+    fn tick_and_next_due_avoid_idle_redraws_and_busy_loops() {
+        let mut model = Model::new(false);
+        let t0 = Instant::now();
+        model.connected(t0);
+        model.pending_snapshot = true;
+        model.next_snapshot = Some(t0);
+        model.pending_feed = true;
+        model.next_feed = Some(t0);
+        model.pending_page = true;
+        // Expired timers while requests are already in-flight must not return Some(now).
+        assert_eq!(model.next_due(t0 + Duration::from_secs(5)), None);
+        assert!(!model.tick(t0 + Duration::from_millis(250)));
+
+        model.pending_snapshot = false;
+        assert_eq!(model.next_due(t0 + Duration::from_secs(5)), Some(t0));
+
+        // Disconnected stale_for reports dirty only on whole-second changes.
+        model.last_live = Some(t0);
+        model.connected = false;
+        model.stale_for = Some(Duration::from_secs(1));
+        assert!(!model.tick(t0 + Duration::from_millis(1200)));
+        assert!(model.tick(t0 + Duration::from_millis(2100)));
     }
 }

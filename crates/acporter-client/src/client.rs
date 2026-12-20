@@ -27,7 +27,6 @@ pub const CALL: Duration = Duration::from_secs(60);
 /// Budget of one `spawn` or `send` turn.
 pub const TURN: Duration = Duration::from_secs(32 * 60);
 
-const READ_TICK: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between connect attempts while the peer's listen backlog is full.
 const CONNECT_TICK: Duration = Duration::from_millis(250);
@@ -396,15 +395,14 @@ impl Client {
         }
     }
 
-    /// Sets the demux read pace and hands the connection to its thread.
+    /// Sets the demux read to block until a frame arrives or the socket shuts
+    /// down, and hands the connection to its thread.
     fn finish(
         stream: UnixStream,
         reader: FrameReader,
         hello: Hello,
     ) -> Result<Client, ConnectError> {
-        stream
-            .set_read_timeout(Some(READ_TICK))
-            .map_err(ConnectError::Io)?;
+        stream.set_read_timeout(None).map_err(ConnectError::Io)?;
         let inner = Arc::new(Inner {
             stream,
             writer: Mutex::new(()),
@@ -2021,5 +2019,35 @@ mod tests {
             "the trickling hello stretched past the cutoff: {spent:?}"
         );
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_client_wakes_blocked_demux_promptly() {
+        let (a, mut b) = UnixStream::pair().expect("pair");
+        let handshake = thread::spawn(move || {
+            let mut reader = FrameReader::new(&b).unwrap();
+            let _ = reader.read_frame().unwrap();
+            let _ = ipc::write_frame(
+                &b,
+                &ipc::hello_reply(ipc::REVISION, true, true, true, true, true),
+            );
+            // Keep peer open and silent while client drops.
+            let mut buf = [0u8; 16];
+            let _ = b.read(&mut buf);
+        });
+        let client = Client::from_stream(a, Duration::from_secs(5)).expect("connected");
+        let inner = Arc::clone(&client.inner);
+        let started = Instant::now();
+        drop(client);
+        let deadline = started + Duration::from_millis(100);
+        while !inner.dead.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            inner.dead.load(Ordering::Acquire),
+            "client drop must wake demux immediately"
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        handshake.join().unwrap();
     }
 }

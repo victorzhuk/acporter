@@ -4419,3 +4419,349 @@ fn early_handle_round_trips_every_operation_through_the_crate() {
     assert_eq!(fault_code_of(expect_terminal(&op_c, CALL)), "cancelled");
     assert_eq!(refused_status(&client, &cwd, &handle_c), "unknown_handle");
 }
+
+#[test]
+#[ignore]
+fn reload_updates_collector_sources_limits_and_identity_without_restart() {
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_MODELS"],
+        &[("ACP_PEER_MODELS", "glm-5=glm-5")],
+        &[],
+        &[],
+        Some(dir.path()),
+        "",
+    );
+    daemon.await_ready();
+    let client = crate_client_of(&daemon);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+
+    let before = client.call(Request::Snapshot { cwd: None }, CALL).unwrap();
+    let before_sources = before["sources"].as_array().expect("sources array");
+    assert!(before_sources.contains(&json!("peer")), "{before}");
+    assert!(!before_sources.contains(&json!("fx")), "{before}");
+
+    // Pre-reload worker keeps its starting labels across reload.
+    let pre = client
+        .call(
+            Request::Spawn {
+                cwd: cwd.clone(),
+                source: Some("peer".into()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "before".into(),
+            },
+            TURN,
+        )
+        .expect("pre-reload spawn succeeds");
+    let pre_handle = pre["handle"].as_str().unwrap().to_owned();
+    let pre_worker = worker_id(&daemon, ws.path());
+
+    // Invalid drop-in reload is rejected without mutating live state.
+    let chmod = |path: &Path, mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let drop_dir = dir.path().join("xdg/acporter/conf.d");
+    fs::create_dir_all(&drop_dir).unwrap();
+    chmod(&drop_dir, 0o700);
+    let bad_path = drop_dir.join("10-bad.toml");
+    fs::write(&bad_path, "not = [valid").unwrap();
+    chmod(&bad_path, 0o600);
+    assert!(client.call(Request::Reload, CALL).is_err());
+    let unchanged = client.call(Request::Snapshot { cwd: None }, CALL).unwrap();
+    assert_eq!(unchanged["sources"], before["sources"]);
+
+    // Valid reload adds a source, limit override, and agent binding model.
+    let peer = Path::new(env!("CARGO_BIN_EXE_acporter")).with_file_name("acp_peer");
+    fs::write(
+        &bad_path,
+        format!(
+            "[limits]\nmax_sessions = 7\n[sources.fx]\ncommand = {:?}\nargs = [\"--peer\"]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_MODELS\"]\n[[agent]]\nname = \"probe\"\ndescription = \"Probe.\"\n[[agent.bind]]\nsource = \"fx\"\nset = [{{ id = \"model\", value = \"glm-5\" }}]\n",
+            peer.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    chmod(&bad_path, 0o600);
+    let reloaded = client.call(Request::Reload, CALL).expect("reload succeeds");
+    assert_eq!(reloaded["reloaded"], json!(true));
+
+    // Spawn the newly reloaded agent binding and check snapshot + events replay.
+    let post = client
+        .call(
+            Request::Spawn {
+                cwd: cwd.clone(),
+                source: None,
+                role: None,
+                agent: Some("probe".into()),
+                fleet: None,
+                prompt: "after".into(),
+            },
+            TURN,
+        )
+        .expect("reloaded agent spawn succeeds");
+    let post_handle = post["handle"].as_str().unwrap().to_owned();
+
+    let after = client.call(Request::Snapshot { cwd: None }, CALL).unwrap();
+    let after_sources = after["sources"].as_array().expect("sources array");
+    assert!(after_sources.contains(&json!("peer")), "{after}");
+    assert!(after_sources.contains(&json!("fx")), "{after}");
+    assert_eq!(after["limits"]["maxSessions"], json!(7));
+    let workers = after["workers"].as_array().expect("workers array");
+    let pre_row = workers
+        .iter()
+        .find(|w| w["id"] == json!(pre_worker))
+        .expect("pre-reload worker remains present");
+    assert_eq!(pre_row["source"], json!("peer"));
+    assert_eq!(pre_row["model"], Value::Null);
+    let post_row = workers
+        .iter()
+        .find(|w| w["source"] == json!("fx") && w["agent"] == json!("probe"))
+        .expect("reloaded agent worker appears in snapshot");
+    assert_eq!(post_row["model"], json!("glm-5"));
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut events = Value::Null;
+    assert!(
+        wait_until(CALL, || {
+            events = client
+                .call(
+                    Request::Events {
+                        cwd: Some(cwd.clone().into()),
+                        workspace: None,
+                        source: Some("fx".into()),
+                        agent: Some("probe".into()),
+                        controller: None,
+                        instance: None,
+                        worker: None,
+                        kind: None,
+                        from: now_ms.saturating_sub(60_000),
+                        to: Some(now_ms.saturating_add(60_000)),
+                        cursor: None,
+                        limit: 50,
+                    },
+                    CALL,
+                )
+                .expect("events replay succeeds");
+            events["events"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["source"] == json!("fx") && row["agent"] == json!("probe"))
+            })
+        }),
+        "expected reloaded worker events in replay: {events}"
+    );
+
+    client
+        .call(
+            Request::Close {
+                cwd: cwd.clone(),
+                handle: post_handle,
+            },
+            CALL,
+        )
+        .unwrap();
+    client
+        .call(
+            Request::Close {
+                cwd,
+                handle: pre_handle,
+            },
+            CALL,
+        )
+        .unwrap();
+}
+
+#[test]
+#[ignore]
+fn workspace_and_prompt_limits_enforce_without_fallback() {
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(dir.path()),
+        "[limits]\nmax_per_workspace = 1\nmax_prompt_bytes = 6\n",
+    );
+    daemon.await_ready();
+    let client = crate_client_of(&daemon);
+    let ws1 = private_dir();
+    let ws2 = private_dir();
+    let alias_root = private_dir();
+    let ws1_alias = alias_root.path().join("ws1-link");
+    std::os::unix::fs::symlink(ws1.path(), &ws1_alias).unwrap();
+    let cwd1 = cwd_of(ws1.path());
+    let cwd2 = cwd_of(ws2.path());
+    let alias_cwd = ws1_alias.to_string_lossy().into_owned();
+
+    // Exact multibyte UTF-8 prompt (3 x 2 bytes = 6) succeeds.
+    let exact = "\u{00e9}\u{00e9}\u{00e9}";
+    assert_eq!(exact.len(), 6);
+    let ok1 = client
+        .call(
+            Request::Spawn {
+                cwd: cwd1.clone(),
+                source: Some("peer".into()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: exact.into(),
+            },
+            TURN,
+        )
+        .expect("exact limit spawns");
+    let h1 = ok1["handle"].as_str().unwrap().to_owned();
+    let w1 = worker_id(&daemon, ws1.path());
+
+    // +1 byte fails on spawn, send, Message, and CLI with prompt_too_large.
+    let over = "éééx";
+    assert_eq!(over.len(), 7);
+    let spawn_err = client.call(
+        Request::Spawn {
+            cwd: cwd2.clone(),
+            source: Some("peer".into()),
+            role: None,
+            agent: None,
+            fleet: None,
+            prompt: over.into(),
+        },
+        CALL,
+    );
+    assert!(matches!(
+        spawn_err,
+        Err(CallError::Fault { ref code, .. }) if code == "prompt_too_large"
+    ));
+    let cli_out = daemon
+        .command(&["spawn", "peer", over])
+        .current_dir(ws2.path())
+        .output()
+        .expect("cli spawn runs");
+    assert!(!cli_out.status.success(), "cli spawn must reject oversize prompt");
+    let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        cli_stderr.contains("prompt") || cli_stderr.contains("limit"),
+        "expected prompt limit error on stderr, got: {cli_stderr}"
+    );
+    let send_err = client.call(
+        Request::Send {
+            cwd: cwd1.clone(),
+            handle: h1.clone(),
+            prompt: over.into(),
+        },
+        CALL,
+    );
+    assert!(matches!(send_err, Err(CallError::Fault { code, .. }) if code == "prompt_too_large"));
+    let msg_err = client.call(
+        Request::Message {
+            cwd: Some(cwd1.clone()),
+            worker: w1,
+            prompt: over.into(),
+        },
+        CALL,
+    );
+    assert!(matches!(msg_err, Err(CallError::Fault { code, .. }) if code == "prompt_too_large"));
+
+    // Per-workspace cap rejects second spawn in ws1 and via symlink alias while ws2 succeeds.
+    let cap_err = client.call(
+        Request::Spawn {
+            cwd: cwd1.clone(),
+            source: Some("peer".into()),
+            role: None,
+            agent: None,
+            fleet: None,
+            prompt: "hi".into(),
+        },
+        CALL,
+    );
+    assert!(matches!(cap_err, Err(CallError::Fault { code, .. }) if code == "capacity"));
+
+    let alias_err = client.call(
+        Request::Spawn {
+            cwd: alias_cwd,
+            source: Some("peer".into()),
+            role: None,
+            agent: None,
+            fleet: None,
+            prompt: "hi".into(),
+        },
+        CALL,
+    );
+    assert!(matches!(alias_err, Err(CallError::Fault { code, .. }) if code == "capacity"));
+
+    let ok2 = client
+        .call(
+            Request::Spawn {
+                cwd: cwd2.clone(),
+                source: Some("peer".into()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "hi".into(),
+            },
+            TURN,
+        )
+        .expect("sibling workspace spawns");
+    let h2 = ok2["handle"].as_str().unwrap().to_owned();
+
+    // Reloading with max_per_workspace = 1 keeps existing workers alive and still blocks ws1.
+    let chmod = |path: &Path, mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let drop_dir = dir.path().join("xdg/acporter/conf.d");
+    fs::create_dir_all(&drop_dir).unwrap();
+    chmod(&drop_dir, 0o700);
+    let cap_path = drop_dir.join("20-cap.toml");
+    fs::write(&cap_path, "[limits]\nmax_per_workspace = 1\nmax_prompt_bytes = 6\n").unwrap();
+    chmod(&cap_path, 0o600);
+    client.call(Request::Reload, CALL).expect("reload succeeds");
+
+    let still_capped = client.call(
+        Request::Spawn {
+            cwd: cwd1.clone(),
+            source: Some("peer".into()),
+            role: None,
+            agent: None,
+            fleet: None,
+            prompt: "hi".into(),
+        },
+        CALL,
+    );
+    assert!(matches!(still_capped, Err(CallError::Fault { code, .. }) if code == "capacity"));
+
+    // Existing session still accepts valid send within prompt limit.
+    client
+        .call(
+            Request::Send {
+                cwd: cwd1.clone(),
+                handle: h1.clone(),
+                prompt: "ok".into(),
+            },
+            TURN,
+        )
+        .expect("send still works");
+
+    client
+        .call(
+            Request::Close {
+                cwd: cwd1,
+                handle: h1,
+            },
+            CALL,
+        )
+        .unwrap();
+    client
+        .call(
+            Request::Close {
+                cwd: cwd2,
+                handle: h2,
+            },
+            CALL,
+        )
+        .unwrap();
+}

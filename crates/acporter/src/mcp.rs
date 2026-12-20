@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -67,9 +67,6 @@ const SWEEP: Duration = Duration::from_secs(30);
 /// Upper bound of one control-frame write, matching the client write
 /// timeout.
 const WRITE: Duration = Duration::from_secs(10);
-
-/// Interval of the idle sweeper that retires expired continuations.
-const EXPIRY_TICK: Duration = Duration::from_secs(1);
 
 /// Slice of the elicitation wait, so terminal frames stay visible.
 const POLL: Duration = Duration::from_millis(50);
@@ -593,6 +590,7 @@ struct Continuations {
     pending: HashMap<String, Pending>,
     consumed: Tombstones,
     expired: Tombstones,
+    stopped: bool,
 }
 
 /// Outcome of presenting a request state to the continuation table.
@@ -696,6 +694,8 @@ struct Server {
     next_elicitation: AtomicU64,
     live: Mutex<HashMap<u64, LiveOp>>,
     continuations: Mutex<Continuations>,
+    continuations_cv: Condvar,
+    sweeper: Mutex<Option<thread::JoinHandle<()>>>,
     /// JSON-RPC ids cancelled before their operation registered, keyed
     /// by the compact JSON of the id; bounded and evicted like
     /// tombstones, so a late registration still loses its reply.
@@ -746,6 +746,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         next_elicitation: AtomicU64::new(0),
         live: Mutex::new(HashMap::new()),
         continuations: Mutex::new(Continuations::default()),
+        continuations_cv: Condvar::new(),
+        sweeper: Mutex::new(None),
         cancelled: Mutex::new(Tombstones::default()),
         provisional: Mutex::new(HashMap::new()),
         legacy: Mutex::new(Legacy::default()),
@@ -1931,6 +1933,7 @@ fn input_required(
                 fallback: fallback.clone(),
             },
         );
+        server.continuations_cv.notify_one();
     }
     let mut params = Map::new();
     params.insert(
@@ -2280,7 +2283,20 @@ fn fail_disconnect(server: &Server, code: i32) -> ! {
         let _ = op.cancel_bounded(end.min(now + WRITE));
     }
     close_provisional(server, end);
+    shutdown_sweeper(server);
     process::exit(code);
+}
+
+fn shutdown_sweeper(server: &Server) {
+    {
+        let mut continuations = server.continuations.lock().unwrap();
+        continuations.stopped = true;
+        server.continuations_cv.notify_all();
+    }
+    let handle = server.sweeper.lock().unwrap().take();
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
 }
 
 fn close_provisional(server: &Server, end: Instant) {
@@ -2302,16 +2318,44 @@ fn close_provisional(server: &Server, end: Instant) {
     }
 }
 
-/// Retires expired continuation records while the bridge is idle, so a
-/// suspended permission never outlives its deadline unobserved.
+/// Retires expired continuation records while the bridge is idle: parks
+/// indefinitely when no continuations are pending and wakes on insertion
+/// (including earlier deadlines) or explicit shutdown.
 fn spawn_sweeper(server: &Arc<Server>) {
-    thread::spawn({
+    let handle = thread::spawn({
         let server = Arc::clone(server);
-        move || loop {
-            thread::sleep(EXPIRY_TICK);
-            sweep_expired(&mut server.continuations.lock().unwrap(), Instant::now());
+        move || {
+            let mut continuations = server.continuations.lock().unwrap();
+            loop {
+                if continuations.stopped {
+                    return;
+                }
+                let now = Instant::now();
+                sweep_expired(&mut continuations, now);
+                let earliest = continuations
+                    .pending
+                    .values()
+                    .map(|pending| pending.expires)
+                    .min();
+                continuations = match earliest {
+                    None => server.continuations_cv.wait(continuations).unwrap(),
+                    Some(at) => {
+                        let wait = at.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            continuations
+                        } else {
+                            server
+                                .continuations_cv
+                                .wait_timeout(continuations, wait)
+                                .unwrap()
+                                .0
+                        }
+                    }
+                };
+            }
         }
     });
+    *server.sweeper.lock().unwrap() = Some(handle);
 }
 
 #[cfg(test)]
@@ -3607,6 +3651,7 @@ mod tests {
                 fallback: Decision::Cancel,
             },
         );
+        server.continuations_cv.notify_one();
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             let continuations = server.continuations.lock().unwrap();
@@ -3620,6 +3665,73 @@ mod tests {
             drop(continuations);
             thread::sleep(Duration::from_millis(50));
         }
+        shutdown_sweeper(&server);
+    }
+
+    #[test]
+    fn sweeper_wakes_on_earlier_deadline_and_shuts_down_cleanly() {
+        let server = test_server();
+        spawn_sweeper(&server);
+        let (client, op) = test_op();
+        let client = Arc::new(client);
+        {
+            let mut cont = server.continuations.lock().unwrap();
+            cont.pending.insert(
+                "late".to_owned(),
+                Pending {
+                    op: Arc::clone(&op),
+                    client: Arc::clone(&client),
+                    action: "late".to_owned(),
+                    fingerprint: "f".to_owned(),
+                    expires: Instant::now() + Duration::from_secs(60),
+                    choices: Vec::new(),
+                    fallback: Decision::Cancel,
+                },
+            );
+            server.continuations_cv.notify_one();
+        }
+        thread::sleep(Duration::from_millis(20));
+        {
+            let mut cont = server.continuations.lock().unwrap();
+            cont.pending.insert(
+                "soon".to_owned(),
+                Pending {
+                    op: Arc::clone(&op),
+                    client: Arc::clone(&client),
+                    action: "soon".to_owned(),
+                    fingerprint: "f".to_owned(),
+                    expires: Instant::now() + Duration::from_millis(60),
+                    choices: Vec::new(),
+                    fallback: Decision::Cancel,
+                },
+            );
+            server.continuations_cv.notify_one();
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            let cont = server.continuations.lock().unwrap();
+            if cont.expired.contains("soon") {
+                assert!(cont.pending.contains_key("late"));
+                break;
+            }
+            assert!(Instant::now() < end, "earlier deadline did not wake sweeper");
+            drop(cont);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Resolving "late" prevents a second decision at expiry.
+        {
+            let mut cont = server.continuations.lock().unwrap();
+            assert!(matches!(
+                retry_outcome(&mut cont, "late", "f", Instant::now()),
+                Retry::Take { .. }
+            ));
+            sweep_expired(&mut cont, Instant::now() + Duration::from_secs(120));
+            assert!(!cont.expired.contains("late"));
+            assert!(cont.consumed.contains("late"));
+        }
+        let stop_start = Instant::now();
+        shutdown_sweeper(&server);
+        assert!(stop_start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
@@ -3995,6 +4107,8 @@ mod tests {
             next_elicitation: AtomicU64::new(0),
             live: Mutex::new(HashMap::new()),
             continuations: Mutex::new(Continuations::default()),
+            continuations_cv: Condvar::new(),
+            sweeper: Mutex::new(None),
             cancelled: Mutex::new(Tombstones::default()),
             provisional: Mutex::new(HashMap::new()),
             legacy: Mutex::new(Legacy::default()),

@@ -783,7 +783,11 @@ fn an_observation_gap_requires_a_new_snapshot_before_the_full_document() {
     assert_eq!(initial["since"], json!(0), "{initial}");
     assert!(initial["members"].get("peer-1").is_some(), "{initial}");
 
-    conn.write(&observation_frame(observe_id, "capacity", json!({})));
+    conn.write(&observation_frame(
+        observe_id,
+        "worker_started",
+        json!({ "worker": 1, "source": "peer" }),
+    ));
     let before_gap = next_doc(&rx, CALL, |_| true);
     assert_eq!(before_gap["head"], json!(1), "{before_gap}");
     let stale_id = conn.request_id("snapshot");
@@ -806,7 +810,7 @@ fn an_observation_gap_requires_a_new_snapshot_before_the_full_document() {
     assert_eq!(messages.len(), 3, "{full}");
     assert_eq!(
         messages[0]["text"],
-        json!("spawn refused: capacity"),
+        json!("starting in -"),
         "{full}"
     );
     for (index, message) in messages[1..].iter().enumerate() {
@@ -820,6 +824,105 @@ fn an_observation_gap_requires_a_new_snapshot_before_the_full_document() {
 
     drop(child.stdin.take());
     watch_exit_and_stop(child);
+}
+
+#[test]
+fn watch_coalesces_sustained_burst_discards_stale_snapshot_and_exits_on_eof() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let (mut child, rx) = spawn_bare_watch(runtime.path(), &daemon_swarm_id());
+    let mut conn = Conn::accept(&listener);
+    conn.handshake();
+    let observe_id = conn.request_id("observe");
+    let snapshot = |id, worker| {
+        format!(
+            "{}\n",
+            json!({ "id": id, "ok": {
+                "v": 1, "instance": "burst",
+                "workers": [{ "id": worker, "source": "peer", "state": "idle" }],
+                "workspaces": [],
+            }})
+        )
+    };
+    let initial_id = conn.request_id("snapshot");
+    conn.write(&snapshot(initial_id, 1));
+    let initial = next_doc(&rx, CALL, |_| true);
+    assert_eq!(initial["since"], json!(0), "{initial}");
+
+    // Emit 15 lifecycle observations inside ~30ms; debounce collapses them.
+    for worker in 1..=15 {
+        conn.write(&observation_frame(
+            observe_id,
+            if worker % 2 == 0 {
+                "turn_started"
+            } else {
+                "worker_started"
+            },
+            json!({ "worker": worker, "source": "peer" }),
+        ));
+        thread::sleep(Duration::from_millis(2));
+    }
+    let burst_snap_id = conn.request_id("snapshot");
+    // While the debounced snapshot is in flight, emit an observation gap.
+    conn.write(&observation_frame(observe_id, "gap", json!({ "lost": 3 })));
+    let post_gap_id = conn.request_id("snapshot");
+    assert_ne!(burst_snap_id, post_gap_id);
+
+    // Reply with stale snapshot first, then post-gap snapshot.
+    conn.write(&snapshot(burst_snap_id, 2));
+    conn.write(&snapshot(post_gap_id, 9));
+    let full = next_doc(&rx, CALL, |doc| {
+        doc["members"].get("peer-9").is_some()
+            || doc["members"].get("peer-2").is_some()
+    });
+    assert_eq!(full["since"], json!(0), "{full}");
+    let members = full["members"].as_object().expect("members is an object");
+    assert_eq!(members.len(), 1, "{full}");
+    assert!(members.contains_key("peer-9"), "{full}");
+    assert!(
+        !members.contains_key("peer-2"),
+        "stale pre-gap snapshot must be discarded: {full}"
+    );
+
+    // Ensure no burst storm of extra snapshot requests arrived.
+    let mut extra_snapshots = 0usize;
+    let drain_end = Instant::now() + Duration::from_millis(200);
+    conn.reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("set short read timeout");
+    while Instant::now() < drain_end {
+        let mut line = String::new();
+        match conn.reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let frame: Value = serde_json::from_str(&line).expect("frame parses");
+                if frame["op"] == json!("snapshot") {
+                    extra_snapshots += 1;
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut => {}
+            Err(error) => panic!("unexpected read error: {error}"),
+        }
+    }
+    assert!(
+        extra_snapshots <= 1,
+        "15 burst observations must coalesce, got {extra_snapshots} extra snapshots"
+    );
+
+    // Closing stdin while idle exits promptly (< 500 ms).
+    let eof_start = Instant::now();
+    drop(child.stdin.take());
+    let status = wait_exit(child, Duration::from_millis(500));
+    assert_eq!(status, 0, "watch exited cleanly on stdin EOF");
+    assert!(
+        eof_start.elapsed() < Duration::from_millis(500),
+        "stdin EOF took {:?}",
+        eof_start.elapsed()
+    );
 }
 
 #[test]

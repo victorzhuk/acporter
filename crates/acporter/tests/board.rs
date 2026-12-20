@@ -200,6 +200,7 @@ impl Script {
 
     fn release(&self) {
         let mut state = self.lock();
+        state.hold = false;
         for (frames, sender) in state.held.drain(..) {
             let _ = sender.send(frames);
         }
@@ -244,6 +245,7 @@ impl Script {
             }
             Some("history") => {
                 let signature = history_signature(&value);
+                let unfiltered = value.get("source").is_none();
                 self.lock().requests.push(value);
                 let reply = {
                     let state = self.lock();
@@ -259,8 +261,7 @@ impl Script {
                     }
                     Some(PageReply::Page(page)) => {
                         let mut state = self.lock();
-                        if state.hold {
-                            state.hold = false;
+                        if state.hold && unfiltered {
                             let frames = vec![ok_frame(id, &page)];
                             state.held.push((frames, held.clone()));
                             drop(state);
@@ -1669,6 +1670,17 @@ fn board_narrow_resize_keeps_state_and_wait_age_and_sanitizes_labels() {
         board.screen.text()
     );
     resize_to(&mut board, 120, 40);
+    let restored = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Workers") && !text.contains("needs at least"),
+    );
+    assert!(
+        restored,
+        "growing back from the size hint restores the board: {}",
+        board.screen.text()
+    );
     quit(board);
 }
 
@@ -4429,7 +4441,7 @@ fn board_feed_continuation_follows_the_frozen_window_cursor() {
             newest_page(key, "own/proj", "page_a_marker", Some("feed-tok")),
         );
         script.set_page(
-            &format!("{key}|-|-|feed-tok|-|-|60"),
+            &format!("{key}|-|-|feed-tok|-|-|-"),
             variant_page(
                 540,
                 3,
