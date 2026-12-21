@@ -466,9 +466,12 @@ mod tests {
             check_unchanged(&destination, &Some(previous.clone())),
             Err(SetupError::Concurrent { .. })
         ));
-        fs::write(&destination, b"old").unwrap();
-        fs::remove_file(&destination).unwrap();
-        fs::write(&destination, b"old").unwrap();
+        // Renaming a file created while the old inode is still allocated
+        // guarantees a different inode; freeing the old inode first can let
+        // the filesystem reuse its number.
+        let replacement = home.path().join("replacement");
+        fs::write(&replacement, b"old").unwrap();
+        fs::rename(&replacement, &destination).unwrap();
         assert!(matches!(
             check_unchanged(&destination, &Some(previous.clone())),
             Err(SetupError::Concurrent { .. })
