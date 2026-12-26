@@ -4905,3 +4905,150 @@ fn progress_opt_out_and_off_sweeper_reap_keep_daemon_responsive() {
     );
     drop_thread.join().unwrap();
 }
+
+#[test]
+#[ignore]
+fn reload_overlapping_active_work_applies_limits_and_identity_together() {
+    let dir = private_dir();
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_MODELS"],
+        &[("ACP_PEER_MODELS", "glm-5=glm-5")],
+        &[],
+        &[],
+        Some(dir.path()),
+        "",
+    );
+    daemon.await_ready();
+    let active_client = crate_client_of(&daemon);
+    let reload_client = crate_client_of(&daemon);
+    let ws = private_dir();
+    let cwd = cwd_of(ws.path());
+
+    let op = active_client
+        .request_with_progress(
+            Request::Spawn {
+                cwd: cwd.clone(),
+                source: Some("peer".into()),
+                role: None,
+                agent: None,
+                fleet: None,
+                prompt: "permission".into(),
+            },
+            true,
+        )
+        .expect("in-flight spawn submits");
+    let action = loop {
+        match op.next(TURN).expect("spawn frame").expect("spawn ok") {
+            Frame::Permission { action, .. } => break action,
+            Frame::Started { .. } | Frame::Update(_) => continue,
+            other => panic!("unexpected frame before permission: {other:?}"),
+        }
+    };
+
+    let chmod = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let drop_dir = dir.path().join("xdg/acporter/conf.d");
+    fs::create_dir_all(&drop_dir).unwrap();
+    chmod(&drop_dir, 0o700);
+    let drop_path = drop_dir.join("10-overlap.toml");
+    let peer = Path::new(env!("CARGO_BIN_EXE_acporter")).with_file_name("acp_peer");
+    fs::write(
+        &drop_path,
+        format!(
+            "[limits]\nmax_sessions = 7\nmax_prompt_bytes = 6\n[sources.fx]\ncommand = {:?}\nargs = [\"--peer\"]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_MODELS\"]\n[[agent]]\nname = \"probe\"\ndescription = \"Probe.\"\n[[agent.bind]]\nsource = \"fx\"\nset = [{{ id = \"model\", value = \"glm-5\" }}]\n",
+            peer.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    chmod(&drop_path, 0o600);
+
+    let reloaded = reload_client
+        .call(Request::Reload, CALL)
+        .expect("overlapping reload succeeds");
+    assert_eq!(reloaded["reloaded"], json!(true));
+
+    op.decide(&action, &session::acp::Decision::Select("allow".into()))
+        .expect("permission decision writes");
+    let pre_handle = loop {
+        match op.next(TURN).expect("spawn completes").expect("spawn ok") {
+            Frame::Ok(value) => break value["handle"].as_str().expect("pre handle").to_owned(),
+            Frame::Accepted(_) | Frame::Started { .. } | Frame::Update(_) => continue,
+            other => panic!("unexpected frame after permission: {other:?}"),
+        }
+    };
+    let pre_worker = worker_id(&daemon, ws.path());
+    active_client
+        .claim(&cwd, &pre_handle)
+        .expect("pre-reload handle claims");
+
+    let snap = reload_client
+        .call(Request::Snapshot { cwd: None }, CALL)
+        .unwrap();
+    assert_eq!(snap["limits"]["maxSessions"], json!(7));
+    let over = reload_client.call(
+        Request::Spawn {
+            cwd: cwd.clone(),
+            source: None,
+            role: None,
+            agent: Some("probe".into()),
+            fleet: None,
+            prompt: "1234567".into(),
+        },
+        CALL,
+    );
+    assert!(matches!(
+        over,
+        Err(CallError::Fault { ref code, .. }) if code == "prompt_too_large"
+    ));
+
+    let post = reload_client
+        .call(
+            Request::Spawn {
+                cwd: cwd.clone(),
+                source: None,
+                role: None,
+                agent: Some("probe".into()),
+                fleet: None,
+                prompt: "after".into(),
+            },
+            TURN,
+        )
+        .expect("reloaded agent spawn succeeds");
+    let post_handle = post["handle"].as_str().unwrap().to_owned();
+
+    let after = reload_client
+        .call(Request::Snapshot { cwd: None }, CALL)
+        .unwrap();
+    let workers = after["workers"].as_array().expect("workers array");
+    let pre_row = workers
+        .iter()
+        .find(|w| w["id"] == json!(pre_worker))
+        .expect("pre-reload worker present");
+    assert_eq!(pre_row["source"], json!("peer"));
+    assert_eq!(pre_row["model"], Value::Null);
+    let post_row = workers
+        .iter()
+        .find(|w| w["source"] == json!("fx") && w["agent"] == json!("probe"))
+        .expect("reloaded agent worker present");
+    assert_eq!(post_row["model"], json!("glm-5"));
+
+    reload_client
+        .call(
+            Request::Close {
+                cwd: cwd.clone(),
+                handle: post_handle,
+            },
+            CALL,
+        )
+        .unwrap();
+    active_client
+        .call(
+            Request::Close {
+                cwd,
+                handle: pre_handle,
+            },
+            CALL,
+        )
+        .unwrap();
+}

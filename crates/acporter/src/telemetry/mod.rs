@@ -21,7 +21,7 @@ use session::observe::{
     WorkerId,
 };
 use session::registry::{Export, Telemetry};
-use session::supervisor::{IdentityApproval, IdentitySlot, Limits, Supervisor};
+use session::supervisor::{IdentityApproval, IdentitySlot, Limits};
 
 pub(crate) mod detect;
 pub(crate) mod engine;
@@ -835,11 +835,13 @@ impl Collector {
         });
     }
 
-    /// Reads one resource sample for every worker and closes the minute
+    /// Records one resource sample for every worker and closes the minute
     /// that ended, if any.
-    pub(crate) fn sample(&self, supervisor: &Supervisor, now: SystemTime) {
-        self.collect_engine_findings();
-        let samples = supervisor.sample();
+    pub(crate) fn sample(
+        &self,
+        samples: Vec<(WorkerId, Option<u64>, Option<u64>)>,
+        now: SystemTime,
+    ) {
         let sampled = Instant::now();
         let minute = unix_minute_of(now);
         let mut records: Vec<history::Record> = Vec::new();
@@ -5867,6 +5869,54 @@ mod tests {
         assert_eq!(
             ov.coverage_labels, 72,
             "overflow counts Starting + 50 in + 20 out + Closed regardless of snapshot cadence"
+        );
+    }
+
+    #[test]
+    fn sample_updates_resources_and_closes_minute_on_rollover() {
+        let (_dir, collector) = history_collector();
+        let (ws, _key) = workspace_dir();
+        let canonical = ws.path().canonicalize().expect("canonical");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: Some("zcode".into()),
+            agent: Some("coder".into()),
+        });
+        let t0 = UNIX_EPOCH + Duration::from_secs(120 * 60);
+        let m0 = unix_minute_of(t0);
+        collector.collect_engine_findings();
+        collector.sample(vec![(1, Some(1024), Some(500))], t0);
+        let snap0 = collector.snapshot(&Scope::Daemon);
+        assert_eq!(snap0["workers"][0]["resources"]["memoryBytes"], json!(1024));
+        assert_eq!(snap0["workers"][0]["resources"]["cpuUsec"], json!(500));
+        assert_eq!(snap0["workers"][0]["resources"]["state"], json!("ok"));
+
+        let t1 = t0 + Duration::from_secs(60);
+        collector.collect_engine_findings();
+        collector.sample(vec![(1, Some(2048), Some(900))], t1);
+        let snap1 = collector.snapshot(&Scope::Daemon);
+        assert_eq!(snap1["workers"][0]["resources"]["memoryBytes"], json!(2048));
+        assert_eq!(snap1["workers"][0]["resources"]["cpuUsec"], json!(900));
+        assert_eq!(snap1["workers"][0]["resources"]["state"], json!("ok"));
+
+        let page = collector
+            .history(history::Query::First {
+                partition: history::Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(m0),
+                to: Some(m0 + 1),
+                limit: None,
+            })
+            .expect("history query succeeds");
+        let rows = page["rows"].as_array().expect("rows array");
+        assert!(
+            rows.iter()
+                .any(|row| row["at"] == json!(m0 * 60) && row["state"] == json!("data")),
+            "expected closed minute {m0} in history: {page}"
         );
     }
 }

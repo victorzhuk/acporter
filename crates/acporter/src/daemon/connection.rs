@@ -1,573 +1,35 @@
-//! The supervised session daemon serving the private socket: one reader
-//! thread per connection correlates spawn, send, close and decision frames
-//! with per-operation threads, so a blocked reader never blocks a turn and
-//! progress frames always reach their caller.
+//! Per-connection IPC framing, admission, operation dispatch, permission
+//! routing, and trailing thought coalescing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use session::acp::{Decision, Permission, SessionStarted, TurnSink, Update};
-use session::manager::Manager;
-use session::peer;
-use session::registry::{Binding, ControllerConfig, Fleet, Pick, Registry};
-use session::supervisor::{
-    Config, Fault, Limits, Spawn, Status, Supervisor, TurnTelemetry, TurnToken,
-    canonical_workspace,
-};
+use session::acp::{Decision, Update};
+use session::supervisor::{Fault, Spawn, TurnTelemetry, TurnToken, canonical_workspace};
 
-use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc::{self, FrameReader, Input, Request};
-use crate::telemetry::{
-    self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal,
-};
+use crate::telemetry::{self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal};
+
+use super::acp::IpcSink;
+use super::{Shared, lock};
 
 /// Operations one connection may keep in flight.
 const MAX_IN_FLIGHT: usize = 64;
-/// How long a spawn result stays open for a claim before the daemon closes it.
-const CLAIM_TTL: Duration = Duration::from_secs(5);
-/// Wait slice for a pending permission decision so polled cancellation and
-/// connection death remain prompt without busy-spinning.
-const PERMISSION_SLICE: Duration = Duration::from_millis(50);
 /// Trailing coalesce window for rapid `Update::Thought` bursts.
 const THOUGHT_COALESCE: Duration = Duration::from_millis(150);
-const SHUTDOWN: Duration = Duration::from_secs(60);
-
-pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
-    let base_limits = limits(args)?;
-    let uid =
-        current_uid().map_err(|error| (1, format!("cannot read the user identity: {error}")))?;
-    let registry = Registry::load_user(|name| std::env::var_os(name), uid)
-        .map_err(|error| (1, error.to_string()))?;
-    let mut limits = base_limits.clone();
-    limits.apply_registry(registry.limits(), registry.budgets());
-    let unscoped = validated_catalog(&registry).map_err(|error| (1, error))?;
-    let fleets = build_fleets(&registry);
-    let controllers = registry.controllers().cloned();
-    let telemetry_settings = registry.telemetry().clone();
-    let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
-    let history_dir = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| Path::new(value).is_absolute())
-        .map(|value| PathBuf::from(value).join("acporter/telemetry"))
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| Path::new(value).is_absolute())
-                .map(|value| PathBuf::from(value).join(".local/state/acporter/telemetry"))
-        });
-    let journal_dir = history_dir.as_ref().map(|dir| dir.join("journal"));
-    let endpoint =
-        Endpoint::bind(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
-    let history = history::History::spawn(history_dir, uid);
-    let approval = session::supervisor::IdentityApproval::from_registry(&registry);
-    let collector = Collector::start(
-        telemetry_settings,
-        limits.clone(),
-        Arc::clone(&history),
-        known_sources.clone(),
-        journal_dir,
-        uid,
-        approval,
-    )
-    .map_err(|error| (1, format!("cannot start telemetry: {error}")))?;
-    collector.reload(
-        known_sources.clone(),
-        session::supervisor::IdentityApproval::from_registry(&registry),
-        limits.clone(),
-        controllers.clone(),
-    );
-    let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
-    let manager =
-        Manager::connect(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
-    let supervisor = Supervisor::start(
-        manager,
-        Config {
-            registry,
-            limits,
-            state_root: endpoint.state_root.clone(),
-            search_path,
-            inherited: Arc::new(|name| std::env::var_os(name)),
-            log: Arc::new(|line| eprintln!("acporter: {line}")),
-            observer: collector.clone(),
-        },
-    )
-    .map_err(|error| (1, error.to_string()))?;
-    if supervisor.daemon_unit().is_none() {
-        eprintln!(
-            "acporter: the daemon does not run as a systemd user service; worker lifetime is not bound to it"
-        );
-    }
-    let supervisor = Arc::new(supervisor);
-    let limits = supervisor.limits();
-    let shared = Arc::new(Shared {
-        uid,
-        base_limits,
-        supervisor,
-        reload_lock: Mutex::new(()),
-        publish_gate: RwLock::new(()),
-        live: RwLock::new(Arc::new(LiveConfig {
-            limits,
-            catalog: unscoped,
-            fleets,
-            known_sources,
-            controllers,
-        })),
-        collector,
-        unclaimed: Mutex::new(Unclaimed {
-            entries: HashMap::new(),
-            pending_reap: VecDeque::new(),
-        }),
-        thought_flusher: ThoughtFlusher::start(),
-        connections: Arc::new(AtomicUsize::new(0)),
-        next_connection: AtomicU64::new(1),
-    });
-    let sweeper = Arc::clone(&shared);
-    let sweeper_stop = Arc::new((Mutex::new(false), Condvar::new()));
-    let sweeper_stop_thread = Arc::clone(&sweeper_stop);
-    let sweeper_handle = thread::spawn(move || {
-        let (mutex, cv) = &*sweeper_stop_thread;
-        let mut stopped = lock(mutex);
-        while !*stopped {
-            let (next, _) = cv
-                .wait_timeout(stopped, Duration::from_secs(1))
-                .unwrap_or_else(PoisonError::into_inner);
-            stopped = next;
-            if *stopped || sweeper.supervisor.is_stopping() {
-                break;
-            }
-            drop(stopped);
-            sweeper.expire_unclaimed();
-            sweeper.supervisor.reap();
-            sweeper
-                .collector
-                .sample(&sweeper.supervisor, SystemTime::now());
-            stopped = lock(mutex);
-        }
-    });
-
-    eprintln!("acporter: listening on {}", endpoint.socket.display());
-    let (signal_read, signal_write) = match install_signal_pipe() {
-        Ok(ends) => ends,
-        Err(error) => return Err((1, format!("cannot install the signal handlers: {error}"))),
-    };
-    let mut polls = [
-        libc::pollfd {
-            fd: endpoint.listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: signal_read.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    loop {
-        let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, -1) };
-        if ready < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if polls[1].revents & libc::POLLIN != 0 {
-            let mut drained = [0u8; 64];
-            let mut shutdown = false;
-            let mut reload = false;
-            loop {
-                let read =
-                    unsafe { libc::read(polls[1].fd, drained.as_mut_ptr().cast(), drained.len()) };
-                if read <= 0 {
-                    break;
-                }
-                for &byte in &drained[..read as usize] {
-                    if byte == SIGNAL_HUP {
-                        reload = true;
-                    } else {
-                        shutdown = true;
-                    }
-                }
-            }
-            if shutdown {
-                break;
-            }
-            if reload {
-                match shared.reload() {
-                    Ok(summary) => eprintln!("acporter: reloaded registry ({summary})"),
-                    Err(error) => eprintln!("acporter: reload rejected (kept live config): {error}"),
-                }
-            }
-            continue;
-        }
-        if polls[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
-            break;
-        }
-        if polls[0].revents & libc::POLLIN == 0 {
-            continue;
-        }
-        let Ok((stream, _)) = endpoint.listener.accept() else {
-            continue;
-        };
-        if !endpoint.admits(&stream) {
-            continue;
-        }
-        // Unreadable ancestry is treated as not nested: the guard targets
-        // accidental recursion among cooperating same-user programs, and a
-        // connection whose cgroup cannot be read is not provably a worker.
-        let credentials = peer::credentials(&stream).ok();
-        let nested = credentials
-            .as_ref()
-            .and_then(|credentials| peer::control_group(credentials.pid))
-            .is_some_and(|group| shared.supervisor.owns_worker(&group));
-        let live = shared.live();
-        // Best-effort host attribution for the board's grouping; it never
-        // gates control.
-        let controller = credentials
-            .as_ref()
-            .and_then(|credentials| peer::controller_name_with(credentials.pid, live.controllers.as_ref()));
-        if shared.connections.fetch_add(1, Ordering::SeqCst) >= live.limits.max_connections {
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
-            shared.collector.rejection(Rejection::Connections);
-            let refusal = ipc::error(None, "busy", "connection limit reached");
-            let _ = ipc::write_frame(&stream, &refusal);
-            continue;
-        }
-        let _ = stream.set_read_timeout(Some(live.limits.connection_idle_ttl));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let Ok(writer) = stream.try_clone() else {
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        };
-        let connection = Arc::new(Connection {
-            id: shared.next_connection.fetch_add(1, Ordering::SeqCst),
-            shared: Arc::clone(&shared),
-            stream,
-            writer: Mutex::new(writer),
-            dead: AtomicBool::new(false),
-            nested,
-            controller,
-            ops: Mutex::new(HashMap::new()),
-            _guard: Guard(Arc::clone(&shared.connections)),
-        });
-        thread::spawn(move || connection.serve());
-    }
-    drop(endpoint.listener);
-    {
-        let (mutex, cv) = &*sweeper_stop;
-        *lock(mutex) = true;
-        cv.notify_all();
-    }
-    let _ = sweeper_handle.join();
-    shared.thought_flusher.stop();
-    let stopped = shared.supervisor.stop(Instant::now() + SHUTDOWN);
-    shared.collector.stop();
-    restore_signal_pipe();
-    drop(signal_write);
-    stopped.map_err(|error| (1, format!("worker cleanup during shutdown failed: {error}")))
-}
-
-/// The one operator knobs: `--memory-max-mib <MiB>` clamps every worker's
-/// memory limit so resource exhaustion stays observable, and
-/// `--permission-timeout-secs <S>` bounds how long a permission request may
-/// wait for a decision. Each flag is decimal, range checked, and given at
-/// most once.
-fn limits(args: &[OsString]) -> Result<Limits, (i32, String)> {
-    let mut limits = Limits::default();
-    let mut seen = [false; 2];
-    let mut rest = args;
-    while let Some(flag) = rest.first() {
-        let slot = match flag.to_str() {
-            Some("--memory-max-mib") => 0,
-            Some("--permission-timeout-secs") => 1,
-            _ => return Err((2, super::help::usage_error("daemon"))),
-        };
-        if seen[slot] {
-            return Err((2, super::help::usage_error("daemon")));
-        }
-        seen[slot] = true;
-        let Some(value) = rest.get(1).and_then(|value| value.to_str()) else {
-            return Err((2, super::help::usage_error("daemon")));
-        };
-        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err((2, super::help::usage_error("daemon")));
-        }
-        let Ok(parsed) = value.parse::<u64>() else {
-            return Err((2, super::help::usage_error("daemon")));
-        };
-        match slot {
-            0 => {
-                if !(16..=1_048_576).contains(&parsed) {
-                    return Err((2, super::help::usage_error("daemon")));
-                }
-                limits.memory_max = parsed << 20;
-            }
-            _ => {
-                if !(1..=1800).contains(&parsed) {
-                    return Err((2, super::help::usage_error("daemon")));
-                }
-                limits.permission_timeout = Duration::from_secs(parsed);
-            }
-        }
-        rest = &rest[2..];
-    }
-    Ok(limits)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-struct LiveConfig {
-    limits: Limits,
-    catalog: Value,
-    fleets: BTreeMap<String, Value>,
-    known_sources: BTreeSet<String>,
-    controllers: Option<ControllerConfig>,
-}
-
-fn build_fleets(registry: &Registry) -> BTreeMap<String, Value> {
-    let mut fleets = BTreeMap::new();
-    fleets.insert(
-        "default".to_owned(),
-        catalog(registry, Some(&Fleet::DEFAULT)),
-    );
-    for (name, fleet) in registry.fleets() {
-        fleets.insert(name.to_owned(), catalog(registry, Some(fleet)));
-    }
-    fleets
-}
-
-/// Daemon-wide state shared by every connection thread and the reaper.
-struct Shared {
-    uid: u32,
-    base_limits: Limits,
-    supervisor: Arc<Supervisor>,
-    reload_lock: Mutex<()>,
-    publish_gate: RwLock<()>,
-    live: RwLock<Arc<LiveConfig>>,
-    collector: Arc<Collector>,
-    /// Spawn results written but not claimed yet, keyed by handle. The
-    /// reaper and the connection sweeps close every entry and leave a
-    /// tombstone only while their close runs.
-    unclaimed: Mutex<Unclaimed>,
-    thought_flusher: ThoughtFlusher,
-    connections: Arc<AtomicUsize>,
-    next_connection: AtomicU64,
-}
-
-impl Shared {
-    fn live(&self) -> Arc<LiveConfig> {
-        let _gate = self.publish_gate.read().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Reloads the user registry and drop-ins off-lock, validates the catalog,
-    /// and atomically swaps live config, supervisor, and collector together
-    /// for future spawns and queries. On error the live configuration stays
-    /// untouched.
-    fn reload(&self) -> Result<Value, String> {
-        let _reloading = lock(&self.reload_lock);
-        let registry = Registry::load_user(|name| std::env::var_os(name), self.uid)
-            .map_err(|error| error.to_string())?;
-        let unscoped = validated_catalog(&registry)?;
-        let fleets = build_fleets(&registry);
-        let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
-        let controllers = registry.controllers().cloned();
-        let approval = session::supervisor::IdentityApproval::from_registry(&registry);
-        let mut limits = self.base_limits.clone();
-        limits.apply_registry(registry.limits(), registry.budgets());
-        let agent_count = registry.agents().count();
-        let source_count = known_sources.len();
-        let fleet_count = fleets.len();
-        let next = Arc::new(LiveConfig {
-            limits: limits.clone(),
-            catalog: unscoped,
-            fleets,
-            known_sources: known_sources.clone(),
-            controllers: controllers.clone(),
-        });
-        {
-            let _gate = self.publish_gate.write().unwrap_or_else(PoisonError::into_inner);
-            self.collector
-                .reload(known_sources, approval, limits.clone(), controllers);
-            self.supervisor.reload(registry, limits);
-            *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
-        }
-        Ok(json!({
-            "reloaded": true,
-            "agents": agent_count,
-            "sources": source_count,
-            "fleets": fleet_count,
-        }))
-    }
-}
-
-/// The unclaimed spawn results.
-struct Unclaimed {
-    entries: HashMap<String, Claim>,
-    /// Expired handles waiting for reaper pool capacity while their
-    /// `Claim::Reaped` tombstones prevent adoption.
-    pending_reap: VecDeque<String>,
-}
-
-/// A live claim window, or the tombstone the reaper or a connection sweep
-/// leaves while its close still runs: a claim in that window must fail
-/// instead of adopting a session that is about to disappear.
-enum Claim {
-    Live(Entry),
-    Reaped,
-}
-
-struct Entry {
-    workspace: PathBuf,
-    connection: u64,
-    deadline: Instant,
-}
-
-impl Unclaimed {
-    fn take_for_reclaim(&mut self, matches: impl Fn(&Entry) -> bool) -> Vec<String> {
-        let mut due = Vec::new();
-        for (handle, claim) in &mut self.entries {
-            if let Claim::Live(entry) = claim
-                && matches(entry)
-            {
-                due.push(handle.clone());
-                *claim = Claim::Reaped;
-            }
-        }
-        due
-    }
-}
-
-impl Shared {
-    /// Publishes a spawn result for its owner to claim. The dead check and
-    /// the insert share the registry lock with `end`'s sweep, so a
-    /// connection that ended either refuses the registration or the sweep
-    /// still closes the entry.
-    fn register(&self, connection: &Connection, handle: &str, workspace: PathBuf) -> bool {
-        let mut registry = lock(&self.unclaimed);
-        if connection.dead.load(Ordering::Acquire) {
-            return false;
-        }
-        registry.entries.insert(
-            handle.to_owned(),
-            Claim::Live(Entry {
-                workspace,
-                connection: connection.id,
-                deadline: Instant::now() + CLAIM_TTL,
-            }),
-        );
-        // The announcement's busy window ends under the registry lock, the
-        // lock the claim and adoption decisions read: once the entry is
-        // live, a second claim of the handle takes the status probe and a
-        // send or close takes the adoption path.
-        for op in lock(&connection.ops).values() {
-            if op
-                .announced
-                .get()
-                .is_some_and(|announced| announced == handle)
-            {
-                op.registered.store(true, Ordering::Release);
-            }
-        }
-        true
-    }
-
-    /// A send or close that names a handle adopts it, so the reaper cannot
-    /// reclaim a session now in use. The entry only moves for the workspace
-    /// that owns the session; a tombstone never moves.
-    fn adopt(&self, handle: &str, workspace: &Path) -> bool {
-        let mut registry = lock(&self.unclaimed);
-        let adopted = match registry.entries.get(handle) {
-            Some(Claim::Live(entry)) => same_workspace(&entry.workspace, workspace),
-            Some(Claim::Reaped) => return false,
-            None => false,
-        };
-        if adopted {
-            registry.entries.remove(handle);
-        }
-        true
-    }
-
-    fn drop_connection(&self, connection: u64) {
-        self.reclaim_matching(|entry| entry.connection == connection, false);
-    }
-
-    fn expire_unclaimed(self: &Arc<Self>) {
-        let now = Instant::now();
-        let mut batch = {
-            let mut registry = lock(&self.unclaimed);
-            let due = registry.take_for_reclaim(|entry| entry.deadline <= now);
-            registry.pending_reap.extend(due);
-            std::mem::take(&mut registry.pending_reap)
-        };
-        while let Some(handle) = batch.pop_front() {
-            let weak = Arc::downgrade(self);
-            let handle_done = handle.clone();
-            let enqueued = self
-                .supervisor
-                .enqueue_unclaimed_reap(handle.clone(), move |outcome| {
-                    if outcome.is_ok() {
-                        eprintln!("acporter: reclaimed an unclaimed session");
-                    }
-                    if let Some(shared) = weak.upgrade() {
-                        let mut registry = lock(&shared.unclaimed);
-                        if matches!(registry.entries.get(&handle_done), Some(Claim::Reaped)) {
-                            registry.entries.remove(&handle_done);
-                        }
-                    }
-                });
-            if !enqueued {
-                batch.push_front(handle);
-                break;
-            }
-        }
-        if !batch.is_empty() {
-            let mut registry = lock(&self.unclaimed);
-            for handle in batch.into_iter().rev() {
-                registry.pending_reap.push_front(handle);
-            }
-        }
-    }
-
-    fn reclaim_matching(&self, matches: impl Fn(&Entry) -> bool, announce: bool) {
-        let due = lock(&self.unclaimed).take_for_reclaim(matches);
-        self.reclaim(due, announce);
-    }
-
-    /// Closes the sessions of reaped entries outside the registry lock, then
-    /// retires their tombstones. While a tombstone stands, a claim fails
-    /// instead of adopting a session in teardown.
-    fn reclaim(&self, due: Vec<String>, announce: bool) {
-        for handle in &due {
-            if self.supervisor.close_unclaimed(handle).is_ok() && announce {
-                eprintln!("acporter: reclaimed an unclaimed session");
-            }
-        }
-        if due.is_empty() {
-            return;
-        }
-        let mut registry = lock(&self.unclaimed);
-        for handle in &due {
-            if matches!(registry.entries.get(handle), Some(Claim::Reaped)) {
-                registry.entries.remove(handle);
-            }
-        }
-    }
-}
 
 /// The telemetry class of one frame: which scope and operation its
 /// lengths count.
-enum Class {
+pub(super) enum Class {
     Handshake,
     Observation,
     Unclassified,
@@ -582,12 +44,12 @@ enum Class {
 
 /// One accepted connection: the reader thread owns it, operation threads
 /// share it. Dropping the last arc releases the connection budget.
-struct Connection {
-    id: u64,
-    shared: Arc<Shared>,
+pub(super) struct Connection {
+    pub(super) id: u64,
+    pub(super) shared: Arc<Shared>,
     stream: UnixStream,
     writer: Mutex<UnixStream>,
-    dead: AtomicBool,
+    pub(super) dead: AtomicBool,
     nested: bool,
     /// The parent host the connecting process belongs to, resolved once at
     /// accept time for the board's grouping; `None` is unattributed.
@@ -642,13 +104,13 @@ struct FlusherState {
 /// chunks once their coalesce window elapses. Lock order is always
 /// `ThoughtSlot::buf` -> `Op::labels` -> `Connection::writer`;
 /// `ThoughtFlusher::state` is a leaf lock.
-struct ThoughtFlusher {
+pub(super) struct ThoughtFlusher {
     state: Arc<(Mutex<FlusherState>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ThoughtFlusher {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let state = Arc::new((
             Mutex::new(FlusherState {
                 stopping: false,
@@ -709,7 +171,7 @@ impl ThoughtFlusher {
         }
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         {
             let (mutex, cv) = &*self.state;
             let mut state = lock(mutex);
@@ -723,7 +185,7 @@ impl ThoughtFlusher {
     }
 }
 
-fn route_update(
+pub(super) fn route_update(
     progress: bool,
     update: Update,
     on_thought: impl FnOnce(String),
@@ -750,7 +212,7 @@ fn emit_thought_chunk(connection: &Connection, op: &Op, id: u64, text: &str) {
     }
 }
 
-fn push_thought(connection: &Arc<Connection>, op: &Arc<Op>, id: u64, raw: &str, now: Instant) {
+pub(super) fn push_thought(connection: &Arc<Connection>, op: &Arc<Op>, id: u64, raw: &str, now: Instant) {
     let conn_weak = Arc::downgrade(connection);
     let op_weak = Arc::downgrade(op);
     push_thought_with(
@@ -839,7 +301,7 @@ fn flush_thought_if_due_with(thought: &ThoughtSlot, now: Instant, mut emit: impl
     slot.last_emit = Some(now);
 }
 
-fn flush_thought_now(connection: &Connection, op: &Op, id: u64, now: Instant) {
+pub(super) fn flush_thought_now(connection: &Connection, op: &Op, id: u64, now: Instant) {
     flush_thought_now_with(&op.thought, now, |text| {
         emit_thought_chunk(connection, op, id, text);
     });
@@ -895,31 +357,31 @@ fn finish_thought_with(
 }
 
 /// The correlated work of one operation id.
-struct Op {
-    kind: Kind,
+pub(super) struct Op {
+    pub(super) kind: Kind,
     workspace: PathBuf,
     key: Option<String>,
-    labels: Mutex<(Option<String>, Option<String>, Option<String>)>,
+    pub(super) labels: Mutex<(Option<String>, Option<String>, Option<String>)>,
     /// The operation's cancellation token: the supervisor refuses its
     /// admission or ends exactly its own turn, so a cancel of one
     /// operation never lands on another.
     token: Arc<TurnToken>,
-    abort: AtomicBool,
-    action: Mutex<Option<Pending>>,
-    action_cv: Condvar,
+    pub(super) abort: AtomicBool,
+    pub(super) action: Mutex<Option<Pending>>,
+    pub(super) action_cv: Condvar,
     thought: Arc<ThoughtSlot>,
     /// The handle a spawn announced before its first turn, set once; a
     /// claim of that handle on this connection stays busy while the spawn
     /// still runs.
-    announced: OnceLock<String>,
+    pub(super) announced: OnceLock<String>,
     /// Set under the registry lock when the spawn result registers. Ends
     /// the announcement's busy window: a later claim, send or close of the
     /// live handle probes the registered session instead of answering
     /// busy.
-    registered: AtomicBool,
+    pub(super) registered: AtomicBool,
 }
 
-enum Kind {
+pub(super) enum Kind {
     Spawn {
         spawn: Spawn,
         prompt: String,
@@ -938,9 +400,9 @@ enum Kind {
 /// The pending permission of one operation: the action id the client answers,
 /// and the decision that closes it. Every exit path of the sink stores its
 /// outcome here, so a late decision is refused instead of lost.
-struct Pending {
-    id: String,
-    decision: Option<Decision>,
+pub(super) struct Pending {
+    pub(super) id: String,
+    pub(super) decision: Option<Decision>,
 }
 
 impl Op {
@@ -991,7 +453,7 @@ impl Op {
     }
 
     /// The class the operation's frames count under.
-    fn class(&self) -> Class {
+    pub(super) fn class(&self) -> Class {
         let op = match &self.kind {
             Kind::Spawn { .. } => Operation::Spawn,
             Kind::Send { .. } => Operation::Send,
@@ -1022,16 +484,52 @@ enum Terminal {
 }
 
 impl Connection {
+    pub(super) fn new(
+        id: u64,
+        shared: Arc<Shared>,
+        stream: UnixStream,
+        writer: UnixStream,
+        nested: bool,
+        controller: Option<String>,
+    ) -> Arc<Self> {
+        let connections = Arc::clone(&shared.connections);
+        Arc::new(Self {
+            id,
+            shared,
+            stream,
+            writer: Mutex::new(writer),
+            dead: AtomicBool::new(false),
+            nested,
+            controller,
+            ops: Mutex::new(HashMap::new()),
+            _guard: Guard(connections),
+        })
+    }
+
+    /// Marks an announced handle registered while the caller holds the
+    /// unclaimed-handle lock.
+    pub(super) fn mark_registered(&self, handle: &str) {
+        for op in lock(&self.ops).values() {
+            if op
+                .announced
+                .get()
+                .is_some_and(|announced| announced == handle)
+            {
+                op.registered.store(true, Ordering::Release);
+            }
+        }
+    }
+
     /// Serializes one frame behind the write timeout and counts its
     /// lengths under the frame class. Any failure kills the connection, so
     /// a stalled reader of the client never wedges a turn.
-    fn write(&self, frame: &str, class: Class) -> io::Result<()> {
+    pub(super) fn write(&self, frame: &str, class: Class) -> io::Result<()> {
         if self.dead.load(Ordering::Acquire) {
             return Err(io::Error::from(ErrorKind::BrokenPipe));
         }
         let (written, result) = {
             let mut writer = lock(&self.writer);
-            if self.shared.supervisor.is_stopping() {
+            if self.shared.backends.is_stopping() {
                 self.kill();
                 return Err(io::Error::from(ErrorKind::BrokenPipe));
             }
@@ -1060,7 +558,7 @@ impl Connection {
 
     /// Reads frames, routes them, and ends the connection with a sweep of its
     /// in-flight operations and unclaimed spawn results.
-    fn serve(self: Arc<Self>) {
+    pub(super) fn serve(self: Arc<Self>) {
         let mut reader = match FrameReader::new(&self.stream) {
             Ok(reader) => reader,
             Err(_) => return self.end(),
@@ -1138,7 +636,7 @@ impl Connection {
                     return self.end();
                 }
             };
-            if self.dead.load(Ordering::Acquire) || self.shared.supervisor.is_stopping() {
+            if self.dead.load(Ordering::Acquire) || self.shared.backends.is_stopping() {
                 return self.end();
             }
             let bytes = (line.len() + 1) as u64;
@@ -1249,14 +747,7 @@ impl Connection {
         workspace: &Path,
         canonical: Option<&Path>,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        let labels = match canonical {
-            Some(path) => self.shared.supervisor.session_labels_canonical(handle, path),
-            None => self.shared.supervisor.session_labels(handle, workspace),
-        };
-        match labels {
-            Some((source, agent, controller)) => (Some(source), agent, controller),
-            None => (None, None, None),
-        }
+        self.shared.backends.acp.session_labels(handle, workspace, canonical)
     }
 
     fn workspace_key_canonical(&self, canonical: Option<&Path>) -> Option<String> {
@@ -1275,10 +766,7 @@ impl Connection {
         Result<(String, PathBuf), Fault>,
         Class,
     ) {
-        let resolved = self
-            .shared
-            .supervisor
-            .worker_session(worker, cwd.map(Path::new));
+        let resolved = self.shared.backends.acp.worker_session(worker, cwd.map(Path::new));
         let class = match &resolved {
             Ok((handle, workspace)) => {
                 let (source, agent, controller) =
@@ -1386,7 +874,7 @@ impl Connection {
         }
     }
 
-    fn known_source(&self, source: &str) -> Option<String> {
+    pub(super) fn known_source(&self, source: &str) -> Option<String> {
         self.shared
             .live()
             .known_sources
@@ -1932,11 +1420,8 @@ impl Connection {
                     controller: None,
                 };
                 let target = canonical.as_deref().unwrap_or_else(|| Path::new(&cwd));
-                let reply = match self.shared.supervisor.status(target, handle.as_deref()) {
-                    Ok(entries) => ipc::ok(
-                        id,
-                        ipc::status_reply(entries.into_iter().map(entry_frame).collect()),
-                    ),
+                let reply = match self.shared.backends.acp.status(target, handle.as_deref()) {
+                    Ok(entries) => ipc::ok(id, ipc::status_reply(entries)),
                     Err(fault) => fault_frame(id, &fault),
                 };
                 let _ = self.write(&reply, class);
@@ -1946,12 +1431,10 @@ impl Connection {
                 let (resolved, class) =
                     self.resolve_worker_class(Operation::Interrupt, worker, cwd.as_deref());
                 let reply = match resolved {
-                    Ok((handle, workspace)) => {
-                        match self.shared.supervisor.cancel(&handle, &workspace) {
-                            Ok(()) => ipc::ok(id, json!({})),
-                            Err(fault) => fault_frame(id, &fault),
-                        }
-                    }
+                    Ok((handle, workspace)) => match self.shared.backends.acp.cancel(&handle, &workspace) {
+                        Ok(()) => ipc::ok(id, json!({})),
+                        Err(fault) => fault_frame(id, &fault),
+                    },
                     Err(fault) => fault_frame(id, &fault),
                 };
                 let _ = self.write(&reply, class);
@@ -2167,14 +1650,14 @@ impl Connection {
                 let announced = lock(&self.ops)
                     .values()
                     .any(|other| other.pending_announcement(handle));
-                announced && !lock(&self.shared.unclaimed).entries.contains_key(handle)
+                announced && !self.shared.backends.acp.has_unclaimed(handle)
             });
         if busy_window {
             let _ = self.write(&fault_frame(id, &Fault::Busy), op.class());
             return None;
         }
         if let Some(handle) = handle
-            && !self.shared.adopt(handle, &op.workspace)
+            && !self.shared.backends.acp.adopt(handle, &op.workspace)
         {
             let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), op.class());
             return None;
@@ -2200,28 +1683,11 @@ impl Connection {
         let announced = lock(&self.ops)
             .values()
             .any(|op| op.pending_announcement(handle));
-        // Held across the status probe so the reaper cannot reclaim the
-        // session between the probe and the removal. A tombstone means the
-        // reaper won: the session is in teardown and stays unclaimed.
-        let mut registry = lock(&self.shared.unclaimed);
-        if matches!(registry.entries.get(handle), Some(Claim::Reaped)) {
-            drop(registry);
-            let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), class);
-            return;
-        }
         let target = canonical.unwrap_or_else(|| Path::new(cwd));
-        let reply = if announced && !registry.entries.contains_key(handle) {
-            fault_frame(id, &Fault::Busy)
-        } else {
-            match self.shared.supervisor.status(target, Some(handle)) {
-                Ok(_) => {
-                    registry.entries.remove(handle);
-                    ipc::ok(id, json!({}))
-                }
-                Err(fault) => fault_frame(id, &fault),
-            }
+        let reply = match self.shared.backends.acp.claim(target, handle, announced) {
+            Ok(()) => ipc::ok(id, json!({})),
+            Err(fault) => fault_frame(id, &fault),
         };
-        drop(registry);
         let _ = self.write(&reply, class);
     }
 
@@ -2243,7 +1709,8 @@ impl Connection {
             Kind::Send { handle, .. } => {
                 let _ = self
                     .shared
-                    .supervisor
+                    .backends
+                    .acp
                     .cancel_with_token(handle, &op.workspace, &op.token);
                 op.wake_action();
             }
@@ -2292,17 +1759,11 @@ impl Connection {
                 Kind::Close { .. } => {}
             }
         }
-        self.shared.drop_connection(self.id);
+        self.shared.backends.acp.drop_connection(self.id);
     }
 
     fn operate(self: Arc<Self>, id: u64, op: Arc<Op>, progress: bool) {
-        let mut sink = IpcSink {
-            connection: Arc::clone(&self),
-            op: Arc::clone(&op),
-            id,
-            progress,
-            deadline_passed: false,
-        };
+        let mut sink = IpcSink::new(Arc::clone(&self), Arc::clone(&op), id, progress);
         let outcome = if op.abort.load(Ordering::Acquire) {
             Terminal::Fault(Fault::Cancelled)
         } else {
@@ -2313,7 +1774,7 @@ impl Connection {
                     controller,
                 } => {
                     let abort = || op.abort.load(Ordering::Acquire);
-                    match self.shared.supervisor.spawn(
+                    match self.shared.backends.acp.spawn(
                         &mut sink,
                         spawn,
                         &op.workspace,
@@ -2336,7 +1797,7 @@ impl Connection {
                     // operation's token reaches exactly the turn this op
                     // started or refuses the admission instead.
                     let abort = || op.abort.load(Ordering::Acquire);
-                    let result = self.shared.supervisor.send_with_token(
+                    let result = self.shared.backends.acp.send_with_token(
                         &mut sink,
                         handle,
                         &op.workspace,
@@ -2354,8 +1815,7 @@ impl Connection {
                         Err(fault) => Terminal::Fault(fault),
                     }
                 }
-                Kind::Close { handle } => match self.shared.supervisor.close(handle, &op.workspace)
-                {
+                Kind::Close { handle } => match self.shared.backends.acp.close(handle, &op.workspace) {
                     Ok(()) => Terminal::Closed,
                     Err(fault) => Terminal::Fault(fault),
                 },
@@ -2376,10 +1836,12 @@ impl Connection {
                 // closed connection refuses closes the session here.
                 let published = self
                     .shared
+                    .backends
+                    .acp
                     .register(self.as_ref(), &handle, op.workspace.clone());
                 if !published {
                     finish_thought(self.as_ref(), &op, id, false, Instant::now());
-                    let _ = self.shared.supervisor.close_unclaimed(&handle);
+                    let _ = self.shared.backends.acp.close_unclaimed(&handle);
                 } else {
                     finish_thought(
                         self.as_ref(),
@@ -2643,17 +2105,6 @@ fn unknown_workspace(id: u64) -> String {
     )
 }
 
-/// Whether a stored spawn workspace and a request workspace name the same
-/// directory, symlinks included.
-fn same_workspace(stored: &Path, requested: &Path) -> bool {
-    // A path that no longer resolves must not adopt: the entry stays for
-    // disconnect or expiry to reclaim.
-    match (stored.canonicalize(), requested.canonicalize()) {
-        (Ok(stored), Ok(requested)) => stored == requested,
-        _ => false,
-    }
-}
-
 fn rejected_action(id: u64, action: &str) -> String {
     ipc::rejected(
         id,
@@ -2667,240 +2118,13 @@ fn fault_frame(id: u64, fault: &Fault) -> String {
     ipc::error(Some(id), fault.code(), &fault.to_string())
 }
 
-pub(crate) fn validated_catalog(registry: &Registry) -> Result<Value, String> {
-    let value = catalog(registry, None);
-    if let Some(error) = catalog_overflow(&value) {
-        return Err(error);
-    }
-    telemetry::export_endpoint(registry.telemetry())?;
-    Ok(value)
-}
-
-/// The trusted registry's agent catalog with its source names, all in name
-/// order. `eligible` repeats the supervisor's own runnable rule so the MCP
-/// bridge never repeats the qualification logic. With a fleet scope, only
-/// enabled agents the fleet admits survive, and only bindings to sources
-/// the fleet admits that pass the same qualified rule; a row without a
-/// surviving binding is dropped, and its `eligible` is exactly `true`.
-pub(crate) fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
-    let agents = registry
-        .agents()
-        .filter(|agent| match fleet {
-            None => true,
-            Some(fleet) => !agent.disabled && fleet.allows_agent(&agent.name),
-        })
-        .filter_map(|agent| {
-            let binds = agent
-                .binds
-                .iter()
-                .filter(|binding| match fleet {
-                    None => true,
-                    Some(fleet) => {
-                        fleet.allows_source(&binding.source)
-                            && registry.binding_is_qualified(agent, binding)
-                    }
-                })
-                .map(binding_row)
-                .collect::<Vec<_>>();
-            if fleet.is_some() && binds.is_empty() {
-                return None;
-            }
-            let eligible = match fleet {
-                Some(_) => true,
-                None => registry.agent_eligible(agent),
-            };
-            Some(json!({
-                "name": agent.name,
-                "description": agent.description,
-                "disabled": agent.disabled,
-                "readOnly": agent.read_only,
-                "eligible": eligible,
-                "binds": binds,
-            }))
-        })
-        .collect::<Vec<_>>();
-    let sources = registry
-        .names()
-        .filter(|name| fleet.is_none_or(|fleet| fleet.allows_source(name)))
-        .collect::<Vec<_>>();
-    json!({ "agents": agents, "sources": sources })
-}
-
-/// One `binds` entry of a catalog row: `body` and the sorted `env` names
-/// when the binding declares them; values never reach the catalog.
-fn binding_row(binding: &Binding) -> Value {
-    let set = binding
-        .set
-        .iter()
-        .map(|selection| match &selection.pick {
-            Pick::Name(name) => json!({ "id": selection.id, "name": name }),
-            Pick::Value(value) => json!({ "id": selection.id, "value": value }),
-        })
-        .collect::<Vec<_>>();
-    let mut row = json!({ "source": binding.source, "set": set });
-    if let Some(body) = &binding.body {
-        row["body"] = Value::String(body.clone());
-    }
-    if let Some(env) = &binding.env {
-        row["env"] = Value::Array(env.keys().map(|name| Value::String(name.clone())).collect());
-    }
-    row
-}
-
-/// The startup frame-budget guard: the whole catalog reply must fit the
-/// largest IPC frame, because the daemon writes it as one frame. The
-/// measurement takes the largest possible reply id and drops the framing
-/// newline, the way `read_frame` counts a line.
-fn catalog_overflow(catalog: &Value) -> Option<String> {
-    let bytes = ipc::ok(u64::MAX, catalog.clone()).len() - 1;
-    (bytes > ipc::MAX_FRAME).then(|| {
-        format!(
-            "the agent catalog reply is {bytes} bytes, above the {}-byte IPC frame",
-            ipc::MAX_FRAME
-        )
-    })
-}
-
-fn entry_frame(entry: Status) -> Value {
-    let mut frame = json!({
-        "source": entry.source,
-        "state": entry.state,
-        "model": entry.model,
-        "agent": entry.agent,
-        "memoryBytes": entry.memory_bytes,
-        "cpuUsec": entry.cpu_usec,
-    });
-    if let Some(telemetry) = &entry.telemetry {
-        frame["turnTelemetry"] = ipc::telemetry_value(telemetry);
-    }
-    frame
-}
-
-/// Forwards turn progress and permission requests to the operation's client.
-struct IpcSink {
-    connection: Arc<Connection>,
-    op: Arc<Op>,
-    id: u64,
-    progress: bool,
-    deadline_passed: bool,
-}
-
-impl TurnSink for IpcSink {
-    fn started(&mut self, session: &SessionStarted) {
-        // Record winning labels before emitting `Started`, so `Started`,
-        // `Update`, `Permission`, and terminal frames follow fallback.
-        if let Kind::Spawn { controller, .. } = &self.op.kind {
-            *lock(&self.op.labels) = (
-                self.connection.known_source(session.source),
-                session.agent.map(str::to_owned),
-                controller.clone(),
-            );
-        }
-        // The record precedes the write so a claim racing the frame finds
-        // the announcement.
-        let _ = self.op.announced.set(session.handle.to_owned());
-        let frame = ipc::session_frame(self.id, session);
-        let _ = self.connection.write(&frame, self.op.class());
-    }
-
-    fn update(&mut self, update: Update) {
-        route_update(
-            self.progress,
-            update,
-            |text| push_thought(&self.connection, &self.op, self.id, &text, Instant::now()),
-            |other| {
-                flush_thought_now(&self.connection, &self.op, self.id, Instant::now());
-                if let Some(frame) = ipc::update(self.id, &other) {
-                    let _ = self.connection.write(&frame, self.op.class());
-                }
-            },
-        );
-    }
-
-    fn permission(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
-        flush_thought_now(&self.connection, &self.op, self.id, Instant::now());
-        self.decide(request, cancelled)
-    }
-
-    fn permission_expired(&self) -> bool {
-        self.deadline_passed
-    }
-}
-
-impl IpcSink {
-    /// Announces the pending action, then waits on the action condvar for the
-    /// client's decision, a cancelled turn, a dead connection, or the deadline.
-    /// Whichever fires first is recorded as the action's outcome.
-    fn decide(&mut self, request: Permission, cancelled: &dyn Fn() -> bool) -> Decision {
-        self.deadline_passed = false;
-        let Some(action) = session::random_hex(16) else {
-            return request.decline();
-        };
-        *lock(&self.op.action) = Some(Pending {
-            id: action.clone(),
-            decision: None,
-        });
-        let budget = self.connection.shared.live().limits.permission_timeout;
-        let frame = ipc::permission(self.id, &action, &request, budget);
-        if self.connection.write(&frame, self.op.class()).is_err() {
-            let decision = request.decline();
-            self.store(&action, &decision);
-            return decision;
-        }
-        let deadline = Instant::now() + budget;
-        let mut stored = lock(&self.op.action);
-        loop {
-            // The client's decision and the deadline fallback land in one
-            // section, so exactly one of them wins the action.
-            match stored.as_mut() {
-                Some(pending) if pending.id == action => {
-                    if let Some(decision) = pending.decision.clone() {
-                        break decision;
-                    }
-                    if cancelled()
-                        || self.op.abort.load(Ordering::Acquire)
-                        || self.connection.dead.load(Ordering::Acquire)
-                    {
-                        pending.decision = Some(Decision::Cancel);
-                        break Decision::Cancel;
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        self.deadline_passed = true;
-                        let decision = request.decline();
-                        pending.decision = Some(decision.clone());
-                        break decision;
-                    }
-                    let wait = (deadline - now).min(PERMISSION_SLICE);
-                    let (next, _) = self
-                        .op
-                        .action_cv
-                        .wait_timeout(stored, wait)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    stored = next;
-                }
-                _ => break Decision::Cancel,
-            }
-        }
-    }
-
-    /// Records the outcome of an action that never reached the poll loop.
-    fn store(&self, action: &str, decision: &Decision) {
-        if let Some(pending) = lock(&self.op.action).as_mut()
-            && pending.id == action
-            && pending.decision.is_none()
-        {
-            pending.decision = Some(decision.clone());
-            self.op.action_cv.notify_all();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::io::Read as _;
     use std::time::Instant;
+    use session::supervisor::Limits;
 
     #[test]
     fn write_counts_partial_bytes_without_a_frame() {
@@ -2992,65 +2216,6 @@ mod tests {
         assert!(counts_backpressure(&Class::Unclassified));
         assert!(!counts_backpressure(&Class::Handshake));
         assert!(!counts_backpressure(&Class::Observation));
-    }
-
-    fn args(values: &[&str]) -> Vec<OsString> {
-        values.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn limits_accept_the_decimal_flags() {
-        assert_eq!(limits(&[]).unwrap(), Limits::default());
-        let parsed = limits(&args(&[
-            "--memory-max-mib",
-            "64",
-            "--permission-timeout-secs",
-            "7",
-        ]))
-        .unwrap();
-        assert_eq!(parsed.memory_max, 64 << 20);
-        assert_eq!(parsed.permission_timeout, Duration::from_secs(7));
-        let flipped = limits(&args(&[
-            "--permission-timeout-secs",
-            "1800",
-            "--memory-max-mib",
-            "16",
-        ]))
-        .unwrap();
-        assert_eq!(flipped.permission_timeout, Duration::from_secs(1800));
-        assert_eq!(flipped.memory_max, 16 << 20);
-        assert!(
-            limits(&args(&["--permission-timeout-secs", "1800"]))
-                .unwrap()
-                .permission_timeout
-                > Instant::now().elapsed()
-        );
-        for shape in [
-            vec!["--memory-max-mib"],
-            vec!["--memory-max-mib", "15"],
-            vec!["--memory-max-mib", "1048577"],
-            vec!["--memory-max-mib", "+16"],
-            vec!["--memory-max-mib", "16x"],
-            vec!["--memory-max-mib", "16", "--memory-max-mib", "32"],
-            vec!["--memory-max-mib", "16", "extra"],
-            vec!["--permission-timeout-secs"],
-            vec!["--permission-timeout-secs", "0"],
-            vec!["--permission-timeout-secs", "1801"],
-            vec!["--permission-timeout-secs", "x"],
-            vec![
-                "--permission-timeout-secs",
-                "30",
-                "--permission-timeout-secs",
-                "60",
-            ],
-            vec!["--permission-timeout-secs", "30", "--memory-max-mib"],
-        ] {
-            assert_eq!(
-                limits(&args(&shape)),
-                Err((2, crate::help::usage_error("daemon"))),
-                "shape {shape:?}"
-            );
-        }
     }
 
     #[test]
@@ -3194,202 +2359,6 @@ mod tests {
         for request in &requests {
             assert_eq!(Connection::nested_denial(true, request), None);
         }
-    }
-
-    /// Loads a registry from `text` in a private directory.
-    fn registry_from(text: &str) -> Registry {
-        let dir = tempfile::TempDir::new().expect("the temp directory is created");
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, text).expect("the registry is written");
-        Registry::load(&path, current_uid().expect("the user identity is known"))
-            .expect("the registry loads")
-    }
-
-    #[test]
-    fn catalog_lists_agents_and_sources_in_name_order() {
-        let registry = registry_from(
-            "[sources.peer]\ncommand = \"peer\"\n\
-             [sources.zed]\ncommand = \"zed\"\n\
-             [[agent]]\nname = \"aaa\"\ndescription = \"First\"\n\
-             [[agent.bind]]\nsource = \"peer\"\n\
-             [[agent.bind.set]]\nid = \"role\"\nname = \"Plan\"\n\
-             [[agent]]\nname = \"mmm\"\ndescription = \"Off\"\ndisabled = true\n\
-             [[agent.bind]]\nsource = \"zed\"\n\
-             [[agent.bind.set]]\nid = \"mode\"\nvalue = \"read-only\"\n\
-             [[agent]]\nname = \"zzz\"\ndescription = \"Sealed\"\nread_only = true\n\
-             [[agent.bind]]\nsource = \"zed\"\n\
-             [[agent.bind.set]]\nid = \"mode\"\nvalue = \"read-only\"\n",
-        );
-        let catalog = catalog(&registry, None);
-        let agents = catalog["agents"].as_array().expect("agent rows");
-        assert_eq!(
-            agents
-                .iter()
-                .map(|agent| agent["name"].as_str().expect("the name"))
-                .collect::<Vec<_>>(),
-            ["aaa", "mmm", "zzz"]
-        );
-        assert_eq!(
-            catalog["sources"],
-            json!(["agy", "droid", "dsh", "omp", "peer", "zed"])
-        );
-        let keys: Vec<&str> = agents[0]
-            .as_object()
-            .expect("the agent row")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "name",
-                "description",
-                "disabled",
-                "readOnly",
-                "eligible",
-                "binds"
-            ]
-        );
-        assert_eq!(agents[0]["readOnly"], json!(false));
-        assert_eq!(agents[0]["eligible"], json!(true));
-        assert_eq!(agents[0]["binds"][0]["source"], json!("peer"));
-        let set_keys: Vec<&str> = agents[0]["binds"][0]["set"][0]
-            .as_object()
-            .expect("the selection row")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(set_keys, ["id", "name"]);
-        assert_eq!(
-            agents[0]["binds"][0]["set"][0],
-            json!({"id": "role", "name": "Plan"})
-        );
-        assert_eq!(agents[1]["disabled"], json!(true));
-        assert_eq!(agents[1]["eligible"], json!(false));
-        assert_eq!(agents[2]["disabled"], json!(false));
-        assert_eq!(
-            agents[2]["eligible"],
-            json!(false),
-            "a read-only binding without a qualified table row is not eligible"
-        );
-        let set_keys: Vec<&str> = agents[2]["binds"][0]["set"][0]
-            .as_object()
-            .expect("the selection row")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(set_keys, ["id", "value"]);
-    }
-
-    #[test]
-    fn catalog_marks_the_qualified_read_only_binding_eligible() {
-        let allows_body = session::registry::QUALIFIED_READ_ONLY
-            .iter()
-            .find(|row| row.source == "codex")
-            .expect("codex qualified row")
-            .allows_body;
-        let registry = registry_from(
-            "[sources.codex]\ncommand = \"codex-acp\"\n\
-             [fleets.review]\nagents = [\"reviewer\", \"expanded\", \"bad-collab\", \"bad-value\", \"bad-env\"]\nsources = [\"codex\"]\n\
-             [[agent]]\nname = \"reviewer\"\ndescription = \"Sealed\"\nread_only = true\n\
-             [[agent.bind]]\nsource = \"codex\"\n\
-             [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n\
-             [[agent]]\nname = \"expanded\"\ndescription = \"Expanded\"\nread_only = true\n\
-             [[agent.bind]]\nsource = \"codex\"\nbody = \"/roles/reviewer.md\"\n\
-             set = [\n  { id = \"mode\", name = \"Read-only\" },\n  { id = \"model\", value = \"gpt-5\" },\n  { id = \"reasoning_effort\", name = \"High\" },\n  { id = \"fast-mode\", value = \"on\" },\n]\n\
-             [[agent]]\nname = \"bad-collab\"\ndescription = \"Collab\"\nread_only = true\n\
-             [[agent.bind]]\nsource = \"codex\"\n\
-             set = [{ id = \"mode\", name = \"Read-only\" }, { id = \"collaboration_mode\", name = \"Plan\" }]\n\
-             [[agent]]\nname = \"bad-value\"\ndescription = \"Value\"\nread_only = true\n\
-             [[agent.bind]]\nsource = \"codex\"\n\
-             set = [{ id = \"mode\", value = \"Read-only\" }]\n\
-             [[agent]]\nname = \"bad-env\"\ndescription = \"Env\"\nread_only = true\n\
-             [[agent.bind]]\nsource = \"codex\"\n\
-             set = [{ id = \"mode\", name = \"Read-only\" }]\n\
-             [agent.bind.env]\nEXTRA = \"1\"\n",
-        );
-        let unscoped = catalog(&registry, None);
-        let rows = unscoped["agents"].as_array().expect("agent rows");
-        let row = |name: &str| {
-            rows.iter()
-                .find(|entry| entry["name"] == name)
-                .expect("unscoped agent row")
-        };
-        assert_eq!(row("reviewer")["readOnly"], json!(true));
-        assert_eq!(row("reviewer")["eligible"], json!(true));
-        assert_eq!(row("expanded")["readOnly"], json!(true));
-        assert_eq!(row("expanded")["eligible"], json!(allows_body));
-        for bad in ["bad-collab", "bad-value", "bad-env"] {
-            assert_eq!(row(bad)["readOnly"], json!(true));
-            assert_eq!(row(bad)["eligible"], json!(false), "{bad}");
-        }
-
-        let fleet = registry.fleet("review").expect("review fleet");
-        let scoped = catalog(&registry, Some(fleet));
-        let names: Vec<&str> = scoped["agents"]
-            .as_array()
-            .expect("scoped rows")
-            .iter()
-            .map(|entry| entry["name"].as_str().expect("agent name"))
-            .collect();
-        let expected: Vec<&str> = if allows_body {
-            vec!["expanded", "reviewer"]
-        } else {
-            vec!["reviewer"]
-        };
-        assert_eq!(names, expected);
-    }
-
-    /// The reply payload in the units of the guard and of `read_frame`:
-    /// the largest possible reply id, without the framing newline.
-    fn measured_of(catalog: &Value) -> usize {
-        ipc::ok(u64::MAX, catalog.clone()).len() - 1
-    }
-
-    #[test]
-    fn catalog_overflow_names_the_frame_budget() {
-        let slack = ipc::MAX_FRAME - measured_of(&json!({ "agents": [], "sources": [""] }));
-        let exact = json!({ "agents": [], "sources": ["a".repeat(slack)] });
-        assert_eq!(measured_of(&exact), ipc::MAX_FRAME);
-        assert_eq!(catalog_overflow(&exact), None);
-        let mut over = exact.clone();
-        over["sources"][0] = json!("a".repeat(slack + 1));
-        assert_eq!(measured_of(&over), ipc::MAX_FRAME + 1);
-        let message = catalog_overflow(&over).expect("the catalog is over the frame");
-        assert!(message.contains("the agent catalog reply is "), "{message}");
-        assert!(
-            message.contains("above the 1048576-byte IPC frame"),
-            "{message}"
-        );
-        assert!(message.contains("is 1048577 bytes"), "{message}");
-    }
-
-    #[test]
-    fn catalog_overflow_counts_escaped_bytes() {
-        let slack = ipc::MAX_FRAME - measured_of(&json!({ "agents": [], "sources": [""] }));
-        // Every backslash serializes as two payload bytes, so the padding
-        // that stays inside the budget as `a` crosses it once it needs
-        // escaping.
-        let pad = slack / 2 + 1;
-        let plain = json!({ "agents": [], "sources": ["a".repeat(pad)] });
-        assert!(measured_of(&plain) <= ipc::MAX_FRAME);
-        assert_eq!(catalog_overflow(&plain), None);
-        let escaped = json!({ "agents": [], "sources": ["\\".repeat(pad)] });
-        assert!(measured_of(&escaped) > ipc::MAX_FRAME);
-        assert!(catalog_overflow(&escaped).is_some());
-    }
-
-    #[test]
-    fn catalog_overflow_counts_multibyte_characters_as_bytes() {
-        let slack = ipc::MAX_FRAME - measured_of(&json!({ "agents": [], "sources": [""] }));
-        // One `é` occupies two UTF-8 bytes, so a source whose character
-        // count stays under the budget exceeds it in bytes.
-        let pad = slack / 2 + 1;
-        let multibyte = json!({ "agents": [], "sources": ["é".repeat(pad)] });
-        let source = multibyte["sources"][0].as_str().expect("the source");
-        assert!(source.chars().count() < slack);
-        assert!(measured_of(&multibyte) > ipc::MAX_FRAME);
-        assert!(catalog_overflow(&multibyte).is_some());
     }
 
     #[test]
@@ -3650,151 +2619,5 @@ mod tests {
 
         let status_with_progress = r#"{"id":4,"op":"status","cwd":"/tmp","progress":false}"#;
         assert!(parse_line(status_with_progress).is_err());
-    }
-
-    #[test]
-    fn unclaimed_reap_tombstone_blocks_adoption_and_retries_after_saturation() {
-        let now = Instant::now();
-        let mut unclaimed = Unclaimed {
-            entries: HashMap::new(),
-            pending_reap: VecDeque::new(),
-        };
-        unclaimed.entries.insert(
-            "h1".to_owned(),
-            Claim::Live(Entry {
-                workspace: PathBuf::from("/tmp"),
-                connection: 1,
-                deadline: now - Duration::from_secs(1),
-            }),
-        );
-        unclaimed.entries.insert(
-            "h2".to_owned(),
-            Claim::Live(Entry {
-                workspace: PathBuf::from("/tmp"),
-                connection: 2,
-                deadline: now + Duration::from_secs(60),
-            }),
-        );
-
-        let due = unclaimed.take_for_reclaim(|entry| entry.deadline <= now);
-        assert_eq!(due, vec!["h1".to_owned()]);
-        unclaimed.pending_reap.extend(due);
-        assert!(matches!(unclaimed.entries.get("h1"), Some(Claim::Reaped)));
-
-        let raced = unclaimed.take_for_reclaim(|entry| entry.connection == 1);
-        assert!(raced.is_empty(), "tombstone must not be re-claimed");
-
-        let mut batch = std::mem::take(&mut unclaimed.pending_reap);
-        let handle = batch.pop_front().expect("queued handle");
-        batch.push_front(handle);
-        for item in batch.into_iter().rev() {
-            unclaimed.pending_reap.push_front(item);
-        }
-        assert_eq!(unclaimed.pending_reap, VecDeque::from(["h1".to_owned()]));
-        assert!(matches!(unclaimed.entries.get("h1"), Some(Claim::Reaped)));
-
-        let retry = unclaimed.pending_reap.pop_front().expect("retry handle");
-        assert_eq!(retry, "h1");
-        if matches!(unclaimed.entries.get(&retry), Some(Claim::Reaped)) {
-            unclaimed.entries.remove(&retry);
-        }
-        assert!(!unclaimed.entries.contains_key("h1"));
-        assert!(matches!(unclaimed.entries.get("h2"), Some(Claim::Live(_))));
-    }
-}
-
-/// The self-pipe that records SIGTERM, SIGINT, and SIGHUP for the listener loop.
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-const SIGNAL_TERM: u8 = b'T';
-const SIGNAL_HUP: u8 = b'H';
-
-extern "C" fn record_signal(signum: libc::c_int) {
-    let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
-    if fd >= 0 {
-        let byte = if signum == libc::SIGHUP {
-            SIGNAL_HUP
-        } else {
-            SIGNAL_TERM
-        };
-        unsafe {
-            libc::write(fd, std::ptr::addr_of!(byte).cast(), 1);
-        }
-    }
-}
-
-/// Installs the SIGTERM, SIGINT, and SIGHUP self-pipe before the listener loop. The
-/// handler is async-signal-safe (one byte into a nonblocking pipe), and both
-/// ends are closed on exec, so no child inherits them. Returns the read and
-/// write ends.
-fn install_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    SIGNAL_PIPE.store(write_fd, Ordering::SeqCst);
-    let handler_fn: extern "C" fn(libc::c_int) = record_signal;
-    let handler = libc::sigaction {
-        sa_sigaction: handler_fn as usize,
-        sa_mask: unsafe { std::mem::zeroed() },
-        sa_flags: libc::SA_RESTART,
-        sa_restorer: None,
-    };
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        if unsafe { libc::sigaction(signal, &handler, std::ptr::null_mut()) } != 0 {
-            let error = io::Error::last_os_error();
-            SIGNAL_PIPE.store(-1, Ordering::SeqCst);
-            unsafe {
-                libc::close(write_fd);
-                libc::close(read_fd);
-            }
-            return Err(error);
-        }
-    }
-    Ok(unsafe {
-        (
-            OwnedFd::from_raw_fd(read_fd),
-            OwnedFd::from_raw_fd(write_fd),
-        )
-    })
-}
-
-/// Restores the default disposition, so a fork of a later run is never bound
-/// to a handler whose pipe is gone.
-fn restore_signal_pipe() {
-    let default = libc::sigaction {
-        sa_sigaction: libc::SIG_DFL as usize,
-        sa_mask: unsafe { std::mem::zeroed() },
-        sa_flags: 0,
-        sa_restorer: None,
-    };
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        unsafe { libc::sigaction(signal, &default, std::ptr::null_mut()) };
-    }
-    SIGNAL_PIPE.store(-1, Ordering::SeqCst);
-}
-
-#[cfg(test)]
-mod signal_tests {
-    use std::os::fd::AsRawFd;
-
-    /// The process signal path stays a daemon concern: SIGTERM and SIGINT
-    /// land on the self-pipe the poll loop watches.
-    #[test]
-    fn the_self_pipe_records_a_terminating_signal() {
-        let (read, write) = super::install_signal_pipe().expect("the self-pipe");
-        let _ = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        let mut polls = [libc::pollfd {
-            fd: read.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        let ready = unsafe { libc::poll(polls.as_mut_ptr(), 1, 5_000) };
-        assert_eq!(ready, 1, "the signal reaches the self-pipe");
-        let mut byte = [0u8; 1];
-        let count = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-        assert_eq!(count, 1);
-        drop(write);
-        super::restore_signal_pipe();
     }
 }
