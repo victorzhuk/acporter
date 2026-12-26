@@ -610,7 +610,7 @@ fn version_line() {
 fn install_preflight_fails_before_any_change() {
     let output = run(&[
         "install",
-        "v0.1.0",
+        concat!("v", env!("CARGO_PKG_VERSION")),
         "--unit",
         "/nonexistent/acporter.service",
     ]);

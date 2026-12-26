@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acporter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acporter-client",
  "ephyra",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "acporter-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ephyra",
  "libc",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
