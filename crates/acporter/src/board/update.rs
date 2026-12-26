@@ -1,0 +1,1687 @@
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::{
+    data::{Page, parse_page, parse_snapshot},
+    model::{
+        Action, BACKOFF, Demand, FEED_MAX_PAGES, FindingsState, Focus, HeaderSelection,
+        InspectorLayout, InspectorSplit, MainLine, MainSort, Model, PAGE_EVERY, PageDemand,
+        PageKind, SNAPSHOT_EVERY, SourceFilter, StateFilter, TREND_SECONDS, View, WorkspaceFilter,
+    },
+    view::format::hhmm,
+};
+
+impl Model {
+    pub(super) fn resize(&mut self, width: u16, height: u16) {
+        self.size = Some((width, height));
+        if self.main_layout().is_some() && !self.findings_focusable() {
+            self.main.focus = Focus::Workers;
+        }
+        self.sync_inspector_scroll();
+    }
+
+    pub(super) fn connected(&mut self, now: Instant) {
+        self.connection.connected = true;
+        self.connection.generation += 1;
+        self.connection.control_generation += 1;
+        self.connection.snapshot_fresh = false;
+        self.discard_controls();
+        self.connection.pending_snapshot = false;
+        self.connection.pending_page = false;
+        self.connection.pending_feed = false;
+        self.live.feed_cursor = None;
+        self.live.feed_pages = 0;
+        self.history.want_page = Some(PageDemand::Newest);
+        self.connection.connect_error = None;
+        self.connection.snapshot_error = None;
+        self.connection.next_snapshot = Some(now);
+        self.connection.next_feed = Some(now);
+        self.connection.next_page = Some(now);
+        self.connection.next_connect = None;
+        self.connection.backoff = 0;
+        self.connection.stale_for = None;
+    }
+
+    pub(super) fn connect_failed(&mut self, message: String, now: Instant) {
+        self.connection.connected = false;
+        self.connection.connect_error = Some(format!("daemon: {message}"));
+        self.schedule_reconnect(now);
+    }
+
+    pub(super) fn connection_lost(&mut self, now: Instant) {
+        self.connection.connected = false;
+        self.connection.snapshot_fresh = false;
+        self.discard_controls();
+        self.connection.connect_error = None;
+        self.connection.snapshot_error = None;
+        self.connection.pending_feed = false;
+        if !self.live.main_findings.is_empty() {
+            self.live.main_findings_stale = true;
+        }
+        self.schedule_reconnect(now);
+    }
+
+    fn schedule_reconnect(&mut self, now: Instant) {
+        self.connection.pending_snapshot = false;
+        self.connection.pending_page = false;
+        self.connection.pending_feed = false;
+        let delay = BACKOFF[self.connection.backoff];
+        self.connection.backoff = (self.connection.backoff + 1).min(BACKOFF.len() - 1);
+        self.connection.next_connect = Some(now + delay);
+        self.connection.stale_for = self
+            .connection
+            .last_live
+            .map(|at| now.checked_duration_since(at).unwrap_or_default());
+    }
+
+    /// Drops every pending control: each one belongs to the connection it
+    /// was armed on, and a recurring worker number never revives it.
+    fn discard_controls(&mut self) {
+        self.discard_unsent_controls();
+        self.control.target = None;
+        self.control.activity = None;
+        self.control.permission_note = None;
+        self.control.note = None;
+    }
+
+    /// Drops the controls that have not reached the link yet: the armed
+    /// kill, the message editor, and the queued demand.
+    fn discard_unsent_controls(&mut self) {
+        self.control.due = None;
+        self.control.confirm_kill = None;
+        self.control.input = None;
+        self.control.input_binding = None;
+    }
+
+    /// With an invalid or missing snapshot reply, the cached rows stay for
+    /// display, but freshness is revoked and the unsent controls die,
+    /// because they may no longer address a live worker. An operation
+    /// already in flight keeps its notes and its target.
+    pub(super) fn snapshot_invalid(&mut self) {
+        self.connection.snapshot_fresh = false;
+        self.discard_unsent_controls();
+    }
+
+    pub(super) fn next_due(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |at: Option<Instant>| {
+            if let Some(at) = at {
+                earliest = Some(earliest.map_or(at, |best| best.min(at)));
+            }
+        };
+        if !self.connection.connected {
+            consider(self.connection.next_connect);
+            return earliest;
+        }
+        if !self.connection.pending_snapshot {
+            consider(self.connection.next_snapshot);
+        }
+        if self.control.due.is_some() {
+            return Some(now);
+        }
+        if !self.connection.pending_feed {
+            if self.live.feed_cursor.is_some() && self.live.feed_pages < FEED_MAX_PAGES {
+                return Some(now);
+            }
+            consider(self.connection.next_feed);
+        }
+        if !self.connection.pending_page {
+            if self.history.want_page.is_some() {
+                return Some(now);
+            }
+            if self.view == View::History && self.history.page_kind == PageKind::Newest {
+                consider(self.connection.next_page);
+            }
+        }
+        earliest
+    }
+
+    pub(super) fn tick(&mut self, now: Instant) -> bool {
+        let prev_stale = self.connection.stale_for.map(|d| d.as_secs());
+        self.connection.stale_for = if self.connection.connected {
+            None
+        } else {
+            self.connection
+                .last_live
+                .map(|at| now.checked_duration_since(at).unwrap_or_default())
+        };
+        let next_stale = self.connection.stale_for.map(|d| d.as_secs());
+        let prev_rate = self.live.rate;
+        self.live.rate = self.turns_per_minute(now);
+        prev_stale != next_stale || prev_rate != self.live.rate
+    }
+
+    /// Applies one accepted snapshot and reports whether it replaced the
+    /// previous daemon instance, so the caller retires that instance's
+    /// in-flight control op before any of its frames render.
+    pub(super) fn apply_snapshot(&mut self, value: &serde_json::Value, now: Instant) -> bool {
+        let Some(parsed) = parse_snapshot(value) else {
+            self.connection.snapshot_error =
+                Some("snapshot malformed: required fields are missing".to_owned());
+            self.snapshot_invalid();
+            return false;
+        };
+        let replaced = parsed.instance != self.live.instance;
+        if replaced {
+            self.live.series.clear();
+            self.main.selection = None;
+            self.main.header = None;
+            self.control.note = None;
+            self.control.activity = None;
+            self.discard_controls();
+        } else if parsed.turns_completed < self.live.turns_completed {
+            self.live.series.clear();
+        }
+        self.live.instance = parsed.instance;
+        self.live.scope_label = parsed.scope_label;
+        self.live.sample_age_ms = parsed.sample_age_ms;
+        self.live.slots = parsed.slots;
+        self.live.rows = parsed.rows;
+        self.live.turns_completed = parsed.turns_completed;
+        self.live.traffic = parsed.traffic;
+        self.live.history_state = parsed.history_state;
+        self.live.history_error = parsed.history_error;
+        self.live.exporter = parsed.exporter;
+        self.live.engines = parsed.engines;
+        self.live.known_workspaces = parsed.workspaces;
+        self.live.sources = parsed.sources;
+        self.connection.snapshot_error = None;
+        self.connection.last_live = Some(now);
+        if let Some(completed) = parsed.turns_completed {
+            self.live.series.push_back((now, completed));
+        }
+        self.trim_series(now);
+        self.connection.snapshot_fresh = true;
+        if !replaced {
+            self.revalidate_unsent_bindings();
+        }
+        self.resolve_selection();
+        self.sync_inspector_scroll();
+        replaced
+    }
+
+    /// Drops unsent controls whose worker the accepted same-instance
+    /// snapshot no longer lists: an editor or prompt must not keep
+    /// consuming keys for a lost target. A row that merely moves keeps
+    /// its binding.
+    fn revalidate_unsent_bindings(&mut self) {
+        if self
+            .control
+            .confirm_kill
+            .as_ref()
+            .is_some_and(|binding| !self.binding_valid(binding))
+        {
+            self.control.confirm_kill = None;
+        }
+        if self
+            .control
+            .input_binding
+            .as_ref()
+            .is_some_and(|binding| !self.binding_valid(binding))
+        {
+            self.control.input = None;
+            self.control.input_binding = None;
+        }
+        if self
+            .control
+            .due
+            .as_ref()
+            .is_some_and(|(binding, _)| !self.binding_valid(binding))
+        {
+            self.control.due = None;
+        }
+    }
+
+    fn trim_series(&mut self, now: Instant) {
+        let Some(deadline) = now.checked_sub(Duration::from_secs(TREND_SECONDS)) else {
+            return;
+        };
+        let mut keep = 0;
+        for (index, (at, _)) in self.live.series.iter().enumerate() {
+            if *at <= deadline {
+                keep = index + 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..keep.saturating_sub(1) {
+            self.live.series.pop_front();
+        }
+    }
+
+    /// Keeps the cursor stable across refreshes, filters and folds: an
+    /// operator-chosen controller header keeps its line; otherwise the
+    /// selected worker keeps the cursor while it stays visible, parks on
+    /// its controller header only while a still-matching worker's group
+    /// is folded, and otherwise falls back to the first visible waiting
+    /// row, then the first visible row; an empty table clears the
+    /// selection.
+    fn resolve_selection(&mut self) {
+        let present = self.controller_names();
+        self.main.folded.retain(|name| present.contains(name));
+        let lines = self.visible_lines();
+        let kept = self
+            .main
+            .selection
+            .as_ref()
+            .filter(|(instance, _)| instance == &self.live.instance)
+            .and_then(|(_, id)| self.live.rows.iter().position(|row| row.id == *id));
+        if let Some(chosen) = self.main.header.take() {
+            let header_line = lines
+                .iter()
+                .position(|line| matches!(line, MainLine::Header(name) if *name == chosen.name));
+            let restore = chosen.parked
+                && kept.is_some_and(|row_index| {
+                    lines
+                        .iter()
+                        .any(|line| matches!(line, MainLine::Worker(index) if *index == row_index))
+                });
+            if let (Some(cursor), false) = (header_line, restore) {
+                self.main.header = Some(chosen);
+                self.main.worker_cursor = cursor;
+                return;
+            }
+        }
+        if let Some(row_index) = kept {
+            if let Some(cursor) = lines
+                .iter()
+                .position(|line| matches!(line, MainLine::Worker(index) if *index == row_index))
+            {
+                self.main.header = None;
+                self.main.worker_cursor = cursor;
+                return;
+            }
+            let row = &self.live.rows[row_index];
+            let controller = self.main.filter.matches(row).then(|| Self::bucket_of(row));
+            if let Some(controller) = controller
+                && let Some(cursor) = lines
+                    .iter()
+                    .position(|line| matches!(line, MainLine::Header(name) if *name == controller))
+            {
+                self.main.header = Some(HeaderSelection {
+                    name: controller,
+                    parked: true,
+                });
+                self.main.worker_cursor = cursor;
+                return;
+            }
+        }
+        let picked = lines
+            .iter()
+            .position(|line| {
+                matches!(line, MainLine::Worker(index) if self.live.rows[*index].wait_ms.is_some())
+            })
+            .or_else(|| lines.iter().position(|line| matches!(line, MainLine::Worker(_))));
+        match picked {
+            Some(cursor) => {
+                self.main.header = None;
+                if let Some(MainLine::Worker(index)) = lines.get(cursor) {
+                    self.main.selection =
+                        Some((self.live.instance.clone(), self.live.rows[*index].id));
+                }
+                self.main.worker_cursor = cursor;
+            }
+            None => {
+                self.main.selection = None;
+                self.main.header = None;
+                self.main.worker_cursor = 0;
+            }
+        }
+    }
+
+    /// Applies a History page reply; a reply of a superseded generation
+    /// is dropped. The Main findings feed never touches this state.
+    pub(super) fn apply_page(&mut self, generation: u64, value: &serde_json::Value) -> bool {
+        if generation != self.connection.generation {
+            return false;
+        }
+        let Some(parsed) = parse_page(value) else {
+            return true;
+        };
+        self.history.page = Some(Page {
+            from: parsed.from,
+            to: parsed.to,
+            cursor: parsed.cursor,
+            rows: parsed.rows,
+        });
+        self.history.page_error = None;
+        true
+    }
+
+    /// Applies a Main findings feed reply: the newest 60-minute launch
+    /// scope, independent of the History selectors. A window that outgrows
+    /// one page continues on its own cursor until the final page or the
+    /// page bound, and a malformed reply fails like any other feed fault.
+    pub(super) fn apply_feed(&mut self, generation: u64, value: &serde_json::Value) {
+        if generation != self.connection.control_generation {
+            return;
+        }
+        let continuation = self.live.feed_cursor.take();
+        let envelope = value
+            .get("findings")
+            .is_some_and(serde_json::Value::is_array);
+        let Some(parsed) = envelope.then_some(value).and_then(parse_page) else {
+            self.feed_fault("malformed reply");
+            return;
+        };
+        match continuation {
+            Some(_) => self.live.main_findings.extend(parsed.findings),
+            None => {
+                self.live.main_findings = parsed.findings;
+                self.live.feed_pages = 0;
+            }
+        }
+        self.live.feed_pages += 1;
+        self.live.main_findings_error = None;
+        self.live.main_findings_stale = false;
+        let had_cursor = parsed.cursor.is_some();
+        let more = parsed
+            .cursor
+            .filter(|_| self.live.feed_pages < FEED_MAX_PAGES);
+        if had_cursor && more.is_none() {
+            self.live.main_findings_stale = true;
+            self.live.main_findings_error = Some(format!(
+                "findings feed truncated after {} pages",
+                self.live.feed_pages
+            ));
+        }
+        self.live.feed_cursor = more;
+        if self.live.feed_cursor.is_some() {
+            if self.live.main_findings_state != FindingsState::Ready {
+                self.live.main_findings_state = FindingsState::Loading;
+            }
+        } else {
+            self.live.main_findings_state = FindingsState::Ready;
+        }
+        self.main.finding_cursor = self
+            .main
+            .finding_cursor
+            .min(self.live.main_findings.len().saturating_sub(1));
+        if !self.findings_focusable() {
+            self.main.focus = Focus::Workers;
+        }
+        self.sync_inspector_scroll();
+    }
+
+    pub(super) fn feed_fault(&mut self, message: &str) {
+        self.live.main_findings_state = FindingsState::Failed;
+        self.live.main_findings_error = Some(format!("findings feed: {message}"));
+        self.live.feed_cursor = None;
+        self.live.feed_pages = 0;
+        if !self.findings_focusable() {
+            self.main.focus = Focus::Workers;
+        }
+        if !self.live.main_findings.is_empty() {
+            self.live.main_findings_stale = true;
+        }
+    }
+
+    pub(super) fn page_fault(&mut self, code: &str, message: &str) {
+        if code == "expired_cursor" || code == "foreign_cursor" {
+            let (from, to) = self
+                .history
+                .page
+                .as_ref()
+                .map(|page| (page.from, page.to))
+                .unwrap_or((0, 0));
+            let span = to.saturating_sub(from);
+            let before = from.saturating_sub(span);
+            self.history.page_note = Some(format!(
+                "History page {}..{} UTC unavailable ({code}); showing the newest page",
+                hhmm(before),
+                hhmm(from),
+            ));
+            self.history.want_page = Some(PageDemand::Newest);
+        } else {
+            let name = code.strip_prefix("history_").unwrap_or(code);
+            self.history.page_error = Some(format!("history {name}: {message}"));
+        }
+    }
+
+    pub(super) fn snapshot_refused(&mut self, message: &str) {
+        self.connection.snapshot_error = Some(format!("snapshot refused: {message}"));
+        self.snapshot_invalid();
+    }
+
+    pub(super) fn due_requests(&mut self, now: Instant) -> Vec<Demand> {
+        let mut due = Vec::new();
+        if !self.connection.connected {
+            if self.connection.next_connect.is_some_and(|at| now >= at) {
+                self.connection.next_connect = None;
+                due.push(Demand::Connect);
+            }
+            return due;
+        }
+        if !self.connection.pending_snapshot
+            && self.connection.next_snapshot.is_some_and(|at| now >= at)
+        {
+            self.connection.next_snapshot = Some(now + SNAPSHOT_EVERY);
+            self.connection.pending_snapshot = true;
+            due.push(Demand::Snapshot);
+        }
+        if let Some((binding, demand)) = self.control.due.take()
+            && self.binding_valid(&binding)
+        {
+            due.push(demand);
+        }
+        if !self.connection.pending_feed && self.connection.next_feed.is_some_and(|at| now >= at) {
+            self.connection.next_feed = Some(now + PAGE_EVERY);
+            self.connection.pending_feed = true;
+            self.live.feed_cursor = None;
+            self.live.feed_pages = 0;
+            due.push(Demand::Feed);
+        }
+        if !self.connection.pending_feed
+            && self.live.feed_cursor.is_some()
+            && self.live.feed_pages < FEED_MAX_PAGES
+        {
+            self.connection.pending_feed = true;
+            due.push(Demand::Feed);
+        }
+        if !self.connection.pending_page
+            && self.history.want_page.is_none()
+            && self.view == View::History
+            && self.history.page_kind == PageKind::Newest
+            && self.connection.next_page.is_some_and(|at| now >= at)
+        {
+            self.history.want_page = Some(PageDemand::Newest);
+        }
+        if !self.connection.pending_page
+            && let Some(demand) = self.history.want_page.take()
+        {
+            self.history.page_kind = match demand {
+                PageDemand::Newest => PageKind::Newest,
+                PageDemand::Cursor(_) => PageKind::Older,
+            };
+            if demand == PageDemand::Newest {
+                self.connection.next_page = Some(now + PAGE_EVERY);
+            }
+            self.connection.pending_page = true;
+            due.push(Demand::Page(demand));
+        }
+        due
+    }
+
+    pub(super) fn handle(&mut self, key: KeyEvent) -> Action {
+        if key.kind != KeyEventKind::Press {
+            return Action::None;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        let code = key.code;
+        // The kill confirmation handles every key before the shortcut
+        // filter: only a plain y confirms, any modified key cancels
+        // instead of leaving the kill armed, and the quit keys stay quit.
+        if self.control.confirm_kill.is_some() {
+            let plain = key.modifiers.is_empty();
+            return match code {
+                KeyCode::Char('y') if plain => {
+                    let binding = self
+                        .control
+                        .confirm_kill
+                        .take()
+                        .expect("the confirmation is armed");
+                    let worker = binding.worker;
+                    self.control.due = Some((binding, Demand::Kill(worker)));
+                    Action::None
+                }
+                KeyCode::Char('q') if plain => Action::Quit,
+                _ => {
+                    self.control.confirm_kill = None;
+                    Action::None
+                }
+            };
+        }
+        if matches!(code, KeyCode::Char(_))
+            && !key.modifiers.is_empty()
+            && key.modifiers != KeyModifiers::SHIFT
+        {
+            return Action::None;
+        }
+        // The editor swallows every key before the Main shortcuts see it.
+        if self.control.input.is_some() {
+            self.handle_input(code);
+            return Action::None;
+        }
+        if code == KeyCode::Esc {
+            self.history.page_note = None;
+        }
+        if code == KeyCode::Char('q') {
+            return Action::Quit;
+        }
+        match self.view {
+            View::Main => self.handle_main(code),
+            View::History => self.handle_history(code),
+        }
+        Action::None
+    }
+
+    /// The message editor: every key is text until `Esc` cancels or
+    /// `Enter` submits, and submitting revalidates the binding before the
+    /// demand queues.
+    fn handle_input(&mut self, code: KeyCode) {
+        if self.control.input.is_none() {
+            return;
+        }
+        match code {
+            KeyCode::Esc => {
+                self.control.input = None;
+                self.control.input_binding = None;
+            }
+            KeyCode::Backspace => {
+                if let Some(text) = self.control.input.as_mut() {
+                    text.pop();
+                }
+            }
+            KeyCode::Enter => {
+                let prompt = self.control.input.take().unwrap_or_default();
+                let binding = self.control.input_binding.take();
+                if !prompt.is_empty()
+                    && let Some(binding) = binding
+                    && self.binding_valid(&binding)
+                {
+                    let worker = binding.worker;
+                    self.control.due = Some((binding, Demand::Message(worker, prompt)));
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(text) = self.control.input.as_mut() {
+                    text.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_main(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Down => self.move_cursor(1),
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.main.focus = match self.main.focus {
+                    Focus::Workers if self.findings_focusable() => Focus::Findings,
+                    _ => Focus::Workers,
+                };
+                self.sync_inspector_scroll();
+            }
+            KeyCode::PageDown => {
+                self.main.inspector.scroll = self.main.inspector.scroll.saturating_add(8);
+                self.sync_inspector_scroll();
+            }
+            KeyCode::PageUp => {
+                self.main.inspector.scroll = self.main.inspector.scroll.saturating_sub(8)
+            }
+            KeyCode::Esc => {
+                self.main.inspector.overlay = false;
+                self.sync_inspector_scroll();
+            }
+            KeyCode::Enter => match self.main.focus {
+                Focus::Workers => match self.visible_lines().get(self.main.worker_cursor) {
+                    Some(MainLine::Header(_)) => self.toggle_current_fold(),
+                    Some(MainLine::Worker(_)) => self.open_inspector(),
+                    None => {}
+                },
+                Focus::Findings if self.findings_focusable() => self.open_inspector(),
+                Focus::Findings => {}
+            },
+            KeyCode::Char('z') if self.main.focus == Focus::Workers => self.toggle_current_fold(),
+            KeyCode::Char('Z') if self.main.focus == Focus::Workers => self.fold_all_toggle(),
+            KeyCode::Char('k') => {
+                if let Some(binding) = self.control_gate() {
+                    self.control.confirm_kill = Some(binding);
+                }
+            }
+            KeyCode::Char('i') => {
+                if let Some(binding) = self.control_gate() {
+                    let worker = binding.worker;
+                    self.control.due = Some((binding, Demand::Interrupt(worker)));
+                }
+            }
+            KeyCode::Char('m') => {
+                if let Some(binding) = self.control_gate() {
+                    self.control.input = Some(String::new());
+                    self.control.input_binding = Some(binding);
+                }
+            }
+            KeyCode::Char('h') => self.open_history(),
+            KeyCode::Char('f') => {
+                let index = StateFilter::CYCLE
+                    .iter()
+                    .position(|state| *state == self.main.filter.state);
+                self.main.filter.state = match index {
+                    Some(index) => StateFilter::CYCLE[(index + 1) % StateFilter::CYCLE.len()],
+                    None => StateFilter::All,
+                };
+                self.resolve_selection();
+            }
+            KeyCode::Char('s') => self.cycle_main_source(),
+            KeyCode::Char('w') if self.all => self.cycle_main_workspace(),
+            KeyCode::Char('o') => {
+                self.main.sort = match self.main.sort {
+                    MainSort::IdAsc => MainSort::Priority,
+                    MainSort::Priority => MainSort::IdAsc,
+                };
+                self.resolve_selection();
+            }
+            KeyCode::Char('p') => {
+                let visible = !self.main.inspector.visible;
+                self.main.inspector.visible = visible;
+                if !visible {
+                    self.main.inspector.overlay = false;
+                }
+                if self.main_layout().is_some() && !self.findings_focusable() {
+                    self.main.focus = Focus::Workers;
+                }
+                self.sync_inspector_scroll();
+            }
+            KeyCode::Char('v') => {
+                let effective = self.main_layout().and_then(|layout| layout.effective_split);
+                self.main.inspector.layout = match self.main.inspector.layout {
+                    InspectorLayout::Auto => match effective {
+                        Some(InspectorSplit::Right) => InspectorLayout::Bottom,
+                        Some(InspectorSplit::Bottom) => InspectorLayout::Right,
+                        None => InspectorLayout::Right,
+                    },
+                    InspectorLayout::Right => InspectorLayout::Bottom,
+                    InspectorLayout::Bottom => InspectorLayout::Right,
+                };
+                if self.main_layout().is_some() && !self.findings_focusable() {
+                    self.main.focus = Focus::Workers;
+                }
+                self.sync_inspector_scroll();
+            }
+            _ => {}
+        }
+    }
+
+    /// A control op reached the link: its worker owns the notes now, so
+    /// the previous operation's notes retire with the dispatch.
+    pub(super) fn control_dispatched(&mut self, worker: u64) {
+        self.control.target = Some(worker);
+        self.control.activity = None;
+        self.control.note = None;
+        self.control.permission_note = None;
+    }
+
+    /// A second control while one is in flight: the attempt is dropped
+    /// and the in-flight operation's notes stay visible.
+    pub(super) fn control_refused_busy(&mut self, worker: u64) {
+        if self.control.note.is_none() {
+            self.control.note = Some((worker, "control busy".to_owned()));
+        }
+    }
+
+    /// Enter on a worker or finding: restores the preferred split when
+    /// the current terminal geometry fits it, otherwise opens the
+    /// temporary full-content overlay without changing saved visibility.
+    fn open_inspector(&mut self) {
+        if let Some(layout) = self.main_layout() {
+            if self
+                .preferred_split(layout.fits_right, layout.fits_bottom)
+                .is_some()
+            {
+                self.main.inspector.visible = true;
+                self.main.inspector.overlay = false;
+            } else {
+                self.main.inspector.overlay = true;
+            }
+        }
+        self.sync_inspector_scroll();
+    }
+
+    /// Folds or unfolds the controller of the current line; a no-op while
+    /// the table is flat.
+    fn toggle_current_fold(&mut self) {
+        if self.filtered_groups().len() <= 1 {
+            return;
+        }
+        let name = match self.visible_lines().get(self.main.worker_cursor) {
+            Some(MainLine::Header(name)) => Some(name.clone()),
+            Some(MainLine::Worker(index)) => self.live.rows.get(*index).map(Self::bucket_of),
+            None => None,
+        };
+        if let Some(name) = name {
+            if self.main.folded.contains(&name) {
+                self.main.folded.remove(&name);
+            } else {
+                self.main.folded.insert(name);
+            }
+            self.resolve_selection();
+        }
+    }
+
+    /// Folds every controller while any is unfolded, else unfolds all; a
+    /// no-op while the table is flat.
+    fn fold_all_toggle(&mut self) {
+        let names: BTreeSet<String> = self.filtered_groups().into_keys().collect();
+        if names.len() <= 1 {
+            return;
+        }
+        if names.iter().any(|name| !self.main.folded.contains(name)) {
+            self.main.folded = names;
+        } else {
+            self.main.folded.clear();
+        }
+        self.resolve_selection();
+    }
+
+    /// Cycles the Main source selector without any new request.
+    fn cycle_main_source(&mut self) {
+        let next = match &self.main.filter.source {
+            SourceFilter::All => self.live.sources.first().cloned(),
+            SourceFilter::Name(current) => {
+                let index = self.live.sources.iter().position(|name| name == current);
+                match index {
+                    Some(index) if index + 1 < self.live.sources.len() => {
+                        self.live.sources.get(index + 1).cloned()
+                    }
+                    _ => None,
+                }
+            }
+        };
+        self.main.filter.source = match next {
+            Some(name) => SourceFilter::Name(name),
+            None => SourceFilter::All,
+        };
+        self.resolve_selection();
+    }
+
+    /// Cycles the Main workspace selector over the known workspace keys
+    /// without any new request.
+    fn cycle_main_workspace(&mut self) {
+        let keys = self.workspace_keys();
+        let next = match &self.main.filter.workspace {
+            WorkspaceFilter::All => keys.first().cloned(),
+            WorkspaceFilter::Key(current) => {
+                let index = keys.iter().position(|key| key == current);
+                match index {
+                    Some(index) if index + 1 < keys.len() => keys.get(index + 1).cloned(),
+                    _ => None,
+                }
+            }
+        };
+        self.main.filter.workspace = match next {
+            Some(key) => WorkspaceFilter::Key(key),
+            None => WorkspaceFilter::All,
+        };
+        self.resolve_selection();
+    }
+
+    /// Resets the inspector scroll on a target change and clamps it to
+    /// the content length on a refresh of the same target.
+    fn sync_inspector_scroll(&mut self) {
+        let key = self.inspector_key();
+        if self.main.inspector.target != key {
+            self.main.inspector.target = key;
+            self.main.inspector.scroll = 0;
+            return;
+        }
+        if self.main.inspector.target.is_none() {
+            return;
+        }
+        let labels = self.workspace_labels();
+        let (_, lines) = super::view::inspector::inspector_content(self, &labels);
+        let view = self
+            .main_layout()
+            .map_or(0, |layout| layout.inspector_inner_height);
+        let view = usize::from(view).max(1);
+        let max = u16::try_from(lines.len().saturating_sub(view)).unwrap_or(u16::MAX);
+        self.main.inspector.scroll = self.main.inspector.scroll.min(max);
+    }
+
+    fn handle_history(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => self.view = View::Main,
+            KeyCode::Char('h') => self.open_history(),
+            KeyCode::PageDown | KeyCode::Right => self.request_newest(),
+            KeyCode::PageUp | KeyCode::Left => {
+                if let Some(token) = self
+                    .history
+                    .page
+                    .as_ref()
+                    .and_then(|page| page.cursor.clone())
+                {
+                    self.connection.generation += 1;
+                    self.history.page_note = None;
+                    self.history.want_page = Some(PageDemand::Cursor(token));
+                }
+            }
+            KeyCode::Char('w') if self.all => self.cycle_workspace(),
+            KeyCode::Char('s') => self.cycle_source(),
+            _ => {}
+        }
+    }
+
+    fn open_history(&mut self) {
+        self.view = View::History;
+        self.history.want_page = Some(PageDemand::Newest);
+    }
+
+    fn request_newest(&mut self) {
+        self.connection.generation += 1;
+        self.history.page_note = None;
+        self.history.want_page = Some(PageDemand::Newest);
+    }
+
+    fn cycle_workspace(&mut self) {
+        let keys = self.workspace_keys();
+        let next = match &self.history.filter.workspace {
+            WorkspaceFilter::All => keys.first().cloned(),
+            WorkspaceFilter::Key(current) => {
+                let index = keys.iter().position(|key| key == current);
+                match index {
+                    Some(index) if index + 1 < keys.len() => keys.get(index + 1).cloned(),
+                    _ => None,
+                }
+            }
+        };
+        self.history.filter.workspace = match next {
+            Some(key) => WorkspaceFilter::Key(key),
+            None => WorkspaceFilter::All,
+        };
+        self.request_newest();
+    }
+
+    fn cycle_source(&mut self) {
+        let next = match &self.history.filter.source {
+            SourceFilter::All => self.live.sources.first().cloned(),
+            SourceFilter::Name(current) => {
+                let index = self.live.sources.iter().position(|name| name == current);
+                match index {
+                    Some(index) if index + 1 < self.live.sources.len() => {
+                        self.live.sources.get(index + 1).cloned()
+                    }
+                    _ => None,
+                }
+            }
+        };
+        self.history.filter.source = match next {
+            Some(name) => SourceFilter::Name(name),
+            None => SourceFilter::All,
+        };
+        self.request_newest();
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        match self.main.focus {
+            Focus::Workers => {
+                let lines = self.visible_lines();
+                let next = self.main.worker_cursor as isize + delta;
+                if next >= 0 {
+                    let next = next as usize;
+                    if next < lines.len() {
+                        self.main.worker_cursor = next;
+                        match lines.get(next) {
+                            Some(MainLine::Worker(index)) => {
+                                self.main.header = None;
+                                if let Some(row) = self.live.rows.get(*index) {
+                                    self.main.selection =
+                                        Some((self.live.instance.clone(), row.id));
+                                }
+                            }
+                            Some(MainLine::Header(name)) => {
+                                self.main.header = Some(HeaderSelection {
+                                    name: name.clone(),
+                                    parked: false,
+                                });
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            Focus::Findings => {
+                if !self.findings_focusable() {
+                    return;
+                }
+                let next = self.main.finding_cursor as isize + delta;
+                if next >= 0 {
+                    let next = next as usize;
+                    if next < self.live.main_findings.len() {
+                        self.main.finding_cursor = next;
+                    }
+                }
+            }
+        }
+        self.sync_inspector_scroll();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{
+        model::ControlBinding,
+        tests::{
+            binding, ctrl, f8, grouped, grouped_model, key, line_names, model_with_f8, page_value,
+            visible_ids, worker,
+        },
+    };
+    use serde_json::{Value, json};
+
+    #[test]
+    fn an_instance_change_drops_the_stale_control_note_activity_and_arming() {
+        let (mut model, now) = model_with_f8();
+        model.control.note = Some((7, "closed".to_owned()));
+        model.control.activity = Some("Thought: stale".to_owned());
+        model.control.due = Some((binding(&model, 7), Demand::Message(7, "stale".to_owned())));
+        model.control.confirm_kill = Some(binding(&model, 7));
+        model.control.target = Some(7);
+        let mut next = f8();
+        next["instance"] = json!("b2");
+        assert!(model.apply_snapshot(&next, now));
+        assert_eq!(model.control.note, None);
+        assert_eq!(model.control.activity, None);
+        assert_eq!(model.control.due, None);
+        assert_eq!(model.control.confirm_kill, None);
+        assert_eq!(model.control.target, None);
+        let mut same = f8();
+        same["instance"] = json!("b2");
+        assert!(!model.apply_snapshot(&same, now));
+        assert_eq!(model.live.instance, "b2");
+    }
+
+    #[test]
+    fn turns_per_minute_counts_the_trailing_sixty_seconds() {
+        let mut model = Model::new(false);
+        let t = Instant::now();
+        let mut older = f8();
+        older["turns"]["completed"] = json!(10);
+        model.apply_snapshot(&older, t - Duration::from_secs(90));
+        let mut middle = f8();
+        middle["turns"]["completed"] = json!(12);
+        model.apply_snapshot(&middle, t - Duration::from_secs(45));
+        let mut latest = f8();
+        latest["turns"]["completed"] = json!(17);
+        model.apply_snapshot(&latest, t);
+        assert_eq!(model.turns_per_minute(t), Some(7));
+        let mut sparse = Model::new(false);
+        sparse.connected(t);
+        let mut first = f8();
+        first["turns"]["completed"] = json!(4);
+        sparse.apply_snapshot(&first, t - Duration::from_secs(30));
+        let mut second = f8();
+        second["turns"]["completed"] = json!(9);
+        sparse.apply_snapshot(&second, t);
+        assert_eq!(sparse.turns_per_minute(t), None);
+        let mut renamed = f8();
+        renamed["instance"] = json!("b2");
+        model.apply_snapshot(&renamed, t);
+        assert_eq!(model.turns_per_minute(t), None);
+    }
+
+    #[test]
+    fn late_pages_of_an_old_generation_are_discarded() {
+        let mut model = Model::new(false);
+        model.connection.generation = 2;
+        model.history.page_note = Some("kept".to_owned());
+        let page = page_value(600, 660, Some("tok"), "marker");
+        assert!(!model.apply_page(1, &page));
+        assert!(model.history.page.is_none());
+        assert_eq!(model.history.page_note.as_deref(), Some("kept"));
+        assert!(model.live.main_findings.is_empty());
+    }
+
+    #[test]
+    fn expired_cursor_reloads_the_newest_page_and_marks_the_interval() {
+        let mut model = Model::new(false);
+        let now = Instant::now();
+        model.connected(now);
+        model.history.page = Some(Page {
+            from: 600,
+            to: 660,
+            cursor: Some("tok1".to_owned()),
+            rows: Vec::new(),
+        });
+        model.page_fault("expired_cursor", "retention removed the page");
+        assert_eq!(
+            model.history.page_note.as_deref(),
+            Some(
+                "History page 09:00..10:00 UTC unavailable (expired_cursor); showing the newest page"
+            )
+        );
+        let due = model.due_requests(now);
+        assert!(due.contains(&Demand::Page(PageDemand::Newest)), "{due:?}");
+    }
+
+    #[test]
+    fn fold_all_and_enter_on_a_header_toggle_folds() {
+        let mut model = grouped_model();
+        model.handle(key(KeyCode::Char('Z')));
+        assert_eq!(
+            line_names(&model),
+            ["header:agy", "header:codex", "header:unknown"]
+        );
+        model.handle(key(KeyCode::Char('Z')));
+        assert_eq!(
+            line_names(&model),
+            [
+                "header:agy",
+                "worker:3",
+                "header:codex",
+                "worker:7",
+                "header:unknown",
+                "worker:9"
+            ]
+        );
+        // resolve_selection parks the cursor on the waiting worker 7; one
+        // Up reaches the codex header.
+        model.handle(key(KeyCode::Up));
+        assert!(matches!(
+            model.visible_lines().get(model.main.worker_cursor),
+            Some(MainLine::Header(name)) if name == "codex"
+        ));
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(
+            line_names(&model),
+            [
+                "header:agy",
+                "worker:3",
+                "header:codex",
+                "header:unknown",
+                "worker:9"
+            ]
+        );
+        model.handle(key(KeyCode::Enter));
+        assert!(model.main.folded.is_empty());
+    }
+
+    #[test]
+    fn a_selection_survives_a_refresh_while_its_controller_is_folded() {
+        let mut model = grouped_model();
+        model.handle(key(KeyCode::Char('z')));
+        let now = Instant::now();
+        model.apply_snapshot(&grouped(), now);
+        let instance = model.live.instance.clone();
+        assert_eq!(model.main.selection, Some((instance, 7)));
+        assert!(matches!(
+            model.visible_lines().get(model.main.worker_cursor),
+            Some(MainLine::Header(name)) if name == "codex"
+        ));
+    }
+
+    #[test]
+    fn pending_controls_die_with_the_connection_and_wait_for_a_fresh_snapshot() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.control.confirm_kill, Some(binding(&model, 9)));
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        model.connection_lost(now);
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "a disconnect drops the armed confirmation"
+        );
+        assert_eq!(
+            model.control.input, None,
+            "a disconnect drops the editor buffer"
+        );
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.control.due, None, "the stale y queues nothing");
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(model.control.due, None, "the stale i queues nothing");
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.control.due, None, "a table Enter queues nothing");
+        assert_eq!(
+            model.main.inspector.target.as_deref(),
+            Some("w:a1:9"),
+            "the Enter selects the cached live row"
+        );
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "arming waits for the snapshot"
+        );
+        model.connected(now);
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.control.due, None, "the hello restores no control");
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "arming waits for the snapshot"
+        );
+        model.apply_snapshot(&f8(), now);
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill,
+            Some(binding(&model, 9)),
+            "a fresh snapshot re-arms the surviving selection"
+        );
+        model.handle(key(KeyCode::Char('n')));
+        model.handle(key(KeyCode::Char('m')));
+        assert_eq!(
+            model.handle(key(KeyCode::Char('q'))),
+            Action::None,
+            "q types into the editor"
+        );
+        assert_eq!(model.control.input, Some("q".to_owned()));
+        assert_eq!(model.handle(ctrl(KeyCode::Char('c'))), Action::Quit);
+        model.handle(key(KeyCode::Esc));
+        assert_eq!(
+            model.handle(key(KeyCode::Char('q'))),
+            Action::Quit,
+            "q quits once the editor is closed"
+        );
+    }
+
+    #[test]
+    fn an_instance_change_on_the_same_link_discards_pending_controls() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.control.confirm_kill, Some(binding(&model, 9)));
+        let stale = binding(&model, 9);
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        let mut moved = f8();
+        moved["instance"] = json!("moved");
+        model.apply_snapshot(&moved, now);
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "the instance change drops the armed confirmation"
+        );
+        assert_eq!(
+            model.control.input, None,
+            "the instance change drops the editor buffer"
+        );
+        assert!(
+            !model.binding_valid(&stale),
+            "the armed binding still names the dropped instance"
+        );
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.control.due, None, "the stale y queues nothing");
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(
+            model.main.inspector.target.as_deref(),
+            Some("w:moved:7"),
+            "the Enter selects the fallback row of the new instance"
+        );
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(
+            model.control.due,
+            Some((binding(&model, 7), Demand::Interrupt(7))),
+            "controls re-arm against the new instance only"
+        );
+    }
+
+    #[test]
+    fn a_refused_or_malformed_snapshot_revokes_freshness_and_unsent_controls() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('i')));
+        assert!(model.control.due.is_some(), "the interrupt queues");
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.control.confirm_kill, Some(binding(&model, 9)));
+        model.control.target = Some(7);
+        model.control.permission_note = Some((7, "permission declined".to_owned()));
+        model.control.note = Some((7, "permission declined".to_owned()));
+
+        model.snapshot_refused("daemon busy");
+        assert!(
+            !model.connection.snapshot_fresh,
+            "a refusal revokes freshness"
+        );
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "a refusal drops the armed kill"
+        );
+        assert_eq!(model.control.due, None, "a refusal drops the queued demand");
+        assert_eq!(
+            model.connection.snapshot_error.as_deref(),
+            Some("snapshot refused: daemon busy")
+        );
+        assert_eq!(model.control.target, Some(7), "the in-flight op survives");
+        assert_eq!(
+            model.control.permission_note,
+            Some((7, "permission declined".to_owned())),
+            "the in-flight op keeps its note"
+        );
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.control.due, None, "the stale y queues nothing");
+
+        model.apply_snapshot(&f8(), now);
+        assert!(model.connection.snapshot_fresh);
+        assert_eq!(
+            model.connection.snapshot_error, None,
+            "a valid sample clears the fault"
+        );
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        assert_eq!(
+            model.control.input_binding,
+            Some(binding(&model, 9)),
+            "the editor re-arms on the valid sample"
+        );
+        model.snapshot_refused("daemon busy");
+        assert!(!model.connection.snapshot_fresh);
+        assert_eq!(model.control.input, None, "a refusal drops the editor");
+        assert_eq!(model.control.input_binding, None);
+
+        model.apply_snapshot(&f8(), now);
+        model.handle(key(KeyCode::Char('k')));
+        let mut malformed = f8();
+        malformed
+            .as_object_mut()
+            .expect("the fixture is an object")
+            .remove("workers");
+        assert!(!model.apply_snapshot(&malformed, now));
+        assert!(
+            !model.connection.snapshot_fresh,
+            "malformed data revokes freshness"
+        );
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "malformed data drops the armed kill"
+        );
+        assert_eq!(
+            model.connection.snapshot_error.as_deref(),
+            Some("snapshot malformed: required fields are missing")
+        );
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "arming waits for a valid sample"
+        );
+
+        model.apply_snapshot(&f8(), now);
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill,
+            Some(binding(&model, 9)),
+            "a valid sample re-arms the surviving selection"
+        );
+    }
+
+    #[test]
+    fn a_same_instance_snapshot_drops_unsent_controls_of_lost_workers() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        assert_eq!(
+            model.control.input_binding,
+            Some(binding(&model, 9)),
+            "the editor binds worker 9"
+        );
+
+        let mut lost = f8();
+        let workers = lost["workers"]
+            .as_array()
+            .expect("the fixture rows")
+            .clone();
+        lost["workers"] = Value::Array(workers[..2].to_vec());
+        assert!(
+            !model.apply_snapshot(&lost, now),
+            "the same instance replaces the rows only"
+        );
+        assert_eq!(
+            model.control.input, None,
+            "the lost target closes the editor"
+        );
+        assert_eq!(model.control.input_binding, None);
+
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill,
+            Some(binding(&model, 7)),
+            "the kill re-arms on the surviving waiting row"
+        );
+        model.apply_snapshot(&lost, now);
+        assert_eq!(
+            model.control.confirm_kill,
+            Some(binding(&model, 7)),
+            "a fresh snapshot listing the worker keeps its armed control"
+        );
+        let mut moved = lost;
+        moved["workers"] = Value::Array(vec![workers[1].clone(), workers[0].clone()]);
+        model.apply_snapshot(&moved, now);
+        assert_eq!(
+            model.control.confirm_kill,
+            Some(binding(&model, 7)),
+            "a worker that merely moves keeps its armed control"
+        );
+        let mut gone = moved;
+        gone["workers"] = Value::Array(vec![workers[0].clone()]);
+        model.apply_snapshot(&gone, now);
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "the lost target dismisses the armed prompt"
+        );
+    }
+
+    #[test]
+    fn a_kill_confirmation_confirms_a_plain_y_and_cancels_otherwise() {
+        let (mut model, _) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.handle(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            Action::None,
+        );
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "a modified key cancels instead of staying armed"
+        );
+        assert_eq!(model.control.due, None, "the cancelled kill queues nothing");
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.handle(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SHIFT)),
+            Action::None,
+        );
+        assert_eq!(model.control.confirm_kill, None, "only a plain y confirms");
+        model.handle(key(KeyCode::Char('k')));
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(
+            model.control.due,
+            Some((binding(&model, 7), Demand::Kill(7))),
+            "a plain y queues the kill"
+        );
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.handle(key(KeyCode::Char('q'))),
+            Action::Quit,
+            "q quits inside the confirmation"
+        );
+    }
+
+    #[test]
+    fn a_busy_attempt_keeps_the_in_flight_permission_note() {
+        let (mut model, _) = model_with_f8();
+        model.control.available = true;
+        model.control.target = Some(7);
+        model.control.permission_note =
+            Some((7, "permission declined (approve via CLI)".to_owned()));
+        model.control.note = Some((7, "permission declined (approve via CLI)".to_owned()));
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(
+            model.control.due.as_ref().map(|(_, demand)| demand),
+            Some(&Demand::Interrupt(7)),
+            "the busy attempt queues once"
+        );
+        model.control_refused_busy(3);
+        assert_eq!(
+            model
+                .control
+                .permission_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("permission declined (approve via CLI)"),
+            "the busy refusal keeps the decline note"
+        );
+        assert_eq!(
+            model.control.note.as_ref().map(|(_, text)| text.as_str()),
+            Some("permission declined (approve via CLI)"),
+            "the busy refusal keeps the footer note"
+        );
+        model.control.note = None;
+        model.control_refused_busy(3);
+        assert_eq!(
+            model
+                .control
+                .note
+                .as_ref()
+                .map(|(worker, text)| (*worker, text.as_str())),
+            Some((3, "control busy")),
+            "a quiet attempt notes itself for its own worker"
+        );
+        model.control_dispatched(3);
+        assert_eq!(model.control.target, Some(3));
+        assert_eq!(model.control.note, None, "a dispatch retires the old notes");
+        assert_eq!(model.control.permission_note, None);
+    }
+
+    #[test]
+    fn a_reconnect_without_the_capability_drops_armed_controls() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.control.confirm_kill, Some(binding(&model, 7)));
+        model.control.available = false;
+        model.connected(now);
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "a hello without the capability drops the armed kill"
+        );
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(model.control.due, None, "the stale y queues nothing");
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(
+            model.control.confirm_kill, None,
+            "arming waits for the capability and a fresh sample"
+        );
+    }
+
+    #[test]
+    fn the_feed_follows_bounded_continuations_of_the_frozen_window() {
+        let (mut model, now) = model_with_f8();
+        let due = model.due_requests(now);
+        assert!(due.contains(&Demand::Feed), "{due:?}");
+        model.connection.pending_feed = false;
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(600, 660, Some("tok-1"), "permission_deadline"),
+        );
+        assert_eq!(model.live.feed_cursor.as_deref(), Some("tok-1"));
+        assert_eq!(
+            model.live.main_findings_state,
+            FindingsState::Loading,
+            "a partial window is not complete"
+        );
+        assert_eq!(model.live.main_findings.len(), 1);
+        let due = model.due_requests(now);
+        assert_eq!(
+            due,
+            vec![Demand::Feed],
+            "the continuation goes out at once: {due:?}"
+        );
+        model.connection.pending_feed = false;
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(540, 600, None, "possible_loop_execute"),
+        );
+        assert_eq!(
+            model.live.main_findings_state,
+            FindingsState::Ready,
+            "the final page completes the window"
+        );
+        assert_eq!(
+            model.live.main_findings.len(),
+            2,
+            "the continuation keeps both pages"
+        );
+        assert_eq!(model.live.feed_cursor, None);
+        assert!(
+            model.due_requests(now).is_empty(),
+            "a complete window waits for the next tick"
+        );
+    }
+
+    #[test]
+    fn a_window_that_outlasts_the_page_bound_stops_and_marks_the_gap() {
+        let (mut model, _) = model_with_f8();
+        model.live.feed_pages = FEED_MAX_PAGES - 1;
+        model.live.feed_cursor = Some("tok-mid".to_owned());
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(600, 660, Some("tok-last"), "permission_deadline"),
+        );
+        assert_eq!(model.live.main_findings_state, FindingsState::Ready);
+        assert_eq!(model.live.feed_cursor, None, "the bound drops the cursor");
+        assert!(
+            model.live.main_findings_stale,
+            "the truncated window shows a gap"
+        );
+        assert_eq!(
+            model.live.main_findings_error.as_deref(),
+            Some("findings feed truncated after 16 pages")
+        );
+    }
+
+    #[test]
+    fn control_bindings_dispatch_only_while_still_valid() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('i')));
+        assert_eq!(
+            model.control.due,
+            Some((binding(&model, 9), Demand::Interrupt(9)))
+        );
+        let due = model.due_requests(now);
+        assert!(due.contains(&Demand::Interrupt(9)), "{due:?}");
+        assert_eq!(model.control.due, None, "dispatch is single-flight");
+        assert!(
+            !model.binding_valid(&ControlBinding {
+                generation: model.connection.control_generation - 1,
+                instance: model.live.instance.clone(),
+                worker: 9,
+            }),
+            "a stale generation never dispatches"
+        );
+
+        model.handle(key(KeyCode::Char('k')));
+        model.handle(key(KeyCode::Char('y')));
+        assert_eq!(
+            model.control.due,
+            Some((binding(&model, 9), Demand::Kill(9)))
+        );
+        let mut shrunk = f8();
+        shrunk["workers"] = json!([shrunk["workers"][0], shrunk["workers"][1]]);
+        model.apply_snapshot(&shrunk, now);
+        let due = model.due_requests(now);
+        assert!(!due.contains(&Demand::Kill(9)), "{due:?}");
+        assert_eq!(
+            model.control.due, None,
+            "the dead binding is dropped, not retried"
+        );
+
+        model.handle(key(KeyCode::Char('m')));
+        for c in "note".chars() {
+            model.handle(key(KeyCode::Char(c)));
+        }
+        let mut lone = f8();
+        lone["workers"] = json!([lone["workers"][0]]);
+        model.apply_snapshot(&lone, now);
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(
+            model.control.due, None,
+            "a submit to a vanished worker queues nothing"
+        );
+        assert_eq!(model.control.input, None);
+    }
+
+    #[test]
+    fn priority_ties_break_toward_the_lower_display_id() {
+        let mut value = f8();
+        value["workers"] = json!([
+            worker(21, Some("pi"), "busy"),
+            worker(13, Some("pi"), "busy"),
+            worker(31, Some("codex"), "idle"),
+            worker(27, Some("codex"), "idle"),
+        ]);
+        let mut model = Model::new(false);
+        let now = Instant::now();
+        model.connected(now);
+        model.apply_snapshot(&value, now);
+        assert_eq!(
+            visible_ids(&model),
+            [13, 21, 27, 31],
+            "IdAsc renders the display ids in order"
+        );
+        model.handle(key(KeyCode::Char('o')));
+        assert_eq!(
+            visible_ids(&model),
+            [13, 21, 27, 31],
+            "equal rank and activity tie on the display id"
+        );
+    }
+
+    #[test]
+    fn tick_and_next_due_avoid_idle_redraws_and_busy_loops() {
+        let mut model = Model::new(false);
+        let t0 = Instant::now();
+        model.connected(t0);
+        model.connection.pending_snapshot = true;
+        model.connection.next_snapshot = Some(t0);
+        model.connection.pending_feed = true;
+        model.connection.next_feed = Some(t0);
+        model.connection.pending_page = true;
+        // Expired timers while requests are already in-flight must not return Some(now).
+        assert_eq!(model.next_due(t0 + Duration::from_secs(5)), None);
+        assert!(!model.tick(t0 + Duration::from_millis(250)));
+
+        model.connection.pending_snapshot = false;
+        assert_eq!(model.next_due(t0 + Duration::from_secs(5)), Some(t0));
+
+        // Disconnected stale_for reports dirty only on whole-second changes.
+        model.connection.last_live = Some(t0);
+        model.connection.connected = false;
+        model.connection.stale_for = Some(Duration::from_secs(1));
+        assert!(!model.tick(t0 + Duration::from_millis(1200)));
+        assert!(model.tick(t0 + Duration::from_millis(2100)));
+    }
+
+    #[test]
+    fn resize_before_redraw_drives_inspector_focus_scroll_and_requests() {
+        let (mut model, now) = model_with_f8();
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(600, 660, None, "rule_a"),
+        );
+
+        model.resize(120, 40);
+        model.handle(key(KeyCode::Char('p')));
+        assert!(!model.main.inspector.visible);
+        model.handle(key(KeyCode::Enter));
+        assert!(model.main.inspector.visible);
+        assert!(!model.main.inspector.overlay);
+        assert_eq!(model.main.inspector.target.as_deref(), Some("w:a1:7"));
+
+        model.handle(key(KeyCode::Char('v')));
+        assert_eq!(model.main.inspector.layout, InspectorLayout::Bottom);
+
+        model.resize(46, 10);
+        model.handle(key(KeyCode::Tab));
+        assert_eq!(model.main.focus, Focus::Findings);
+        model.handle(key(KeyCode::Enter));
+        assert!(model.main.inspector.overlay);
+        assert_eq!(model.main.focus, Focus::Findings);
+        assert!(
+            model
+                .main
+                .inspector
+                .target
+                .as_deref()
+                .is_some_and(|key| key.starts_with("f:")),
+            "finding overlay keeps its target key at 46x10"
+        );
+        model.handle(key(KeyCode::PageDown));
+        assert_eq!(model.main.inspector.scroll, 3);
+        model.handle(key(KeyCode::Esc));
+        assert!(!model.main.inspector.overlay);
+
+        model.resize(120, 40);
+        assert_eq!(model.main.inspector.scroll, 2);
+        model.handle(key(KeyCode::Char('v')));
+        assert_eq!(model.main.inspector.layout, InspectorLayout::Right);
+        assert_eq!(model.main.inspector.scroll, 0);
+        model.connection_lost(now);
+        assert!(model.due_requests(now).is_empty());
+        model.connected(now + Duration::from_secs(1));
+        model.resize(52, 10);
+        let due = model.due_requests(now + Duration::from_secs(1));
+        assert!(due.contains(&Demand::Snapshot));
+        assert!(due.contains(&Demand::Feed));
+        assert!(due.contains(&Demand::Page(PageDemand::Newest)));
+    }
+}
