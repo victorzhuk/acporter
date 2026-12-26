@@ -6,13 +6,17 @@ use std::{
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
-    data::{Page, parse_page, parse_snapshot},
+    data::{
+        PEER_ERROR_MAX_CHARS, Page, PeerMessageResult, clean, clean_bounded, parse_page,
+        parse_peers, parse_snapshot,
+    },
     editor::TextEditor,
     model::{
         Action, BACKOFF, Demand, FEED_MAX_PAGES, FindingsState, Focus, HeaderSelection,
-        InspectorLayout, InspectorSplit, MainLine, MainSort, Model, PAGE_EVERY, PageDemand,
-        PageKind, SNAPSHOT_EVERY, SourceFilter, StateFilter, TREND_SECONDS, TextFilterSession,
-        View, WorkspaceFilter,
+        InspectorLayout, InspectorSplit, MainLine, MainSort, Model, PAGE_EVERY, PEERS_EVERY,
+        PageDemand, PageKind, PeerBinding, PeerDisconnectWarning, PeerResultRecord, PeersLoadState,
+        SNAPSHOT_EVERY, SourceFilter, StateFilter, TREND_SECONDS, TextFilterSession, View,
+        WorkspaceFilter, unix_now_ms,
     },
     view::format::hhmm,
 };
@@ -28,6 +32,7 @@ impl Model {
             self.help.scroll = self.help.scroll.min(max);
         }
         self.sync_inspector_scroll();
+        self.sync_peer_detail_scroll();
     }
 
     pub(super) fn connected(&mut self, now: Instant) {
@@ -51,6 +56,30 @@ impl Model {
         self.connection.next_connect = None;
         self.connection.backoff = 0;
         self.connection.stale_for = None;
+        self.peers.view_generation += 1;
+        self.peers.fresh = false;
+        self.peers.pending_list = false;
+        self.peers.next_refresh = None;
+        self.discard_unsent_peer_message();
+        self.peers.pending_send = None;
+        self.peers.last_result = None;
+        if self.view == View::Peers {
+            self.peers.stale = !self.peers.rows.is_empty();
+            if self.peers.available {
+                self.peers.want_list = true;
+                self.peers.load_state = PeersLoadState::Loading;
+                self.peers.error = None;
+            } else {
+                self.peers.want_list = false;
+                self.peers.load_state = PeersLoadState::Failed;
+                self.peers.error = Some(
+                    "peer messaging unavailable: enable [backends.omp-mesh] or upgrade the daemon"
+                        .to_owned(),
+                );
+            }
+        } else {
+            self.peers.want_list = false;
+        }
     }
 
     pub(super) fn connect_failed(&mut self, message: String, now: Instant) {
@@ -70,6 +99,23 @@ impl Model {
         self.connection.pending_feed = false;
         if !self.live.main_findings.is_empty() {
             self.live.main_findings_stale = true;
+        }
+        self.peers.view_generation += 1;
+        self.peers.fresh = false;
+        self.peers.want_list = false;
+        self.peers.pending_list = false;
+        self.peers.next_refresh = None;
+        if !self.peers.rows.is_empty() {
+            self.peers.stale = true;
+        }
+        self.discard_unsent_peer_message();
+        self.peers.last_result = None;
+        if let Some(pending) = self.peers.pending_send.take() {
+            self.peers.disconnect_warning = Some(PeerDisconnectWarning {
+                peer_ref: pending.peer_ref,
+                label: pending.label,
+                warning: crate::daemon::omp_mesh::UNCONFIRMED_WARNING.to_owned(),
+            });
         }
         self.schedule_reconnect(now);
     }
@@ -106,6 +152,34 @@ impl Model {
         self.control.input_binding = None;
     }
 
+    fn discard_unsent_peer_message(&mut self) {
+        self.peers.input = None;
+        self.peers.input_binding = None;
+        self.peers.due_send = None;
+    }
+
+    fn peers_instance_replaced(&mut self) {
+        self.peers.view_generation += 1;
+        self.peers.fresh = false;
+        self.peers.pending_list = false;
+        self.peers.next_refresh = None;
+        self.peers.stale = !self.peers.rows.is_empty();
+        self.peers.last_result = None;
+        self.discard_unsent_peer_message();
+        if let Some(pending) = self.peers.pending_send.take() {
+            self.peers.disconnect_warning = Some(PeerDisconnectWarning {
+                peer_ref: pending.peer_ref,
+                label: pending.label,
+                warning: crate::daemon::omp_mesh::UNCONFIRMED_WARNING.to_owned(),
+            });
+        }
+        if self.view == View::Peers && self.peers.available {
+            self.peers.want_list = true;
+            self.peers.load_state = PeersLoadState::Loading;
+            self.peers.error = None;
+        }
+    }
+
     /// With an invalid or missing snapshot reply, the cached rows stay for
     /// display, but freshness is revoked and the unsent controls die,
     /// because they may no longer address a live worker. An operation
@@ -131,8 +205,14 @@ impl Model {
         if !self.connection.pending_snapshot {
             consider(self.connection.next_snapshot);
         }
-        if self.control.due.is_some() {
+        if self.control.due.is_some() || self.peers.due_send.is_some() {
             return Some(now);
+        }
+        if self.peers.available && self.view == View::Peers && !self.peers.pending_list {
+            if self.peers.want_list {
+                return Some(now);
+            }
+            consider(self.peers.next_refresh);
         }
         if !self.connection.pending_feed {
             if self.live.feed_cursor.is_some() && self.live.feed_pages < FEED_MAX_PAGES {
@@ -152,6 +232,10 @@ impl Model {
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {
+        self.tick_at(now, unix_now_ms())
+    }
+
+    pub(super) fn tick_at(&mut self, now: Instant, now_unix_ms: u64) -> bool {
         let prev_stale = self.connection.stale_for.map(|d| d.as_secs());
         self.connection.stale_for = if self.connection.connected {
             None
@@ -163,7 +247,14 @@ impl Model {
         let next_stale = self.connection.stale_for.map(|d| d.as_secs());
         let prev_rate = self.live.rate;
         self.live.rate = self.turns_per_minute(now);
-        prev_stale != next_stale || prev_rate != self.live.rate
+        let peer_sec_changed = if self.view == View::Peers && !self.peers.rows.is_empty() {
+            let changed = (self.peers.now_unix_ms / 1000) != (now_unix_ms / 1000);
+            self.peers.now_unix_ms = now_unix_ms;
+            changed
+        } else {
+            false
+        };
+        prev_stale != next_stale || prev_rate != self.live.rate || peer_sec_changed
     }
 
     /// Applies one accepted snapshot and reports whether it replaced the
@@ -176,6 +267,7 @@ impl Model {
             self.snapshot_invalid();
             return false;
         };
+        let had_instance = !self.live.instance.is_empty();
         let replaced = parsed.instance != self.live.instance;
         if replaced {
             self.live.series.clear();
@@ -184,6 +276,30 @@ impl Model {
             self.control.note = None;
             self.control.activity = None;
             self.discard_controls();
+            if had_instance {
+                self.peers_instance_replaced();
+            } else {
+                if let Some(binding) = self.peers.input_binding.as_mut()
+                    && binding.instance.is_empty()
+                {
+                    binding.instance = parsed.instance.clone();
+                }
+                if let Some((binding, _)) = self.peers.due_send.as_mut()
+                    && binding.instance.is_empty()
+                {
+                    binding.instance = parsed.instance.clone();
+                }
+                if let Some(binding) = self.peers.pending_send.as_mut()
+                    && binding.instance.is_empty()
+                {
+                    binding.instance = parsed.instance.clone();
+                }
+                if let Some(record) = self.peers.last_result.as_mut()
+                    && record.binding.instance.is_empty()
+                {
+                    record.binding.instance = parsed.instance.clone();
+                }
+            }
         } else if parsed.turns_completed < self.live.turns_completed {
             self.live.series.clear();
         }
@@ -422,6 +538,7 @@ impl Model {
             self.main.focus = Focus::Workers;
         }
         self.sync_inspector_scroll();
+        self.sync_peer_detail_scroll();
     }
 
     pub(super) fn feed_fault(&mut self, message: &str) {
@@ -488,6 +605,22 @@ impl Model {
         {
             due.push(demand);
         }
+        if self.peers.available
+            && self.view == View::Peers
+            && !self.peers.pending_list
+            && (self.peers.want_list || self.peers.next_refresh.is_some_and(|at| now >= at))
+        {
+            self.peers.want_list = false;
+            self.peers.pending_list = true;
+            self.peers.next_refresh = Some(now + PEERS_EVERY);
+            due.push(Demand::Peers);
+        }
+        if let Some((binding, prompt)) = self.peers.due_send.take()
+            && self.peer_binding_valid(&binding)
+            && self.peers.pending_send.is_none()
+        {
+            due.push(Demand::PeerSend(binding, prompt));
+        }
         if !self.connection.pending_feed && self.connection.next_feed.is_some_and(|at| now >= at) {
             self.connection.next_feed = Some(now + PAGE_EVERY);
             self.connection.pending_feed = true;
@@ -534,6 +667,10 @@ impl Model {
             editor.insert_paste(text);
             return;
         }
+        if let Some(editor) = self.peers.input.as_mut() {
+            editor.insert_paste(text);
+            return;
+        }
         if let Some(session) = self.main.filter_session.as_mut() {
             session.editor.insert_paste(text);
             self.main.filter.text = session.editor.text().to_owned();
@@ -550,6 +687,7 @@ impl Model {
             return Action::Quit;
         }
         self.main.feedback = None;
+        self.peers.feedback = None;
         let code = key.code;
         // The kill confirmation handles every key before the shortcut
         // filter: only a plain y confirms, any modified key cancels
@@ -585,6 +723,10 @@ impl Model {
             self.handle_input(code);
             return Action::None;
         }
+        if self.peers.input.is_some() {
+            self.handle_peer_input(code);
+            return Action::None;
+        }
         if self.main.filter_session.is_some() {
             self.handle_filter_input(code);
             return Action::None;
@@ -606,6 +748,7 @@ impl Model {
         }
         match self.view {
             View::Main => self.handle_main(code),
+            View::Peers => self.handle_peers(code),
             View::History => self.handle_history(code),
         }
         Action::None
@@ -835,6 +978,7 @@ impl Model {
                 }
             }
             KeyCode::Char('h') => self.open_history(),
+            KeyCode::Char('a') if self.peers.available => self.open_peers(),
             KeyCode::Char('f') => {
                 let index = StateFilter::CYCLE
                     .iter()
@@ -918,6 +1062,7 @@ impl Model {
             }
         }
         self.sync_inspector_scroll();
+        self.sync_peer_detail_scroll();
     }
 
     /// Folds or unfolds the controller of the current line; a no-op while
@@ -1044,6 +1189,313 @@ impl Model {
         }
     }
 
+    pub(super) fn open_peers(&mut self) {
+        self.view = View::Peers;
+        self.peers.view_generation += 1;
+        self.peers.fresh = false;
+        self.peers.stale = !self.peers.rows.is_empty();
+        self.peers.error = None;
+        self.peers.load_state = PeersLoadState::Loading;
+        self.peers.pending_list = false;
+        self.peers.want_list = true;
+        self.peers.next_refresh = None;
+        self.peers.detail_overlay = false;
+        self.peers.feedback = None;
+        self.sync_peer_detail_scroll();
+    }
+
+    pub(super) fn close_peers(&mut self) {
+        self.view = View::Main;
+        self.peers.view_generation += 1;
+        self.peers.fresh = false;
+        self.peers.want_list = false;
+        self.peers.pending_list = false;
+        self.peers.next_refresh = None;
+        self.peers.detail_overlay = false;
+        self.discard_unsent_peer_message();
+    }
+
+    pub(super) fn apply_peers(
+        &mut self,
+        view_gen: u64,
+        conn_gen: u64,
+        value: &serde_json::Value,
+        now_unix_ms: u64,
+    ) -> bool {
+        if view_gen != self.peers.view_generation
+            || conn_gen != self.connection.control_generation
+            || self.view != View::Peers
+        {
+            return false;
+        }
+        let Some(parsed) = parse_peers(value) else {
+            self.peers_fault("malformed", "peer list reply is malformed");
+            return false;
+        };
+        self.peers.rows = parsed;
+        self.peers.now_unix_ms = now_unix_ms;
+        self.peers.fresh = true;
+        self.peers.stale = false;
+        self.peers.error = None;
+        self.peers.load_state = PeersLoadState::Ready;
+        self.resolve_peer_selection();
+        self.revalidate_unsent_peer_binding();
+        self.sync_peer_detail_scroll();
+        true
+    }
+
+    pub(super) fn peers_fault(&mut self, code: &str, message: &str) {
+        self.peers.fresh = false;
+        self.peers.load_state = PeersLoadState::Failed;
+        self.peers.stale = !self.peers.rows.is_empty();
+        self.peers.error = Some(format!(
+            "{}: {}",
+            clean(code),
+            clean_bounded(message, PEER_ERROR_MAX_CHARS)
+        ));
+        self.discard_unsent_peer_message();
+    }
+
+    pub(super) fn peer_send_dispatched(&mut self, binding: PeerBinding) {
+        self.peers.pending_send = Some(binding);
+        self.peers.last_result = None;
+        self.peers.disconnect_warning = None;
+        self.peers.feedback = None;
+    }
+
+    pub(super) fn peer_send_refused_busy(&mut self) {
+        self.peers.feedback = Some("peer message already pending".to_owned());
+    }
+
+    pub(super) fn apply_peer_send_result(
+        &mut self,
+        binding: &PeerBinding,
+        result: PeerMessageResult,
+    ) -> bool {
+        if binding.generation != self.connection.control_generation
+            || binding.instance != self.live.instance
+        {
+            return false;
+        }
+        self.peers.pending_send = None;
+        self.peers.disconnect_warning = None;
+        let reset_scroll = self.selected_peer().and_then(|row| row.peer_ref.as_deref())
+            == Some(binding.peer_ref.as_str());
+        self.peers.last_result = Some(PeerResultRecord {
+            binding: binding.clone(),
+            result,
+        });
+        if reset_scroll {
+            self.peers.detail_scroll = 0;
+        }
+        self.sync_peer_detail_scroll();
+        true
+    }
+
+    fn resolve_peer_selection(&mut self) {
+        if self.peers.rows.is_empty() {
+            self.peers.cursor = 0;
+            self.peers.selected_ref = None;
+            return;
+        }
+        if let Some(selected_ref) = &self.peers.selected_ref
+            && let Some(pos) = self
+                .peers
+                .rows
+                .iter()
+                .position(|row| row.peer_ref.as_deref() == Some(selected_ref.as_str()))
+        {
+            self.peers.cursor = pos;
+            return;
+        }
+        self.peers.cursor = self.peers.cursor.min(self.peers.rows.len() - 1);
+        self.peers.selected_ref = self.peers.rows[self.peers.cursor].peer_ref.clone();
+    }
+
+    fn revalidate_unsent_peer_binding(&mut self) {
+        if let Some(binding) = self.peers.input_binding.clone() {
+            if !self.peer_binding_valid(&binding) {
+                self.peers.input = None;
+                self.peers.input_binding = None;
+            } else if let Some(idx) = self
+                .peers
+                .rows
+                .iter()
+                .position(|row| row.peer_ref.as_deref() == Some(binding.peer_ref.as_str()))
+            {
+                let label = self.peer_display_label(idx);
+                if let Some(active) = self.peers.input_binding.as_mut() {
+                    active.label = label;
+                }
+            }
+        }
+        if self
+            .peers
+            .due_send
+            .as_ref()
+            .is_some_and(|(binding, _)| !self.peer_binding_valid(binding))
+        {
+            self.peers.due_send = None;
+        }
+    }
+
+    fn sync_peer_detail_scroll(&mut self) {
+        let key = self.peer_detail_key();
+        if self.peers.detail_target != key {
+            self.peers.detail_target = key;
+            self.peers.detail_scroll = 0;
+            return;
+        }
+        if self.peers.detail_target.is_none() {
+            return;
+        }
+        let Some(layout) = self.peers_layout() else {
+            return;
+        };
+        let Some(area) = layout.detail else {
+            return;
+        };
+        let (_, lines) = super::view::peers::peer_detail_content(self);
+        let max = super::view::peers::peer_detail_max_scroll(self, area, &lines, layout.overlay);
+        self.peers.detail_scroll = self.peers.detail_scroll.min(max);
+    }
+
+    fn handle_peers(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                if self.peers.detail_overlay {
+                    self.peers.detail_overlay = false;
+                    self.sync_peer_detail_scroll();
+                } else {
+                    self.close_peers();
+                }
+            }
+            KeyCode::Up if !self.peers.detail_overlay => self.move_peer_cursor(-1),
+            KeyCode::Down if !self.peers.detail_overlay => self.move_peer_cursor(1),
+            KeyCode::Home if !self.peers.detail_overlay && !self.peers.rows.is_empty() => {
+                self.peers.cursor = 0;
+                self.peers.selected_ref = self.peers.rows[0].peer_ref.clone();
+                self.sync_peer_detail_scroll();
+            }
+            KeyCode::End if !self.peers.detail_overlay && !self.peers.rows.is_empty() => {
+                let last = self.peers.rows.len() - 1;
+                self.peers.cursor = last;
+                self.peers.selected_ref = self.peers.rows[last].peer_ref.clone();
+                self.sync_peer_detail_scroll();
+            }
+            KeyCode::PageDown => {
+                self.peers.detail_scroll = self.peers.detail_scroll.saturating_add(8);
+                self.sync_peer_detail_scroll();
+            }
+            KeyCode::PageUp => {
+                self.peers.detail_scroll = self.peers.detail_scroll.saturating_sub(8);
+            }
+            KeyCode::Enter
+                if !self.peers.rows.is_empty()
+                    && self
+                        .peers_layout()
+                        .is_some_and(|layout| layout.effective_split.is_none()) =>
+            {
+                self.peers.detail_overlay = true;
+                self.sync_peer_detail_scroll();
+            }
+            KeyCode::Char('m') => {
+                if self.peers.pending_send.is_some() || self.peers.due_send.is_some() {
+                    self.peers.feedback = Some("peer message already pending".to_owned());
+                } else if let Some(binding) = self.peer_message_gate() {
+                    self.peers.input = Some(TextEditor::multiline());
+                    self.peers.input_binding = Some(binding);
+                } else if self.peers.fresh
+                    && self.connection.connected
+                    && self.selected_peer().is_some()
+                {
+                    self.peers.feedback = Some("peer has no reference".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_peer_cursor(&mut self, delta: isize) {
+        if self.peers.rows.is_empty() {
+            return;
+        }
+        let next = self.peers.cursor as isize + delta;
+        if next >= 0 {
+            let next = next as usize;
+            if next < self.peers.rows.len() {
+                self.peers.cursor = next;
+                self.peers.selected_ref = self.peers.rows[next].peer_ref.clone();
+                self.sync_peer_detail_scroll();
+            }
+        }
+    }
+
+    fn handle_peer_input(&mut self, code: KeyCode) {
+        if self.peers.input.is_none() {
+            return;
+        }
+        match code {
+            KeyCode::Esc => {
+                self.peers.input = None;
+                self.peers.input_binding = None;
+            }
+            KeyCode::Left => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.move_right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.move_home();
+                }
+            }
+            KeyCode::End => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.move_end();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.backspace();
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.delete();
+                }
+            }
+            KeyCode::Enter => {
+                let prompt = self
+                    .peers
+                    .input
+                    .take()
+                    .map(TextEditor::into_text)
+                    .unwrap_or_default();
+                let binding = self.peers.input_binding.take();
+                if !prompt.is_empty()
+                    && let Some(binding) = binding
+                    && self.peer_binding_valid(&binding)
+                    && self.peers.pending_send.is_none()
+                    && self.peers.due_send.is_none()
+                {
+                    self.peers.due_send = Some((binding, prompt));
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(editor) = self.peers.input.as_mut() {
+                    editor.insert_char(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn open_history(&mut self) {
         self.view = View::History;
         self.history.want_page = Some(PageDemand::Newest);
@@ -1135,6 +1587,7 @@ impl Model {
             }
         }
         self.sync_inspector_scroll();
+        self.sync_peer_detail_scroll();
     }
 
     fn jump_next_waiting(&mut self) {
@@ -1228,6 +1681,7 @@ impl Model {
             }
         }
         self.sync_inspector_scroll();
+        self.sync_peer_detail_scroll();
     }
 }
 
@@ -2097,5 +2551,291 @@ mod tests {
         assert!(due.contains(&Demand::Snapshot));
         assert!(due.contains(&Demand::Feed));
         assert!(due.contains(&Demand::Page(PageDemand::Newest)));
+    }
+
+    #[test]
+    fn peer_view_gate_refresh_stale_rows_and_esc_restoration() {
+        let (mut model, now) = model_with_f8();
+        model.resize(120, 40);
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(600, 660, None, "rule_a"),
+        );
+        model.main.filter.source = SourceFilter::Name("codex".to_owned());
+        model.main.focus = Focus::Findings;
+        let saved_selection = model.main.selection.clone();
+
+        // Older daemon without peerMessaging ignores 'a'.
+        model.handle(key(KeyCode::Char('a')));
+        assert_eq!(model.view, View::Main);
+        assert!(!model.due_requests(now).contains(&Demand::Peers));
+
+        // Advertised capability opens Attached peers and requests immediately.
+        model.peers.available = true;
+        model.handle(key(KeyCode::Char('a')));
+        assert_eq!(model.view, View::Peers);
+        let due = model.due_requests(now);
+        assert!(due.contains(&Demand::Peers), "{due:?}");
+        assert!(
+            !model
+                .due_requests(now + Duration::from_secs(4))
+                .contains(&Demand::Peers)
+        );
+        model.peers.pending_list = false;
+        assert!(
+            model
+                .due_requests(now + PEERS_EVERY)
+                .contains(&Demand::Peers)
+        );
+        model.peers.pending_list = false;
+
+        // Reorder preserves selected peer reference.
+        let g = model.peers.view_generation;
+        let cg = model.connection.control_generation;
+        model.apply_peers(
+            g,
+            cg,
+            &json!({
+                "peers": [
+                    {"peer": "p-aaa", "status": "idle", "title": "dup"},
+                    {"peer": "p-bbb", "status": "working", "title": "dup"},
+                    {"status": "idle", "title": "noref"}
+                ]
+            }),
+            1_000_000,
+        );
+        assert!(model.peers.fresh);
+        model.handle(key(KeyCode::Down));
+        assert_eq!(model.peers.selected_ref.as_deref(), Some("p-bbb"));
+        model.apply_peers(
+            g,
+            cg,
+            &json!({
+                "peers": [
+                    {"peer": "p-bbb", "status": "working", "title": "dup"},
+                    {"peer": "p-aaa", "status": "idle", "title": "dup"},
+                    {"status": "idle", "title": "noref"}
+                ]
+            }),
+            1_005_000,
+        );
+        assert_eq!(model.peers.cursor, 0);
+        assert_eq!(model.peers.selected_ref.as_deref(), Some("p-bbb"));
+        assert_ne!(model.peer_display_label(0), model.peer_display_label(1));
+
+        // Unaddressable peer cannot open message editor.
+        model.handle(key(KeyCode::End));
+        model.handle(key(KeyCode::Char('m')));
+        assert!(model.peers.input.is_none());
+        assert!(
+            model
+                .peers
+                .feedback
+                .as_deref()
+                .is_some_and(|s| s.contains("peer has no reference"))
+        );
+
+        // Mesh fault keeps cached rows stale while Main snapshot/control stay fresh.
+        model.control.available = true;
+        model.peers_fault("mesh_unavailable", "omp offline");
+        assert!(model.peers.stale);
+        assert!(!model.peers.fresh);
+        assert_eq!(model.peers.rows.len(), 3);
+        assert!(model.connection.snapshot_fresh);
+
+        // Esc stops polling and restores Main selection, filters, and focus.
+        model.handle(key(KeyCode::Esc));
+        assert_eq!(model.view, View::Main);
+        assert_eq!(model.main.selection, saved_selection);
+        assert_eq!(
+            model.main.filter.source,
+            SourceFilter::Name("codex".to_owned())
+        );
+        assert_eq!(model.main.focus, Focus::Findings);
+        assert!(
+            !model
+                .due_requests(now + Duration::from_secs(30))
+                .contains(&Demand::Peers)
+        );
+
+        // Late response after close+reopen is ignored and keeps messaging disabled.
+        let old_gen = model.peers.view_generation;
+        model.handle(key(KeyCode::Char('a')));
+        assert!(!model.apply_peers(
+            old_gen,
+            cg,
+            &json!({"peers": [{"peer": "p-old", "status": "idle"}]}),
+            1_010_000
+        ));
+        assert!(!model.peers.fresh);
+        assert!(model.peer_message_gate().is_none());
+    }
+
+    #[test]
+    fn peer_message_binding_independent_slot_and_disconnect_rules() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.peers.available = true;
+        model.open_peers();
+        let g = model.peers.view_generation;
+        let cg = model.connection.control_generation;
+        let list = json!({
+            "peers": [
+                {"peer": "p-one", "status": "idle", "title": "alpha"},
+                {"peer": "p-two", "status": "working", "title": "beta"}
+            ]
+        });
+        model.apply_peers(g, cg, &list, 1_000_000);
+
+        // Reorder preserves open editor target.
+        model.handle(key(KeyCode::Char('m')));
+        model.handle_paste("line1\nline2");
+        let reordered = json!({
+            "peers": [
+                {"peer": "p-two", "status": "working", "title": "beta"},
+                {"peer": "p-one", "status": "idle", "title": "alpha"}
+            ]
+        });
+        model.apply_peers(g, cg, &reordered, 1_001_000);
+        assert_eq!(
+            model
+                .peers
+                .input_binding
+                .as_ref()
+                .map(|b| b.peer_ref.as_str()),
+            Some("p-one")
+        );
+        model.handle(key(KeyCode::Enter));
+        let due = model.due_requests(now);
+        let send = due
+            .iter()
+            .find_map(|d| match d {
+                Demand::PeerSend(b, p) => Some((b.clone(), p.clone())),
+                _ => None,
+            })
+            .expect("peer send queued once");
+        assert_eq!(send.0.peer_ref, "p-one");
+        assert_eq!(send.1, "line1\nline2");
+        assert!(
+            model
+                .due_requests(now)
+                .iter()
+                .all(|d| !matches!(d, Demand::PeerSend(..)))
+        );
+
+        // While peer message waits: second m refused locally, worker kill still works.
+        model.peer_send_dispatched(send.0.clone());
+        model.handle(key(KeyCode::Char('m')));
+        assert!(model.peers.input.is_none());
+        assert_eq!(
+            model.peers.feedback.as_deref(),
+            Some("peer message already pending")
+        );
+        model.handle(key(KeyCode::Esc));
+        model.handle(key(KeyCode::Char('k')));
+        model.handle(key(KeyCode::Char('y')));
+        assert!(model.due_requests(now).contains(&Demand::Kill(7)));
+
+        // Result arrives while on Main; reopening shows result for original target with no resend.
+        model.apply_peer_send_result(
+            &send.0,
+            PeerMessageResult::Outcome(crate::board::data::PeerOutcome::Replied {
+                reply: "ok reply".to_owned(),
+                truncated: false,
+            }),
+        );
+        model.handle(key(KeyCode::Char('a')));
+        assert_eq!(
+            model
+                .peers
+                .last_result
+                .as_ref()
+                .map(|r| r.binding.peer_ref.as_str()),
+            Some("p-one")
+        );
+        assert!(
+            model
+                .due_requests(now)
+                .iter()
+                .all(|d| !matches!(d, Demand::PeerSend(..)))
+        );
+
+        // Lost peer, failed refresh, disconnect, and instance replacement discard editor drafts.
+        model.apply_peers(model.peers.view_generation, cg, &list, 1_002_000);
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('x')));
+        model.apply_peers(
+            model.peers.view_generation,
+            cg,
+            &json!({"peers": [{"peer": "p-two", "status": "working", "title": "beta"}]}),
+            1_003_000,
+        );
+        assert!(model.peers.input.is_none());
+        model.handle(key(KeyCode::Enter));
+        assert!(model.peers.due_send.is_none());
+
+        model.apply_peers(model.peers.view_generation, cg, &list, 1_004_000);
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('y')));
+        model.peers_fault("mesh_unavailable", "down");
+        assert!(model.peers.input.is_none());
+        model.apply_peers(model.peers.view_generation, cg, &list, 1_005_000);
+        model.handle(key(KeyCode::Enter));
+        assert!(model.peers.due_send.is_none());
+
+        model.handle(key(KeyCode::Char('m')));
+        model.handle(key(KeyCode::Char('z')));
+        model.connection_lost(now);
+        assert!(model.peers.input.is_none());
+        assert!(
+            model.peers.last_result.is_none(),
+            "cached reply cleared on disconnect"
+        );
+        model.connected(now + Duration::from_secs(1));
+        model.apply_peers(
+            model.peers.view_generation,
+            model.connection.control_generation,
+            &list,
+            1_006_000,
+        );
+        model.handle(key(KeyCode::Enter));
+        assert!(model.peers.due_send.is_none());
+
+        // Disconnect while pending records uncertain delivery warning.
+        let pending = model.peer_message_gate().expect("fresh peer");
+        model.peer_send_dispatched(pending);
+        model.connection_lost(now + Duration::from_secs(2));
+        assert!(model.peers.pending_send.is_none());
+        assert!(model.peers.disconnect_warning.is_some());
+
+        // Pre-snapshot peer send adopts first real instance, then real replacement drops it.
+        let mut early = Model::new(false);
+        let t = Instant::now();
+        early.peers.available = true;
+        early.connected(t);
+        early.open_peers();
+        early.apply_peers(
+            early.peers.view_generation,
+            early.connection.control_generation,
+            &list,
+            1_000_000,
+        );
+        let early_binding = early.peer_message_gate().unwrap();
+        assert_eq!(early_binding.instance, "");
+        early.peer_send_dispatched(early_binding);
+        early.apply_snapshot(&f8(), t);
+        assert_eq!(
+            early
+                .peers
+                .pending_send
+                .as_ref()
+                .map(|b| b.instance.as_str()),
+            Some("a1")
+        );
+        let mut next = f8();
+        next["instance"] = json!("b2");
+        early.apply_snapshot(&next, t);
+        assert!(early.peers.pending_send.is_none());
+        assert!(early.peers.disconnect_warning.is_some());
     }
 }

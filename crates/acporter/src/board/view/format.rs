@@ -104,3 +104,38 @@ pub(in crate::board) fn last_turn_text(value: Option<Option<u64>>) -> String {
 pub(in crate::board) fn note_text(note: &(u64, String)) -> String {
     format!("w{} {}", note.0, note.1)
 }
+
+pub(in crate::board) fn peer_activity_age(
+    last_activity_ms: Option<u64>,
+    now_unix_ms: u64,
+) -> String {
+    let Some(ts) = last_activity_ms else {
+        return "-".to_owned();
+    };
+    let age = now_unix_ms.saturating_sub(ts);
+    if age >= 86_400_000 {
+        format!("{}d{}h", age / 86_400_000, age / 3_600_000 % 24)
+    } else {
+        age_ms(age)
+    }
+}
+
+pub(in crate::board) fn fit_peer_label(
+    base: &str,
+    suffix: Option<&str>,
+    max_width: usize,
+) -> String {
+    use crate::board::keys::{col_width, truncate_ellipsis};
+    if max_width == 0 {
+        return String::new();
+    }
+    let Some(suffix) = suffix else {
+        return truncate_ellipsis(base, max_width);
+    };
+    let suffix_w = col_width(suffix);
+    if suffix_w >= max_width {
+        return truncate_ellipsis(suffix, max_width);
+    }
+    let base_budget = max_width - suffix_w;
+    format!("{}{}", truncate_ellipsis(base, base_budget), suffix)
+}

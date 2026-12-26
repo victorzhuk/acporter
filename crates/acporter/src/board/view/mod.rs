@@ -4,6 +4,7 @@ pub(super) mod history;
 pub(super) mod inspector;
 pub(super) mod layout;
 pub(super) mod main;
+pub(super) mod peers;
 
 use ratatui::{Frame, layout::Alignment, widgets::Paragraph};
 
@@ -31,6 +32,7 @@ pub(super) fn render(model: &Model, frame: &mut Frame) {
     }
     match model.view {
         View::Main => render_main(model, frame, area),
+        View::Peers => peers::render_peers(model, frame, area),
         View::History => render_history(model, frame, area),
     }
 }
@@ -3156,5 +3158,163 @@ sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter ope
             gap_text.contains("max turns n/a   max bytes n/a"),
             "{gap_text}"
         );
+    }
+
+    #[test]
+    fn attached_peers_view_renders_sizes_outcomes_scrolling_ownership_and_no_color() {
+        use crate::board::data::{PeerMessageResult, PeerOutcome};
+        use crate::board::model::{PeerBinding, PeerResultRecord, PeersLoadState};
+
+        let mut m = Model::new(true);
+        let now = Instant::now();
+        m.connected(now);
+        m.apply_snapshot(&f8(), now);
+        m.peers.available = true;
+        m.open_peers();
+
+        let loading = screen(&m, 80, 24);
+        assert!(loading.contains("Attached peers"), "{loading}");
+        assert!(loading.contains("loading attached peers"), "{loading}");
+
+        m.apply_peers(
+            m.peers.view_generation,
+            m.connection.control_generation,
+            &json!({"peers": []}),
+            1_760_000_000_000,
+        );
+        assert!(screen(&m, 80, 24).contains("no attached peers in scope"));
+
+        m.peers_fault("mesh_unavailable", "omp down");
+        let failed = screen(&m, 80, 24);
+        assert!(failed.contains("mesh_unavailable: omp down"), "{failed}");
+
+        let dup_list = json!({
+            "peers": [
+                {
+                    "peer": "p-1111222233334444",
+                    "status": "working",
+                    "workspaceKey": "ws-a",
+                    "workspaceLabel": "alpha/app",
+                    "title": "shared-session-title-that-is-fairly-long",
+                    "lastActivity": 1_760_000_000_000u64,
+                    "subagents": 2
+                },
+                {
+                    "peer": "p-5555666677778888",
+                    "status": "idle",
+                    "workspaceKey": "ws-b",
+                    "workspaceLabel": "beta/lib",
+                    "title": "shared-session-title-that-is-fairly-long",
+                    "lastActivity": 1_759_999_940_000u64,
+                    "subagents": 0
+                },
+                {
+                    "status": "waiting",
+                    "workspaceKey": "ws-a",
+                    "workspaceLabel": "alpha/app",
+                    "title": "unaddr",
+                    "subagents": 1
+                }
+            ]
+        });
+        m.apply_peers(
+            m.peers.view_generation,
+            m.connection.control_generation,
+            &dup_list,
+            1_760_000_005_000,
+        );
+        assert_eq!(m.peers.load_state, PeersLoadState::Ready);
+
+        // Distinct suffixes survive narrow 52x10 (--all) and 46x10 (scoped).
+        let narrow_all = screen(&m, 52, 10);
+        assert!(narrow_all.contains("#11112222"), "{narrow_all}");
+        assert!(narrow_all.contains("#55556666"), "{narrow_all}");
+        assert!(narrow_all.contains("[no ref]"), "{narrow_all}");
+        assert!(narrow_all.contains("working"), "{narrow_all}");
+
+        m.all = false;
+        let narrow_scoped = screen(&m, 46, 10);
+        assert!(narrow_scoped.contains("#11112222"), "{narrow_scoped}");
+        assert!(narrow_scoped.contains("#55556666"), "{narrow_scoped}");
+        assert!(narrow_scoped.contains("m msg"), "{narrow_scoped}");
+        m.all = true;
+
+        // Multiline reply scrolls cleanly and stays owned by its target peer.
+        let binding = m.selected_peer_binding().unwrap();
+        let multiline = (0..20)
+            .map(|i| format!("reply-line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        m.apply_peer_send_result(
+            &binding,
+            PeerMessageResult::Outcome(PeerOutcome::Replied {
+                reply: multiline,
+                truncated: true,
+            }),
+        );
+        let wide = screen(&m, 140, 40);
+        assert!(wide.contains("outcome replied (truncated)"), "{wide}");
+        assert!(wide.contains("reply-line-00"), "{wide}");
+        assert!(wide.contains("5s"), "{wide}");
+        assert!(wide.contains("1m5s"), "{wide}");
+        // Selecting second peer hides peer 1's reply body while attributing in footer.
+        m.handle(key(KeyCode::Down));
+        let other = screen(&m, 140, 40);
+        assert!(!other.contains("reply-line-00"), "{other}");
+        assert!(other.contains("last message to"), "{other}");
+
+        // Render no_reply, rejected, unconfirmed, and preflight error.
+        for (result, needle) in [
+            (
+                PeerMessageResult::Outcome(PeerOutcome::NoReply {
+                    reason: "deadline".to_owned(),
+                }),
+                "outcome no_reply (deadline)",
+            ),
+            (
+                PeerMessageResult::Outcome(PeerOutcome::Rejected {
+                    reason: "refused".to_owned(),
+                    detail: "budget exhausted".to_owned(),
+                }),
+                "budget exhausted",
+            ),
+            (
+                PeerMessageResult::Outcome(PeerOutcome::Unconfirmed {
+                    reason: "peer_left".to_owned(),
+                    warning: crate::daemon::omp_mesh::UNCONFIRMED_WARNING.to_owned(),
+                }),
+                "duplicate work",
+            ),
+            (
+                PeerMessageResult::Error {
+                    code: "mesh_unavailable".to_owned(),
+                    message: "omp offline".to_owned(),
+                },
+                "message failed (mesh_unavailable)",
+            ),
+        ] {
+            m.peers.cursor = 0;
+            m.peers.selected_ref = Some("p-1111222233334444".to_owned());
+            m.peers.last_result = Some(PeerResultRecord {
+                binding: PeerBinding {
+                    generation: m.connection.control_generation,
+                    instance: m.live.instance.clone(),
+                    peer_ref: "p-1111222233334444".to_owned(),
+                    label: "shared#11112222".to_owned(),
+                },
+                result,
+            });
+            let view = screen(&m, 80, 24);
+            assert!(view.contains(needle), "missing {needle:?} in:\n{view}");
+        }
+
+        // NO_COLOR emits zero fg/bg in Attached peers view.
+        m.theme = Theme::with_color(false);
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| render(&m, frame)).unwrap();
+        for cell in &terminal.backend().buffer().content {
+            assert_eq!(cell.fg, Color::Reset);
+            assert_eq!(cell.bg, Color::Reset);
+        }
     }
 }

@@ -102,16 +102,31 @@ enum ControlReply {
 /// channel.
 type HeldReply = (Vec<String>, Sender<Vec<String>>);
 
+/// The scripted terminal reply of one `peers` request.
+#[derive(Clone)]
+enum PeersReply {
+    Ok(Value),
+    Error { code: String, message: String },
+}
+
 #[derive(Default)]
 struct ScriptState {
     snapshot: Option<Value>,
     pages: Vec<(String, PageReply)>,
     control: Vec<(String, ControlReply)>,
+    peers_reply: Option<PeersReply>,
+    peer_send_reply: Option<ControlReply>,
     worker_control: bool,
+    peer_messaging: bool,
     hold: bool,
     hold_control: bool,
+    hold_peers: bool,
+    hold_peer_send: bool,
     held: Vec<HeldReply>,
+    held_peers: Vec<HeldReply>,
+    held_peer_send: Vec<HeldReply>,
     requests: Vec<Value>,
+    peer_requests: Vec<(Instant, Value)>,
     connections: Vec<UnixStream>,
 }
 
@@ -183,6 +198,53 @@ impl Script {
         self.lock().worker_control = on;
     }
 
+    fn set_peer_messaging(&self, on: bool) {
+        self.lock().peer_messaging = on;
+    }
+
+    fn set_peers(&self, value: Value) {
+        self.lock().peers_reply = Some(PeersReply::Ok(value));
+    }
+
+    fn fail_peers(&self, code: &str, message: &str) {
+        self.lock().peers_reply = Some(PeersReply::Error {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        });
+    }
+
+    fn set_peer_send(&self, reply: ControlReply) {
+        self.lock().peer_send_reply = Some(reply);
+    }
+
+    fn hold_peers(&self, hold: bool) {
+        self.lock().hold_peers = hold;
+    }
+
+    fn release_peers(&self) {
+        let mut state = self.lock();
+        state.hold_peers = false;
+        for (frames, sender) in state.held_peers.drain(..) {
+            let _ = sender.send(frames);
+        }
+    }
+
+    fn hold_peer_send(&self, hold: bool) {
+        self.lock().hold_peer_send = hold;
+    }
+
+    fn release_peer_send(&self) {
+        let mut state = self.lock();
+        state.hold_peer_send = false;
+        for (frames, sender) in state.held_peer_send.drain(..) {
+            let _ = sender.send(frames);
+        }
+    }
+
+    fn peer_requests(&self) -> Vec<(Instant, Value)> {
+        self.lock().peer_requests.clone()
+    }
+
     /// Scripts the terminal reply of one control op. An unscripted control
     /// op answers `ok`.
     fn set_control(&self, op: &str, reply: ControlReply) {
@@ -229,14 +291,18 @@ impl Script {
         let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
         match value.get("op").and_then(Value::as_str) {
             Some("hello") => {
-                if self.lock().worker_control {
-                    write_frame(
-                        writer,
-                        "{\"ok\":{\"revision\":1,\"build\":\"fake\",\"workerControl\":true}}\n",
-                    );
-                } else {
-                    write_frame(writer, "{\"ok\":{\"revision\":1,\"build\":\"fake\"}}\n");
+                let (wc, pm) = {
+                    let state = self.lock();
+                    (state.worker_control, state.peer_messaging)
+                };
+                let mut ok = json!({"revision": 1, "build": "fake"});
+                if wc {
+                    ok["workerControl"] = json!(true);
                 }
+                if pm {
+                    ok["peerMessaging"] = json!(true);
+                }
+                write_frame(writer, &format!("{{\"ok\":{ok}}}\n"));
             }
             Some("snapshot") => {
                 self.lock().requests.push(value);
@@ -305,6 +371,74 @@ impl Script {
                         write_frame(
                             writer,
                             &ok_frame(id, &json!({"stopReason": "end_turn", "answer": "ok"})),
+                        );
+                    }
+                }
+            }
+            Some("peers") => {
+                let reply = {
+                    let mut state = self.lock();
+                    state.requests.push(value.clone());
+                    state.peer_requests.push((Instant::now(), value));
+                    state.peers_reply.clone()
+                };
+                match reply {
+                    Some(PeersReply::Ok(peers)) => {
+                        let frame = ok_frame(id, &peers);
+                        let mut state = self.lock();
+                        if state.hold_peers {
+                            state.held_peers.push((vec![frame], held.clone()));
+                        } else {
+                            drop(state);
+                            write_frame(writer, &frame);
+                        }
+                    }
+                    Some(PeersReply::Error { code, message }) => {
+                        let frame = error_frame(id, &code, &message);
+                        let mut state = self.lock();
+                        if state.hold_peers {
+                            state.held_peers.push((vec![frame], held.clone()));
+                        } else {
+                            drop(state);
+                            write_frame(writer, &frame);
+                        }
+                    }
+                    None => write_frame(
+                        writer,
+                        &error_frame(id, "mesh_disabled", "OMP mesh backend is disabled"),
+                    ),
+                }
+            }
+            Some("peer-send") => {
+                self.lock().requests.push(value.clone());
+                let scripted = self.lock().peer_send_reply.clone();
+                match scripted.unwrap_or(ControlReply::Ok(
+                    json!({"outcome": "no_reply", "reason": "not_requested"}),
+                )) {
+                    ControlReply::Ok(res) => {
+                        let frame = ok_frame(id, &res);
+                        let mut state = self.lock();
+                        if state.hold_peer_send {
+                            state.held_peer_send.push((vec![frame], held.clone()));
+                        } else {
+                            drop(state);
+                            write_frame(writer, &frame);
+                        }
+                    }
+                    ControlReply::Error { code, message } => {
+                        let frame = error_frame(id, &code, &message);
+                        let mut state = self.lock();
+                        if state.hold_peer_send {
+                            state.held_peer_send.push((vec![frame], held.clone()));
+                        } else {
+                            drop(state);
+                            write_frame(writer, &frame);
+                        }
+                    }
+                    ControlReply::Permission => {
+                        write_frame(
+                            writer,
+                            &error_frame(id, "invalid_request", "peers do not ask permissions"),
                         );
                     }
                 }
@@ -5269,4 +5403,524 @@ fn board_no_color_env_and_history_peak_latest_pty() {
     check_case(Some("1"), false);
     check_case(Some(""), true);
     check_case(None, true);
+}
+
+#[test]
+fn board_peers_view_scope_navigation_min_sizes_and_older_daemon_pty() {
+    require_prerequisites();
+
+    // Older daemon without peerMessaging omits key and ignores 'a'.
+    let mut legacy = start(&[], |script, key| {
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let legacy_script = legacy.script();
+    assert!(wait_connected(&mut legacy, 10));
+    assert!(!legacy.screen.text().contains("a peers"));
+    press(&legacy, b"a");
+    thread::sleep(Duration::from_millis(300));
+    assert!(legacy_script.peer_requests().is_empty());
+    assert!(!legacy.screen.text().contains("Attached peers"));
+    quit(legacy);
+
+    // Scoped board: empty list, initial error, reorder, duplicate titles, unaddressable peer,
+    // 46x10 minimum size, k/i ignored, Esc restores Main filters/selection/focus.
+    let mut board = start(&[], |script, key| {
+        script.set_peer_messaging(true);
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_peers(json!({"peers": []}));
+    });
+    let script = board.script();
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("a peers") && text.contains(">7")
+    ));
+    press(&board, b"o");
+    press(&board, b"\t");
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("Attached peers") && text.contains("no attached peers in scope")
+    ));
+    assert_eq!(
+        script.peer_requests()[0]
+            .1
+            .get("cwd")
+            .and_then(Value::as_str),
+        Some(board.canon.as_str())
+    );
+    press(&board, b"m");
+    thread::sleep(Duration::from_millis(200));
+    assert!(!board.screen.text().contains("message: "));
+
+    // Initial failure before rows arrive.
+    press(&board, b"\x1b");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("sort priority") && text.contains("Workers")
+    ));
+    script.fail_peers("mesh_unavailable", "omp offline");
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("mesh_unavailable: omp offline")
+    ));
+
+    // Populate duplicate titles + unaddressable peer and verify reorder tracking + 46x10.
+    script.set_peers(json!({
+        "peers": [
+            {"peer": "p-1111222233334444", "status": "idle", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "dup-peer", "lastActivity": 1_760_000_000_000u64, "subagents": 1},
+            {"peer": "p-5555666677778888", "status": "working", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "dup-peer", "lastActivity": 1_760_000_005_000u64, "subagents": 2},
+            {"status": "waiting", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "no-sid", "subagents": 0}
+        ]
+    }));
+    press(&board, b"\x1b");
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("#11112222")
+            && text.contains("#55556666")
+            && text.contains("[no ref]")
+    ));
+    press(&board, b"\x1b[B");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">working")
+    ));
+    script.set_peers(json!({
+        "peers": [
+            {"peer": "p-5555666677778888", "status": "working", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "dup-peer", "lastActivity": 1_760_000_005_000u64, "subagents": 2},
+            {"peer": "p-1111222233334444", "status": "idle", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "dup-peer", "lastActivity": 1_760_000_000_000u64, "subagents": 1},
+            {"status": "waiting", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "no-sid", "subagents": 0}
+        ]
+    }));
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(7),
+        |text| text
+            .lines()
+            .any(|l| l.contains(">working") && l.contains("#55556666"))
+    ));
+    press(&board, b"k");
+    press(&board, b"i");
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        control_ops(&script).is_empty(),
+        "k/i send nothing in peers view"
+    );
+
+    // 46x10 keeps status, distinct label, and message prompt visible.
+    resize_to(&mut board, 46, 10);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("working") && text.contains("#55556666") && text.contains("m msg")
+    ));
+    press(&board, b"m");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("message: ") && text.contains("peer ")
+    ));
+    press(&board, b"\x1b");
+    press(&board, b"\x1b[F");
+    press(&board, b"m");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("peer has no reference") && !text.contains("message: ")
+    ));
+    press(&board, b"\x1b");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Workers") && text.contains("sort priority")
+    ));
+    quit(board);
+
+    // --all board omits cwd and shows peers from both workspaces at 52x10.
+    let mut all_board = start(&["--all"], |script, _| {
+        script.set_peer_messaging(true);
+        script.set_snapshot(all_snapshot("a1"));
+        script.set_page(
+            "-|-|-|-|-|-|60",
+            newest_page("key-a", "a/proj", "marker", None),
+        );
+        script.set_peers(json!({
+            "peers": [
+                {"peer": "p-aaaa111122223333", "status": "working", "workspaceKey": "key-a", "workspaceLabel": "a/proj", "title": "alpha-peer", "subagents": 1},
+                {"peer": "p-bbbb444455556666", "status": "idle", "workspaceKey": "key-b", "workspaceLabel": "b/proj", "title": "beta-peer", "subagents": 0}
+            ]
+        }));
+    });
+    let all_script = all_board.script();
+    assert!(wait_connected(&mut all_board, 10));
+    press(&all_board, b"a");
+    assert!(wait_screen(
+        &all_board.pty,
+        &mut all_board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("alpha-peer") && text.contains("beta-peer")
+    ));
+    assert!(all_script.peer_requests()[0].1.get("cwd").is_none());
+    resize_to(&mut all_board, 52, 10);
+    assert!(wait_screen(
+        &all_board.pty,
+        &mut all_board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("working") && text.contains("alpha-peer") && text.contains("m msg")
+    ));
+    quit(all_board);
+}
+
+#[test]
+fn board_peers_visible_refresh_late_response_and_mesh_failure_pty() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_peer_messaging(true);
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_peers(json!({
+            "peers": [
+                {"peer": "p-1111222233334444", "status": "idle", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "live-peer", "subagents": 0}
+            ]
+        }));
+    });
+    let script = board.script();
+    assert!(wait_connected(&mut board, 10));
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("live-peer")
+    ));
+    assert!(
+        wait_ready(&mut board, Duration::from_secs(8), |_| {
+            script.peer_requests().len() >= 2
+        }),
+        "visible view polls peers every 5s"
+    );
+    let reqs = script.peer_requests();
+    let gap = reqs[1].0.duration_since(reqs[0].0);
+    assert!(
+        gap >= Duration::from_millis(4500) && gap <= Duration::from_secs(8),
+        "unexpected poll interval: {gap:?}"
+    );
+
+    // Hold a peer list reply, leave and reopen, verify late reply is ignored.
+    script.hold_peers(true);
+    press(&board, b"\x1b");
+    let count_after_close = script.peer_requests().len();
+    thread::sleep(Duration::from_millis(5500));
+    assert_eq!(
+        script.peer_requests().len(),
+        count_after_close,
+        "no polls while view is closed"
+    );
+
+    script.set_peers(json!({
+        "peers": [
+            {"peer": "p-stale", "status": "idle", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "stale-late", "subagents": 0}
+        ]
+    }));
+    press(&board, b"a");
+    assert!(wait_ready(&mut board, Duration::from_secs(3), |_| {
+        script.peer_requests().len() > count_after_close
+    }));
+    press(&board, b"\x1b");
+    script.set_peers(json!({
+        "peers": [
+            {"peer": "p-fresh", "status": "working", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "fresh-peer", "subagents": 1}
+        ]
+    }));
+    script.hold_peers(false);
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("fresh-peer")
+    ));
+    script.release_peers();
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        board.screen.text().contains("fresh-peer") && !board.screen.text().contains("stale-late"),
+        "late peer reply ignored: {}",
+        board.screen.text()
+    );
+
+    // Mesh failure marks rows stale while worker updates/controls keep working.
+    script.fail_peers("mesh_unavailable", "omp vanished");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(7),
+        |text| text.contains("stale")
+            && text.contains("fresh-peer")
+            && text.contains("mesh_unavailable: omp vanished")
+    ));
+    press(&board, b"\x1b");
+    press(&board, b"i");
+    let intr = request_of(&script, "interrupt");
+    assert_eq!(intr["worker"], json!(7));
+    quit(board);
+}
+
+#[test]
+fn board_peers_message_binding_independent_slot_and_outcomes_pty() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_peer_messaging(true);
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_peers(json!({
+            "peers": [
+                {"peer": "p-one", "status": "idle", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "peer-one", "subagents": 0},
+                {"peer": "p-two", "status": "working", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "peer-two", "subagents": 1}
+            ]
+        }));
+        script.hold_peer_send(true);
+        script.set_peer_send(ControlReply::Ok(json!({
+            "outcome": "replied",
+            "reply": (0..25).map(|i| format!("rline-{i:02}\u{1b}")).collect::<Vec<_>>().join("\n"),
+            "truncated": true
+        })));
+    });
+    let script = board.script();
+    assert!(wait_connected(&mut board, 10));
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("peer-one") && text.contains("peer-two")
+    ));
+
+    // Reorder keeps editor bound to peer-one.
+    press(&board, b"m");
+    board.pty.send(b"hello-one");
+    script.set_peers(json!({
+        "peers": [
+            {"peer": "p-two", "status": "working", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "peer-two", "subagents": 1},
+            {"peer": "p-one", "status": "idle", "workspaceKey": "ws-a", "workspaceLabel": "own/proj", "title": "peer-one", "subagents": 0}
+        ]
+    }));
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(7),
+        |text| text.contains("hello-one") && text.contains("peer peer-one")
+    ));
+    press(&board, b"\r");
+    let sent = request_of(&script, "peer-send");
+    assert_eq!(sent["peer"], json!("p-one"));
+    assert_eq!(sent["prompt"], json!("hello-one"));
+
+    // Second peer message is refused locally while first waits.
+    press(&board, b"m");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("peer message already pending") && !text.contains("message: ")
+    ));
+
+    // Worker kill sends immediately while peer reply waits.
+    press(&board, b"\x1b");
+    press(&board, b"k");
+    press(&board, b"y");
+    let kill = request_of(&script, "kill");
+    assert_eq!(kill["worker"], json!(7));
+
+    // Release reply while on Main, reopen peers, verify truncated multiline sanitized reply.
+    script.release_peer_send();
+    thread::sleep(Duration::from_millis(300));
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("outcome replied (truncated)")
+            && text.contains("rline-00\u{fffd}")
+            && !text.contains('\x1b')
+    ));
+    let send_count = script
+        .requests()
+        .iter()
+        .filter(|r| r.get("op").and_then(Value::as_str) == Some("peer-send"))
+        .count();
+    assert_eq!(send_count, 1, "reopening never resends");
+
+    // Scroll reply with PageDown.
+    press(&board, b"\x1b[6~");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("rline-08") || text.contains("rline-10")
+    ));
+
+    // Disconnect while second peer-send waits warns uncertain delivery and clears reply.
+    script.hold_peer_send(true);
+    press(&board, b"m");
+    board.pty.send(b"second");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("second")
+    ));
+    press(&board, b"\r");
+    assert!(wait_ready(&mut board, Duration::from_secs(3), |_| {
+        script
+            .requests()
+            .iter()
+            .filter(|r| r.get("op").and_then(Value::as_str) == Some("peer-send"))
+            .count()
+            == 2
+    }));
+    script.drop_connections();
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(4),
+        |text| text.contains("unconfirmed") && !text.contains("rline-00")
+    ));
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("Attached peers") && text.contains("  connected")
+    ));
+    press(&board, b"\r");
+    thread::sleep(Duration::from_millis(300));
+    let send_count_after = script
+        .requests()
+        .iter()
+        .filter(|r| r.get("op").and_then(Value::as_str) == Some("peer-send"))
+        .count();
+    assert_eq!(send_count_after, 2, "reconnect never resends");
+    quit(board);
+}
+
+#[test]
+fn board_peers_frame_capture_review_pty() {
+    require_prerequisites();
+    let mut board = start(&["--all"], |script, _| {
+        script.set_peer_messaging(true);
+        script.set_worker_control(true);
+        script.set_snapshot(all_snapshot("a1"));
+        script.set_page(
+            "-|-|-|-|-|-|60",
+            newest_page("key-a", "a/proj", "marker", None),
+        );
+        script.set_peers(json!({
+            "peers": [
+                {
+                    "peer": "p-1111222233334444",
+                    "status": "working",
+                    "workspaceKey": "key-a",
+                    "workspaceLabel": "a/proj",
+                    "title": "review-session",
+                    "lastActivity": 1_760_000_000_000u64,
+                    "subagents": 2
+                },
+                {
+                    "peer": "p-5555666677778888",
+                    "status": "idle",
+                    "workspaceKey": "key-b",
+                    "workspaceLabel": "b/proj",
+                    "title": "review-session",
+                    "lastActivity": 1_759_999_900_000u64,
+                    "subagents": 0
+                }
+            ]
+        }));
+    });
+    resize_to(&mut board, 140, 40);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("workers 2")
+            && text.contains("a peers")
+            && text.lines().any(|l| l.chars().count() == 140)
+    ));
+    let main_140 = board.screen.text();
+    assert!(
+        !main_140.contains("review-session"),
+        "peers stay out of Main"
+    );
+    println!("=== FRAME MAIN 140x40 ===\n{main_140}");
+
+    press(&board, b"a");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(5),
+        |text| text.contains("#11112222") && text.contains("#55556666")
+    ));
+    let peers_140 = board.screen.text();
+    assert!(peers_140.contains("Attached peers"));
+    assert!(peers_140.contains("working"));
+    assert!(peers_140.contains("m msg"));
+    assert!(!peers_140.contains("k kill"));
+    assert!(!peers_140.contains("i interrupt"));
+    println!("=== FRAME PEERS 140x40 ===\n{peers_140}");
+
+    resize_to(&mut board, 52, 10);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("working") && text.contains("#11112222") && text.contains("m msg")
+    ));
+    let peers_52 = board.screen.text();
+    println!("=== FRAME PEERS 52x10 ===\n{peers_52}");
+
+    press(&board, b"m");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("message: ") && text.contains("peer ")
+    ));
+    let prompt_52 = board.screen.text();
+    println!("=== FRAME PEERS PROMPT 52x10 ===\n{prompt_52}");
+    press(&board, b"\x1b");
+    quit(board);
 }

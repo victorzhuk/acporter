@@ -1284,3 +1284,177 @@ fn board_live_state_filter_cycles_and_empty_table_refuses_controls() {
     );
     quit_restored(&mut pty);
 }
+
+#[ignore]
+#[test]
+fn board_live_mesh_peers_polling_messaging_and_telemetry_privacy() {
+    use support::omp_mesh::{Behavior, FakeOmpDaemon, FakePeer, ReceiptMode};
+
+    require_prerequisites();
+    let base = private_dir();
+    let a = base.path().join("a/proj");
+    let b = base.path().join("b/proj");
+    fs::create_dir_all(&a).expect("workspace a is created");
+    fs::create_dir_all(&b).expect("workspace b is created");
+    let a_str = fs::canonicalize(&a).unwrap().to_string_lossy().into_owned();
+    let b_str = fs::canonicalize(&b).unwrap().to_string_lossy().into_owned();
+    let prompt_token = "BOARD-MESH-PROMPT-91827";
+    let reply_token = "BOARD-MESH-REPLY-46352";
+    let title_a = "PEER-TITLE-ALPHA-77112";
+    let title_b = "PEER-TITLE-BETA-88223";
+    let hostile_title = format!("{title_a}\u{1b}\u{202e}");
+
+    let fake_omp = FakeOmpDaemon::start(
+        Behavior {
+            default_receipt: ReceiptMode::AdmitAndReply {
+                outcome: "injected",
+                reply: format!("line-one {reply_token}\nline-two"),
+                reply_delay: Duration::from_millis(600),
+            },
+            ..Default::default()
+        },
+        vec![
+            FakePeer::new(7101, &a_str, Some("sid-a-1"), Some(&hostile_title))
+                .with_status("working")
+                .with_agents(2),
+            FakePeer::new(7102, &b_str, Some("sid-b-1"), Some(title_b))
+                .with_status("idle")
+                .with_agents(0),
+        ],
+    );
+    let omp = fake_omp.handle();
+    let runtime = private_dir();
+    let mesh_toml = format!(
+        "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n",
+        fake_omp.path()
+    );
+    let mut daemon =
+        Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &mesh_toml);
+    daemon.await_ready();
+
+    let mut client = daemon.client();
+    let (_handle_a, id_a) = idle_worker(&daemon, &a, &mut client);
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+
+    // Scoped board: Main worker totals ignore peers; 'a' shows only ws_a peer.
+    let (mut pty, mut screen) = board_pty(&daemon, &exe, &a, &[]);
+    assert!(wait_board(
+        &pty,
+        &mut screen,
+        Duration::from_secs(15),
+        |s| {
+            let text = s.text();
+            text.contains("workers 1") && text.contains("a peers") && row_of(s, id_a).is_some()
+        }
+    ));
+    assert!(!screen.text().contains(title_a));
+    assert_eq!(omp.room_attaches(), 0, "Main alone does not join OMP room");
+
+    press(&pty, b"a");
+    assert!(wait_board(
+        &pty,
+        &mut screen,
+        Duration::from_secs(10),
+        |s| {
+            let text = s.text();
+            text.contains("Attached peers") && text.contains(title_a) && text.contains("working")
+        }
+    ));
+    assert!(!screen.text().contains(title_b));
+    assert_eq!(omp.room_attaches(), 1);
+
+    // Send message, return to Main while reply waits, confirm worker interrupt still works.
+    press(&pty, b"m");
+    pty.send(prompt_token.as_bytes());
+    assert!(wait_board(&pty, &mut screen, Duration::from_secs(3), |s| {
+        s.text().contains(prompt_token)
+    }));
+    press(&pty, b"\r");
+    assert!(omp.wait_for_sends(1, Duration::from_secs(5)));
+    press(&pty, b"\x1b");
+    press(&pty, b"i");
+    assert!(wait_board(&pty, &mut screen, Duration::from_secs(5), |s| {
+        s.text().contains(&format!("w{id_a} interrupt"))
+            || s.text().contains(&format!("w{id_a} interrupted"))
+    }));
+
+    // Reopen Attached peers and verify reply rendered cleanly.
+    press(&pty, b"a");
+    assert!(wait_board(
+        &pty,
+        &mut screen,
+        Duration::from_secs(10),
+        |s| {
+            let text = s.text();
+            text.contains("outcome replied")
+                && text.contains(reply_token)
+                && text.contains("line-two")
+        }
+    ));
+    assert!(!screen.text().contains('\x1b'));
+    quit_restored(&mut pty);
+
+    // --all board sees both workspaces' peers.
+    let (mut all_pty, mut all_screen) = board_pty(&daemon, &exe, &a, &["--all"]);
+    assert!(wait_board(
+        &all_pty,
+        &mut all_screen,
+        Duration::from_secs(15),
+        |s| s.text().contains("a peers")
+    ));
+    press(&all_pty, b"a");
+    assert!(wait_board(
+        &all_pty,
+        &mut all_screen,
+        Duration::from_secs(10),
+        |s| {
+            let text = s.text();
+            text.contains(title_a) && text.contains(title_b)
+        }
+    ));
+    quit_restored(&mut all_pty);
+
+    // Verify no peer title, prompt, or reply leaked into telemetry, history, events, or logs.
+    let secrets = [title_a, title_b, prompt_token, reply_token];
+    for args in [
+        vec!["--json", "telemetry", "--all"],
+        vec!["--json", "history", "--all"],
+        vec!["--json", "events", "--all"],
+    ] {
+        let out = daemon.command(&args).output().expect("cli runs");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        for secret in secrets {
+            assert!(!text.contains(secret), "{args:?} leaked {secret}");
+        }
+    }
+    let log = daemon.log();
+    for secret in secrets {
+        assert!(!log.contains(secret), "daemon log leaked {secret}");
+    }
+    let mut dirs = vec![daemon.telemetry_dir()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Ok(bytes) = fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                for secret in secrets {
+                    assert!(
+                        !text.contains(secret),
+                        "retained telemetry file {} leaked {secret}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}

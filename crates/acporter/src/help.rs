@@ -225,6 +225,19 @@ opens History; its 'w' and 's' pick what to query, PageUp/Left
 fetches older pages, PageDown/Right returns to newest, and Esc
 returns.
 
+When the daemon advertises 'peerMessaging', 'a' opens Attached
+peers, a separate view of live OMP mesh peers in the launch scope
+(or every workspace with '--all'). Peers never appear in worker
+rows or counts. Up, Down, Home and End select peers; PageUp and
+PageDown scroll peer details and replies; Enter opens a temporary
+detail overlay on narrow terminals; Esc returns to Main. 'm' opens
+a message editor for a fresh, addressable peer. Peers accept no
+kill, interrupt or permission controls. Opening the view polls
+peers every five seconds (keeping acporter in the OMP room);
+leaving it stops polling so the 60-second idle leave can run. One
+peer message can wait independently of worker controls; replies
+stay in memory only (128 KiB cap) and clear on disconnect.
+
 Worker control needs the daemon's 'workerControl' capability and
 a fresh snapshot. On a selected worker row: 'k' arms a kill
 prompt that a plain 'y' confirms and any other key cancels ('q'

@@ -245,6 +245,94 @@ pub(in crate::board) fn main_layout(model: &Model, area: Rect) -> Option<MainLay
     })
 }
 
+pub(in crate::board) struct PeersLayout {
+    pub(in crate::board) footer: Rect,
+    pub(in crate::board) effective_split: Option<InspectorSplit>,
+    pub(in crate::board) overlay: bool,
+    pub(in crate::board) list: Option<Rect>,
+    pub(in crate::board) detail: Option<Rect>,
+}
+
+pub(in crate::board) fn peer_status_lines(model: &Model) -> Vec<String> {
+    if let Some(warning) = &model.peers.disconnect_warning {
+        return vec![format!("{} — {}", warning.label, warning.warning)];
+    }
+    if let Some(error) = &model.peers.error {
+        return vec![error.clone()];
+    }
+    if let Some(error) = &model.connection.connect_error {
+        return vec![error.clone()];
+    }
+    Vec::new()
+}
+
+pub(in crate::board) fn peers_layout(model: &Model, area: Rect) -> Option<PeersLayout> {
+    let minimum = if model.all { MIN_WIDTH_ALL } else { MIN_WIDTH };
+    if area.width < minimum || area.height < MIN_HEIGHT {
+        return None;
+    }
+    let header_rows = u16::try_from(1 + peer_status_lines(model).len()).unwrap_or(u16::MAX);
+    let body = Rect {
+        x: area.x,
+        y: area.y + header_rows,
+        width: area.width,
+        height: area.height.saturating_sub(header_rows + 1),
+    };
+    let footer = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+    let min_right = if model.all { 114 } else { 100 };
+    let effective_split = if body.width >= min_right {
+        Some(InspectorSplit::Right)
+    } else if body.height >= 11 {
+        Some(InspectorSplit::Bottom)
+    } else {
+        None
+    };
+    if model.peers.detail_overlay {
+        return Some(PeersLayout {
+            footer,
+            effective_split: None,
+            overlay: true,
+            list: None,
+            detail: Some(body),
+        });
+    }
+    let (list, detail) = match effective_split {
+        Some(InspectorSplit::Right) => {
+            let width = inspector_width(body.width, model.all);
+            (
+                Some(Rect {
+                    width: body.width - width,
+                    ..body
+                }),
+                Some(Rect {
+                    x: body.x + body.width - width,
+                    width,
+                    ..body
+                }),
+            )
+        }
+        Some(InspectorSplit::Bottom) => (
+            Some(Rect {
+                height: body.height - 7,
+                ..body
+            }),
+            Some(Rect {
+                y: body.y + body.height - 7,
+                height: 7,
+                ..body
+            }),
+        ),
+        None => (Some(body), None),
+    };
+    Some(PeersLayout {
+        footer,
+        effective_split,
+        overlay: false,
+        list,
+        detail,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,19 +1,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ratatui::layout::Rect;
 
 use super::{
-    data::{Engine, Exporter, Finding, Page, WorkerRow},
+    data::{Engine, Exporter, Finding, Page, PeerMessageResult, PeerRow, WorkerRow},
     editor::TextEditor,
     theme::Theme,
-    view::layout::{MainLayout, main_layout},
+    view::layout::{MainLayout, PeersLayout, main_layout, peers_layout},
 };
 
 pub(super) const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
 pub(super) const PAGE_EVERY: Duration = Duration::from_secs(10);
+pub(super) const PEERS_EVERY: Duration = Duration::from_secs(5);
 /// Pages one feed window may span before the chain stops: a bound, not a
 /// target, for unusually dense launch scopes.
 pub(super) const FEED_MAX_PAGES: u32 = 16;
@@ -37,6 +38,7 @@ pub(super) enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum View {
     Main,
+    Peers,
     History,
 }
 
@@ -225,6 +227,74 @@ pub(super) enum Demand {
     Interrupt(u64),
     Kill(u64),
     Message(u64, String),
+    Peers,
+    PeerSend(PeerBinding, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeersLoadState {
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PeerBinding {
+    pub(super) generation: u64,
+    pub(super) instance: String,
+    pub(super) peer_ref: String,
+    pub(super) label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PeerResultRecord {
+    pub(super) binding: PeerBinding,
+    pub(super) result: PeerMessageResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PeerDisconnectWarning {
+    pub(super) peer_ref: String,
+    pub(super) label: String,
+    pub(super) warning: String,
+}
+
+pub(super) struct PeerState {
+    pub(super) available: bool,
+    pub(super) view_generation: u64,
+    pub(super) load_state: PeersLoadState,
+    pub(super) fresh: bool,
+    pub(super) stale: bool,
+    pub(super) want_list: bool,
+    pub(super) pending_list: bool,
+    pub(super) next_refresh: Option<Instant>,
+    pub(super) error: Option<String>,
+    pub(super) rows: Vec<PeerRow>,
+    pub(super) cursor: usize,
+    pub(super) selected_ref: Option<String>,
+    pub(super) now_unix_ms: u64,
+    pub(super) detail_overlay: bool,
+    pub(super) detail_scroll: u16,
+    pub(super) detail_target: Option<String>,
+    pub(super) input: Option<TextEditor>,
+    pub(super) input_binding: Option<PeerBinding>,
+    pub(super) due_send: Option<(PeerBinding, String)>,
+    pub(super) pending_send: Option<PeerBinding>,
+    pub(super) last_result: Option<PeerResultRecord>,
+    pub(super) disconnect_warning: Option<PeerDisconnectWarning>,
+    pub(super) feedback: Option<String>,
+}
+
+pub(super) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn short_peer_suffix(peer_ref: &str, len: usize) -> String {
+    let body = peer_ref.strip_prefix("p-").unwrap_or(peer_ref);
+    body.chars().take(len).collect()
 }
 
 /// One visible line of the Main workers table: a controller header or one
@@ -391,6 +461,7 @@ pub(super) struct Model {
     pub(super) main: MainState,
     pub(super) history: HistoryState,
     pub(super) control: ControlState,
+    pub(super) peers: PeerState,
 }
 
 impl Model {
@@ -491,6 +562,31 @@ impl Model {
                 activity: None,
                 target: None,
                 permission_note: None,
+            },
+            peers: PeerState {
+                available: false,
+                view_generation: 0,
+                load_state: PeersLoadState::Idle,
+                fresh: false,
+                stale: false,
+                want_list: false,
+                pending_list: false,
+                next_refresh: None,
+                error: None,
+                rows: Vec::new(),
+                cursor: 0,
+                selected_ref: None,
+                now_unix_ms: 0,
+                detail_overlay: false,
+                detail_scroll: 0,
+                detail_target: None,
+                input: None,
+                input_binding: None,
+                due_send: None,
+                pending_send: None,
+                last_result: None,
+                disconnect_warning: None,
+                feedback: None,
             },
         }
     }
@@ -706,6 +802,172 @@ impl Model {
                 }),
             _ => None,
         }
+    }
+
+    pub(super) fn selected_peer(&self) -> Option<&PeerRow> {
+        self.peers.rows.get(self.peers.cursor)
+    }
+
+    pub(super) fn peer_display_parts(&self) -> Vec<(String, Option<String>)> {
+        let base_names: Vec<String> = self
+            .peers
+            .rows
+            .iter()
+            .map(|row| {
+                if let Some(title) = &row.title {
+                    title.clone()
+                } else if let Some(peer_ref) = &row.peer_ref {
+                    format!("peer#{}", short_peer_suffix(peer_ref, 8))
+                } else {
+                    "(untitled)".to_owned()
+                }
+            })
+            .collect();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for name in &base_names {
+            *counts.entry(name.clone()).or_default() += 1;
+        }
+        let mut dup_refs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, row) in self.peers.rows.iter().enumerate() {
+            if counts.get(&base_names[idx]).copied().unwrap_or(0) > 1 && row.peer_ref.is_some() {
+                dup_refs
+                    .entry(base_names[idx].clone())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let mut suffix_len: BTreeMap<usize, usize> = BTreeMap::new();
+        for indices in dup_refs.values() {
+            let max_len = indices
+                .iter()
+                .filter_map(|&idx| self.peers.rows[idx].peer_ref.as_deref())
+                .map(|r| r.strip_prefix("p-").unwrap_or(r).chars().count())
+                .max()
+                .unwrap_or(8);
+            let mut len = 8usize;
+            while len < max_len {
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut unique = true;
+                for &idx in indices {
+                    if let Some(r) = self.peers.rows[idx].peer_ref.as_deref()
+                        && !seen.insert(short_peer_suffix(r, len))
+                    {
+                        unique = false;
+                        break;
+                    }
+                }
+                if unique {
+                    break;
+                }
+                len += 4;
+            }
+            for &idx in indices {
+                suffix_len.insert(idx, len);
+            }
+        }
+        base_names
+            .into_iter()
+            .enumerate()
+            .map(|(idx, base)| {
+                let row = &self.peers.rows[idx];
+                let suffix = match row.peer_ref.as_deref() {
+                    None => Some(" [no ref]".to_owned()),
+                    Some(peer_ref) if counts.get(&base).copied().unwrap_or(0) > 1 => {
+                        let len = suffix_len.get(&idx).copied().unwrap_or(8);
+                        Some(format!("#{}", short_peer_suffix(peer_ref, len)))
+                    }
+                    Some(_) => None,
+                };
+                (base, suffix)
+            })
+            .collect()
+    }
+
+    pub(super) fn peer_display_label(&self, index: usize) -> String {
+        self.peer_display_parts()
+            .into_iter()
+            .nth(index)
+            .map(|(base, suffix)| match suffix {
+                Some(suffix) => format!("{base}{suffix}"),
+                None => base,
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn peer_workspace_labels(&self) -> BTreeMap<String, String> {
+        let mut by_key: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for row in &self.peers.rows {
+            if let Some(key) = &row.workspace_key {
+                by_key
+                    .entry(key.clone())
+                    .or_insert_with(|| row.workspace_label.clone());
+            }
+        }
+        let mut uses: BTreeMap<String, usize> = BTreeMap::new();
+        for label in by_key.values().flatten() {
+            *uses.entry(label.clone()).or_default() += 1;
+        }
+        by_key
+            .into_iter()
+            .map(|(key, label)| {
+                let base = label.unwrap_or_else(|| super::view::format::short_key(&key));
+                let display = if uses.get(&base).copied().unwrap_or(0) > 1 {
+                    format!("{base}#{}", super::view::format::short_key(&key))
+                } else {
+                    base
+                };
+                (key, display)
+            })
+            .collect()
+    }
+
+    pub(super) fn selected_peer_binding(&self) -> Option<PeerBinding> {
+        let row = self.selected_peer()?;
+        let peer_ref = row.peer_ref.clone()?;
+        let label = self.peer_display_label(self.peers.cursor);
+        Some(PeerBinding {
+            generation: self.connection.control_generation,
+            instance: self.live.instance.clone(),
+            peer_ref,
+            label,
+        })
+    }
+
+    pub(super) fn peer_binding_valid(&self, binding: &PeerBinding) -> bool {
+        self.peers.available
+            && self.connection.connected
+            && self.peers.fresh
+            && binding.generation == self.connection.control_generation
+            && binding.instance == self.live.instance
+            && self
+                .peers
+                .rows
+                .iter()
+                .any(|row| row.peer_ref.as_deref() == Some(binding.peer_ref.as_str()))
+    }
+
+    pub(super) fn peer_message_gate(&self) -> Option<PeerBinding> {
+        if !self.peers.available
+            || !self.connection.connected
+            || !self.peers.fresh
+            || self.peers.pending_send.is_some()
+            || self.peers.due_send.is_some()
+        {
+            return None;
+        }
+        self.selected_peer_binding()
+    }
+
+    pub(super) fn peers_layout(&self) -> Option<PeersLayout> {
+        let (width, height) = self.size?;
+        peers_layout(self, Rect::new(0, 0, width, height))
+    }
+
+    pub(super) fn peer_detail_key(&self) -> Option<String> {
+        self.selected_peer().map(|row| match &row.peer_ref {
+            Some(peer_ref) => format!("p:{peer_ref}"),
+            None => format!("i:{}", self.peers.cursor),
+        })
     }
 
     pub(super) fn workspace_keys(&self) -> Vec<String> {

@@ -146,6 +146,38 @@ impl Theme {
             Style::default()
         }
     }
+
+    pub(in crate::board) fn peer_status(self, status: &str) -> Style {
+        if !self.color {
+            return match status {
+                "waiting" | "error" | "failed" => Style::default().bold(),
+                _ => Style::default(),
+            };
+        }
+        match status {
+            "working" | "busy" | "running" => Style::default().fg(Color::Green),
+            "waiting" => Style::default().fg(Color::Yellow),
+            "idle" => Style::default().fg(Color::DarkGray),
+            "error" | "failed" => Style::default().fg(Color::Red),
+            _ => Style::default(),
+        }
+    }
+
+    pub(in crate::board) fn peer_outcome_style(self, kind: &str) -> Style {
+        if !self.color {
+            return match kind {
+                "rejected" | "unconfirmed" | "error" => Style::default().bold(),
+                _ => Style::default(),
+            };
+        }
+        match kind {
+            "replied" => Style::default().fg(Color::Green),
+            "no_reply" => Style::default().fg(Color::Cyan),
+            "rejected" | "error" => Style::default().fg(Color::Red),
+            "unconfirmed" => Style::default().fg(Color::Yellow),
+            _ => Style::default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +213,15 @@ mod tests {
             theme.stale(),
             theme.scrollbar_thumb(),
             theme.scrollbar_track(),
+            theme.peer_status("waiting"),
+            theme.peer_status("working"),
+            theme.peer_status("idle"),
+            theme.peer_status("error"),
+            theme.peer_outcome_style("replied"),
+            theme.peer_outcome_style("no_reply"),
+            theme.peer_outcome_style("rejected"),
+            theme.peer_outcome_style("unconfirmed"),
+            theme.peer_outcome_style("error"),
         ] {
             assert_eq!(style.fg, None);
             assert_eq!(style.bg, None);

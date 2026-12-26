@@ -680,7 +680,7 @@ fn render_footer(model: &Model, frame: &mut Frame, area: Rect, matched: usize) {
     frame.render_widget(Paragraph::new(text), area);
 }
 
-fn render_editor_line(
+pub(super) fn render_editor_line(
     model: &Model,
     frame: &mut Frame,
     area: Rect,

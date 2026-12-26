@@ -1,4 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+pub(super) const PEER_TITLE_MAX_CHARS: usize = 120;
+pub(super) const PEER_LABEL_MAX_CHARS: usize = 120;
+pub(super) const PEER_STATUS_MAX_CHARS: usize = 32;
+pub(super) const PEER_REF_MAX_BYTES: usize = 128;
+pub(super) const PEER_ERROR_MAX_CHARS: usize = 256;
+pub(super) const PEER_REPLY_MAX_BYTES: usize = 128 * 1024;
+pub(super) const MAX_PEERS: usize = 2048;
 
 pub(super) struct WorkerRow {
     pub(super) id: u64,
@@ -109,10 +117,72 @@ pub(super) struct Snapshot {
     pub(super) sources: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PeerRow {
+    pub(super) peer_ref: Option<String>,
+    pub(super) status: String,
+    pub(super) workspace_key: Option<String>,
+    pub(super) workspace_label: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) last_activity_ms: Option<u64>,
+    pub(super) subagents: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PeerOutcome {
+    Replied { reply: String, truncated: bool },
+    NoReply { reason: String },
+    Rejected { reason: String, detail: String },
+    Unconfirmed { reason: String, warning: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PeerMessageResult {
+    Outcome(PeerOutcome),
+    Error { code: String, message: String },
+}
+
 pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if hostile(c) { '\u{FFFD}' } else { c })
         .collect()
+}
+
+pub(super) fn clean_bounded(text: &str, max_chars: usize) -> String {
+    let cleaned = clean(text);
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = cleaned.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+pub(super) fn clean_multiline_bounded(text: &str, max_bytes: usize) -> (String, bool) {
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    let mut chars = text.chars().peekable();
+    let mut truncated = false;
+    while let Some(c) = chars.next() {
+        let mapped = match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            }
+            '\n' => '\n',
+            '\t' => ' ',
+            c if hostile(c) => '\u{FFFD}',
+            c => c,
+        };
+        if out.len() + mapped.len_utf8() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+    }
+    (out, truncated)
 }
 
 /// Control characters and bidi directional marks: a terminal renders
@@ -401,9 +471,121 @@ pub(super) fn parse_finding(value: &serde_json::Value) -> Option<Finding> {
     })
 }
 
+fn optional_bounded_str(value: &serde_json::Value, key: &str, max_chars: usize) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| clean_bounded(text, max_chars))
+}
+
+pub(super) fn parse_peers(value: &serde_json::Value) -> Option<Vec<PeerRow>> {
+    let raw = value.get("peers")?.as_array()?;
+    let mut rows: Vec<PeerRow> = raw.iter().take(MAX_PEERS).filter_map(parse_peer).collect();
+    if !raw.is_empty() && rows.is_empty() {
+        return None;
+    }
+    let mut ref_counts: HashMap<String, usize> = HashMap::new();
+    for row in &rows {
+        if let Some(peer_ref) = &row.peer_ref {
+            *ref_counts.entry(peer_ref.clone()).or_insert(0) += 1;
+        }
+    }
+    for row in &mut rows {
+        if let Some(peer_ref) = &row.peer_ref
+            && ref_counts.get(peer_ref).copied().unwrap_or(0) > 1
+        {
+            row.peer_ref = None;
+        }
+    }
+    Some(rows)
+}
+
+fn parse_peer(value: &serde_json::Value) -> Option<PeerRow> {
+    if !value.is_object() {
+        return None;
+    }
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| clean_bounded(text, PEER_STATUS_MAX_CHARS))?;
+    let peer_ref = value
+        .get("peer")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| {
+            !text.is_empty() && text.len() <= PEER_REF_MAX_BYTES && !text.chars().any(hostile)
+        })
+        .map(str::to_owned);
+    Some(PeerRow {
+        peer_ref,
+        status,
+        workspace_key: optional_bounded_str(value, "workspaceKey", PEER_LABEL_MAX_CHARS),
+        workspace_label: optional_bounded_str(value, "workspaceLabel", PEER_LABEL_MAX_CHARS),
+        title: optional_bounded_str(value, "title", PEER_TITLE_MAX_CHARS),
+        last_activity_ms: field_u64(value, "lastActivity"),
+        subagents: field_u64(value, "subagents"),
+    })
+}
+
+pub(super) fn parse_peer_send_outcome(value: &serde_json::Value) -> Option<PeerOutcome> {
+    match value.get("outcome").and_then(serde_json::Value::as_str) {
+        Some("replied") => {
+            let raw = value.get("reply").and_then(serde_json::Value::as_str)?;
+            let (reply, cut) = clean_multiline_bounded(raw, PEER_REPLY_MAX_BYTES);
+            let truncated = value.get("truncated") == Some(&serde_json::Value::Bool(true)) || cut;
+            Some(PeerOutcome::Replied { reply, truncated })
+        }
+        Some("no_reply") => {
+            let reason = value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("unknown");
+            Some(PeerOutcome::NoReply {
+                reason: clean_bounded(reason, PEER_ERROR_MAX_CHARS),
+            })
+        }
+        Some("rejected") => {
+            let reason = value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("unknown");
+            let detail = value
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("rejected");
+            Some(PeerOutcome::Rejected {
+                reason: clean_bounded(reason, PEER_ERROR_MAX_CHARS),
+                detail: clean_bounded(detail, PEER_ERROR_MAX_CHARS),
+            })
+        }
+        Some("unconfirmed") => {
+            let reason = value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("unknown");
+            let warning = value
+                .get("warning")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or(crate::daemon::omp_mesh::UNCONFIRMED_WARNING);
+            Some(PeerOutcome::Unconfirmed {
+                reason: clean_bounded(reason, PEER_ERROR_MAX_CHARS),
+                warning: clean_bounded(warning, PEER_ERROR_MAX_CHARS),
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn labels_lose_control_characters() {
@@ -415,5 +597,141 @@ mod tests {
         let cleaned = clean(text);
         assert_eq!(cleaned, "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e");
         assert!(!cleaned.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn parse_peers_handles_optional_invalid_duplicate_refs_and_hostile_text() {
+        assert_eq!(parse_peers(&json!({})), None);
+        assert_eq!(parse_peers(&json!({ "peers": [] })), Some(vec![]));
+        assert_eq!(
+            parse_peers(&json!({ "peers": ["bad", {}, { "status": "" }, { "status": 7 }] })),
+            None
+        );
+
+        let long_title = "x".repeat(PEER_TITLE_MAX_CHARS + 20);
+        let long_ref = "p-".to_owned() + &"a".repeat(PEER_REF_MAX_BYTES);
+        let parsed = parse_peers(&json!({
+            "peers": [
+                {
+                    "status": "working"
+                },
+                {
+                    "peer": "p-dup",
+                    "status": "idle\u{1b}",
+                    "workspaceKey": "k1",
+                    "workspaceLabel": "ws/\u{202e}one",
+                    "title": long_title,
+                    "lastActivity": "not-a-number",
+                    "subagents": -1
+                },
+                {
+                    "peer": "p-dup",
+                    "status": "idle",
+                    "title": "dup\u{7}title"
+                },
+                {
+                    "peer": "p-bad\u{1b}ref",
+                    "status": "idle",
+                    "title": "hostile-ref"
+                },
+                {
+                    "peer": long_ref,
+                    "status": "idle",
+                    "title": "long-ref"
+                },
+                {
+                    "peer": "p-good",
+                    "status": "busy",
+                    "workspaceKey": "k2",
+                    "workspaceLabel": "own/app",
+                    "title": "ok",
+                    "lastActivity": 1_760_000_000_000u64,
+                    "subagents": 3
+                },
+                { "broken": true }
+            ]
+        }))
+        .expect("mixed array keeps valid rows");
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].peer_ref, None);
+        assert_eq!(parsed[0].status, "working");
+        assert_eq!(parsed[0].workspace_key, None);
+        assert_eq!(parsed[0].workspace_label, None);
+        assert_eq!(parsed[0].title, None);
+        assert_eq!(parsed[0].last_activity_ms, None);
+        assert_eq!(parsed[0].subagents, None);
+
+        assert_eq!(parsed[1].peer_ref, None, "duplicate peer ref cleared");
+        assert_eq!(parsed[2].peer_ref, None, "duplicate peer ref cleared");
+        assert_eq!(parsed[1].status, "idle\u{fffd}");
+        assert_eq!(parsed[1].workspace_label.as_deref(), Some("ws/\u{fffd}one"));
+        assert_eq!(
+            parsed[1].title.as_deref().map(|t| t.chars().count()),
+            Some(PEER_TITLE_MAX_CHARS)
+        );
+        assert!(parsed[1].title.as_deref().unwrap().ends_with('…'));
+        assert_eq!(parsed[1].last_activity_ms, None);
+        assert_eq!(parsed[1].subagents, None);
+        assert_eq!(parsed[2].title.as_deref(), Some("dup\u{fffd}title"));
+        assert_eq!(parsed[3].peer_ref, None, "hostile ref rejected");
+        assert_eq!(parsed[4].peer_ref, None, "oversized ref rejected");
+        assert_eq!(parsed[5].peer_ref.as_deref(), Some("p-good"));
+        assert_eq!(parsed[5].last_activity_ms, Some(1_760_000_000_000));
+        assert_eq!(parsed[5].subagents, Some(3));
+    }
+
+    #[test]
+    fn parse_peer_send_outcomes_and_multiline_reply_bounds() {
+        let raw_reply = format!(
+            "l1\r\nl2\rl3\t\u{1b}\u{202e}{}",
+            "é".repeat(PEER_REPLY_MAX_BYTES)
+        );
+        let replied = parse_peer_send_outcome(&json!({
+            "outcome": "replied",
+            "reply": raw_reply,
+            "truncated": false,
+        }))
+        .expect("replied parses");
+        match replied {
+            PeerOutcome::Replied { reply, truncated } => {
+                assert!(truncated);
+                assert!(reply.len() <= PEER_REPLY_MAX_BYTES);
+                assert!(reply.starts_with("l1\nl2\nl3 \u{fffd}\u{fffd}"));
+                assert!(!reply.contains('\r'));
+                assert!(!reply.contains('\x1b'));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        assert_eq!(
+            parse_peer_send_outcome(&json!({"outcome": "replied", "reply": 12})),
+            None
+        );
+        assert_eq!(
+            parse_peer_send_outcome(&json!({"outcome": "no_reply", "reason": "deadline\u{7}"})),
+            Some(PeerOutcome::NoReply {
+                reason: "deadline\u{fffd}".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_peer_send_outcome(
+                &json!({"outcome": "rejected", "reason": "refused", "detail": "budget\u{202e}"})
+            ),
+            Some(PeerOutcome::Rejected {
+                reason: "refused".to_owned(),
+                detail: "budget\u{fffd}".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_peer_send_outcome(&json!({"outcome": "unconfirmed", "reason": "peer_left"})),
+            Some(PeerOutcome::Unconfirmed {
+                reason: "peer_left".to_owned(),
+                warning: crate::daemon::omp_mesh::UNCONFIRMED_WARNING.to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_peer_send_outcome(&json!({"outcome": "unknown_kind"})),
+            None
+        );
     }
 }

@@ -9,6 +9,7 @@ pub(super) enum KeyContext {
     Main,
     MainFilter,
     MainControl,
+    Peers,
     History,
     Help,
     KillConfirm,
@@ -17,11 +18,12 @@ pub(super) enum KeyContext {
 }
 
 impl KeyContext {
-    pub(super) const ORDER: [Self; 9] = [
+    pub(super) const ORDER: [Self; 10] = [
         Self::Global,
         Self::Main,
         Self::MainFilter,
         Self::MainControl,
+        Self::Peers,
         Self::History,
         Self::Help,
         Self::KillConfirm,
@@ -35,6 +37,7 @@ impl KeyContext {
             Self::Main => "Main",
             Self::MainFilter => "Main Filters & Sort",
             Self::MainControl => "Main Worker Controls",
+            Self::Peers => "Attached Peers",
             Self::History => "History",
             Self::Help => "Help",
             Self::KillConfirm => "Kill Confirmation",
@@ -85,6 +88,46 @@ fn on_main_findings(model: &Model) -> bool {
 
 fn on_history(model: &Model) -> bool {
     model.view == View::History && !model.help.open
+}
+
+fn on_peers(model: &Model) -> bool {
+    model.view == View::Peers && !model.help.open
+}
+
+fn peers_avail(model: &Model) -> KeyAvailability {
+    if model.peers.available {
+        KeyAvailability::Available
+    } else {
+        KeyAvailability::Unavailable("daemon lacks peerMessaging")
+    }
+}
+
+fn peer_message_avail(model: &Model) -> KeyAvailability {
+    if !model.peers.available {
+        KeyAvailability::Unavailable("daemon lacks peerMessaging")
+    } else if !model.connection.connected {
+        KeyAvailability::Unavailable("offline")
+    } else if !model.peers.fresh {
+        KeyAvailability::Unavailable("peer list stale")
+    } else if model.peers.pending_send.is_some() || model.peers.due_send.is_some() {
+        KeyAvailability::Unavailable("peer message pending")
+    } else if model.selected_peer_binding().is_none() {
+        KeyAvailability::Unavailable("no addressable peer selected")
+    } else {
+        KeyAvailability::Available
+    }
+}
+
+fn peer_enter_avail(model: &Model) -> KeyAvailability {
+    if !model.peers.rows.is_empty()
+        && model
+            .peers_layout()
+            .is_some_and(|layout| layout.effective_split.is_none())
+    {
+        KeyAvailability::Available
+    } else {
+        KeyAvailability::Unavailable("no peer or split visible")
+    }
 }
 
 fn on_help(model: &Model) -> bool {
@@ -179,6 +222,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         show_in_footer: |m| {
             m.control.confirm_kill.is_none()
                 && m.control.input.is_none()
+                && m.peers.input.is_none()
                 && m.main.filter_session.is_none()
         },
     },
@@ -202,7 +246,10 @@ pub(super) const KEYS: &[KeySpec] = &[
         available: |m| {
             if m.control.confirm_kill.is_some() {
                 KeyAvailability::Unavailable("cancels kill confirmation")
-            } else if m.control.input.is_some() || m.main.filter_session.is_some() {
+            } else if m.control.input.is_some()
+                || m.peers.input.is_some()
+                || m.main.filter_session.is_some()
+            {
                 KeyAvailability::Unavailable("types literal '?' in editor")
             } else {
                 KeyAvailability::Available
@@ -347,6 +394,16 @@ pub(super) const KEYS: &[KeySpec] = &[
         available: always,
         show_in_footer: on_main,
     },
+    KeySpec {
+        context: KeyContext::Main,
+        key_label: "a",
+        doc_tokens: &["a"],
+        footer_hint: Some("a peers"),
+        footer_priority: 15,
+        description: "Open Attached peers view (when peerMessaging is advertised)",
+        available: peers_avail,
+        show_in_footer: |m| on_main(m) && m.peers.available,
+    },
     // Main filters & sort
     KeySpec {
         context: KeyContext::MainFilter,
@@ -438,6 +495,73 @@ pub(super) const KEYS: &[KeySpec] = &[
         description: "Arm kill confirmation for the selected worker",
         available: control_avail,
         show_in_footer: |m| on_main(m) && m.control_gate().is_some(),
+    },
+    // Attached peers
+    KeySpec {
+        context: KeyContext::Peers,
+        key_label: "Up / Down",
+        doc_tokens: &["Up", "Down"],
+        footer_hint: Some("↑/↓ move"),
+        footer_priority: 45,
+        description: "Select a peer",
+        available: always,
+        show_in_footer: |m| on_peers(m) && !m.peers.detail_overlay,
+    },
+    KeySpec {
+        context: KeyContext::Peers,
+        key_label: "Home / End",
+        doc_tokens: &["Home", "End"],
+        footer_hint: Some("Home/End jump"),
+        footer_priority: 80,
+        description: "Select the first or last peer",
+        available: always,
+        show_in_footer: |m| on_peers(m) && !m.peers.detail_overlay,
+    },
+    KeySpec {
+        context: KeyContext::Peers,
+        key_label: "m",
+        doc_tokens: &["m"],
+        footer_hint: Some("m msg"),
+        footer_priority: 11,
+        description: "Open message editor for the selected addressable peer",
+        available: peer_message_avail,
+        show_in_footer: |m| on_peers(m) && m.peer_message_gate().is_some(),
+    },
+    KeySpec {
+        context: KeyContext::Peers,
+        key_label: "Enter",
+        doc_tokens: &["Enter"],
+        footer_hint: Some("Enter detail"),
+        footer_priority: 40,
+        description: "Open peer detail overlay when no split fits",
+        available: peer_enter_avail,
+        show_in_footer: |m| {
+            on_peers(m)
+                && !m.peers.rows.is_empty()
+                && !m.peers.detail_overlay
+                && m.peers_layout()
+                    .is_some_and(|layout| layout.effective_split.is_none())
+        },
+    },
+    KeySpec {
+        context: KeyContext::Peers,
+        key_label: "Page Up / Page Down",
+        doc_tokens: &["Page Up", "Page Down"],
+        footer_hint: Some("PgUp/Dn scroll"),
+        footer_priority: 75,
+        description: "Scroll the peer detail and reply pane",
+        available: always,
+        show_in_footer: on_peers,
+    },
+    KeySpec {
+        context: KeyContext::Peers,
+        key_label: "Esc",
+        doc_tokens: &["Esc"],
+        footer_hint: Some("Esc back"),
+        footer_priority: 30,
+        description: "Close peer detail overlay or return to Main",
+        available: always,
+        show_in_footer: on_peers,
     },
     // History
     KeySpec {
@@ -587,7 +711,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         footer_priority: 10,
         description: "Submit the complete nonempty message once",
         available: always,
-        show_in_footer: |m| m.control.input.is_some(),
+        show_in_footer: |m| m.control.input.is_some() || m.peers.input.is_some(),
     },
     KeySpec {
         context: KeyContext::MessageEditor,
@@ -597,7 +721,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         footer_priority: 11,
         description: "Discard draft and close the message editor",
         available: always,
-        show_in_footer: |m| m.control.input.is_some(),
+        show_in_footer: |m| m.control.input.is_some() || m.peers.input.is_some(),
     },
     // Text filter
     KeySpec {
@@ -778,7 +902,7 @@ mod tests {
 
     fn model_digest(model: &Model) -> String {
         format!(
-            "v={:?}|h={}:{}|f={:?}|wc={}|sel={:?}|hdr={:?}|fc={}|fold={:?}|flt={:?}/{:?}/{:?}/{}|fs={}|fb={:?}|sort={:?}|insp={}:{:?}:{}:{}:{:?}|kill={:?}|in={}|due={:?}|pg={:?}/{:?}|pn={:?}|gen={}",
+            "v={:?}|h={}:{}|f={:?}|wc={}|sel={:?}|hdr={:?}|fc={}|fold={:?}|flt={:?}/{:?}/{:?}/{}|fs={}|fb={:?}|sort={:?}|insp={}:{:?}:{}:{}:{:?}|kill={:?}|in={}|due={:?}|pg={:?}/{:?}|pn={:?}|gen={}|p={}:{}:{:?}:{}:{}:{}:{}:{:?}:{:?}",
             model.view,
             model.help.open,
             model.help.scroll,
@@ -807,6 +931,15 @@ mod tests {
             model.history.filter.source,
             model.history.want_page,
             model.connection.generation,
+            model.peers.cursor,
+            model.peers.selected_ref.as_deref().unwrap_or(""),
+            model.peers.view_generation,
+            model.peers.detail_overlay,
+            model.peers.detail_scroll,
+            model.peers.input.is_some(),
+            model.peers.want_list,
+            model.peers.due_send,
+            model.peers.feedback,
         )
     }
 
@@ -871,6 +1004,7 @@ mod tests {
             m.connected(now);
             m.apply_snapshot(&snap, now);
             m.control.available = true;
+            m.peers.available = true;
             m.apply_feed(
                 m.connection.control_generation,
                 &page_value(600, 660, None, "r1"),
@@ -907,6 +1041,43 @@ mod tests {
             m
         };
 
+        let setup_peers = || {
+            let mut m = setup_main(false, false, false);
+            m.open_peers();
+            m.apply_peers(
+                m.peers.view_generation,
+                m.connection.control_generation,
+                &json!({
+                    "peers": [
+                        {
+                            "peer": "p-1111222233334444",
+                            "status": "idle",
+                            "workspaceKey": "ws-a",
+                            "workspaceLabel": "a/proj",
+                            "title": "peer-one",
+                            "lastActivity": 1_760_000_000_000u64,
+                            "subagents": 1
+                        },
+                        {
+                            "peer": "p-5555666677778888",
+                            "status": "working",
+                            "workspaceKey": "ws-b",
+                            "workspaceLabel": "b/proj",
+                            "title": "peer-two",
+                            "lastActivity": 1_760_000_001_000u64,
+                            "subagents": 0
+                        }
+                    ]
+                }),
+                1_760_000_005_000,
+            );
+            m.resize(46, 10);
+            m.handle(key(KeyCode::Down));
+            m.peers.detail_scroll = 1;
+            m.peers.feedback = None;
+            m
+        };
+
         let allowed_for = |contexts: &[KeyContext]| -> BTreeSet<&'static str> {
             KEYS.iter()
                 .filter(|spec| contexts.contains(&spec.context))
@@ -939,6 +1110,11 @@ mod tests {
                     KeyContext::MainControl,
                 ],
                 Box::new(move || setup_main(true, false, false)),
+            ),
+            (
+                "Peers",
+                &[KeyContext::Global, KeyContext::Peers],
+                Box::new(setup_peers),
             ),
             (
                 "History",
@@ -997,6 +1173,14 @@ mod tests {
         assert!(!finding_hints.contains(&"m msg"));
         assert!(!finding_hints.contains(&"k kill"));
         assert!(finding_hints.contains(&"g worker"));
+
+        let peers_tokens = allowed_for(&[KeyContext::Peers]);
+        assert!(!peers_tokens.contains("k"));
+        assert!(!peers_tokens.contains("i"));
+        let peers_hints = footer_hints(&setup_peers());
+        assert!(peers_hints.contains(&"m msg"));
+        assert!(!peers_hints.contains(&"k kill"));
+        assert!(!peers_hints.contains(&"i interrupt"));
     }
 
     #[test]

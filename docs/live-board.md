@@ -12,30 +12,31 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 
 ## Keys
 
-| Key | Main, including the full-content inspector | History |
-|---|---|---|
-| `?` | Open scrollable key help (Esc or `?` closes; no action runs inside help) | Open scrollable key help |
-| `q`, Ctrl-C | Quit outside editors and kill confirmation. Ctrl-C quits from anywhere. | Quit |
-| Up, Down | Move in the focused list (scrolls inside Help) | |
-| Home, End | Jump to the first or last row in the focused list (top/bottom inside Help) | |
-| `n` | Jump to the next visible waiting worker (wraps) | |
-| `g` | On a finding, jump to its exact live worker on the current daemon instance | |
-| Tab, Shift-Tab | Switch between Workers and Findings when the feed has selectable rows | |
-| Enter | Show the selected worker or finding in the inspector. On a controller header, toggle its fold. | |
-| `z`, `Z` | With Workers focused, toggle the current controller or fold/unfold all controllers | |
-| `p`, `v` | Toggle inspector visibility or switch its preferred placement | |
-| Page Up, Page Down | Scroll the inspector (or Help when open) | Older page, newest page |
-| Left, Right | Move cursor inside message or text-filter editors | Older page, newest page |
-| `/` | Edit live case-insensitive substring filter over workers (Enter keeps, Esc restores) | |
-| `c` | Clear text, workspace, source, and state filters while keeping sort order | |
-| `w` | Next workspace filter (`--all` only) | Query the next workspace (`--all` only) |
-| `s` | Next source filter | Query the next source |
-| `f`, `o` | Cycle the state filter or toggle the sort order | |
-| `k`, then `y` | Confirm close for the selected worker (other keys cancel) | |
-| `i` | Interrupt the selected worker's running turn | |
-| `m` | Open the message editor for the selected worker | |
-| `h` | Open newest History | Request newest History |
-| Esc | Close Help, full-content inspector, text filter, or message editor | Return to Main |
+| Key | Main, including the full-content inspector | Attached peers | History |
+|---|---|---|---|
+| `?` | Open scrollable key help (Esc or `?` closes; no action runs inside help) | Open scrollable key help | Open scrollable key help |
+| `q`, Ctrl-C | Quit outside editors and kill confirmation. Ctrl-C quits from anywhere. | Quit outside the message editor. Ctrl-C quits from anywhere. | Quit |
+| Up, Down | Move in the focused list (scrolls inside Help) | Select a peer | |
+| Home, End | Jump to the first or last row in the focused list (top/bottom inside Help) | Select the first or last peer | |
+| `n` | Jump to the next visible waiting worker (wraps) | | |
+| `g` | On a finding, jump to its exact live worker on the current daemon instance | | |
+| Tab, Shift-Tab | Switch between Workers and Findings when the feed has selectable rows | | |
+| Enter | Show the selected worker or finding in the inspector. On a controller header, toggle its fold. | Open peer detail overlay when no split fits | |
+| `z`, `Z` | With Workers focused, toggle the current controller or fold/unfold all controllers | | |
+| `p`, `v` | Toggle inspector visibility or switch its preferred placement | | |
+| Page Up, Page Down | Scroll the inspector (or Help when open) | Scroll peer details and reply text | Older page, newest page |
+| Left, Right | Move cursor inside message or text-filter editors | Move cursor inside the peer message editor | Older page, newest page |
+| `/` | Edit live case-insensitive substring filter over workers (Enter keeps, Esc restores) | | |
+| `c` | Clear text, workspace, source, and state filters while keeping sort order | | |
+| `w` | Next workspace filter (`--all` only) | | Query the next workspace (`--all` only) |
+| `s` | Next source filter | | Query the next source |
+| `f`, `o` | Cycle the state filter or toggle the sort order | | |
+| `k`, then `y` | Confirm close for the selected worker (other keys cancel) | | |
+| `i` | Interrupt the selected worker's running turn | | |
+| `m` | Open the message editor for the selected worker | Open the message editor for a fresh, addressable peer | |
+| `a` | Open Attached peers (when `peerMessaging` is advertised) | | |
+| `h` | Open newest History | | Request newest History |
+| Esc | Close Help, full-content inspector, text filter, or message editor | Close detail overlay, message editor, or return to Main | Return to Main |
 
 Workspace and source selectors cycle from All through the sorted choices. Workspace filters match keys, so workspaces with the same label remain distinct.
 
@@ -78,6 +79,18 @@ The Worker inspector shows startup identity, read-only status, uptime, turn and 
 The Finding inspector shows UTC time, detector, rule, severity, source, workspace, and numeric evidence. It also shows agent, controller, and `workerRef` when available. The Worker inspector only links findings whose `workerRef` matches both the current daemon instance and the worker's display ID.
 
 History shows completed turns and bytes for all four traffic directions. Each cell covers one UTC minute, oldest on the left. `·` means known zero activity. `░` means unavailable coverage, not zero. Blocks show the relative size of data within each series on the displayed page. When at least 20 chart columns remain, each series displays its `peak` and `last` values with units (`/m` for turns, `B`/`KiB`/`MiB`/`GiB` for bytes). Uncovered minutes and missing latest coverage show `n/a` instead of zero. On narrow screens, these values are omitted so the chart stays legible.
+
+## Attached peers
+
+When the daemon advertises `peerMessaging`, press `a` on Main to open the separate Attached peers view. Older daemons and disabled backends omit the footer hint and ignore `a`.
+
+- The view follows the board launch scope (current workspace by default, every workspace with `--all`). Peers never appear in the Workers table, worker totals, slots, kill, interrupt, or permission controls.
+- Rows show peer status, workspace label, title, activity age, and subagent count. Duplicate titles gain a short reference suffix so rows stay distinguishable. Rows without an unambiguous session reference cannot open the message editor.
+- The board requests `peers` when the view opens and every five seconds while it stays open. Keeping the view open keeps acporter joined to the OMP room. Pressing Esc stops peer requests so the normal 60-second idle leave applies.
+- Mesh errors or disconnects keep the last rows marked stale, disable messaging until a fresh list arrives, and leave Main worker updates and controls working.
+- `m` opens the multiline message editor bound to the peer reference, connection generation, and daemon instance. Reordering keeps the bound peer; losing the peer, failing a refresh, or disconnecting discards the draft without sending.
+- One peer message waits independently of worker controls so a slow peer reply never blocks worker kill, interrupt, or message actions. Leaving the view preserves the wait and keeps its result available when reopening on the same connection.
+- A disconnect during a send warns that delivery is uncertain and clears cached reply text. Replied, accepted without reply (`no_reply`), refused (`rejected`), and `unconfirmed` outcomes render in the detail pane and footer; multiline replies scroll with Page Up and Page Down, capped at 128 KiB in memory with no retained telemetry.
 
 ## Polling
 

@@ -11,12 +11,19 @@ use crate::{
 };
 
 use super::{
-    data::clean,
-    model::{ControlBinding, Demand, Model, PageDemand, SourceFilter, WorkspaceFilter},
+    data::{
+        PEER_ERROR_MAX_CHARS, PeerMessageResult, PeerOutcome, clean, clean_bounded,
+        parse_peer_send_outcome,
+    },
+    model::{
+        ControlBinding, Demand, Model, PageDemand, PeerBinding, SourceFilter, WorkspaceFilter,
+        unix_now_ms,
+    },
 };
 
 const CONNECT: Duration = Duration::from_secs(2);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+const PEERS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn feed_request(cwd: Option<String>, cursor: Option<String>) -> Request {
     let limit = cursor.is_none().then_some(60);
@@ -46,7 +53,8 @@ fn history_selector(model: &Model, cwd: Option<&str>) -> (Option<String>, Option
 }
 
 /// The connection to the daemon with its in-flight operations: one
-/// snapshot, one history page, and at most one worker control operation.
+/// snapshot, one history page, at most one worker control operation, one
+/// peer list request, and at most one peer message request.
 pub(super) struct Link {
     client: Option<Client>,
     socket: PathBuf,
@@ -58,6 +66,8 @@ pub(super) struct Link {
     page: Option<Op>,
     page_generation: u64,
     control: Option<(ControlBinding, ControlKind, Op)>,
+    peers_list: Option<(u64, u64, Op, Instant)>,
+    peer_send: Option<(PeerBinding, Op)>,
 }
 
 /// The worker control operation a `Link::control` slot carries.
@@ -80,6 +90,8 @@ impl Link {
             page: None,
             page_generation: 0,
             control: None,
+            peers_list: None,
+            peer_send: None,
         }
     }
 
@@ -89,6 +101,8 @@ impl Link {
             || self.feed.is_some()
             || self.page.is_some()
             || self.control.is_some()
+            || self.peers_list.is_some()
+            || self.peer_send.is_some()
     }
 
     pub(super) fn connect(&mut self, model: &mut Model, now: Instant) {
@@ -125,10 +139,13 @@ impl Link {
         match result {
             Ok(client) => {
                 model.control.available = client.worker_control();
+                model.peers.available = client.peer_messaging();
                 self.client = Some(client);
                 self.snapshot = None;
                 self.feed = None;
                 self.page = None;
+                self.peers_list = None;
+                self.peer_send = None;
                 model.connected(now);
             }
             Err(error) => model.connect_failed(error, now),
@@ -188,6 +205,58 @@ impl Link {
                     }
                 }
                 Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+            }
+            return;
+        }
+        if let Demand::Peers = demand {
+            match client.request(Request::Peers { cwd }) {
+                Ok(op) => {
+                    self.peers_list = Some((
+                        model.peers.view_generation,
+                        model.connection.control_generation,
+                        op,
+                        now + PEERS_TIMEOUT,
+                    ));
+                }
+                Err(Failure::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    model.peers.available = false;
+                    model.peers.pending_list = false;
+                    model.peers_fault("unsupported", &error.to_string());
+                }
+                Err(Failure::Closed | Failure::Io(_)) => self.failed(model),
+            }
+            return;
+        }
+        if let Demand::PeerSend(binding, prompt) = demand {
+            if self.peer_send.is_some() {
+                model.peer_send_refused_busy();
+                return;
+            }
+            match client.request(Request::PeerSend {
+                cwd,
+                peer: binding.peer_ref.clone(),
+                prompt,
+                wait_seconds: None,
+            }) {
+                Ok(op) => {
+                    self.peer_send = Some((binding.clone(), op));
+                    model.peer_send_dispatched(binding);
+                }
+                Err(Failure::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    model.peers.available = false;
+                    model.apply_peer_send_result(
+                        &binding,
+                        PeerMessageResult::Error {
+                            code: "unsupported".to_owned(),
+                            message: clean_bounded(&error.to_string(), PEER_ERROR_MAX_CHARS),
+                        },
+                    );
+                }
+                Err(Failure::Io(_)) => {
+                    model.peers.pending_send = Some(binding);
+                    self.failed(model);
+                }
+                Err(Failure::Closed) => self.failed(model),
             }
             return;
         }
@@ -290,9 +359,21 @@ impl Link {
             } else {
                 match op.next(Duration::ZERO) {
                     Ok(Some(Reply::Ok(value))) => {
+                        let had_instance = !model.live.instance.is_empty();
                         model.connection.pending_snapshot = false;
                         if model.apply_snapshot(&value, now) {
                             self.control = None;
+                            if had_instance {
+                                if self.peer_send.as_ref().is_some_and(|(binding, _)| {
+                                    binding.instance != model.live.instance
+                                }) {
+                                    self.peer_send = None;
+                                }
+                            } else if let Some((binding, _)) = self.peer_send.as_mut()
+                                && binding.instance.is_empty()
+                            {
+                                binding.instance = model.live.instance.clone();
+                            }
                         }
                         changed = true;
                     }
@@ -419,6 +500,78 @@ impl Link {
             }
         }
         if self
+            .peers_list
+            .as_ref()
+            .is_some_and(|(view_gen, conn_gen, _, _)| {
+                *view_gen != model.peers.view_generation
+                    || *conn_gen != model.connection.control_generation
+            })
+        {
+            self.peers_list = None;
+            changed = true;
+        }
+        if let Some((view_gen, conn_gen, op, deadline)) = self.peers_list.take() {
+            if now >= deadline {
+                model.peers.pending_list = false;
+                model.peers_fault("timeout", "peer list timed out");
+                changed = true;
+            } else {
+                match op.next(Duration::ZERO) {
+                    Ok(Some(Reply::Ok(value))) => {
+                        model.peers.pending_list = false;
+                        model.apply_peers(view_gen, conn_gen, &value, unix_now_ms());
+                        changed = true;
+                    }
+                    Ok(Some(Reply::Error { code, message })) => {
+                        model.peers.pending_list = false;
+                        model.peers_fault(&code, &message);
+                        changed = true;
+                    }
+                    Ok(Some(_)) | Ok(None) => {
+                        self.peers_list = Some((view_gen, conn_gen, op, deadline));
+                    }
+                    Err(Failure::Closed | Failure::Io(_)) => {
+                        self.failed(model);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some((binding, op)) = self.peer_send.take()
+            && binding.generation == model.connection.control_generation
+            && binding.instance == model.live.instance
+        {
+            match op.next(Duration::ZERO) {
+                Ok(Some(Reply::Ok(value))) => {
+                    let outcome = parse_peer_send_outcome(&value).unwrap_or_else(|| {
+                        PeerOutcome::Unconfirmed {
+                            reason: "unknown".to_owned(),
+                            warning: crate::daemon::omp_mesh::UNCONFIRMED_WARNING.to_owned(),
+                        }
+                    });
+                    model.apply_peer_send_result(&binding, PeerMessageResult::Outcome(outcome));
+                    changed = true;
+                }
+                Ok(Some(Reply::Error { code, message })) => {
+                    model.apply_peer_send_result(
+                        &binding,
+                        PeerMessageResult::Error {
+                            code: clean(&code),
+                            message: clean_bounded(&message, PEER_ERROR_MAX_CHARS),
+                        },
+                    );
+                    changed = true;
+                }
+                Ok(Some(_)) | Ok(None) => {
+                    self.peer_send = Some((binding, op));
+                }
+                Err(Failure::Closed | Failure::Io(_)) => {
+                    self.failed(model);
+                    changed = true;
+                }
+            }
+        }
+        if self
             .page
             .as_ref()
             .is_some_and(|_| self.page_generation != model.connection.generation)
@@ -453,8 +606,11 @@ impl Link {
     fn failed(&mut self, model: &mut Model) {
         self.client = None;
         self.snapshot = None;
+        self.feed = None;
         self.page = None;
         self.control = None;
+        self.peers_list = None;
+        self.peer_send = None;
         model.connection_lost(Instant::now());
     }
 }
@@ -683,5 +839,184 @@ mod tests {
         assert!(!model.connection.pending_connect);
         assert!(!model.connection.connected);
         assert!(model.connection.connect_error.is_some());
+    }
+
+    #[test]
+    fn peer_list_timeout_late_response_and_concurrent_worker_kill() {
+        use std::{os::unix::net::UnixListener, thread};
+
+        use crate::ipc::{self, FrameReader, REVISION};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("peers.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(CONNECT)).unwrap();
+            stream.set_write_timeout(Some(CONNECT)).unwrap();
+            let mut reader = FrameReader::new(&stream).unwrap();
+            let frame = reader.read_frame().unwrap().unwrap();
+            let hello: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(hello["op"], "hello");
+            let hello = ipc::hello_reply_capabilities(
+                REVISION, false, true, false, false, false, false, true,
+            );
+            ipc::write_frame(&stream, &hello).unwrap();
+            (stream, reader)
+        });
+
+        let mut link = Link::new(socket);
+        let mut model = Model::new(false);
+        let now = Instant::now();
+        link.connect(&mut model, now);
+        let deadline = Instant::now() + CONNECT;
+        while model.connection.pending_connect && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(model.connection.connected);
+        assert!(model.peers.available);
+        let (stream, mut reader) = peer.join().unwrap();
+        let mut read_op = |expected: &str| {
+            let frame = reader.read_frame().unwrap().unwrap();
+            let value: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(value["op"], expected, "got frame {value}");
+            value["id"].as_u64().unwrap()
+        };
+
+        // Snapshot first so worker control and instance binding are ready.
+        assert!(model.due_requests(now).contains(&Demand::Snapshot));
+        link.send(&mut model, Demand::Snapshot, None, now);
+        let snap_id = read_op("snapshot");
+        ipc::write_frame(&stream, &ipc::ok(snap_id, f8())).unwrap();
+        let deadline = Instant::now() + CONNECT;
+        while model.connection.pending_snapshot && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(model.connection.snapshot_fresh);
+
+        // Open peers, send peers request, time it out, and verify late reply is ignored.
+        model.open_peers();
+        let due = model.due_requests(now);
+        assert!(due.contains(&Demand::Peers));
+        link.send(&mut model, Demand::Peers, None, now);
+        let timed_out_id = read_op("peers");
+        link.drain(&mut model, now + PEERS_TIMEOUT);
+        assert!(!model.peers.fresh);
+        assert!(model.peers.error.as_deref().unwrap().contains("timeout"));
+
+        model.open_peers();
+        assert!(model.due_requests(now).contains(&Demand::Peers));
+        link.send(&mut model, Demand::Peers, None, now);
+        let fresh_id = read_op("peers");
+        ipc::write_frame(
+            &stream,
+            &ipc::ok(
+                timed_out_id,
+                json!({"peers": [{"peer": "p-stale", "status": "idle", "title": "stale"}]}),
+            ),
+        )
+        .unwrap();
+        ipc::write_frame(
+            &stream,
+            &ipc::ok(
+                fresh_id,
+                json!({"peers": [{"peer": "p-live", "status": "working", "title": "live"}]}),
+            ),
+        )
+        .unwrap();
+        let deadline = Instant::now() + CONNECT;
+        while model.peers.pending_list && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(model.peers.fresh);
+        assert_eq!(model.peers.rows.len(), 1);
+        assert_eq!(model.peers.rows[0].peer_ref.as_deref(), Some("p-live"));
+
+        // Send a peer message and immediately send a worker kill while peer-send waits.
+        let binding = model.peer_message_gate().expect("peer message enabled");
+        link.send(
+            &mut model,
+            Demand::PeerSend(binding.clone(), "hello peer".to_owned()),
+            None,
+            now,
+        );
+        let peer_send_id = read_op("peer-send");
+        assert!(link.peer_send.is_some());
+        link.send(&mut model, Demand::Kill(7), None, now);
+        let kill_id = read_op("kill");
+        assert!(link.control.is_some());
+        ipc::write_frame(&stream, &ipc::ok(kill_id, json!({}))).unwrap();
+        let deadline = Instant::now() + CONNECT;
+        while link.control.is_some() && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(model.control.note, Some((7, "closed".to_owned())));
+        assert!(link.peer_send.is_some(), "peer wait stays independent");
+
+        // Close peers, deliver peer reply, verify result appears without resending.
+        model.close_peers();
+        ipc::write_frame(
+            &stream,
+            &ipc::ok(
+                peer_send_id,
+                json!({"outcome": "replied", "reply": "done", "truncated": false}),
+            ),
+        )
+        .unwrap();
+        let deadline = Instant::now() + CONNECT;
+        while link.peer_send.is_some() && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(model.peers.pending_send, None);
+        assert_eq!(
+            model.peers.last_result.as_ref().map(|r| &r.result),
+            Some(&PeerMessageResult::Outcome(PeerOutcome::Replied {
+                reply: "done".to_owned(),
+                truncated: false
+            }))
+        );
+
+        // Disconnect while another peer-send waits sets uncertain warning and clears reply.
+        model.open_peers();
+        assert!(model.due_requests(now).contains(&Demand::Peers));
+        link.send(&mut model, Demand::Peers, None, now);
+        let list_id = read_op("peers");
+        ipc::write_frame(
+            &stream,
+            &ipc::ok(
+                list_id,
+                json!({"peers": [{"peer": "p-live", "status": "working", "title": "live"}]}),
+            ),
+        )
+        .unwrap();
+        let deadline = Instant::now() + CONNECT;
+        while model.peers.pending_list && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let binding2 = model.peer_message_gate().expect("peer message enabled");
+        link.send(
+            &mut model,
+            Demand::PeerSend(binding2, "second".to_owned()),
+            None,
+            now,
+        );
+        let _second_id = read_op("peer-send");
+        drop(read_op);
+        drop(reader);
+        drop(stream);
+        let deadline = Instant::now() + CONNECT;
+        while model.connection.connected && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!model.connection.connected);
+        assert!(model.peers.last_result.is_none());
+        assert!(model.peers.disconnect_warning.is_some());
     }
 }
