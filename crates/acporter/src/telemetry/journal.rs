@@ -1151,7 +1151,10 @@ impl Writer {
                 active.bytes.saturating_add(size) > self.caps.journal_bytes
                     || now / HOUR_MS != active.stamp_ms / HOUR_MS
             });
-        let needs_prune = self.active.as_ref().is_some_and(|active| active.stamp_ms < cutoff)
+        let needs_prune = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.stamp_ms < cutoff)
             || self.segments.first().is_some_and(|(ms, _, _)| *ms < cutoff)
             || self.retained_bytes.saturating_add(size) > self.caps.journal_bytes
             || self.last_safety_check.elapsed() >= self.caps.idle_ceiling;
@@ -1777,15 +1780,16 @@ fn scan_matches(row: &ScanLine, request: &ReplayRequest) -> bool {
             Some(want) => field.as_deref() == Some(want.as_str()),
         }
     };
-    let label = |field: &Option<String>, safe: &dyn Fn(&str) -> bool, want: &Option<String>| -> bool {
-        match want {
-            None => true,
-            Some(want) => match field.as_deref() {
-                Some(text) if kept_label(text, safe) => text == want.as_str(),
-                _ => false,
-            },
-        }
-    };
+    let label =
+        |field: &Option<String>, safe: &dyn Fn(&str) -> bool, want: &Option<String>| -> bool {
+            match want {
+                None => true,
+                Some(want) => match field.as_deref() {
+                    Some(text) if kept_label(text, safe) => text == want.as_str(),
+                    _ => false,
+                },
+            }
+        };
     if !present(&row.workspace, &request.key)
         || !label(&row.source, &super::safe_source, &request.source)
         || !label(&row.agent, &safe_agent, &request.agent)
@@ -2620,8 +2624,10 @@ mod tests {
         fs::write(&path, body).expect("the segment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("the mode");
         let mut lines = 0;
-        scan_segment(&path, uid(), None, MAX_LINE, &mut |_offset, _bytes| lines += 1)
-            .expect("the accepted segment");
+        scan_segment(&path, uid(), None, MAX_LINE, &mut |_offset, _bytes| {
+            lines += 1
+        })
+        .expect("the accepted segment");
         assert_eq!(lines, 1);
         let err = scan_segment(&path, uid() ^ 1, None, MAX_LINE, &mut |_, _| {
             panic!("a segment with a mismatched owner must not be read");
@@ -4325,14 +4331,8 @@ mod tests {
         let mut bad_row = row(3, 1030, "tool_call", Value::Null);
         bad_row["controller"] = json!("/usr/bin/host");
         seed_segment(&root, 1000, &[zcode_row, other_row, bad_row]);
-        let journal = Journal::producer_only(
-            INSTANCE,
-            Some(root),
-            uid(),
-            stable_caps(),
-            real_clock(),
-        )
-        .0;
+        let journal =
+            Journal::producer_only(INSTANCE, Some(root), uid(), stable_caps(), real_clock()).0;
         journal.seed_prefix(1000, 1 << 20);
         let mut req = replay_request(10);
         req.controller = Some("zcode".to_owned());
@@ -4385,7 +4385,10 @@ mod tests {
         writer.recover();
         let sweeps_after_recover = writer.prune_sweeps;
         for seq in 1..=20 {
-            writer.write_line(&row(seq, 1_000_000 + seq, "turn_ended", json!("ws")).to_string(), Some(seq));
+            writer.write_line(
+                &row(seq, 1_000_000 + seq, "turn_ended", json!("ws")).to_string(),
+                Some(seq),
+            );
         }
         assert_eq!(
             writer.prune_sweeps, sweeps_after_recover,
@@ -4412,19 +4415,15 @@ mod tests {
         for (i, rows) in seg_rows.iter().enumerate() {
             seed_segment(&root2, 10_000 + i as u64 * 1000, rows);
         }
-        let replay_journal = Journal::producer_only(
-            INSTANCE,
-            Some(root2),
-            uid(),
-            stable_caps(),
-            real_clock(),
-        )
-        .0;
+        let replay_journal =
+            Journal::producer_only(INSTANCE, Some(root2), uid(), stable_caps(), real_clock()).0;
         replay_journal.seed_prefix(13_000, 1 << 22);
         let mut req = replay_request(2000);
         req.from = 10_000;
         req.to = 20_000;
-        let page = replay_journal.replay(&req).expect("2000-row replay succeeds");
+        let page = replay_journal
+            .replay(&req)
+            .expect("2000-row replay succeeds");
         let opens = replay_journal.emission_opens.load(Ordering::Relaxed);
         assert!(
             (1..=4).contains(&opens),
@@ -4472,7 +4471,9 @@ mod tests {
         let mut req = replay_request(10);
         req.from = 4000;
         req.to = 7000;
-        let page = journal.replay(&req).expect("stale bound invalidated and scanned");
+        let page = journal
+            .replay(&req)
+            .expect("stale bound invalidated and scanned");
         assert_eq!(page.rows.len(), 2);
         assert!(
             journal.scan.get_bound(1000).is_none(),

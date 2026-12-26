@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::analyst::{code_line, events_window_error, read_code, EVENT_LOOKBACK_MS, EVENT_MAX_LIMIT};
+use crate::analyst::{
+    EVENT_LOOKBACK_MS, EVENT_MAX_LIMIT, code_line, events_window_error, read_code,
+};
 use crate::client::{CallError, Client};
 use crate::endpoint;
 use crate::help;
 use crate::ipc::{self, Request};
-use crate::mcp::{
-    self, Identity, Inbound, Legacy, LegacyState, McpError, Parsed,
-};
+use crate::mcp::{self, Identity, Inbound, Legacy, LegacyState, McpError, Parsed};
 
 /// Budget of one analyst read; every telemetry operation is a bounded
 /// daemon call.
@@ -152,7 +152,10 @@ fn arguments_error(tool: &Tool, arguments: &Map<String, Value>) -> Option<String
         .keys()
         .any(|key| !tool.fields.iter().any(|(field, _)| field == key))
     {
-        return Some(format!("{}: the call carries an unknown argument", tool.name));
+        return Some(format!(
+            "{}: the call carries an unknown argument",
+            tool.name
+        ));
     }
     if arguments.contains_key("worker") && !arguments.contains_key("instance") {
         return Some(format!("{}: `worker` requires `instance`", tool.name));
@@ -424,11 +427,7 @@ fn oversized_id() -> McpError {
     }
 }
 
-fn modern_request(
-    server: &mut Server,
-    method: &str,
-    params: &Value,
-) -> Result<Value, McpError> {
+fn modern_request(server: &mut Server, method: &str, params: &Value) -> Result<Value, McpError> {
     match method {
         "ping" => Ok(json!({"resultType": "complete"})),
         "server/discover" => Ok(mcp::discover_result(&IDENTITY)),
@@ -443,11 +442,7 @@ fn modern_request(
     }
 }
 
-fn legacy_request(
-    server: &mut Server,
-    method: &str,
-    params: &Value,
-) -> Result<Value, McpError> {
+fn legacy_request(server: &mut Server, method: &str, params: &Value) -> Result<Value, McpError> {
     match method {
         "initialize" => {
             let capabilities = params
@@ -486,9 +481,7 @@ fn call(server: &mut Server, params: &Value) -> Result<Value, McpError> {
         None => Map::new(),
         Some(Value::Object(arguments)) => arguments.clone(),
         Some(_) => {
-            return Err(McpError::invalid_params(
-                "arguments must be an object",
-            ));
+            return Err(McpError::invalid_params("arguments must be an object"));
         }
     };
     let Some(tool) = TOOLS.iter().find(|tool| tool.name == tool_name) else {
@@ -588,7 +581,10 @@ mod tests {
         let tools = tools_value();
         let entries = tools.as_array().unwrap();
         assert_eq!(
-            entries.iter().map(|entry| entry["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| entry["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
             ["acp_telemetry", "acp_history", "acp_events"]
         );
         for entry in entries {
@@ -630,7 +626,10 @@ mod tests {
             call_error("acp_events", json!({"worker": 2})),
             Some("acp_events: `worker` requires `instance`".to_owned())
         );
-        let tool = TOOLS.iter().find(|entry| entry.name == "acp_events").unwrap();
+        let tool = TOOLS
+            .iter()
+            .find(|entry| entry.name == "acp_events")
+            .unwrap();
         let from = now_ms().saturating_sub(60_000);
         let map = json!({"from": from, "instance": "i", "worker": 2, "kind": "x"})
             .as_object()
@@ -703,7 +702,10 @@ mod tests {
 
     #[test]
     fn the_default_from_is_relative_to_an_explicit_to() {
-        let tool = TOOLS.iter().find(|entry| entry.name == "acp_events").unwrap();
+        let tool = TOOLS
+            .iter()
+            .find(|entry| entry.name == "acp_events")
+            .unwrap();
         let to = 5_000_000_000u64;
         let map = json!({"to": to}).as_object().cloned().unwrap();
         match tool_request(tool, &map) {
@@ -717,13 +719,22 @@ mod tests {
 
     #[test]
     fn cursor_pages_drop_the_window_and_default_limit() {
-        let tool = TOOLS.iter().find(|entry| entry.name == "acp_events").unwrap();
+        let tool = TOOLS
+            .iter()
+            .find(|entry| entry.name == "acp_events")
+            .unwrap();
         let map = json!({"cursor": "t1", "instance": "i", "worker": 1})
             .as_object()
             .cloned()
             .unwrap();
         match tool_request(tool, &map) {
-            Request::Events { from, to, limit, cursor, .. } => {
+            Request::Events {
+                from,
+                to,
+                limit,
+                cursor,
+                ..
+            } => {
                 assert_eq!((from, to, limit), (0, None, 0));
                 assert_eq!(cursor.as_deref(), Some("t1"));
             }
@@ -731,7 +742,13 @@ mod tests {
         }
         let map = json!({"from": 5, "limit": 7}).as_object().cloned().unwrap();
         match tool_request(tool, &map) {
-            Request::Events { from, to, limit, cursor, .. } => {
+            Request::Events {
+                from,
+                to,
+                limit,
+                cursor,
+                ..
+            } => {
                 assert_eq!(from, 5);
                 assert_eq!(to, None);
                 assert_eq!(limit, 7);
@@ -743,13 +760,24 @@ mod tests {
 
     #[test]
     fn history_and_snapshot_requests_carry_the_scope() {
-        let tool = TOOLS.iter().find(|entry| entry.name == "acp_history").unwrap();
+        let tool = TOOLS
+            .iter()
+            .find(|entry| entry.name == "acp_history")
+            .unwrap();
         let map = json!({"cwd": "/w", "source": "peer", "from": 1, "to": 2, "limit": 3})
             .as_object()
             .cloned()
             .unwrap();
         match tool_request(tool, &map) {
-            Request::AnalystHistory { cwd, workspace, source, from, to, limit, .. } => {
+            Request::AnalystHistory {
+                cwd,
+                workspace,
+                source,
+                from,
+                to,
+                limit,
+                ..
+            } => {
                 assert_eq!(cwd.as_deref(), Some("/w"));
                 assert_eq!(workspace, None);
                 assert_eq!(source.as_deref(), Some("peer"));
@@ -757,11 +785,16 @@ mod tests {
             }
             _ => panic!("history request expected"),
         }
-        let tool = TOOLS.iter().find(|entry| entry.name == "acp_telemetry").unwrap();
+        let tool = TOOLS
+            .iter()
+            .find(|entry| entry.name == "acp_telemetry")
+            .unwrap();
         let map = json!({"cwd": "/w"}).as_object().cloned().unwrap();
         assert_eq!(
             tool_request(tool, &map),
-            Request::AnalystSnapshot { cwd: Some("/w".to_owned()) }
+            Request::AnalystSnapshot {
+                cwd: Some("/w".to_owned())
+            }
         );
     }
 

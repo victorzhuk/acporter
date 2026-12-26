@@ -411,8 +411,7 @@ mod tests {
         let destination = root.join(".omp/agent/mcp.json");
         let host = host(None, home_env(&root, &[])).unwrap();
         let registration = test_telemetry_registration();
-        let classified =
-            |text: &str| host.classify(&snapshot(&destination, text), &registration);
+        let classified = |text: &str| host.classify(&snapshot(&destination, text), &registration);
 
         // The session entry is absent for the telemetry registration.
         assert_eq!(

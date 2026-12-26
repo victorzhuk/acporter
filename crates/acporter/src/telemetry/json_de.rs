@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use serde::de::{self, Deserializer, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 pub(super) enum Scalar {
     Null,
@@ -90,7 +90,10 @@ impl<'de, M: MapAccess<'de>> FieldReader for FieldAccess<'_, M> {
     }
 
     fn ignore(&mut self) -> Result<(), ()> {
-        self.0.next_value::<IgnoredAny>().map(|_| ()).map_err(|_| ())
+        self.0
+            .next_value::<IgnoredAny>()
+            .map(|_| ())
+            .map_err(|_| ())
     }
 }
 

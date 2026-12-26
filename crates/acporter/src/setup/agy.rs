@@ -215,7 +215,11 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
-    fn classified(home: &Path, text: &str, registration: &Registration) -> Result<Classification, SetupError> {
+    fn classified(
+        home: &Path,
+        text: &str,
+        registration: &Registration,
+    ) -> Result<Classification, SetupError> {
         let host = host(env(home)).unwrap();
         let snapshot = (!text.is_empty()).then(|| Snapshot {
             path: home.join(".gemini/config/mcp_config.json"),
@@ -232,18 +236,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let destination = home.path().join(".gemini/config/mcp_config.json");
         let registration = test_registration();
-        let table =
-            |entry: Value| json!({"mcpServers": {"acporter": entry}}).to_string();
-        let entry = |command: &str, args: Value| {
-            json!({"command": command, "args": args})
-        };
+        let table = |entry: Value| json!({"mcpServers": {"acporter": entry}}).to_string();
+        let entry = |command: &str, args: Value| json!({"command": command, "args": args});
 
         assert_eq!(
             classified(home.path(), "", &registration),
             Ok(Classification::Absent)
         );
         assert_eq!(
-            classified(home.path(), &table(entry("/bin/acporter", json!(["stdio-bridge"]))), &registration),
+            classified(
+                home.path(),
+                &table(entry("/bin/acporter", json!(["stdio-bridge"]))),
+                &registration
+            ),
             Ok(Classification::Present {
                 source: destination.clone()
             })
@@ -275,13 +280,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let destination = home.path().join(".gemini/config/mcp_config.json");
         let registration = test_telemetry_registration();
-        let table =
-            |entry: Value| json!({"mcpServers": entry}).to_string();
+        let table = |entry: Value| json!({"mcpServers": entry}).to_string();
 
         // The session entry is absent for the telemetry registration.
-        let session = table(
-            json!({"acporter": {"command": "/bin/acporter", "args": ["stdio-bridge"]}}),
-        );
+        let session =
+            table(json!({"acporter": {"command": "/bin/acporter", "args": ["stdio-bridge"]}}));
         assert_eq!(
             classified(home.path(), &session, &registration),
             Ok(Classification::Absent)
@@ -303,10 +306,7 @@ mod tests {
             Err(SetupError::Conflict { .. })
         ));
         fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
-        assert_eq!(
-            host(env(home.path())).unwrap().destination(),
-            destination
-        );
+        assert_eq!(host(env(home.path())).unwrap().destination(), destination);
     }
 
     #[test]

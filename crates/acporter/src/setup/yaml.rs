@@ -108,8 +108,7 @@ fn row_definition(row: &Yaml<'_>, name: &str) -> Vec<Definition> {
             vec![Definition {
                 command: None,
                 args: None,
-                disabled: managed.as_mapping_get("enabled").and_then(Yaml::as_bool)
-                    == Some(false),
+                disabled: managed.as_mapping_get("enabled").and_then(Yaml::as_bool) == Some(false),
                 id,
             }]
         }
@@ -195,9 +194,10 @@ mod tests {
     #[test]
     fn a_top_level_mapping_is_not_a_row_source() {
         let docs = load("name: acporter\n", Path::new("patch")).expect("the mapping parses");
-        assert!(docs
-            .iter()
-            .all(|doc| definitions(doc, "acporter").is_empty()));
+        assert!(
+            docs.iter()
+                .all(|doc| definitions(doc, "acporter").is_empty())
+        );
     }
 
     #[test]

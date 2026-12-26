@@ -260,7 +260,10 @@ impl JsonlTalk {
     pub(super) fn finish(mut self, deadline: Instant) {
         drop(self.stdin.take());
         if let Some(mut child) = self.child.take() {
-            let _ = stop(&mut child, deadline.saturating_duration_since(Instant::now()));
+            let _ = stop(
+                &mut child,
+                deadline.saturating_duration_since(Instant::now()),
+            );
         }
     }
 }
@@ -347,7 +350,8 @@ pub(super) fn bridge_lists_tools(
                 let names: Vec<&str> = tools
                     .iter()
                     .filter_map(|item| {
-                        item.as_str().or_else(|| item.get("name").and_then(Value::as_str))
+                        item.as_str()
+                            .or_else(|| item.get("name").and_then(Value::as_str))
                     })
                     .collect();
                 expected.iter().all(|tool| names.contains(tool))
@@ -463,9 +467,7 @@ mod tests {
     ) -> (Registration, tempfile::TempDir) {
         let names = tools
             .iter()
-            .map(|tool| {
-                format!(r#"{{"name": "{tool}", "annotations": {{"readOnlyHint": true}}}}"#)
-            })
+            .map(|tool| format!(r#"{{"name": "{tool}", "annotations": {{"readOnlyHint": true}}}}"#))
             .collect::<Vec<_>>()
             .join(", ");
         fake_bridge_entries(name, subcommand, &names)
@@ -526,7 +528,13 @@ mod tests {
         let (registration, _dir) = fake_bridge(
             "acporter",
             "stdio-bridge",
-            &["acp_spawn", "acp_send", "acp_close", "acp_status", "acp_extra"],
+            &[
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_extra",
+            ],
         );
         assert!(bridge_lists_tools(&registration, Probe::Session).is_ok());
 
@@ -554,8 +562,7 @@ mod tests {
             &["acp_telemetry", "acp_history", "acp_events", "acp_spawn"][..],
             &["acp_telemetry", "acp_events"][..],
         ] {
-            let (registration, _dir) =
-                fake_bridge("acporter-telemetry", "telemetry-bridge", tools);
+            let (registration, _dir) = fake_bridge("acporter-telemetry", "telemetry-bridge", tools);
             assert!(matches!(
                 bridge_lists_tools(&registration, Probe::Telemetry),
                 Err(SetupError::Bridge {
@@ -615,7 +622,8 @@ mod tests {
             reply("1", "acporter-telemetry"),
             reply("2025-11-25", "acporter"),
             reply("2025-11-25", "other-telemetry"),
-            r#"{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}"#.to_owned(),
+            r#"{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25"}}"#
+                .to_owned(),
             r#"{"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "no"}}"#.to_owned(),
         ] {
             let (registration, _dir) =
@@ -644,7 +652,10 @@ mod tests {
         // without a result is not.
         let session_tools = r#"{"name": "acp_spawn", "annotations": {"readOnlyHint": true}}, {"name": "acp_send", "annotations": {"readOnlyHint": true}}, {"name": "acp_close", "annotations": {"readOnlyHint": true}}, {"name": "acp_status", "annotations": {"readOnlyHint": true}}"#;
         for (initialize, ok) in [
-            (r#"{"jsonrpc": "2.0", "id": 1, "result": {}}"#.to_owned(), true),
+            (
+                r#"{"jsonrpc": "2.0", "id": 1, "result": {}}"#.to_owned(),
+                true,
+            ),
             (reply("2025-03-26", "acporter"), true),
             (
                 r#"{"jsonrpc": "2.0", "id": 1, "error": {"code": -32600, "message": "no"}}"#

@@ -155,9 +155,7 @@ impl Host for Pi {
             .ok_or_else(|| reader("pi mcp list", "the output has no servers list".into()))?;
         let server = servers
             .iter()
-            .find(|server| {
-                server.get("name").and_then(Value::as_str) == Some(registration.name)
-            })
+            .find(|server| server.get("name").and_then(Value::as_str) == Some(registration.name))
             .ok_or_else(|| super::shadow("pi mcp list"))?;
         let enabled = server
             .get("enabled")
@@ -290,7 +288,11 @@ mod tests {
         let path = dir.path().to_path_buf();
         let registration = test_telemetry_registration();
         let classified = |text: &str| {
-            let host = host(env(&[("PI_CODING_AGENT_DIR", dir.path().to_str().unwrap())])).unwrap();
+            let host = host(env(&[(
+                "PI_CODING_AGENT_DIR",
+                dir.path().to_str().unwrap(),
+            )]))
+            .unwrap();
             host.classify(&snapshot(text), &registration)
         };
         assert_eq!(

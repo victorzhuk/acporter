@@ -240,7 +240,11 @@ fn events_request(args: &[&str]) -> Result<Request, (i32, String)> {
     {
         return failed();
     }
-    let numbered = |name: &str| given.number(name).map_err(|()| (2, help::usage_error(command)));
+    let numbered = |name: &str| {
+        given
+            .number(name)
+            .map_err(|()| (2, help::usage_error(command)))
+    };
     let from = numbered("--from")?;
     let to = numbered("--to")?;
     let limit = numbered("--limit")?;
@@ -713,7 +717,21 @@ mod tests {
         assert_eq!(
             request_of(
                 "history",
-                &["--all", "--source", "peer", "--agent", "a", "--controller", "c", "--from", "5", "--to", "6", "--limit", "7"]
+                &[
+                    "--all",
+                    "--source",
+                    "peer",
+                    "--agent",
+                    "a",
+                    "--controller",
+                    "c",
+                    "--from",
+                    "5",
+                    "--to",
+                    "6",
+                    "--limit",
+                    "7"
+                ]
             ),
             Request::AnalystHistory {
                 cwd: None,
@@ -750,8 +768,14 @@ mod tests {
 
     #[test]
     fn events_window_and_identity_rules_hold_offline() {
-        let request = request_of("events", &["--from", "1000", "--to", "2000", "--limit", "5"]);
-        let Request::Events { from, to, limit, .. } = request else {
+        let request = request_of(
+            "events",
+            &["--from", "1000", "--to", "2000", "--limit", "5"],
+        );
+        let Request::Events {
+            from, to, limit, ..
+        } = request
+        else {
             panic!("events expected");
         };
         assert_eq!((from, to, limit), (1000, Some(2000), 5));
@@ -774,16 +798,37 @@ mod tests {
             "events",
             &["--from", &now.saturating_add(3_600_000).to_string()],
         );
-        request_of("events", &["--to", &now.saturating_add(1_800_000).to_string()]);
+        request_of(
+            "events",
+            &["--to", &now.saturating_add(1_800_000).to_string()],
+        );
     }
 
     #[test]
     fn events_cursor_pages_carry_only_scope_and_filters() {
         let request = request_of(
             "events",
-            &["--cursor", "t1", "--instance", "i", "--worker", "1", "--kind", "k"],
+            &[
+                "--cursor",
+                "t1",
+                "--instance",
+                "i",
+                "--worker",
+                "1",
+                "--kind",
+                "k",
+            ],
         );
-        let Request::Events { from, to, limit, cursor, instance, worker, .. } = request else {
+        let Request::Events {
+            from,
+            to,
+            limit,
+            cursor,
+            instance,
+            worker,
+            ..
+        } = request
+        else {
             panic!("events expected");
         };
         assert_eq!((from, to, limit), (0, None, 0));
@@ -850,12 +895,18 @@ mod tests {
             events_text(&value),
             "7 2026-01-01T00:00:07Z turn_ended peer probe 1 end_turn instance=aaaa-bbbb\n8 5 capacity - - - - instance=-\nCoverage: gaps=1 lost=3 retainedFrom=45"
         );
-        assert_eq!(events_text(&json!({"events": []})), "No events in this window.");
+        assert_eq!(
+            events_text(&json!({"events": []})),
+            "No events in this window."
+        );
     }
 
     #[test]
     fn unexpected_shapes_keep_their_json() {
-        assert_eq!(telemetry_text(&json!({"unexpected": true})), "{\"unexpected\":true}");
+        assert_eq!(
+            telemetry_text(&json!({"unexpected": true})),
+            "{\"unexpected\":true}"
+        );
         assert_eq!(history_text(&json!({"rows": 5})), "{\"rows\":5}");
         assert_eq!(events_text(&json!(3)), "3");
     }

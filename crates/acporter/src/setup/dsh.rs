@@ -165,10 +165,7 @@ impl Dsh {
             if documents.inserted_id {
                 return Err(SetupError::Unrecognized {
                     source: self.destination.clone(),
-                    reason: format!(
-                        "a row with id mcp-{} already exists",
-                        registration.name
-                    ),
+                    reason: format!("a row with id mcp-{} already exists", registration.name),
                 });
             }
         }
@@ -552,7 +549,10 @@ mod tests {
         );
 
         // The session row is absent for the telemetry registration.
-        assert_eq!(classified(plain_row("/bin/acporter").as_str()), Ok(Classification::Absent));
+        assert_eq!(
+            classified(plain_row("/bin/acporter").as_str()),
+            Ok(Classification::Absent)
+        );
         assert_eq!(
             classified(&row),
             Ok(Classification::Present {
@@ -569,7 +569,10 @@ mod tests {
         let collision = "- insert:\n    - id: mcp-acporter-telemetry\n      name: '@deepseek-ai/other'\n      config: {}\n";
         match classified(collision) {
             Err(SetupError::Unrecognized { reason, .. }) => {
-                assert_eq!(reason, "a row with id mcp-acporter-telemetry already exists");
+                assert_eq!(
+                    reason,
+                    "a row with id mcp-acporter-telemetry already exists"
+                );
             }
             other => panic!("unexpected result {other:?}"),
         }

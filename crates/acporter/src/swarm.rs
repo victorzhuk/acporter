@@ -350,9 +350,7 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
             Ok(WatchEvent::ObserveEnded(conn)) if conn == conn_id => {
                 client = None;
             }
-            Ok(WatchEvent::Snapshot { conn, seq, value })
-                if conn == conn_id && seq >= min_gen =>
-            {
+            Ok(WatchEvent::Snapshot { conn, seq, value }) if conn == conn_id && seq >= min_gen => {
                 watcher.apply(&value);
                 in_flight = None;
                 next_reconcile = Instant::now() + IDLE_RECONCILE;
@@ -363,9 +361,7 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
                     }
                 }
             }
-            Ok(WatchEvent::SnapshotEnded { conn, seq })
-                if conn == conn_id && seq >= min_gen =>
-            {
+            Ok(WatchEvent::SnapshotEnded { conn, seq }) if conn == conn_id && seq >= min_gen => {
                 client = None;
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}

@@ -48,9 +48,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         let value = overlay
             .get(name.to_str().unwrap_or(""))
             .map(OsString::from)
-            .or_else(|| {
-                env::var_os(name).filter(|value| !value.as_encoded_bytes().is_empty())
-            });
+            .or_else(|| env::var_os(name).filter(|value| !value.as_encoded_bytes().is_empty()));
         if let Some(value) = value {
             command.env(name, value);
         }
@@ -169,7 +167,9 @@ fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
     let mut payload = vec![0u8; length];
     let mut filled = 0;
     while filled < length {
-        let read = pipe.read(&mut payload[filled..]).map_err(|_| unexpected_release())?;
+        let read = pipe
+            .read(&mut payload[filled..])
+            .map_err(|_| unexpected_release())?;
         if read == 0 {
             return Err(unexpected_release());
         }

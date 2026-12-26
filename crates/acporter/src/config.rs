@@ -153,17 +153,16 @@ fn effective(registry: &Registry, fleet: &Fleet) -> (usize, usize) {
                 })
         })
         .count();
-    let sources = registry.names().filter(|name| fleet.allows_source(name)).count();
+    let sources = registry
+        .names()
+        .filter(|name| fleet.allows_source(name))
+        .count();
     (agents, sources)
 }
 
 /// The agent table, then the fleet rows, the telemetry mode and the
 /// warnings; `Warnings: none` when there are no warnings.
-fn human(
-    registry: &Registry,
-    catalog: &Value,
-    warnings: &[String],
-) -> Result<(), (i32, String)> {
+fn human(registry: &Registry, catalog: &Value, warnings: &[String]) -> Result<(), (i32, String)> {
     let rows = std::iter::once(("default", &Fleet::DEFAULT)).chain(registry.fleets());
     let width = rows
         .map(|(name, _)| name.chars().count())

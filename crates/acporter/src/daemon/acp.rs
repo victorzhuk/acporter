@@ -14,9 +14,7 @@ use session::acp::{Decision, Permission, SessionStarted, TurnSink, Update};
 use session::manager::Manager;
 use session::observe::WorkerId;
 use session::registry::Registry;
-use session::supervisor::{
-    Config, Fault, Limits, Spawn, Status, Supervisor, Turn, TurnToken,
-};
+use session::supervisor::{Config, Fault, Limits, Spawn, Status, Supervisor, Turn, TurnToken};
 
 use crate::ipc;
 use crate::telemetry::Collector;
@@ -49,8 +47,8 @@ impl AcpBackend {
         search_path: OsString,
         collector: Arc<Collector>,
     ) -> Result<Self, (i32, String)> {
-        let manager =
-            Manager::connect(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
+        let manager = Manager::connect(|name| std::env::var_os(name))
+            .map_err(|error| (1, error.to_string()))?;
         let supervisor = Supervisor::start(
             manager,
             Config {

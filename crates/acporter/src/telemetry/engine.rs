@@ -1201,7 +1201,11 @@ mod tests {
                 engine.register_delivery_locked(&mut state, epoch, &frame);
             }
             assert_eq!(
-                state.refs.get(&seq).expect("the delivered reference").worker,
+                state
+                    .refs
+                    .get(&seq)
+                    .expect("the delivered reference")
+                    .worker,
                 None,
                 "only a positive observed worker id attributes: seq {seq}"
             );

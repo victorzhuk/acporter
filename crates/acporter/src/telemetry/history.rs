@@ -422,9 +422,10 @@ impl MinuteBody {
         if self.workers_closed > 0 {
             out.insert("workersClosed".into(), Value::from(self.workers_closed));
         }
-        if let Some(coverage) =
-            compact_named_counts(&["labels", "tools"], &[self.coverage_labels, self.coverage_tools])
-        {
+        if let Some(coverage) = compact_named_counts(
+            &["labels", "tools"],
+            &[self.coverage_labels, self.coverage_tools],
+        ) {
             out.insert("coverage".into(), coverage);
         }
         Value::Object(out)
@@ -476,17 +477,15 @@ impl MinuteBody {
         if object.get("v").and_then(Value::as_u64) != Some(VERSION) {
             return None;
         }
-        let label = |key: &str| {
-            object
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
+        let label = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
         let mut body = MinuteBody {
             source: label("source"),
             agent: label("agent"),
             controller: label("controller"),
-            overflow: object.get("overflow").and_then(Value::as_bool).unwrap_or(false),
+            overflow: object
+                .get("overflow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             turns: object.get("turns").and_then(Value::as_u64).unwrap_or(0),
             cold: object.get("cold").and_then(Hist::parse).unwrap_or_default(),
             first_answer: object
@@ -536,8 +535,14 @@ impl MinuteBody {
                 *slot = decisions.get(key).and_then(Value::as_u64).unwrap_or(0);
             }
         }
-        body.prompt_bytes = object.get("promptBytes").and_then(Value::as_u64).unwrap_or(0);
-        body.answer_bytes = object.get("answerBytes").and_then(Value::as_u64).unwrap_or(0);
+        body.prompt_bytes = object
+            .get("promptBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        body.answer_bytes = object
+            .get("answerBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         body.workers_started = object
             .get("workersStarted")
             .and_then(Value::as_u64)
@@ -1095,7 +1100,9 @@ impl Writer {
                 continue;
             }
             for hour in segment_hours(&root.join(partition_name(&partition))) {
-                let path = root.join(partition_name(&partition)).join(segment_name(hour));
+                let path = root
+                    .join(partition_name(&partition))
+                    .join(segment_name(hour));
                 if let Ok(meta) = fs::symlink_metadata(&path)
                     && meta.is_file()
                 {
@@ -1929,9 +1936,7 @@ impl Writer {
         let use_cache = daemon_scope
             && !filtered
             && daemon_ok
-            && self
-                .cache_complete_from
-                .is_some_and(|floor| stop >= floor);
+            && self.cache_complete_from.is_some_and(|floor| stop >= floor);
         let scopes = Scopes::load_range(
             &root,
             partition,
@@ -1962,7 +1967,10 @@ impl Writer {
                 resume.boundary_rev,
             )
         };
-        let span = resume.minute.checked_sub(stop).map_or(0, |d| (d as usize) + 1);
+        let span = resume
+            .minute
+            .checked_sub(stop)
+            .map_or(0, |d| (d as usize) + 1);
         let mut by_minute: Vec<Vec<usize>> = vec![Vec::new(); span];
         for (idx, entry) in eligible.iter().enumerate() {
             let m = entry.at / 60;
@@ -2354,7 +2362,14 @@ fn minute_row(
         return Row::Gap { minute, reason };
     }
     let now = now_minute();
-    let covered_since = daemon.starts.iter().next_back().copied().into_iter().chain(latest_start_minute).max();
+    let covered_since = daemon
+        .starts
+        .iter()
+        .next_back()
+        .copied()
+        .into_iter()
+        .chain(latest_start_minute)
+        .max();
     let covered = daemon.heartbeats.contains(&minute)
         || covered_since.is_some_and(|begin| minute >= begin && minute <= now);
     if covered {
@@ -2383,13 +2398,16 @@ fn finding_matches(
     if entry.rev.unwrap_or(0) > boundary_rev {
         return false;
     }
-    entry.finding.source.as_deref().is_none_or(|label| {
-        source.is_none_or(|value| safe_source(label) && label == value)
-    }) && entry
+    entry
         .finding
-        .agent
+        .source
         .as_deref()
-        .is_none_or(|label| agent.is_none_or(|value| label == value))
+        .is_none_or(|label| source.is_none_or(|value| safe_source(label) && label == value))
+        && entry
+            .finding
+            .agent
+            .as_deref()
+            .is_none_or(|label| agent.is_none_or(|value| label == value))
         && entry
             .finding
             .controller
@@ -2427,7 +2445,15 @@ fn collect_cached_findings(
             Partition::Workspace(key) => Some(key.clone()),
         };
         for entry in entries {
-            if finding_matches(entry, source, agent, controller, from_minute, to_minute, boundary_rev) {
+            if finding_matches(
+                entry,
+                source,
+                agent,
+                controller,
+                from_minute,
+                to_minute,
+                boundary_rev,
+            ) {
                 out.push(PageFinding {
                     finding: entry.finding.clone(),
                     at: entry.at,
@@ -2454,7 +2480,15 @@ fn range_findings(
     let mut out = Vec::new();
     for (workspace, data) in sources {
         for entry in &data.findings {
-            if !finding_matches(entry, source, agent, controller, from_minute, to_minute, boundary_rev) {
+            if !finding_matches(
+                entry,
+                source,
+                agent,
+                controller,
+                from_minute,
+                to_minute,
+                boundary_rev,
+            ) {
                 continue;
             }
             out.push(PageFinding {
@@ -2764,9 +2798,8 @@ fn scan_partition(
                         let minute = first / 60;
                         latest = Some(latest.map_or(minute, |seen: u64| seen.max(minute)));
                         if *partition == Partition::Daemon {
-                            *latest_start_minute = Some(
-                                latest_start_minute.map_or(minute, |seen| seen.max(minute)),
-                            );
+                            *latest_start_minute =
+                                Some(latest_start_minute.map_or(minute, |seen| seen.max(minute)));
                         }
                     }
                 }
@@ -3119,9 +3152,9 @@ fn parse_hist(r: &mut dyn json_de::FieldReader) -> Result<Hist, ()> {
     let outcome = r.map(&mut |key, inner| {
         match key {
             "bounds" => {
-                bounds_ok =
-                    inner.num_seq(json_de::NumSlice::F64(&mut bounds))? == Some(BOUNDS.len())
-                        && bounds == BOUNDS;
+                bounds_ok = inner.num_seq(json_de::NumSlice::F64(&mut bounds))?
+                    == Some(BOUNDS.len())
+                    && bounds == BOUNDS;
             }
             "buckets" => {
                 buckets_ok = inner.num_seq(json_de::NumSlice::U64(&mut buckets))? == Some(16);
@@ -3139,18 +3172,23 @@ fn parse_hist(r: &mut dyn json_de::FieldReader) -> Result<Hist, ()> {
         }
         Ok(())
     })?;
-    Ok(if outcome == MapOutcome::Object && bounds_ok && buckets_ok {
-        Hist {
-            buckets,
-            count,
-            sum_ms,
-        }
-    } else {
-        Hist::default()
-    })
+    Ok(
+        if outcome == MapOutcome::Object && bounds_ok && buckets_ok {
+            Hist {
+                buckets,
+                count,
+                sum_ms,
+            }
+        } else {
+            Hist::default()
+        },
+    )
 }
 
-fn parse_counts_map(r: &mut dyn json_de::FieldReader, ok: &mut bool) -> Result<BTreeMap<String, u64>, ()> {
+fn parse_counts_map(
+    r: &mut dyn json_de::FieldReader,
+    ok: &mut bool,
+) -> Result<BTreeMap<String, u64>, ()> {
     let mut out = BTreeMap::new();
     let outcome = r.map(&mut |k, inner| {
         match inner.scalar()?.as_u64() {
@@ -3167,7 +3205,11 @@ fn parse_counts_map(r: &mut dyn json_de::FieldReader, ok: &mut bool) -> Result<B
     Ok(out)
 }
 
-fn parse_fixed_counts(r: &mut dyn json_de::FieldReader, names: &[&str], out: &mut [u64]) -> Result<(), ()> {
+fn parse_fixed_counts(
+    r: &mut dyn json_de::FieldReader,
+    names: &[&str],
+    out: &mut [u64],
+) -> Result<(), ()> {
     let _ = r.map(&mut |k, inner| {
         if let Some(pos) = names.iter().position(|&n| n == k) {
             out[pos] = inner.scalar()?.as_u64().unwrap_or(0);
@@ -4725,10 +4767,7 @@ mod tests {
             decisions: [0, 1, 0, 0, 0],
             coverage_labels: 3,
             coverage_tools: 2,
-            tools: BTreeMap::from([
-                ("read.completed".into(), 2),
-                ("edit.failed".into(), 1),
-            ]),
+            tools: BTreeMap::from([("read.completed".into(), 2), ("edit.failed".into(), 1)]),
             ..MinuteBody::default()
         };
         left.merge(&right);
@@ -4816,7 +4855,10 @@ mod tests {
         assert_eq!(*source, None, "without a filter the labels stay null");
         assert_eq!(*agent, None);
         assert_eq!(*controller, None);
-        assert!(!*counters, "a merged row with a legacy record is unavailable");
+        assert!(
+            !*counters,
+            "a merged row with a legacy record is unavailable"
+        );
         assert_eq!(body.turns, 15, "all records merge without a filter");
         assert_eq!(body.coverage_labels, 4);
         let filtered = history
@@ -4945,15 +4987,18 @@ mod tests {
                 controller: Some("main".into()),
             })
             .unwrap();
-        assert_eq!(second.from, base, "page two covers the window below page one");
+        assert_eq!(
+            second.from, base,
+            "page two covers the window below page one"
+        );
         assert_eq!(second.rows.len(), 60);
     }
 }
 
 #[cfg(test)]
 mod properties {
-    use super::*;
     use super::tests::{drain, minute_record, minute_time, temp_history, uid_of};
+    use super::*;
     use ephyra::{Config, Source, check};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -5019,7 +5064,9 @@ mod properties {
         assert_eq!(json["workerRef"], json!({"instance": hex, "id": 3}));
         assert_eq!(Finding::parse(&json), Some(finding.clone()));
         let mut bare = json.clone();
-        bare.as_object_mut().expect("the record is an object").remove("workerRef");
+        bare.as_object_mut()
+            .expect("the record is an object")
+            .remove("workerRef");
         let mut unattributed = finding.clone();
         unattributed.worker_ref = None;
         assert_eq!(Finding::parse(&bare), Some(unattributed.clone()));
@@ -5130,7 +5177,11 @@ mod properties {
         while let Some(cursor) = token {
             let page = next_page(&history, cursor);
             if !page.findings.is_empty() {
-                assert_eq!(page.rows.len(), 1, "continuations repeat only the split row");
+                assert_eq!(
+                    page.rows.len(),
+                    1,
+                    "continuations repeat only the split row"
+                );
                 assert_eq!(minute_of(&page, 0), base);
             }
             assert!(accounted(&page) <= crate::ipc::page_budget());
@@ -5143,7 +5194,11 @@ mod properties {
             token = page.cursor;
         }
         seen.sort();
-        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5], "each finding appears exactly once");
+        assert_eq!(
+            seen,
+            vec![0, 1, 2, 3, 4, 5],
+            "each finding appears exactly once"
+        );
         assert!(pages >= 2, "the dense minute spanned {pages} pages");
     }
 
@@ -5154,7 +5209,12 @@ mod properties {
         for offset in 0..5u64 {
             for half in 0..2u64 {
                 let tag = (offset * 2 + half) as usize;
-                assert!(history.submit(dense_finding(base + offset, Partition::Daemon, tag, 60_000)));
+                assert!(history.submit(dense_finding(
+                    base + offset,
+                    Partition::Daemon,
+                    tag,
+                    60_000
+                )));
             }
         }
         drain(&history);
@@ -5169,9 +5229,15 @@ mod properties {
                 limit: None,
             })
             .unwrap();
-        let included: BTreeSet<u64> = first.rows.iter().map(|row| match row {
-            Row::Data { minute, .. } | Row::Zero { minute } | Row::Gap { minute, .. } => *minute,
-        }).collect();
+        let included: BTreeSet<u64> = first
+            .rows
+            .iter()
+            .map(|row| match row {
+                Row::Data { minute, .. } | Row::Zero { minute } | Row::Gap { minute, .. } => {
+                    *minute
+                }
+            })
+            .collect();
         assert_eq!(first.rows.len(), included.len());
         for entry in &first.findings {
             assert!(
@@ -5179,7 +5245,10 @@ mod properties {
                 "a page never carries findings of a minute its rows omit"
             );
         }
-        assert!(first.findings.len() < 10, "the window shrinks, not truncates");
+        assert!(
+            first.findings.len() < 10,
+            "the window shrinks, not truncates"
+        );
         assert!(accounted(&first) <= crate::ipc::page_budget());
         let mut seen: Vec<i64> = first
             .findings
@@ -5194,7 +5263,10 @@ mod properties {
             for row in &page.rows {
                 match row {
                     Row::Data { minute, .. } | Row::Zero { minute } | Row::Gap { minute, .. } => {
-                        assert!(minutes.insert(*minute), "no minute repeats across the chain");
+                        assert!(
+                            minutes.insert(*minute),
+                            "no minute repeats across the chain"
+                        );
                     }
                 }
             }
@@ -5207,7 +5279,11 @@ mod properties {
             token = page.cursor;
         }
         seen.sort();
-        assert_eq!(seen, (0..10).collect::<Vec<i64>>(), "complete unique coverage");
+        assert_eq!(
+            seen,
+            (0..10).collect::<Vec<i64>>(),
+            "complete unique coverage"
+        );
         assert_eq!(minutes.len(), 5, "the frozen window stays complete");
     }
 
@@ -5452,11 +5528,7 @@ mod properties {
     fn unfiltered_daemon_pages_count_the_heartbeat_once() {
         let (_dir, history) = temp_history();
         let base = now_minute() - 30;
-        assert!(history.submit(minute_record(
-            base,
-            Partition::Workspace("k".into()),
-            2
-        )));
+        assert!(history.submit(minute_record(base, Partition::Workspace("k".into()), 2)));
         // The heartbeat already sums the workspace bucket.
         assert!(history.submit(heartbeat_record(base, 3)));
         drain(&history);
@@ -5497,11 +5569,7 @@ mod properties {
                 ..MinuteBody::default()
             }),
         }));
-        assert!(history.submit(minute_record(
-            base,
-            Partition::Workspace("k".into()),
-            2
-        )));
+        assert!(history.submit(minute_record(base, Partition::Workspace("k".into()), 2)));
         assert!(history.submit(Record::Minute {
             minute: base,
             partition: Partition::Workspace("k".into()),
@@ -5718,7 +5786,10 @@ mod properties {
         let idle_json: Value = serde_json::from_str(&idle.to_record_json().to_string()).unwrap();
         assert!(idle_json.get("overflow").is_some());
         assert_eq!(MinuteBody::parse(&idle_json), Some(idle.clone()));
-        assert_eq!(parse_minute_body_str(&idle.to_record_json().to_string()), Some((idle.clone(), true)));
+        assert_eq!(
+            parse_minute_body_str(&idle.to_record_json().to_string()),
+            Some((idle.clone(), true))
+        );
 
         let mut populated_hist = Hist::default();
         populated_hist.buckets[2] = 3;
@@ -5729,7 +5800,10 @@ mod properties {
             MinuteBody {
                 traffic: TrafficBody {
                     ipc: LinkTraffic {
-                        inbound: Dir { bytes: 120, frames: 2 },
+                        inbound: Dir {
+                            bytes: 120,
+                            frames: 2,
+                        },
                         outbound: Dir::default(),
                     },
                     acp: LinkTraffic::default(),
@@ -5826,7 +5900,13 @@ mod properties {
             )
             .expect("page loads");
         assert!(
-            matches!(&page.rows[0], Row::Gap { reason: "offline", .. }),
+            matches!(
+                &page.rows[0],
+                Row::Gap {
+                    reason: "offline",
+                    ..
+                }
+            ),
             "multi-hour gap starting before window must classify overlapping minute: {:?}",
             page.rows
         );
@@ -5950,7 +6030,11 @@ mod properties {
         let root = dir.path().join("telemetry");
         let uid = uid_of(dir.path());
         let daemon_dir = root.join("daemon");
-        let ws_dirs = [root.join("w-aaaa"), root.join("w-bbbb"), root.join("w-cccc")];
+        let ws_dirs = [
+            root.join("w-aaaa"),
+            root.join("w-bbbb"),
+            root.join("w-cccc"),
+        ];
         fs::create_dir_all(&daemon_dir).unwrap();
         fs::set_permissions(&daemon_dir, fs::Permissions::from_mode(0o700)).unwrap();
         for ws in &ws_dirs {
@@ -6009,7 +6093,10 @@ mod properties {
             page.rows.len()
         );
         assert_eq!(page.rows.len(), 60);
-        assert!(elapsed_ms < 50.0, "60m history took {elapsed_ms:.2} ms >= 50 ms");
+        assert!(
+            elapsed_ms < 50.0,
+            "60m history took {elapsed_ms:.2} ms >= 50 ms"
+        );
         assert!(
             vm_hwm_kb < 20_480,
             "60m history peak RSS {vm_hwm_kb} KiB >= 20480 KiB"
