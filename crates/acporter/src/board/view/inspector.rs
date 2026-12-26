@@ -4,7 +4,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     text::Line,
-    widgets::{Block, Paragraph, Wrap},
+    widgets::{Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 
 use crate::{
@@ -15,23 +15,91 @@ use crate::{
     telemetry::rfc3339,
 };
 
-use super::format::{
-    age_ms, bytes, cpu_util, field, hhmmss, last_turn_text, read_only_text, resource_field,
-    worker_state,
+use super::{
+    format::{
+        age_ms, bytes, cpu_util, field, hhmmss, last_turn_text, read_only_text, resource_field,
+        worker_state,
+    },
+    layout::{min_width, wrapped_line_count},
 };
+
+fn inspector_layout_metrics(
+    model: &Model,
+    area: Rect,
+    lines: &[Line<'_>],
+    overlay: bool,
+) -> (Rect, bool, Rect, usize, usize, u16) {
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let viewport = usize::from(inner.height);
+    let total_plain = wrapped_line_count(lines, usize::from(inner.width));
+    let overflow = viewport > 0 && total_plain > viewport;
+    let show_bar = overflow
+        && ((!overlay && area.width >= 34) || area.width > min_width(model.all))
+        && inner.width > 1;
+    let content_area = if show_bar {
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let total = wrapped_line_count(lines, usize::from(content_area.width));
+    let max_scroll = u16::try_from(total.saturating_sub(viewport)).unwrap_or(u16::MAX);
+    (inner, show_bar, content_area, viewport, total, max_scroll)
+}
+
+pub(in crate::board) fn inspector_max_scroll(
+    model: &Model,
+    area: Rect,
+    lines: &[Line<'_>],
+    overlay: bool,
+) -> u16 {
+    inspector_layout_metrics(model, area, lines, overlay).5
+}
 
 pub(super) fn render_inspector(
     model: &Model,
     frame: &mut Frame,
     area: Rect,
     labels: &BTreeMap<String, String>,
+    overlay: bool,
 ) {
-    let (title, lines) = inspector_content(model, labels);
+    let (mut title, lines) = inspector_content(model, labels);
+    let (inner, show_bar, content_area, viewport, total, max_scroll) =
+        inspector_layout_metrics(model, area, &lines, overlay);
+    let scroll = model.main.inspector.scroll.min(max_scroll);
+    if viewport > 0 && total > viewport {
+        title.push_str(&format!("  {}/{}", usize::from(scroll) + 1, total));
+    }
+    let block = Block::bordered()
+        .title(title)
+        .title_style(model.theme.pane_title(overlay))
+        .border_style(model.theme.pane_border(overlay));
+    frame.render_widget(block, area);
     let paragraph = Paragraph::new(lines)
-        .block(Block::bordered().title(title))
         .wrap(Wrap { trim: false })
-        .scroll((model.main.inspector.scroll, 0));
-    frame.render_widget(paragraph, area);
+        .scroll((scroll, 0));
+    frame.render_widget(paragraph, content_area);
+    if show_bar {
+        let bar_area = Rect {
+            x: inner.right() - 1,
+            width: 1,
+            ..inner
+        };
+        let mut state = ScrollbarState::new(total)
+            .position(usize::from(scroll))
+            .viewport_content_length(viewport);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .thumb_style(model.theme.scrollbar_thumb())
+            .track_style(model.theme.scrollbar_track());
+        frame.render_stateful_widget(scrollbar, bar_area, &mut state);
+    }
 }
 
 /// The inspector body: the focused worker or finding, or a neutral

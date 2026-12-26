@@ -8,8 +8,6 @@ use super::super::data::WorkerRow;
 
 pub(in crate::board) const TREND_LABEL_WIDTH: usize = 8;
 pub(in crate::board) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-pub(in crate::board) const FOOTER_MAIN: &str =
-    "up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h history  q quit";
 
 pub(in crate::board) fn worker_state(row: &WorkerRow) -> String {
     if row.wait_ms.is_some() {
@@ -105,9 +103,4 @@ pub(in crate::board) fn last_turn_text(value: Option<Option<u64>>) -> String {
 /// one-line footer with or without the inspector pane.
 pub(in crate::board) fn note_text(note: &(u64, String)) -> String {
     format!("w{} {}", note.0, note.1)
-}
-
-pub(in crate::board) fn history_footer(all: bool) -> String {
-    let workspace = if all { "w workspace  " } else { "" };
-    format!("PgUp older  PgDown newest  {workspace}s source  Esc back  q quit")
 }

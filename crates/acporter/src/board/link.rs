@@ -1,5 +1,7 @@
 use std::{
     path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -48,6 +50,8 @@ fn history_selector(model: &Model, cwd: Option<&str>) -> (Option<String>, Option
 pub(super) struct Link {
     client: Option<Client>,
     socket: PathBuf,
+    connect_attempt: u64,
+    connecting: Option<Receiver<(u64, Result<Client, String>)>>,
     snapshot: Option<(Op, Instant)>,
     feed: Option<Op>,
     feed_generation: u64,
@@ -68,6 +72,8 @@ impl Link {
         Self {
             client: None,
             socket,
+            connect_attempt: 0,
+            connecting: None,
             snapshot: None,
             feed: None,
             feed_generation: 0,
@@ -78,23 +84,56 @@ impl Link {
     }
 
     pub(super) fn has_in_flight(&self) -> bool {
-        self.snapshot.is_some()
+        self.connecting.is_some()
+            || self.snapshot.is_some()
             || self.feed.is_some()
             || self.page.is_some()
             || self.control.is_some()
     }
 
     pub(super) fn connect(&mut self, model: &mut Model, now: Instant) {
-        match Client::connect(&self.socket, CONNECT) {
+        if self.connecting.is_some() {
+            return;
+        }
+        self.connect_attempt = self.connect_attempt.wrapping_add(1);
+        let attempt = self.connect_attempt;
+        let socket = self.socket.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        model.connection.pending_connect = true;
+        match thread::Builder::new().spawn(move || {
+            let result = Client::connect_bounded(&socket, Instant::now() + CONNECT)
+                .map_err(|error| error.to_string());
+            let _ = tx.send((attempt, result));
+        }) {
+            Ok(_) => self.connecting = Some(rx),
+            Err(error) => {
+                self.accept_connect_result(model, attempt, Err(error.to_string()), now);
+            }
+        }
+    }
+
+    fn accept_connect_result(
+        &mut self,
+        model: &mut Model,
+        attempt: u64,
+        result: Result<Client, String>,
+        now: Instant,
+    ) -> bool {
+        if attempt != self.connect_attempt {
+            return false;
+        }
+        match result {
             Ok(client) => {
                 model.control.available = client.worker_control();
                 self.client = Some(client);
                 self.snapshot = None;
+                self.feed = None;
                 self.page = None;
                 model.connected(now);
             }
-            Err(error) => model.connect_failed(error.to_string(), now),
+            Err(error) => model.connect_failed(error, now),
         }
+        true
     }
 
     pub(super) fn send(
@@ -224,6 +263,24 @@ impl Link {
     /// block a fresh one.
     pub(super) fn drain(&mut self, model: &mut Model, now: Instant) -> bool {
         let mut changed = false;
+        if let Some(rx) = self.connecting.take() {
+            match rx.try_recv() {
+                Ok((attempt, result)) => {
+                    if self.accept_connect_result(model, attempt, result, now) {
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) => self.connecting = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    changed |= self.accept_connect_result(
+                        model,
+                        self.connect_attempt,
+                        Err("connection attempt ended unexpectedly".to_owned()),
+                        now,
+                    );
+                }
+            }
+        }
         if let Some((op, deadline)) = self.snapshot.take() {
             if now >= deadline {
                 model.connection.pending_snapshot = false;
@@ -493,6 +550,12 @@ mod tests {
         let mut model = Model::new(false);
         let now = Instant::now();
         link.connect(&mut model, now);
+        let deadline = Instant::now() + CONNECT;
+        while model.connection.pending_connect && Instant::now() < deadline {
+            link.drain(&mut model, now);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(model.connection.connected, "async connect finishes");
         let (stream, mut reader) = peer.join().unwrap();
         let mut request_id = |op: &str| {
             let frame = reader.read_frame().unwrap().unwrap();
@@ -574,5 +637,51 @@ mod tests {
         assert!(cont_val.get("to").is_none());
         assert!(cont_val.get("limit").is_none());
         assert!(crate::ipc::parse(&cont_val).is_ok());
+    }
+
+    #[test]
+    fn stale_connect_result_is_ignored_and_only_one_attempt_runs() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stalled.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut link = Link::new(socket);
+        let mut model = Model::new(false);
+        let now = Instant::now();
+
+        link.connect(&mut model, now);
+        let first_attempt = link.connect_attempt;
+        assert!(link.has_in_flight());
+        assert!(model.connection.pending_connect);
+        assert!(model.due_requests(now + Duration::from_secs(10)).is_empty());
+
+        link.connect(&mut model, now);
+        assert_eq!(link.connect_attempt, first_attempt);
+
+        assert!(!link.accept_connect_result(
+            &mut model,
+            first_attempt.wrapping_sub(1),
+            Err("stale error".to_owned()),
+            now,
+        ));
+        assert!(model.connection.pending_connect);
+        assert_eq!(model.connection.connect_error, None);
+        assert!(!model.connection.connected);
+
+        let (_stream, _) = listener.accept().unwrap();
+        let mut completed = false;
+        let deadline = Instant::now() + CONNECT + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if link.drain(&mut model, now) {
+                completed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(completed, "stalled handshake terminates at CONNECT");
+        assert!(!model.connection.pending_connect);
+        assert!(!model.connection.connected);
+        assert!(model.connection.connect_error.is_some());
     }
 }

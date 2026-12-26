@@ -1,4 +1,5 @@
 pub(super) mod format;
+pub(super) mod help;
 pub(super) mod history;
 pub(super) mod inspector;
 pub(super) mod layout;
@@ -8,6 +9,7 @@ use ratatui::{Frame, layout::Alignment, widgets::Paragraph};
 
 use super::model::{Model, View};
 
+use help::render_help;
 use history::render_history;
 use layout::{MIN_HEIGHT, MIN_WIDTH, MIN_WIDTH_ALL};
 use main::render_main;
@@ -21,6 +23,10 @@ pub(super) fn render(model: &Model, frame: &mut Frame) {
             area.width, area.height,
         );
         frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), area);
+        return;
+    }
+    if model.help.open {
+        render_help(model, frame, area);
         return;
     }
     match model.view {
@@ -46,12 +52,13 @@ mod tests {
         data::{Page, TrendRow, TrendState, parse_finding},
         model::{
             Action, Demand, FindingsState, Focus, HeaderSelection, InspectorLayout, MainLine,
-            PageDemand, SourceFilter, StateFilter, WorkspaceFilter,
+            MainSort, PageDemand, SourceFilter, StateFilter, WorkspaceFilter,
         },
         tests::{
             binding, ctrl, f8, grouped, grouped_model, key, line_names, model_with_f8, page_value,
             visible_ids, worker, worker_of_controller,
         },
+        theme::Theme,
     };
 
     /// Renders the model into its screen text, trailing blanks trimmed.
@@ -651,7 +658,10 @@ mod tests {
             Some((binding(&model, 7), Demand::Interrupt(7)))
         );
         model.handle(key(KeyCode::Char('m')));
-        assert_eq!(model.control.input, Some(String::new()));
+        assert_eq!(
+            model.control.input.as_ref().map(|editor| editor.text()),
+            Some("")
+        );
         for c in "notify".chars() {
             model.handle(key(KeyCode::Char(c)));
         }
@@ -1199,7 +1209,8 @@ mod tests {
         let view = usize::from(
             model
                 .main_layout()
-                .map_or(0, |layout| layout.inspector_inner_height),
+                .and_then(|layout| layout.inspector)
+                .map_or(0, |rect| rect.height.saturating_sub(2)),
         )
         .max(1);
         let max = u16::try_from(lines.len().saturating_sub(view)).unwrap_or(u16::MAX);
@@ -1810,6 +1821,69 @@ mod tests {
         snap
     }
 
+    fn with_focus_border(
+        y_top: u16,
+        y_bottom: u16,
+        x0: u16,
+        x1: u16,
+        title_len: u16,
+        inner: &[StyleRun],
+    ) -> Vec<StyleRun> {
+        let mut out = Vec::new();
+        for run in inner {
+            if run.0 < y_top {
+                out.push(*run);
+            }
+        }
+        out.push((
+            y_top,
+            x0,
+            x0 + 1,
+            Color::Cyan,
+            Color::Reset,
+            Modifier::empty(),
+        ));
+        out.push((
+            y_top,
+            x0 + 1,
+            x0 + 1 + title_len,
+            Color::Cyan,
+            Color::Reset,
+            Modifier::BOLD,
+        ));
+        out.push((
+            y_top,
+            x0 + 1 + title_len,
+            x1,
+            Color::Cyan,
+            Color::Reset,
+            Modifier::empty(),
+        ));
+        for y in (y_top + 1)..y_bottom {
+            out.push((y, x0, x0 + 1, Color::Cyan, Color::Reset, Modifier::empty()));
+            for run in inner {
+                if run.0 == y {
+                    out.push(*run);
+                }
+            }
+            out.push((y, x1 - 1, x1, Color::Cyan, Color::Reset, Modifier::empty()));
+        }
+        out.push((
+            y_bottom,
+            x0,
+            x1,
+            Color::Cyan,
+            Color::Reset,
+            Modifier::empty(),
+        ));
+        for run in inner {
+            if run.0 > y_bottom {
+                out.push(*run);
+            }
+        }
+        out
+    }
+
     #[test]
     fn baseline_buffers_match_main_inspector_history_disconnected_and_minimum_sizes() {
         let (mut m, now) = model_with_f8();
@@ -1825,7 +1899,7 @@ mod tests {
             r#"acporter board  own/proj  connected  sample 1s
 workers 3  waiting 1  busy 1  starting 1  turns 12  turns/min --  slots 3/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers───────────────────────────────────────────────────────────────┐┌Worker 7──────────────────────────────────────┐
+┌Workers  waiting 1────────────────────────────────────────────────────┐┌Worker 7──────────────────────────────────────┐
 │ID          SOURCE     STATE       WAIT       ROLE        MODEL       ││agent -                                       │
 │3           pi         busy        -          -           -           ││role -                                        │
 │>7          codex      waiting     1m20s      -           -           ││model -                                       │
@@ -1861,15 +1935,22 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                      ││                                              │
 │                                                                      ││                                              │
 └──────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────┘
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h histo"#,
-            &[
-                (5, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 24, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 24, 34, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 34, 71, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (7, 24, 34, Color::Cyan, Color::Reset, Modifier::empty()),
-                (35, 1, 71, Color::Yellow, Color::Reset, Modifier::empty()),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  s src  f state  ? help"#,
+            &with_focus_border(
+                3,
+                33,
+                0,
+                72,
+                18,
+                &[
+                    (5, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 24, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 24, 34, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 34, 71, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (7, 24, 34, Color::Cyan, Color::Reset, Modifier::empty()),
+                    (35, 1, 71, Color::Yellow, Color::Reset, Modifier::empty()),
+                ],
+            ),
         );
 
         let mut m = grouped_model();
@@ -1918,14 +1999,21 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                      ││                                              │
 └──────────────────────────────────────────────────────────────────────┘│                                              │
 findings loading                                                        └──────────────────────────────────────────────┘
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h histo"#,
-            &[
-                (5, 1, 71, Color::Reset, Color::Reset, Modifier::BOLD),
-                (6, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
-                (7, 1, 71, Color::Reset, Color::Reset, Modifier::BOLD),
-                (8, 1, 71, Color::Reset, Color::Reset, Modifier::BOLD),
-                (9, 24, 34, Color::Cyan, Color::Reset, Modifier::empty()),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  z fold  s src  ? help"#,
+            &with_focus_border(
+                3,
+                37,
+                0,
+                72,
+                7,
+                &[
+                    (5, 1, 71, Color::Reset, Color::Reset, Modifier::BOLD),
+                    (6, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
+                    (7, 1, 71, Color::Reset, Color::Reset, Modifier::BOLD),
+                    (8, 1, 71, Color::Reset, Color::Reset, Modifier::BOLD),
+                    (9, 24, 34, Color::Cyan, Color::Reset, Modifier::empty()),
+                ],
+            ),
         );
 
         let (mut m, _) = model_with_f8();
@@ -1943,7 +2031,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  own/proj  connected  sample 1s
 workers 3  waiting 1  busy 1  starting 1  turns 12  turns/min --  slots 3/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ID        SOURCE    STATE      WAIT     ROLE        MODEL         TURN      LAST     OUTCOME       CPU       MEM      │
 │3         pi        busy       -        -           -             1m20s     5s       end_turn      12.0%     1.0MiB   │
 │>7        codex     waiting    1m20s    -           -             1m35s     1m30s    -             n/a       n/a      │
@@ -1972,22 +2060,46 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                                      │
 │                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌Worker 7──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│agent -                                                                                                               │
-│role -                                                                                                                │
-│model -                                                                                                               │
-│provider -                                                                                                            │
-│effort -                                                                                                              │
+┌Worker 7  1/24────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│agent -                                                                                                              ▲│
+│role -                                                                                                               █│
+│model -                                                                                                              ║│
+│provider -                                                                                                           ║│
+│effort -                                                                                                             ▼│
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h histo"#,
-            &[
-                (5, 21, 30, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 21, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 21, 30, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 30, 119, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (7, 21, 30, Color::Cyan, Color::Reset, Modifier::empty()),
-                (28, 1, 119, Color::Yellow, Color::Reset, Modifier::empty()),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Tab switch  Enter open/fold  ↑/↓ move  ? help"#,
+            &with_focus_border(
+                3,
+                26,
+                0,
+                120,
+                18,
+                &[
+                    (5, 21, 30, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 21, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 21, 30, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 30, 119, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (7, 21, 30, Color::Cyan, Color::Reset, Modifier::empty()),
+                    (28, 1, 119, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (34, 118, 119, Color::Cyan, Color::Reset, Modifier::empty()),
+                    (
+                        35,
+                        118,
+                        119,
+                        Color::DarkGray,
+                        Color::Reset,
+                        Modifier::empty(),
+                    ),
+                    (
+                        36,
+                        118,
+                        119,
+                        Color::DarkGray,
+                        Color::Reset,
+                        Modifier::empty(),
+                    ),
+                ],
+            ),
         );
 
         let (mut m, _) = model_with_f8();
@@ -2002,14 +2114,14 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  own/proj  connected  sample 1s
 workers 3  waiting 1  busy 1  starting 1  turn
 IPC in 507B  out 538B    ACP in 1.5KiB  out 61
-┌Worker 7────────────────────────────────────┐
+┌Worker 7  1/24──────────────────────────────┐
 │agent -                                     │
 │role -                                      │
 │model -                                     │
 │provider -                                  │
 └────────────────────────────────────────────┘
-sort id  control unavailable: upgrade the daem"#,
-            &[],
+sort id  Esc close  / filter  ↑/↓ move  ? help"#,
+            &with_focus_border(3, 8, 0, 46, 14, &[]),
         );
 
         let mut m = Model::new(false);
@@ -2062,17 +2174,17 @@ sort id  control unavailable: upgrade the daem"#,
             12,
             r#"┌History  -  all sources  10:00..11:00 UTC  newest─────────────────────────────┐
 │History page 09:00..10:00 UTC unavailable (expired_cursor); showing the newest│
-│turns   ▄▂░░·█                                                                │
-│ipc in  ▂▄░░·█                                                                │
-│ipc out ▂▄░░·█                                                                │
-│acp in  ▂▄░░·█                                                                │
-│acp out ▂▄░░·█                                                                │
+│turns   ▄▂░░·█  peak 5/m  last 5/m                                            │
+│ipc in  ▂▄░░·█  peak 8B  last 8B                                              │
+│ipc out ▂▄░░·█  peak 8B  last 8B                                              │
+│acp in  ▂▄░░·█  peak 8B  last 8B                                              │
+│acp out ▂▄░░·█  peak 8B  last 8B                                              │
 │zero ·   unavailable ░ (2 min)   max turns 5   max bytes 8B                   │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-PgUp older  PgDown newest  s source  Esc back  q quit"#,
-            &[],
+PgDn/→ newest  s src  h refresh  Esc back  q quit  ? help"#,
+            &with_focus_border(0, 10, 0, 80, 49, &[]),
         );
 
         let (mut m, now_disc) = model_with_f8();
@@ -2085,7 +2197,7 @@ PgUp older  PgDown newest  s source  Esc back  q quit"#,
             r#"acporter board  own/proj  disconnected  sample 1s  stale 5s
 workers 3  waiting 1  busy 1  starting 1  turns 12  turns/min --  slots 3/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers (stale 5s)────────────────────────────────────────────────────┐┌Worker 7──────────────────────────────────────┐
+┌Workers (stale 5s)  waiting 1─────────────────────────────────────────┐┌Worker 7──────────────────────────────────────┐
 │ID          SOURCE     STATE       WAIT       ROLE        MODEL       ││agent -                                       │
 │3           pi         busy        -          -           -           ││role -                                        │
 │>7          codex      waiting     1m20s      -           -           ││model -                                       │
@@ -2121,15 +2233,23 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                      ││                                              │
 └──────────────────────────────────────────────────────────────────────┘│                                              │
 findings loading                                                        └──────────────────────────────────────────────┘
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h histo"#,
-            &[
-                (0, 24, 38, Color::Red, Color::Reset, Modifier::empty()),
-                (5, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 24, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 24, 34, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 34, 71, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (7, 24, 34, Color::Cyan, Color::Reset, Modifier::empty()),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  s src  f state  ? help"#,
+            &with_focus_border(
+                3,
+                37,
+                0,
+                72,
+                29,
+                &[
+                    (0, 24, 38, Color::Red, Color::Reset, Modifier::empty()),
+                    (0, 49, 59, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (5, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 24, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 24, 34, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 34, 71, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (7, 24, 34, Color::Cyan, Color::Reset, Modifier::empty()),
+                ],
+            ),
         );
 
         let (mut m, _) = model_with_f8();
@@ -2145,20 +2265,27 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  own/proj  connected  sample 1s
 workers 3  waiting 1  busy 1  starting 1  turn
 IPC in 507B  out 538B    ACP in 1.5KiB  out 61
-┌Workers─────────────────────────────────────┐
+┌Workers  waiting 1  2/3─────────────────────┐
 │ID          SOURCE     STATE       WAIT     │
 │3           pi         busy        -        │
 │>7          codex      waiting     1m20s    │
 └────────────────────────────────────────────┘
 >10:00:00  warning  runtime  rule_a  codex
-sort id  control unavailable: upgrade the daem"#,
-            &[
-                (5, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 24, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 24, 34, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 34, 45, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (8, 0, 42, Color::Yellow, Color::Reset, Modifier::empty()),
-            ],
+sort id  / filter  n waiting  ↑/↓ move  ? help"#,
+            &with_focus_border(
+                3,
+                7,
+                0,
+                46,
+                23,
+                &[
+                    (5, 24, 34, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 24, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 24, 34, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 34, 45, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (8, 0, 42, Color::Yellow, Color::Reset, Modifier::empty()),
+                ],
+            ),
         );
 
         let mut m = Model::new(true);
@@ -2182,20 +2309,27 @@ sort id  control unavailable: upgrade the daem"#,
             r#"acporter board  all workspaces (1)  connected  sampl
 workers 3  waiting 1  busy 1  starting 1  turns 12
 IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
-┌Workers───────────────────────────────────────────┐
+┌Workers  waiting 1  2/3───────────────────────────┐
 │ID      WORKSPACE     SOURCE    STATE      WAIT   │
 │3       own/proj      pi        busy       -      │
 │>7      own/proj      codex     waiting    1m20s  │
 └──────────────────────────────────────────────────┘
 >10:00:00  warning  runtime  rule_a  codex
-sort id  control unavailable: upgrade the daemon  up"#,
-            &[
-                (5, 33, 42, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 33, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 33, 42, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 42, 51, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (8, 0, 42, Color::Yellow, Color::Reset, Modifier::empty()),
-            ],
+sort id  / filter  n waiting  ↑/↓ move  w ws  ? help"#,
+            &with_focus_border(
+                3,
+                7,
+                0,
+                52,
+                23,
+                &[
+                    (5, 33, 42, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 33, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 33, 42, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 42, 51, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (8, 0, 42, Color::Yellow, Color::Reset, Modifier::empty()),
+                ],
+            ),
         );
     }
 
@@ -2215,7 +2349,7 @@ sort id  control unavailable: upgrade the daemon  up"#,
             r#"acporter board  own/proj  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slo
 IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
-┌Workers────────────────────────────────────────────────┐
+┌Workers  waiting 1─────────────────────────────────────┐
 │ID            SOURCE         STATE         WAIT        │
 │3             pi             busy          -           │
 │>7            codex          waiting       1m20s       │
@@ -2223,13 +2357,20 @@ IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
 │                                                       │
 └───────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down"#,
-            &[
-                (5, 30, 42, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 30, 42, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 42, 56, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                57,
+                18,
+                &[
+                    (5, 30, 42, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 30, 42, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 42, 56, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &ws,
@@ -2238,7 +2379,7 @@ sort id  control unavailable: upgrade the daemon  up/down"#,
             r#"acporter board  own/proj  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slot
 IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
-┌Workers─────────────────────────────────────────────────┐
+┌Workers  waiting 1──────────────────────────────────────┐
 │ID     SOURCE    STATE      WAIT     ROLE      MODEL    │
 │3      pi        busy       -        coder     glm-5    │
 │>7     codex     waiting    1m20s    reviewer  sol-6    │
@@ -2246,13 +2387,20 @@ IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
 │                                                        │
 └────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down"#,
-            &[
-                (5, 18, 27, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 18, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 18, 27, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 27, 57, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                58,
+                18,
+                &[
+                    (5, 18, 27, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 18, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 18, 27, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 27, 57, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &ws,
@@ -2261,7 +2409,7 @@ sort id  control unavailable: upgrade the daemon  up/down"#,
             r#"acporter board  own/proj  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers──────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1───────────────────────────────────────────────────────────────────┐
 │ID             SOURCE        STATE          WAIT          ROLE           MODEL       │
 │3              pi            busy           -             coder          glm-5       │
 │>7             codex         waiting        1m20s         reviewer       sol-6       │
@@ -2269,13 +2417,20 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                     │
 └─────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/"#,
-            &[
-                (5, 30, 43, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 30, 43, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 43, 86, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  ↑/↓ move  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                87,
+                18,
+                &[
+                    (5, 30, 43, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 30, 43, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 43, 86, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &ws,
@@ -2284,7 +2439,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  own/proj  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers───────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1────────────────────────────────────────────────────────────────────┐
 │ID     SOURCE    STATE      WAIT     ROLE       MODEL      TURN     LAST     OUTCOME  │
 │3      pi        busy       -        coder      glm-5      1m20s    5s       cancelled│
 │>7     codex     waiting    1m20s    reviewer   sol-6      1m35s    1m30s    timeout  │
@@ -2292,15 +2447,22 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/f"#,
-            &[
-                (5, 18, 27, Color::Green, Color::Reset, Modifier::empty()),
-                (5, 78, 87, Color::Yellow, Color::Reset, Modifier::empty()),
-                (6, 1, 18, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 18, 27, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 27, 78, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 78, 87, Color::Red, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  ↑/↓ move  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                88,
+                18,
+                &[
+                    (5, 18, 27, Color::Green, Color::Reset, Modifier::empty()),
+                    (5, 78, 87, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (6, 1, 18, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 18, 27, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 27, 78, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 78, 87, Color::Red, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &ws,
@@ -2309,7 +2471,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  own/proj  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers─────────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1──────────────────────────────────────────────────────────────────────────────────────┐
 │ID         SOURCE     STATE      WAIT       ROLE        MODEL         TURN       LAST       OUTCOME     │
 │3          pi         busy       -          coder       glm-5         1m20s      5s         cancelled   │
 │>7         codex      waiting    1m20s      reviewer    sol-6         1m35s      1m30s      timeout     │
@@ -2317,15 +2479,22 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                        │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fol"#,
-            &[
-                (5, 23, 32, Color::Green, Color::Reset, Modifier::empty()),
-                (5, 93, 105, Color::Yellow, Color::Reset, Modifier::empty()),
-                (6, 1, 23, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 23, 32, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 32, 93, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 93, 105, Color::Red, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                106,
+                18,
+                &[
+                    (5, 23, 32, Color::Green, Color::Reset, Modifier::empty()),
+                    (5, 93, 105, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (6, 1, 23, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 23, 32, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 32, 93, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 93, 105, Color::Red, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &ws,
@@ -2334,7 +2503,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  own/proj  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers──────────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1───────────────────────────────────────────────────────────────────────────────────────┐
 │ID     SOURCE    STATE      WAIT     ROLE       MODEL      TURN     LAST     OUTCOME    CPU     MEM      │
 │3      pi        busy       -        coder      glm-5      1m20s    5s       cancelled  12.0%   1.0MiB   │
 │>7     codex     waiting    1m20s    reviewer   sol-6      1m35s    1m30s    timeout    5.0%    2.0MiB   │
@@ -2342,16 +2511,23 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                         │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold"#,
-            &[
-                (5, 18, 27, Color::Green, Color::Reset, Modifier::empty()),
-                (5, 78, 87, Color::Yellow, Color::Reset, Modifier::empty()),
-                (6, 1, 18, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 18, 27, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 27, 78, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 78, 87, Color::Red, Color::Reset, Modifier::REVERSED),
-                (6, 87, 106, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                107,
+                18,
+                &[
+                    (5, 18, 27, Color::Green, Color::Reset, Modifier::empty()),
+                    (5, 78, 87, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (6, 1, 18, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 18, 27, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 27, 78, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 78, 87, Color::Red, Color::Reset, Modifier::REVERSED),
+                    (6, 87, 106, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
 
         let mut all = Model::new(true);
@@ -2366,7 +2542,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  all workspaces (2)  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
-┌Workers──────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1───────────────────────────────────────────────────┐
 │ID            WORKSPACE     SOURCE         STATE         WAIT        │
 │3             own/proj      pi             busy          -           │
 │>7            own/lib       codex          waiting       1m20s       │
@@ -2374,13 +2550,20 @@ IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
 │                                                                     │
 └─────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab swi"#,
-            &[
-                (5, 44, 56, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 44, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 44, 56, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 56, 70, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                71,
+                18,
+                &[
+                    (5, 44, 56, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 44, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 44, 56, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 56, 70, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &all,
@@ -2389,7 +2572,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab swi"#,
             r#"acporter board  all workspaces (2)  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
-┌Workers───────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1────────────────────────────────────────────────────┐
 │ID     WORKSPACE   SOURCE    STATE      WAIT     ROLE       MODEL     │
 │3      own/proj    pi        busy       -        coder      glm-5     │
 │>7     own/lib     codex     waiting    1m20s    reviewer   sol-6     │
@@ -2397,13 +2580,20 @@ IPC in 507B  out 538B    ACP in 1.5KiB  out 611B
 │                                                                      │
 └──────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab swit"#,
-            &[
-                (5, 30, 39, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 30, 39, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 39, 71, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  w ws  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                72,
+                18,
+                &[
+                    (5, 30, 39, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 30, 39, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 39, 71, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &all,
@@ -2412,7 +2602,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab swit"#,
             r#"acporter board  all workspaces (2)  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1─────────────────────────────────────────────────────────────────────────────────┐
 │ID            WORKSPACE      SOURCE        STATE          WAIT          ROLE           MODEL       │
 │3             own/proj       pi            busy           -             coder          glm-5       │
 │>7            own/lib        codex         waiting        1m20s         reviewer       sol-6       │
@@ -2420,13 +2610,20 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                   │
 └───────────────────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold"#,
-            &[
-                (5, 44, 57, Color::Green, Color::Reset, Modifier::empty()),
-                (6, 1, 44, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 44, 57, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 57, 100, Color::Reset, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  w ws  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                101,
+                18,
+                &[
+                    (5, 44, 57, Color::Green, Color::Reset, Modifier::empty()),
+                    (6, 1, 44, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 44, 57, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 57, 100, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &all,
@@ -2435,7 +2632,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  all workspaces (2)  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers─────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1──────────────────────────────────────────────────────────────────────────────────┐
 │ID     WORKSPACE   SOURCE    STATE      WAIT     ROLE        MODEL      TURN     LAST     OUTCOME   │
 │3      own/proj    pi        busy       -        coder       glm-5      1m20s    5s       cancelled │
 │>7     own/lib     codex     waiting    1m20s    reviewer    sol-6      1m35s    1m30s    timeout   │
@@ -2443,15 +2640,22 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                    │
 └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z"#,
-            &[
-                (5, 30, 39, Color::Green, Color::Reset, Modifier::empty()),
-                (5, 91, 101, Color::Yellow, Color::Reset, Modifier::empty()),
-                (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 30, 39, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 39, 91, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 91, 101, Color::Red, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  w ws  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                102,
+                18,
+                &[
+                    (5, 30, 39, Color::Green, Color::Reset, Modifier::empty()),
+                    (5, 91, 101, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 30, 39, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 39, 91, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 91, 101, Color::Red, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &all,
@@ -2460,7 +2664,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  all workspaces (2)  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ID         WORKSPACE     SOURCE     STATE      WAIT       ROLE        MODEL         TURN       LAST       OUTCOME     │
 │3          own/proj      pi         busy       -          coder       glm-5         1m20s      5s         cancelled   │
 │>7         own/lib       codex      waiting    1m20s      reviewer    sol-6         1m35s      1m30s      timeout     │
@@ -2468,15 +2672,22 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h histo"#,
-            &[
-                (5, 37, 46, Color::Green, Color::Reset, Modifier::empty()),
-                (5, 107, 119, Color::Yellow, Color::Reset, Modifier::empty()),
-                (6, 1, 37, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 37, 46, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 46, 107, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 107, 119, Color::Red, Color::Reset, Modifier::REVERSED),
-            ],
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  w ws  s src  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                120,
+                18,
+                &[
+                    (5, 37, 46, Color::Green, Color::Reset, Modifier::empty()),
+                    (5, 107, 119, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (6, 1, 37, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 37, 46, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 46, 107, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 107, 119, Color::Red, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
         );
         assert_buffer(
             &all,
@@ -2485,7 +2696,7 @@ sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Ente
             r#"acporter board  all workspaces (2)  connected  sample 1s
 workers 2  waiting 1  busy 1  turns 12  turns/min --  slots 2/16
 IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
-┌Workers────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+┌Workers  waiting 1─────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ID     WORKSPACE   SOURCE    STATE      WAIT     ROLE        MODEL      TURN     LAST     OUTCOME     CPU     MEM      │
 │3      own/proj    pi        busy       -        coder       glm-5      1m20s    5s       cancelled   12.0%   1.0MiB   │
 │>7     own/lib     codex     waiting    1m20s    reviewer    sol-6      1m35s    1m30s    timeout     5.0%    2.0MiB   │
@@ -2493,16 +2704,457 @@ IPC in 507B/4f  out 538B/8f    ACP in 1.5KiB/11f  out 611B/5f
 │                                                                                                                       │
 └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 findings loading
-sort id  control unavailable: upgrade the daemon  up/down move  Tab switch  Enter open/fold  z fold  Z fold all  h histor"#,
-            &[
-                (5, 30, 39, Color::Green, Color::Reset, Modifier::empty()),
-                (5, 91, 101, Color::Yellow, Color::Reset, Modifier::empty()),
-                (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 30, 39, Color::Yellow, Color::Reset, Modifier::REVERSED),
-                (6, 39, 91, Color::Reset, Color::Reset, Modifier::REVERSED),
-                (6, 91, 101, Color::Red, Color::Reset, Modifier::REVERSED),
-                (6, 101, 120, Color::Reset, Color::Reset, Modifier::REVERSED),
+sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter open/fold  ↑/↓ move  w ws  s src  ? help"#,
+            &with_focus_border(
+                3,
+                9,
+                0,
+                121,
+                18,
+                &[
+                    (5, 30, 39, Color::Green, Color::Reset, Modifier::empty()),
+                    (5, 91, 101, Color::Yellow, Color::Reset, Modifier::empty()),
+                    (6, 1, 30, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 30, 39, Color::Yellow, Color::Reset, Modifier::REVERSED),
+                    (6, 39, 91, Color::Reset, Color::Reset, Modifier::REVERSED),
+                    (6, 91, 101, Color::Red, Color::Reset, Modifier::REVERSED),
+                    (6, 101, 120, Color::Reset, Color::Reset, Modifier::REVERSED),
+                ],
+            ),
+        );
+    }
+
+    #[test]
+    fn help_view_reachable_at_minimum_sizes_and_blocks_actions() {
+        let (mut m, _) = model_with_f8();
+        m.control.available = true;
+        m.resize(46, 10);
+        assert_eq!(m.handle(key(KeyCode::Char('?'))), Action::None);
+        assert!(m.help.open);
+        let lines = help::help_lines(&m);
+        let last_entry = lines
+            .last()
+            .expect("help has entries")
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+
+        let text_top = screen(&m, 46, 10);
+        assert!(text_top.contains("Key Help"), "{text_top}");
+        m.handle(key(KeyCode::Char('k')));
+        m.handle(key(KeyCode::Char('i')));
+        m.handle(key(KeyCode::Char('m')));
+        assert_eq!(m.control.due, None);
+        assert_eq!(m.control.confirm_kill, None);
+        assert!(m.control.input.is_none());
+
+        for _ in 0..40 {
+            m.handle(key(KeyCode::PageDown));
+        }
+        let text_bottom = screen(&m, 46, 10);
+        assert!(
+            text_bottom.contains(
+                last_entry
+                    .trim()
+                    .chars()
+                    .take(16)
+                    .collect::<String>()
+                    .as_str()
+            ),
+            "last help entry reachable at 46x10: {text_bottom}"
+        );
+        m.handle(key(KeyCode::PageUp));
+        m.handle(key(KeyCode::Up));
+        m.handle(key(KeyCode::Down));
+
+        m.handle(key(KeyCode::Char('?')));
+        assert!(!m.help.open);
+        assert_eq!(m.view, View::Main);
+        assert_eq!(selected_row_id(&m), Some(7));
+
+        let mut all = Model::new(true);
+        let now = Instant::now();
+        all.connected(now);
+        all.apply_snapshot(&f8(), now);
+        all.resize(52, 10);
+        all.handle(key(KeyCode::Char('?')));
+        for _ in 0..40 {
+            all.handle(key(KeyCode::Down));
+        }
+        let bottom_all = screen(&all, 52, 10);
+        assert!(bottom_all.contains("Key Help"), "{bottom_all}");
+        all.handle(key(KeyCode::Esc));
+        assert!(!all.help.open);
+    }
+
+    #[test]
+    fn contextual_footer_adapts_to_every_state_without_mid_cuts() {
+        let (mut m, now) = model_with_f8();
+        m.control.available = true;
+        m.apply_feed(
+            m.connection.control_generation,
+            &page_value(600, 660, None, "rule_a"),
+        );
+        m.resize(140, 40);
+        let wide = screen(&m, 140, 40);
+        let footer = wide.lines().last().unwrap();
+        assert!(footer.contains("i interrupt"), "{footer}");
+        assert!(footer.contains("m msg"), "{footer}");
+        assert!(footer.contains("k kill"), "{footer}");
+        assert!(footer.ends_with("? help"), "{footer}");
+
+        let min_footer = screen(&m, 46, 10).lines().last().unwrap().to_owned();
+        assert!(min_footer.ends_with("? help"), "{min_footer}");
+        assert!(min_footer.len() <= 50, "{min_footer}");
+
+        // Findings focused omits worker action keys.
+        m.handle(key(KeyCode::Tab));
+        let f_footer = screen(&m, 140, 40).lines().last().unwrap().to_owned();
+        assert!(!f_footer.contains("i interrupt"), "{f_footer}");
+        assert!(!f_footer.contains("m msg"), "{f_footer}");
+        assert!(!f_footer.contains("k kill"), "{f_footer}");
+        assert!(f_footer.contains("g worker"), "{f_footer}");
+        assert!(f_footer.ends_with("? help"), "{f_footer}");
+
+        // Header selected omits worker action keys.
+        let mut gm = grouped_model();
+        gm.control.available = true;
+        gm.resize(140, 40);
+        gm.handle(key(KeyCode::Up));
+        let h_footer = screen(&gm, 140, 40).lines().last().unwrap().to_owned();
+        assert!(!h_footer.contains("i interrupt"), "{h_footer}");
+        assert!(h_footer.ends_with("? help"), "{h_footer}");
+
+        // Offline omits worker action keys.
+        m.handle(key(KeyCode::Tab));
+        m.connection_lost(now);
+        let off_footer = screen(&m, 140, 40).lines().last().unwrap().to_owned();
+        assert!(!off_footer.contains("i interrupt"), "{off_footer}");
+        assert!(off_footer.ends_with("? help"), "{off_footer}");
+
+        // Empty table omits worker action keys.
+        let mut empty = Model::new(false);
+        empty.control.available = true;
+        empty.connected(now);
+        let mut snap = f8();
+        snap["workers"] = json!([]);
+        empty.apply_snapshot(&snap, now);
+        let e_footer = screen(&empty, 120, 40).lines().last().unwrap().to_owned();
+        assert!(!e_footer.contains("i interrupt"), "{e_footer}");
+        assert!(e_footer.ends_with("? help"), "{e_footer}");
+
+        // History footer shows ? help.
+        empty.view = View::History;
+        let hist_footer = screen(&empty, 120, 40).lines().last().unwrap().to_owned();
+        assert!(hist_footer.ends_with("? help"), "{hist_footer}");
+        assert!(hist_footer.contains("Esc back"), "{hist_footer}");
+
+        // Kill confirmation owns footer and omits ? help.
+        let (mut km, _) = model_with_f8();
+        km.control.available = true;
+        km.handle(key(KeyCode::Char('k')));
+        let k_footer = screen(&km, 120, 40).lines().last().unwrap().to_owned();
+        assert!(k_footer.contains("Kill worker 7? y/N"), "{k_footer}");
+        assert!(!k_footer.contains("? help"), "{k_footer}");
+    }
+
+    #[test]
+    fn text_filter_matches_all_fields_combines_and_esc_restores_selection() {
+        let mut snap = f8();
+        let mut w1 = worker_of_controller(3, Some("pi"), "busy", Some("agy"));
+        w1["agent"] = json!("coder");
+        w1["model"] = json!("GLM-5");
+        w1["workspace"] = json!("k-a");
+        w1["label"] = json!("alpha/app");
+        let mut w2 = worker_of_controller(7, Some("codex"), "busy", Some("codex"));
+        w2["role"] = json!("reviewer");
+        w2["model"] = json!("Sol-6");
+        w2["permissionWaitMs"] = json!(5000);
+        w2["workspace"] = json!("k-b");
+        w2["label"] = json!("beta/lib");
+        snap["workers"] = json!([w1, w2]);
+        snap["workspaces"] = json!([
+            {"key": "k-a", "label": "alpha/app"},
+            {"key": "k-b", "label": "beta/lib"}
+        ]);
+        let mut m = Model::new(true);
+        let now = Instant::now();
+        m.connected(now);
+        m.apply_snapshot(&snap, now);
+        m.apply_feed(
+            m.connection.control_generation,
+            &page_value(600, 660, None, "rule_a"),
+        );
+        m.resize(120, 40);
+
+        for (query, expected) in [
+            ("3", vec![3u64]),
+            ("CODEX", vec![7]),
+            ("waiting", vec![7]),
+            ("REVIE", vec![7]),
+            ("coder", vec![3]),
+            ("glm-5", vec![3]),
+            ("agy", vec![3]),
+            ("beta/lib", vec![7]),
+        ] {
+            m.main.filter.text = query.to_owned();
+            assert_eq!(visible_ids(&m), expected, "query {query}");
+        }
+
+        // Header counts and Findings stay unaffected by text filter.
+        m.main.filter.text = "nomatch".to_owned();
+        let text = screen(&m, 120, 40);
+        assert!(text.contains("workers 2"), "{text}");
+        assert!(text.contains("Workers (0/2)"), "{text}");
+        assert!(text.contains("rule_a"), "{text}");
+
+        // Live session: Esc after zero matches restores previous filter & selection.
+        m.main.filter.text.clear();
+        m.handle(key(KeyCode::Char('o')));
+        m.handle(key(KeyCode::Home));
+        m.handle(key(KeyCode::Down));
+        assert_eq!(selected_row_id(&m), Some(3));
+        m.handle(key(KeyCode::Char('/')));
+        for ch in "zzzz".chars() {
+            m.handle(key(KeyCode::Char(ch)));
+        }
+        assert!(visible_ids(&m).is_empty());
+        let f_text = screen(&m, 120, 40);
+        assert!(f_text.contains("0/2"), "{f_text}");
+        m.handle(key(KeyCode::Esc));
+        assert_eq!(m.main.filter.text, "");
+        assert_eq!(visible_ids(&m), [3, 7]);
+        assert_eq!(selected_row_id(&m), Some(3));
+
+        // Shortcut chars enter filter; Enter keeps; c clears keeping sort order.
+        m.handle(key(KeyCode::Char('/')));
+        for ch in "kq/".chars() {
+            m.handle(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(m.main.filter.text, "kq/");
+        m.handle(key(KeyCode::Enter));
+        assert!(m.main.filter_session.is_none());
+        assert_eq!(m.main.filter.text, "kq/");
+        m.handle(key(KeyCode::Char('c')));
+        assert!(!m.main.filter.has_active());
+        assert_eq!(m.main.sort, MainSort::Priority);
+    }
+
+    #[test]
+    fn direct_navigation_home_end_next_waiting_and_goto_worker() {
+        let mut snap = f8();
+        let mut w1 = worker_of_controller(1, Some("pi"), "busy", Some("agy"));
+        w1["permissionWaitMs"] = json!(1000);
+        let w2 = worker_of_controller(2, Some("pi"), "busy", Some("agy"));
+        let mut w3 = worker_of_controller(3, Some("codex"), "busy", Some("codex"));
+        w3["permissionWaitMs"] = json!(2000);
+        snap["workers"] = json!([w1, w2, w3]);
+        let mut m = Model::new(false);
+        let now = Instant::now();
+        m.connected(now);
+        m.apply_snapshot(&snap, now);
+        m.resize(120, 40);
+
+        m.handle(key(KeyCode::Home));
+        assert!(matches!(
+            m.visible_lines().get(m.main.worker_cursor),
+            Some(MainLine::Header(name)) if name == "agy"
+        ));
+        m.handle(key(KeyCode::End));
+        assert_eq!(selected_row_id(&m), Some(3));
+        m.handle(key(KeyCode::Char('n')));
+        assert_eq!(selected_row_id(&m), Some(1), "n wraps to first waiting");
+        m.handle(key(KeyCode::Char('n')));
+        assert_eq!(selected_row_id(&m), Some(3), "n visits next waiting");
+
+        // g navigation from Findings.
+        let finding = |instance: &str, id: u64| {
+            parse_finding(&json!({
+                "at": 36000u64, "detector": "runtime", "rule": "r",
+                "severity": "warning", "source": "codex", "workspace": null, "label": null,
+                "evidence": {}, "workerRef": { "instance": instance, "id": id },
+            }))
+            .unwrap()
+        };
+        m.live.main_findings = vec![finding("a1", 2), finding("old", 1), finding("a1", 99)];
+        m.live.main_findings_state = FindingsState::Ready;
+        m.handle(key(KeyCode::Tab));
+        assert_eq!(m.main.focus, Focus::Findings);
+        m.handle(key(KeyCode::Char('g')));
+        assert_eq!(m.main.focus, Focus::Workers);
+        assert_eq!(selected_row_id(&m), Some(2));
+
+        // Old instance with reused ID selects nothing.
+        m.handle(key(KeyCode::Tab));
+        m.handle(key(KeyCode::Down));
+        m.handle(key(KeyCode::Char('g')));
+        assert_eq!(m.main.focus, Focus::Findings);
+        assert!(
+            m.main
+                .feedback
+                .as_deref()
+                .is_some_and(|s| s.contains("another daemon instance"))
+        );
+
+        // Closed worker.
+        m.handle(key(KeyCode::End));
+        m.handle(key(KeyCode::Char('g')));
+        assert!(
+            m.main
+                .feedback
+                .as_deref()
+                .is_some_and(|s| s.contains("no longer live"))
+        );
+
+        // Folded worker (currently on Findings).
+        m.handle(key(KeyCode::Home));
+        m.handle(key(KeyCode::Tab));
+        m.handle(key(KeyCode::Home));
+        m.handle(key(KeyCode::Char('z')));
+        m.handle(key(KeyCode::Tab));
+        m.handle(key(KeyCode::Char('g')));
+        assert!(
+            m.main
+                .feedback
+                .as_deref()
+                .is_some_and(|s| s.contains("folded group"))
+        );
+
+        // Filtered-out worker and no waiting worker.
+        m.handle(key(KeyCode::Tab));
+        m.handle(key(KeyCode::Char('Z')));
+        m.main.filter.text = "codex".to_owned();
+        m.handle(key(KeyCode::Tab));
+        m.handle(key(KeyCode::Char('g')));
+        assert!(
+            m.main
+                .feedback
+                .as_deref()
+                .is_some_and(|s| s.contains("hidden by filters"))
+        );
+        m.handle(key(KeyCode::Tab));
+        m.main.filter.text = "nomatch".to_owned();
+        m.handle(key(KeyCode::Char('n')));
+        assert_eq!(m.main.feedback.as_deref(), Some("no visible worker waits"));
+    }
+
+    #[test]
+    fn scroll_indicators_appear_on_overflow_by_one_and_hide_on_exact_fit() {
+        let mut snap = f8();
+        let workers: Vec<Value> = (1..=4).map(|id| worker(id, Some("pi"), "busy")).collect();
+        snap["workers"] = json!(workers);
+        let mut m = Model::new(false);
+        let now = Instant::now();
+        m.connected(now);
+        m.apply_snapshot(&snap, now);
+        // At height 11 (body=7, findings=1 -> workers=6 -> inner=4 -> viewport=3), 4 workers overflow by 1.
+        let overflow_text = screen(&m, 80, 11);
+        assert!(overflow_text.contains("1/4"), "{overflow_text}");
+        // At height 12 (workers=7 -> inner=5 -> viewport=4), 4 workers fit exactly.
+        let fit_text = screen(&m, 80, 12);
+        assert!(!fit_text.contains("1/4"), "{fit_text}");
+        // At minimum 46x10, no scrollbar column squeezes STATE or WAIT.
+        let min_text = screen(&m, 46, 10);
+        assert!(min_text.contains("STATE"), "{min_text}");
+        assert!(min_text.contains("WAIT"), "{min_text}");
+        assert!(min_text.contains("1/4"), "{min_text}");
+    }
+
+    #[test]
+    fn no_color_emits_no_fg_or_bg_and_preserves_distinct_cues() {
+        let (mut m, now) = model_with_f8();
+        m.theme = Theme::with_color(false);
+        m.apply_feed(
+            m.connection.control_generation,
+            &page_value(600, 660, None, "rule_a"),
+        );
+        m.connection_lost(now + Duration::from_secs(3));
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| render(&m, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for cell in &buffer.content {
+            assert_eq!(
+                cell.fg,
+                Color::Reset,
+                "unexpected fg on {:?}",
+                cell.symbol()
+            );
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "unexpected bg on {:?}",
+                cell.symbol()
+            );
+        }
+        let text = screen(&m, 120, 40);
+        assert!(text.contains(">7"), "{text}");
+        assert!(text.contains("waiting"), "{text}");
+        assert!(text.contains("warning"), "{text}");
+        assert!(text.contains("stale 3s"), "{text}");
+    }
+
+    #[test]
+    fn history_shows_peak_latest_units_and_handles_missing_zero_and_narrow() {
+        let mut m = Model::new(false);
+        m.view = View::History;
+        m.history.page = Some(Page {
+            from: 600,
+            to: 603,
+            cursor: None,
+            rows: vec![
+                TrendRow {
+                    state: TrendState::Gap,
+                    turns: 0,
+                    bytes: [0; 4],
+                },
+                TrendRow {
+                    state: TrendState::Zero,
+                    turns: 0,
+                    bytes: [0; 4],
+                },
+                TrendRow {
+                    state: TrendState::Data,
+                    turns: 4,
+                    bytes: [2048, 0, 512, 1024],
+                },
             ],
+        });
+        let text = screen(&m, 90, 12);
+        assert!(text.contains("peak 4/m  last n/a"), "{text}");
+        assert!(text.contains("peak 2.0KiB  last n/a"), "{text}");
+        assert!(text.contains("peak 0B  last n/a"), "{text}");
+        assert!(text.contains("peak 512B  last n/a"), "{text}");
+
+        // Narrow History omits peak/last stats while keeping the chart visible.
+        let narrow = screen(&m, 46, 10);
+        assert!(!narrow.contains("peak "), "{narrow}");
+        assert!(narrow.contains("turns"), "{narrow}");
+        assert!(narrow.contains('░'), "{narrow}");
+
+        // Fully uncovered window reports n/a for peak, last, and legend maxima.
+        m.history.page = Some(Page {
+            from: 600,
+            to: 602,
+            cursor: None,
+            rows: vec![
+                TrendRow {
+                    state: TrendState::Gap,
+                    turns: 0,
+                    bytes: [0; 4],
+                },
+                TrendRow {
+                    state: TrendState::Gap,
+                    turns: 0,
+                    bytes: [0; 4],
+                },
+            ],
+        });
+        let gap_text = screen(&m, 90, 12);
+        assert!(gap_text.contains("peak n/a  last n/a"), "{gap_text}");
+        assert!(
+            gap_text.contains("max turns n/a   max bytes n/a"),
+            "{gap_text}"
         );
     }
 }

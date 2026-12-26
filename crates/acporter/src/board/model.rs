@@ -7,6 +7,8 @@ use ratatui::layout::Rect;
 
 use super::{
     data::{Engine, Exporter, Finding, Page, WorkerRow},
+    editor::TextEditor,
+    theme::Theme,
     view::layout::{MainLayout, main_layout},
 };
 
@@ -130,11 +132,24 @@ pub(super) struct MainFilter {
     pub(super) workspace: WorkspaceFilter,
     pub(super) source: SourceFilter,
     pub(super) state: StateFilter,
+    pub(super) text: String,
 }
 
 impl MainFilter {
+    pub(super) fn has_active(&self) -> bool {
+        self.workspace != WorkspaceFilter::All
+            || self.source != SourceFilter::All
+            || self.state != StateFilter::All
+            || !self.text.is_empty()
+    }
+
     /// Whether one worker row passes every Main selector.
-    pub(super) fn matches(&self, row: &WorkerRow) -> bool {
+    pub(super) fn matches(
+        &self,
+        row: &WorkerRow,
+        labels: &BTreeMap<String, String>,
+        multi_controller: bool,
+    ) -> bool {
         let workspace = match &self.workspace {
             WorkspaceFilter::All => true,
             WorkspaceFilter::Key(key) => row.workspace.as_deref() == Some(key.as_str()),
@@ -152,8 +167,41 @@ impl MainFilter {
             StateFilter::Busy => row.wait_ms.is_none() && row.state == "busy",
             StateFilter::Idle => row.wait_ms.is_none() && row.state == "idle",
         };
-        workspace && source && state
+        if !(workspace && source && state) {
+            return false;
+        }
+        if self.text.is_empty() {
+            return true;
+        }
+        let needle = self.text.to_lowercase();
+        let display_state = if row.wait_ms.is_some() {
+            "waiting"
+        } else {
+            row.state.as_str()
+        };
+        let controller = row
+            .controller
+            .as_deref()
+            .or_else(|| multi_controller.then_some(UNKNOWN_CONTROLLER));
+        let ws_display = row
+            .workspace
+            .as_ref()
+            .and_then(|key| labels.get(key))
+            .map(String::as_str);
+        row.id.to_string().contains(&needle)
+            || contains_ci(row.source.as_deref(), &needle)
+            || contains_ci(Some(display_state), &needle)
+            || contains_ci(row.role.as_deref(), &needle)
+            || contains_ci(row.agent.as_deref(), &needle)
+            || contains_ci(row.model.as_deref(), &needle)
+            || contains_ci(controller, &needle)
+            || contains_ci(row.label.as_deref(), &needle)
+            || contains_ci(ws_display, &needle)
     }
+}
+
+fn contains_ci(value: Option<&str>, needle_lower: &str) -> bool {
+    value.is_some_and(|text| text.to_lowercase().contains(needle_lower))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +262,7 @@ pub(super) struct ConnectionState {
     /// Whether the current connection has applied a snapshot: control keys
     /// wait for it, and a disconnect or instance change revokes pending ones.
     pub(super) snapshot_fresh: bool,
+    pub(super) pending_connect: bool,
     pub(super) pending_snapshot: bool,
     pub(super) pending_page: bool,
     pub(super) pending_feed: bool,
@@ -270,6 +319,19 @@ pub(super) struct InspectorState {
     pub(super) target: Option<String>,
 }
 
+pub(super) struct TextFilterSession {
+    pub(super) editor: TextEditor,
+    pub(super) previous_text: String,
+    pub(super) previous_selection: Option<(String, u64)>,
+    pub(super) previous_header: Option<HeaderSelection>,
+    pub(super) previous_focus: Focus,
+}
+
+pub(super) struct HelpState {
+    pub(super) open: bool,
+    pub(super) scroll: u16,
+}
+
 pub(super) struct MainState {
     pub(super) focus: Focus,
     pub(super) selection: Option<(String, u64)>,
@@ -280,6 +342,8 @@ pub(super) struct MainState {
     pub(super) folded: BTreeSet<String>,
     /// The Main Workers-table selectors and sort order.
     pub(super) filter: MainFilter,
+    pub(super) filter_session: Option<TextFilterSession>,
+    pub(super) feedback: Option<String>,
     pub(super) sort: MainSort,
     pub(super) inspector: InspectorState,
 }
@@ -302,8 +366,8 @@ pub(super) struct ControlState {
     pub(super) due: Option<(ControlBinding, Demand)>,
     /// The kill confirmation a `k` armed, bound to its target.
     pub(super) confirm_kill: Option<ControlBinding>,
-    /// The message editor text while it is open.
-    pub(super) input: Option<String>,
+    /// The message editor state while it is open.
+    pub(super) input: Option<TextEditor>,
     /// The worker the open editor addresses.
     pub(super) input_binding: Option<ControlBinding>,
     /// The outcome or fault note of a control op, bound to its worker.
@@ -319,6 +383,8 @@ pub(super) struct ControlState {
 pub(super) struct Model {
     pub(super) all: bool,
     pub(super) view: View,
+    pub(super) theme: Theme,
+    pub(super) help: HelpState,
     pub(super) size: Option<(u16, u16)>,
     pub(super) connection: ConnectionState,
     pub(super) live: LiveData,
@@ -332,12 +398,18 @@ impl Model {
         Self {
             all,
             view: View::Main,
+            theme: Theme::with_color(true),
+            help: HelpState {
+                open: false,
+                scroll: 0,
+            },
             size: None,
             connection: ConnectionState {
                 connected: false,
                 generation: 0,
                 control_generation: 0,
                 snapshot_fresh: false,
+                pending_connect: false,
                 pending_snapshot: false,
                 pending_page: false,
                 pending_feed: false,
@@ -385,7 +457,10 @@ impl Model {
                     workspace: WorkspaceFilter::All,
                     source: SourceFilter::All,
                     state: StateFilter::All,
+                    text: String::new(),
                 },
+                filter_session: None,
+                feedback: None,
                 sort: MainSort::IdAsc,
                 inspector: InspectorState {
                     visible: true,
@@ -482,22 +557,23 @@ impl Model {
     /// One distinct controller renders flat, with no header at all.
     pub(super) fn visible_lines(&self) -> Vec<MainLine> {
         let groups = self.filtered_groups();
+        Self::lines_from_groups(&groups, &self.main.folded)
+    }
+
+    pub(super) fn lines_from_groups(
+        groups: &BTreeMap<String, Vec<usize>>,
+        folded: &BTreeSet<String>,
+    ) -> Vec<MainLine> {
         let flat = groups.len() <= 1;
         let mut lines = Vec::new();
         for (name, members) in groups
             .iter()
             .filter(|(name, _)| name.as_str() != UNKNOWN_CONTROLLER)
         {
-            Self::push_group(&mut lines, name, members, flat, &self.main.folded);
+            Self::push_group(&mut lines, name, members, flat, folded);
         }
         if let Some(members) = groups.get(UNKNOWN_CONTROLLER) {
-            Self::push_group(
-                &mut lines,
-                UNKNOWN_CONTROLLER,
-                members,
-                flat,
-                &self.main.folded,
-            );
+            Self::push_group(&mut lines, UNKNOWN_CONTROLLER, members, flat, folded);
         }
         lines
     }
@@ -507,9 +583,19 @@ impl Model {
     /// orders members waiting < busy < starting < idle < unknown, ties by
     /// most recent activity first, then by id.
     pub(super) fn filtered_groups(&self) -> BTreeMap<String, Vec<usize>> {
+        let labels = self.workspace_labels();
+        let multi = self.controller_names().len() > 1;
+        self.filtered_groups_with(&labels, multi)
+    }
+
+    pub(super) fn filtered_groups_with(
+        &self,
+        labels: &BTreeMap<String, String>,
+        multi_controller: bool,
+    ) -> BTreeMap<String, Vec<usize>> {
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, row) in self.live.rows.iter().enumerate() {
-            if self.main.filter.matches(row) {
+            if self.main.filter.matches(row, labels, multi_controller) {
                 groups.entry(Self::bucket_of(row)).or_default().push(index);
             }
         }

@@ -14,22 +14,28 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 
 | Key | Main, including the full-content inspector | History |
 |---|---|---|
-| `q`, Ctrl-C | Quit. In the message editor, `q` is text. | Quit |
-| Up, Down | Move in the focused list | |
+| `?` | Open scrollable key help (Esc or `?` closes; no action runs inside help) | Open scrollable key help |
+| `q`, Ctrl-C | Quit outside editors and kill confirmation. Ctrl-C quits from anywhere. | Quit |
+| Up, Down | Move in the focused list (scrolls inside Help) | |
+| Home, End | Jump to the first or last row in the focused list (top/bottom inside Help) | |
+| `n` | Jump to the next visible waiting worker (wraps) | |
+| `g` | On a finding, jump to its exact live worker on the current daemon instance | |
 | Tab, Shift-Tab | Switch between Workers and Findings when the feed has selectable rows | |
 | Enter | Show the selected worker or finding in the inspector. On a controller header, toggle its fold. | |
 | `z`, `Z` | With Workers focused, toggle the current controller or fold/unfold all controllers | |
 | `p`, `v` | Toggle inspector visibility or switch its preferred placement | |
-| Page Up, Page Down | Scroll the inspector | Older page, newest page |
-| Left, Right | | Older page, newest page |
+| Page Up, Page Down | Scroll the inspector (or Help when open) | Older page, newest page |
+| Left, Right | Move cursor inside message or text-filter editors | Older page, newest page |
+| `/` | Edit live case-insensitive substring filter over workers (Enter keeps, Esc restores) | |
+| `c` | Clear text, workspace, source, and state filters while keeping sort order | |
 | `w` | Next workspace filter (`--all` only) | Query the next workspace (`--all` only) |
 | `s` | Next source filter | Query the next source |
 | `f`, `o` | Cycle the state filter or toggle the sort order | |
-| `k`, then `y` | Confirm close for the selected worker | |
+| `k`, then `y` | Confirm close for the selected worker (other keys cancel) | |
 | `i` | Interrupt the selected worker's running turn | |
 | `m` | Open the message editor for the selected worker | |
 | `h` | Open newest History | Request newest History |
-| Esc | Close the full-content inspector or cancel the message editor | Return to Main |
+| Esc | Close Help, full-content inspector, text filter, or message editor | Return to Main |
 
 Workspace and source selectors cycle from All through the sorted choices. Workspace filters match keys, so workspaces with the same label remain distinct.
 
@@ -37,7 +43,11 @@ Workspace and source selectors cycle from All through the sorted choices. Worksp
 
 Main controls require an advertised `workerControl` capability, a fresh snapshot, and a live worker row selected in Workers. They also work from the full-content inspector for that row. A controller header, an empty table, or Findings focus cannot target a worker. Without the capability, the Main footer reports `control unavailable: upgrade the daemon`.
 
-`k` asks `Kill worker <id>? y/N`. Only `y` confirms. `q` and Ctrl-C quit, and other keys cancel without running a Main shortcut. In the `m` editor, printable keys enter text, Backspace deletes, Enter submits a nonempty prompt, Esc cancels, and Ctrl-C quits.
+`k` asks `Kill worker <id>? y/N`. Only `y` confirms. `q` and Ctrl-C quit, and other keys (including `?` and pasted text) cancel without running a Main shortcut.
+
+In the `m` editor and the `/` text filter, printable keys enter text and `Left`, `Right`, `Home`, `End`, `Backspace`, and `Delete` edit at extended grapheme boundaries. Enter submits a nonempty message (or keeps the text filter), Esc cancels, and Ctrl-C quits. The message editor shows its target worker plus line and byte counts (`NL MB`).
+
+The board enables standard bracketed paste while active and disables it on exit. In the message editor, bracketed paste preserves line breaks and tabs, strips other control and directional characters, and never submits until a separate Enter key. In the text filter, pasted line breaks and tabs convert to spaces. Paste outside an editor or during kill confirmation is ignored. Terminals that do not support bracketed paste deliver pasted text as individual key events, so an embedded Enter can submit the editor immediately.
 
 An action stays bound to its original worker when rows move. If a fresh snapshot no longer lists that worker, the board immediately dismisses the kill prompt or message editor for that worker and drops any unsent action for it.
 
@@ -49,9 +59,13 @@ Only one control operation runs at a time. The board drops a second request and 
 
 The header shows connection state, sample age, worker and slot counts, completed turns, and a trailing-minute turn count once enough data exists. Directional IPC and ACP traffic use `B`, `KiB`, `MiB`, or `GiB`. Frame counts appear above 80 columns. History, export, and detector degradation appear as text. On disconnect, the last worker rows remain visible and marked stale.
 
-Workers keeps `ID`, `SOURCE`, `STATE`, and `WAIT` visible at the minimum width. With `--all`, it also keeps `WORKSPACE`. As the pane widens, it adds `ROLE` and `MODEL`, then `TURN`, `LAST`, and `OUTCOME`, then `CPU` and `MEM`. `ROLE` shows the catalog agent when present, otherwise the approved role. The selection highlights the whole row. State and severity labels remain readable without color.
+Workers keeps `ID`, `SOURCE`, `STATE`, and `WAIT` visible at the minimum width. With `--all`, it also keeps `WORKSPACE`. As the pane widens, it adds `ROLE` and `MODEL`, then `TURN`, `LAST`, and `OUTCOME`, then `CPU` and `MEM`. `ROLE` shows the catalog agent when present, otherwise the approved role. The selection highlights the whole row. The Workers title shows the count of visible waiting workers when nonzero and `matched/total` when any filter is active.
 
-Main filters apply together before controller grouping. They do not change header totals, Findings, or History queries. `f` cycles All, Active, Waiting, Busy, and Idle. Active includes workers starting, busy, or waiting for permission. Busy and Idle exclude anyone waiting for permission. `o` switches from ascending display ID to priority: waiting, busy, starting, idle, then other states. Priority orders ties by most recent activity first, with unavailable activity last, then by ascending ID. Sorting applies within each controller group when grouped. The footer shows active filters and sort order.
+When Workers, Findings, Inspector, or Help overflows its pane, its title shows the current position (`n/total`). Above minimum terminal width, a scrollbar renders in the rightmost inner column; at minimum width (`46x10` or `52x10`), only the title position appears so `STATE`, `WAIT`, and prompts keep their width. When content fits, no scroll indicator appears.
+
+The board honors `NO_COLOR`: any non-empty value disables foreground and background colors while keeping bold, reverse, borders, and text labels distinct. An empty or unset `NO_COLOR` uses named terminal palette colors.
+
+Main filters apply together before controller grouping. They do not change header totals, Findings, or History queries. `/` edits a live case-insensitive substring filter over worker ID, source, state, role, agent, model, controller, and workspace label. `f` cycles All, Active, Waiting, Busy, and Idle. Active includes workers starting, busy, or waiting for permission. Busy and Idle exclude anyone waiting for permission. `c` clears text, workspace, source, and state filters while keeping sort order. `o` switches from ascending display ID to priority: waiting, busy, starting, idle, then other states. Priority orders ties by most recent activity first, with unavailable activity last, then by ascending ID. Sorting applies within each controller group when grouped. The footer prioritizes control notes, feedback, and active filters, omits whole hints that do not fit, and keeps `? help` visible whenever help is available and no confirmation or editor owns the footer.
 
 Findings on Main come from the latest 60-minute window in the launch scope. Main shows a list when space permits, or just the current finding when the pane is short. Tab can focus either layout once the feed is ready. If neither layout fits or the feed is empty, Tab skips Findings. An empty feed shows a one-line loading, empty, or unavailable status. The full list marks cached findings stale after a read failure or disconnect, and the compact pane prefixes the current finding with a stale marker.
 
@@ -63,7 +77,7 @@ The Worker inspector shows startup identity, read-only status, uptime, turn and 
 
 The Finding inspector shows UTC time, detector, rule, severity, source, workspace, and numeric evidence. It also shows agent, controller, and `workerRef` when available. The Worker inspector only links findings whose `workerRef` matches both the current daemon instance and the worker's display ID.
 
-History shows completed turns and bytes for all four traffic directions. Each cell covers one UTC minute, oldest on the left. `·` means known zero activity. `░` means unavailable coverage, not zero. Blocks show the relative size of data within each series on the displayed page.
+History shows completed turns and bytes for all four traffic directions. Each cell covers one UTC minute, oldest on the left. `·` means known zero activity. `░` means unavailable coverage, not zero. Blocks show the relative size of data within each series on the displayed page. When at least 20 chart columns remain, each series displays its `peak` and `last` values with units (`/m` for turns, `B`/`KiB`/`MiB`/`GiB` for bytes). Uncovered minutes and missing latest coverage show `n/a` instead of zero. On narrow screens, these values are omitted so the chart stays legible.
 
 ## Polling
 

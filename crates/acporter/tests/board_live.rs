@@ -562,6 +562,18 @@ fn assert_restored(pty: &Pty, status: ExitStatus) {
         .windows(8)
         .rposition(|part| part == b"\x1b[?1049l")
         .expect("the alternate screen is left");
+    let paste_on = out
+        .windows(8)
+        .rposition(|part| part == b"\x1b[?2004h")
+        .expect("bracketed paste is enabled");
+    let paste_off = out
+        .windows(8)
+        .rposition(|part| part == b"\x1b[?2004l")
+        .expect("bracketed paste is disabled");
+    assert!(
+        paste_off > paste_on && paste_off < last,
+        "bracketed paste is disabled before leaving the alternate screen"
+    );
     assert!(
         out[last + 8..] == *b"\x1b[?25h",
         "only the cursor-show follows the alternate screen exit: {:?}",
@@ -1204,11 +1216,7 @@ fn board_live_state_filter_cycles_and_empty_table_refuses_controls() {
         let text = screen.text();
         text.contains("filters") && row_of(screen, id).is_some()
     });
-    assert!(
-        active,
-        "the waiting worker stays active: {}",
-        screen.text()
-    );
+    assert!(active, "the waiting worker stays active: {}", screen.text());
     press(&pty, b"f");
     let waiting = wait_board(&pty, &mut screen, Duration::from_secs(3), |screen| {
         let text = screen.text();

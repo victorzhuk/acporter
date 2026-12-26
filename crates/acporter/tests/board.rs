@@ -583,6 +583,18 @@ fn assert_restored(pty: &Pty, status: ExitStatus) {
         .windows(8)
         .rposition(|part| part == b"\x1b[?1049l")
         .expect("the alternate screen is left");
+    let paste_on = out
+        .windows(8)
+        .rposition(|part| part == b"\x1b[?2004h")
+        .expect("bracketed paste is enabled");
+    let paste_off = out
+        .windows(8)
+        .rposition(|part| part == b"\x1b[?2004l")
+        .expect("bracketed paste is disabled");
+    assert!(
+        paste_off > paste_on && paste_off < last,
+        "bracketed paste is disabled before leaving the alternate screen"
+    );
     assert!(
         out[last + 8..] == *b"\x1b[?25h",
         "only the cursor-show follows the alternate screen exit: {:?}",
@@ -1324,9 +1336,7 @@ fn board_default_and_all_scopes_render_deterministic_observations() {
     press(&board, b"\x1b");
     let main_kept = wait_ready(&mut board, Duration::from_secs(3), |board| {
         let text = board.screen.text();
-        text.contains("all_marker")
-            && !text.contains("agy_marker")
-            && text.contains(">5")
+        text.contains("all_marker") && !text.contains("agy_marker") && text.contains(">5")
     });
     assert!(
         main_kept,
@@ -1785,6 +1795,112 @@ fn board_restores_the_terminal_on_quit_interrupt_and_terminal_failure() {
     }
 }
 
+#[test]
+fn board_handles_resize_and_quit_during_stalled_handshake() {
+    require_prerequisites();
+    let (runtime, canonical, mut command) = board_base(&[]);
+    let socket = runtime.path().join("acporter.sock");
+    let listener = UnixListener::bind(&socket).expect("stalled socket binds");
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let _server = thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            held.push(stream);
+        }
+    });
+    let pty = Pty::spawn(&mut command, 120, 40);
+    let mut board = Board {
+        canon: canonical.to_string_lossy().into_owned(),
+        runtime,
+        fake: None,
+        script: None,
+        pty,
+        screen: Screen::new(120, 40),
+    };
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("board connects to stalled socket");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(1),
+            |text| text.contains("connecting")
+        ),
+        "connecting state renders: {}",
+        board.screen.text()
+    );
+    let resize_start = Instant::now();
+    resize_to(&mut board, 45, 10);
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_millis(250),
+            |text| text.contains("needs at least 46x10")
+        ),
+        "resize renders within 250ms: {}",
+        board.screen.text()
+    );
+    assert!(resize_start.elapsed() <= Duration::from_millis(250));
+    let quit_start = Instant::now();
+    board.pty.send(b"q");
+    let status = board
+        .pty
+        .wait(Duration::from_millis(250))
+        .expect("board quits within 250ms while handshake stalls");
+    assert!(quit_start.elapsed() <= Duration::from_millis(250));
+    assert_restored(&board.pty, status);
+}
+
+#[test]
+fn board_stalled_handshake_times_out_at_deadline_and_reconnects() {
+    require_prerequisites();
+    let (runtime, canonical, mut command) = board_base(&[]);
+    let socket = runtime.path().join("acporter.sock");
+    let listener = UnixListener::bind(&socket).expect("stalled socket binds");
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let _server = thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(Instant::now());
+            held.push(stream);
+        }
+    });
+    let pty = Pty::spawn(&mut command, 120, 40);
+    let mut board = Board {
+        canon: canonical.to_string_lossy().into_owned(),
+        runtime,
+        fake: None,
+        script: None,
+        pty,
+        screen: Screen::new(120, 40),
+    };
+    let first = accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first connect arrives");
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(4),
+            |text| text.contains("disconnected") && text.contains("handshake")
+        ),
+        "handshake times out visibly: {}",
+        board.screen.text()
+    );
+    let second = accepted_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("board retries after deadline");
+    assert!(
+        second.duration_since(first) >= Duration::from_millis(1800),
+        "attempt waits until CONNECT deadline before retry: {:?}",
+        second.duration_since(first)
+    );
+    quit(board);
+}
+
 /// P7: a daemon restart drops the old selection, keeps stale rows through
 /// the outage, and replaces them with the fresh snapshot.
 #[test]
@@ -2001,9 +2117,9 @@ fn board_control_keys_send_worker_addressed_frames() {
         |text| {
             text.contains("sort priority")
                 && text.contains(">7")
-                && text.find("codex").is_some_and(|at7| {
-                    text.find(" pi").is_some_and(|at3| at7 < at3)
-                })
+                && text
+                    .find("codex")
+                    .is_some_and(|at7| text.find(" pi").is_some_and(|at3| at7 < at3))
         },
     );
     assert!(
@@ -2237,11 +2353,7 @@ fn board_malformed_snapshot_disarms_controls_until_a_valid_sample() {
         "the fresh kill names the worker: {kill}"
     );
     let ops = control_ops(&script);
-    assert_eq!(
-        ops.len(),
-        1,
-        "exactly one kill frame is sent: {ops:?}"
-    );
+    assert_eq!(ops.len(), 1, "exactly one kill frame is sent: {ops:?}");
     assert_no_handle(&mut board);
     quit(board);
 }
@@ -2692,7 +2804,10 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
             "id": 5, "source": "pi", "workspace": key, "label": "own/proj",
             "controller": "agy", "state": "idle", "resources": {}
         });
-        value["workers"].as_array_mut().expect("the fixture rows").insert(1, idle);
+        value["workers"]
+            .as_array_mut()
+            .expect("the fixture rows")
+            .insert(1, idle);
         script.set_snapshot(value);
         script.set_page(
             &format!("{key}|-|-|-|-|-|60"),
@@ -2709,23 +2824,33 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
 
     press(&board, b"z");
     assert!(
-        wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-            text.contains("> \u{25B8} agy (2)")
-                && text.contains("\u{25BE} codex (1)")
-                && text.contains("\u{25BE} unknown (1)")
-                && !text.contains(">3")
-                && !text.contains(">5")
-        }),
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| {
+                text.contains("> \u{25B8} agy (2)")
+                    && text.contains("\u{25BE} codex (1)")
+                    && text.contains("\u{25BE} unknown (1)")
+                    && !text.contains(">3")
+                    && !text.contains(">5")
+            }
+        ),
         "the fold parks the selected worker's header: {}",
         board.screen.text()
     );
 
     press(&board, b"f");
-    let active = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains("> \u{25B8} agy (1)")
-            && text.contains("filters: state active")
-            && !text.contains(">7")
-    });
+    let active = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| {
+            text.contains("> \u{25B8} agy (1)")
+                && text.contains("filters: state active")
+                && !text.contains(">7")
+        },
+    );
     assert!(
         active,
         "the parked header counts its filtered members: {}",
@@ -2733,11 +2858,16 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
     );
 
     press(&board, b"f");
-    let waiting = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains("> \u{25B8} agy (1)")
-            && !text.contains(">7")
-            && !text.contains("unknown (")
-    });
+    let waiting = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| {
+            text.contains("> \u{25B8} agy (1)")
+                && !text.contains(">7")
+                && !text.contains("unknown (")
+        },
+    );
     assert!(
         waiting,
         "the park survives the filter and the empty group drops out: {}",
@@ -2745,9 +2875,12 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
     );
 
     board.pty.send(b"\r");
-    let restored = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains("\u{25BE} agy (1)") && text.contains(">3")
-    });
+    let restored = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("\u{25BE} agy (1)") && text.contains(">3"),
+    );
     assert!(
         restored,
         "enter restores the parked worker before an excluding filter: {}",
@@ -2755,12 +2888,17 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
     );
 
     press(&board, b"f");
-    let empty = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains("no workers match the filters")
-            && !text.contains("\u{25B8}")
-            && !text.contains("\u{25BE}")
-            && !text.contains(">3")
-    });
+    let empty = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| {
+            text.contains("no workers match the filters")
+                && !text.contains("\u{25B8}")
+                && !text.contains("\u{25BE}")
+                && !text.contains(">3")
+        },
+    );
     assert!(
         empty,
         "a fully filtered table names the cause: {}",
@@ -2768,9 +2906,12 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
     );
 
     press(&board, b"f");
-    let idle = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains(">5") && !text.contains("\u{25B8}") && !text.contains("\u{25BE}")
-    });
+    let idle = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">5") && !text.contains("\u{25B8}") && !text.contains("\u{25BE}"),
+    );
     assert!(
         idle,
         "the surviving group renders flat and re-arms the cursor: {}",
@@ -2778,12 +2919,17 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
     );
 
     press(&board, b"f");
-    let round_trip = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains("\u{25BE} agy (2)")
-            && text.contains("\u{25BE} codex (1)")
-            && text.contains("\u{25BE} unknown (1)")
-            && text.contains(">5")
-    });
+    let round_trip = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| {
+            text.contains("\u{25BE} agy (2)")
+                && text.contains("\u{25BE} codex (1)")
+                && text.contains("\u{25BE} unknown (1)")
+                && text.contains(">5")
+        },
+    );
     assert!(
         round_trip,
         "the groups return with full counts and the kept selection: {}",
@@ -2791,11 +2937,12 @@ fn board_filtered_folds_derive_header_counts_and_drop_empty_groups() {
     );
 
     press(&board, b"z");
-    let reparked = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(3), |text| {
-        text.contains("> \u{25B8} agy (2)")
-            && !text.contains(">5")
-            && !text.contains(">7")
-    });
+    let reparked = wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("> \u{25B8} agy (2)") && !text.contains(">5") && !text.contains(">7"),
+    );
     assert!(
         reparked,
         "the round trip leaves parking ready again: {}",
@@ -2819,11 +2966,16 @@ fn board_renders_at_the_exact_minimum_screens() {
             );
         });
         resize_to(&mut board, 46, 10);
-        let plain = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(5), |text| {
-            text.contains("min_marker")
-                && text.contains(">7")
-                && !text.contains("needs at least")
-        });
+        let plain = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(5),
+            |text| {
+                text.contains("min_marker")
+                    && text.contains(">7")
+                    && !text.contains("needs at least")
+            },
+        );
         assert!(plain, "the 46x10 board renders: {}", board.screen.text());
         assert_no_handle(&mut board);
         quit(board);
@@ -2837,12 +2989,17 @@ fn board_renders_at_the_exact_minimum_screens() {
             );
         });
         resize_to(&mut board, 52, 10);
-        let all = wait_screen(&board.pty, &mut board.screen, Duration::from_secs(5), |text| {
-            text.contains("min_all_marker")
-                && text.contains("WORKSPACE")
-                && text.contains(">5")
-                && !text.contains("needs at least")
-        });
+        let all = wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(5),
+            |text| {
+                text.contains("min_all_marker")
+                    && text.contains("WORKSPACE")
+                    && text.contains(">5")
+                    && !text.contains("needs at least")
+            },
+        );
         assert!(
             all,
             "the 52x10 all-scope board renders: {}",
@@ -3148,7 +3305,9 @@ fn board_discards_stale_editor_and_instance_changed_controls() {
         &board.pty,
         &mut board.screen,
         Duration::from_secs(5),
-        |text| text.contains("c-nine") && !text.contains("Kill worker") && !text.contains("message: "),
+        |text| {
+            text.contains("c-nine") && !text.contains("Kill worker") && !text.contains("message: ")
+        },
     );
     assert!(
         swapped,
@@ -3606,7 +3765,7 @@ fn board_inspector_layout_scroll_and_full_content_overlay() {
     // the footer, so Enter never runs against stale geometry.
     let narrow = wait_ready(&mut board, Duration::from_secs(3), |board| {
         let lines = board.screen.lines();
-        lines.last().is_some_and(|line| line.contains("up/down move"))
+        lines.last().is_some_and(|line| line.contains("? help"))
             && lines.iter().any(|line| line.contains("STATE"))
             && !board.screen.text().contains("Worker 3")
     });
@@ -3705,8 +3864,11 @@ fn board_main_filters_and_sort_reorder_and_narrow_the_table() {
         "the waiting worker is preselected: {}",
         board.screen.text()
     );
-    let (three, five, fifteen) =
-        (index_of(&board, 3), index_of(&board, 5), index_of(&board, 15));
+    let (three, five, fifteen) = (
+        index_of(&board, 3),
+        index_of(&board, 5),
+        index_of(&board, 15),
+    );
     assert!(
         three < five && five < fifteen,
         "rows ascend by id by default: {three:?} {five:?} {fifteen:?}"
@@ -3735,8 +3897,7 @@ fn board_main_filters_and_sort_reorder_and_narrow_the_table() {
     );
     press(&board, b"o");
     let back = wait_ready(&mut board, Duration::from_secs(3), |board| {
-        let (three, nine, fifteen) =
-            (index_of(board, 3), index_of(board, 9), index_of(board, 15));
+        let (three, nine, fifteen) = (index_of(board, 3), index_of(board, 9), index_of(board, 15));
         three < nine && nine < fifteen && board.screen.text().contains(">9")
     });
     assert!(
@@ -3759,9 +3920,7 @@ fn board_main_filters_and_sort_reorder_and_narrow_the_table() {
     );
     press(&board, b"f");
     let waiting = wait_ready(&mut board, Duration::from_secs(3), |board| {
-        row_of(board, 9).is_some()
-            && row_of(board, 5).is_none()
-            && row_of(board, 7).is_none()
+        row_of(board, 9).is_some() && row_of(board, 5).is_none() && row_of(board, 7).is_none()
     });
     assert!(
         waiting,
@@ -3826,9 +3985,7 @@ fn board_main_filters_and_sort_reorder_and_narrow_the_table() {
 
     press(&board, b"f");
     let conjunctive = wait_ready(&mut board, Duration::from_secs(3), |board| {
-        row_of(board, 11).is_some()
-            && row_of(board, 13).is_some()
-            && row_of(board, 9).is_none()
+        row_of(board, 11).is_some() && row_of(board, 13).is_some() && row_of(board, 9).is_none()
     });
     assert!(
         conjunctive,
@@ -3839,11 +3996,7 @@ fn board_main_filters_and_sort_reorder_and_narrow_the_table() {
     let empty = wait_ready(&mut board, Duration::from_secs(3), |board| {
         row_of(board, 11).is_none() && row_of(board, 3).is_none()
     });
-    assert!(
-        empty,
-        "codex waiting is empty: {}",
-        board.screen.text()
-    );
+    assert!(empty, "codex waiting is empty: {}", board.screen.text());
     assert!(
         !board.screen.text().contains(">11"),
         "the empty table clears the selection: {}",
@@ -4049,10 +4202,7 @@ fn board_main_findings_feed_states_and_focus_skip() {
     {
         let mut board = start(&[], |script, key| {
             script.set_snapshot(snapshot("a1", key, "own/proj"));
-            script.set_page(
-                &format!("{key}|-|-|-|-|-|60"),
-                variant_page(600, 3, vec![]),
-            );
+            script.set_page(&format!("{key}|-|-|-|-|-|60"), variant_page(600, 3, vec![]));
         });
         let connected = wait_screen(
             &board.pty,
@@ -4484,4 +4634,639 @@ fn board_feed_continuation_follows_the_frozen_window_cursor() {
     );
     assert_no_handle(&mut board);
     quit(board);
+}
+
+fn sgr_sequences(bytes: &[u8]) -> Vec<Vec<u16>> {
+    let mut seqs = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            i += 2;
+            let start = i;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'm' {
+                let params = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
+                if params.is_empty() {
+                    seqs.push(vec![0]);
+                } else {
+                    let parsed: Vec<u16> = params
+                        .split(';')
+                        .filter_map(|part| part.parse::<u16>().ok())
+                        .collect();
+                    if !parsed.is_empty() {
+                        seqs.push(parsed);
+                    }
+                }
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    seqs
+}
+
+fn sgr_color_flags(bytes: &[u8]) -> (bool, bool, Vec<Vec<u16>>) {
+    let seqs = sgr_sequences(bytes);
+    let mut has_fg_bg = false;
+    let mut has_non_palette = false;
+    for params in &seqs {
+        let mut idx = 0;
+        while idx < params.len() {
+            match params[idx] {
+                30..=37 | 40..=47 | 90..=97 | 100..=107 => {
+                    has_fg_bg = true;
+                    idx += 1;
+                }
+                38 | 48 => {
+                    has_fg_bg = true;
+                    match params.get(idx + 1).copied() {
+                        Some(5) => {
+                            if params.get(idx + 2).copied().is_none_or(|n| n >= 16) {
+                                has_non_palette = true;
+                            }
+                            idx += 3;
+                        }
+                        Some(2) => {
+                            has_non_palette = true;
+                            idx += 5;
+                        }
+                        _ => {
+                            has_non_palette = true;
+                            idx += 1;
+                        }
+                    }
+                }
+                58 => match params.get(idx + 1).copied() {
+                    Some(5) => {
+                        if params.get(idx + 2).copied().is_none_or(|n| n >= 16) {
+                            has_non_palette = true;
+                        }
+                        idx += 3;
+                    }
+                    Some(2) => {
+                        has_non_palette = true;
+                        idx += 5;
+                    }
+                    _ => {
+                        has_non_palette = true;
+                        idx += 1;
+                    }
+                },
+                _ => idx += 1,
+            }
+        }
+    }
+    (has_fg_bg, has_non_palette, seqs)
+}
+
+#[test]
+fn board_help_view_and_contextual_footer_pty() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let script = board.script();
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("  connected  sample") && text.contains(">7")
+    ));
+    let wide_footer = board.screen.lines().pop().unwrap_or_default();
+    assert!(
+        wide_footer.contains("i interrupt")
+            && wide_footer.contains("m msg")
+            && wide_footer.contains("k kill")
+            && wide_footer.ends_with("? help"),
+        "{wide_footer}"
+    );
+
+    // Findings focus omits worker action keys.
+    press(&board, b"\t");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.lines().last().is_some_and(|line| {
+            !line.contains("i interrupt") && line.contains("g worker") && line.ends_with("? help")
+        })
+    ));
+    press(&board, b"\t");
+
+    // ? during kill confirmation cancels without opening help.
+    press(&board, b"k");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 7? y/N")
+    ));
+    press(&board, b"?");
+    assert!(wait_ready(&mut board, Duration::from_secs(3), |b| {
+        let text = b.screen.text();
+        !text.contains("Kill worker 7") && !text.contains("Key Help")
+    }));
+
+    // At 46x10, ? opens scrollable help and blocks action keys.
+    resize_to(&mut board, 46, 10);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.lines().last().is_some_and(|l| l.ends_with("? help"))
+    ));
+    press(&board, b"?");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Key Help")
+    ));
+    press(&board, b"k");
+    press(&board, b"i");
+    press(&board, b"m");
+    assert!(control_ops(&script).is_empty(), "help blocks control ops");
+    for _ in 0..25 {
+        board.pty.send(b"\x1b[6~");
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("previous filter and selection")
+        ),
+        "bottom help entry reachable at 46x10: {}",
+        board.screen.text()
+    );
+    press(&board, b"?");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">7") && !text.contains("Key Help")
+    ));
+    assert!(control_ops(&script).is_empty());
+    quit(board);
+
+    // Also verify 52x10 (--all).
+    let mut all_board = start(&["--all"], |script, _| {
+        script.set_snapshot(all_snapshot("a1"));
+        script.set_page(
+            "-|-|-|-|-|-|60",
+            newest_page("key-a", "a/proj", "marker", None),
+        );
+    });
+    assert!(wait_connected(&mut all_board, 10));
+    resize_to(&mut all_board, 52, 10);
+    assert!(wait_screen(
+        &all_board.pty,
+        &mut all_board.screen,
+        Duration::from_secs(3),
+        |text| text.lines().last().is_some_and(|l| l.ends_with("? help"))
+    ));
+    press(&all_board, b"?");
+    assert!(wait_screen(
+        &all_board.pty,
+        &mut all_board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Key Help")
+    ));
+    press(&all_board, b"\x1b");
+    assert!(wait_ready(&mut all_board, Duration::from_secs(3), |b| {
+        !b.screen.text().contains("Key Help")
+    }));
+    quit(all_board);
+}
+
+#[test]
+fn board_live_text_filter_shortcuts_esc_restore_and_clear_pty() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+    });
+    let script = board.script();
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("  connected  sample") && text.contains(">7")
+    ));
+
+    // Type shortcut characters inside / filter and cancel zero-match edit with Esc.
+    press(&board, b"/");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("filter: ") && text.contains("3/3")
+    ));
+    board.pty.send(b"kq/?");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("filter: kq/?") && text.contains("0/3") && !text.contains("Key Help")
+    ));
+    assert!(control_ops(&script).is_empty(), "filter swallows k");
+    press(&board, b"\x1b");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| !text.contains("filter: ") && text.contains(">7") && text.contains("pi")
+    ));
+
+    // Priority sort + kept filter + c clear preserves sort.
+    press(&board, b"o");
+    press(&board, b"/");
+    board.pty.send(b"pi");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("1/3") && text.contains("pi")
+    ));
+    press(&board, b"\r");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Workers (1/3)") && text.contains("sort priority")
+    ));
+    press(&board, b"c");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| !text.contains("Workers (1/3)")
+            && text.contains("sort priority")
+            && text.contains("codex")
+    ));
+    assert!(control_ops(&script).is_empty());
+    quit(board);
+}
+
+#[test]
+fn board_direct_navigation_and_scroll_indicators_pty() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        let mut snap = snapshot("a1", key, "own/proj");
+        snap["workers"] = json!([
+            {"id": 1, "source": "pi", "controller": "agy", "workspace": key, "label": "own/proj", "state": "busy", "permissionWaitMs": 1000, "resources": {}},
+            {"id": 2, "source": "pi", "controller": "agy", "workspace": key, "label": "own/proj", "state": "busy", "resources": {}},
+            {"id": 3, "source": "codex", "controller": "codex", "workspace": key, "label": "own/proj", "state": "busy", "permissionWaitMs": 2000, "resources": {}},
+            {"id": 4, "source": "codex", "controller": "codex", "workspace": key, "label": "own/proj", "state": "idle", "resources": {}}
+        ]);
+        script.set_snapshot(snap);
+        let mut page = newest_page(key, "own/proj", "marker", None);
+        page["findings"] = json!([
+            {
+                "at": 39000, "detector": "runtime", "rule": "live_ref",
+                "severity": "warning", "source": "pi", "workspace": key, "label": "own/proj",
+                "evidence": {}, "workerRef": { "instance": "a1", "id": 2 }
+            },
+            {
+                "at": 38900, "detector": "runtime", "rule": "foreign_ref",
+                "severity": "warning", "source": "codex", "workspace": key, "label": "own/proj",
+                "evidence": {}, "workerRef": { "instance": "old", "id": 3 }
+            },
+            {
+                "at": 38800, "detector": "runtime", "rule": "closed_ref",
+                "severity": "warning", "source": "codex", "workspace": key, "label": "own/proj",
+                "evidence": {}, "workerRef": { "instance": "a1", "id": 99 }
+            }
+        ]);
+        script.set_page(&format!("{key}|-|-|-|-|-|60"), page);
+    });
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("waiting 2") && text.contains("live_ref") && text.contains(">1")
+    ));
+
+    // n wraps between waiting workers 1 and 3.
+    press(&board, b"n");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">3")
+    ));
+    press(&board, b"n");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">1")
+    ));
+
+    // Home/End.
+    press(&board, b"\x1b[F");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">4")
+    ));
+    press(&board, b"\x1b[H");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("> \u{25BE} agy")
+    ));
+
+    // g jumps to live worker 2.
+    press(&board, b"\t");
+    press(&board, b"g");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains(">2")
+    ));
+
+    // g refuses foreign instance with reused live ID 3.
+    press(&board, b"\t");
+    press(&board, b"\x1b[B");
+    press(&board, b"g");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("another daemon instance")
+    ));
+
+    // g reports closed worker 99.
+    press(&board, b"\x1b[F");
+    press(&board, b"g");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("no longer live")
+    ));
+
+    // Folded worker & filter feedback.
+    press(&board, b"\x1b[H");
+    press(&board, b"\t");
+    press(&board, b"\x1b[H");
+    press(&board, b"z");
+    press(&board, b"\t");
+    press(&board, b"g");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("folded group")
+    ));
+    press(&board, b"\t");
+    press(&board, b"Z");
+    press(&board, b"Z");
+    press(&board, b"/");
+    board.pty.send(b"nomatch");
+    press(&board, b"\r");
+    press(&board, b"n");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("no visible worker waits")
+    ));
+    press(&board, b"c");
+
+    // Minimum size keeps STATE and WAIT alongside scroll position.
+    resize_to(&mut board, 46, 10);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("STATE") && text.contains("WAIT") && text.contains("/6")
+    ));
+    quit(board);
+}
+
+#[test]
+fn board_bracketed_paste_and_multiline_pending_control_safety_pty() {
+    require_prerequisites();
+    let mut board = start(&[], |script, key| {
+        script.set_worker_control(true);
+        script.set_snapshot(snapshot("a1", key, "own/proj"));
+        script.set_page(
+            &format!("{key}|-|-|-|-|-|60"),
+            newest_page(key, "own/proj", "marker", None),
+        );
+        script.set_control(
+            "message",
+            ControlReply::Ok(json!({"stopReason": "end_turn", "answer": "ok"})),
+        );
+    });
+    let script = board.script();
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(10),
+        |text| text.contains("  connected  sample") && text.contains(">7")
+    ));
+
+    // Paste outside editor is ignored.
+    board.pty.send(b"\x1b[200~qkimh\x1b[201~");
+    thread::sleep(Duration::from_millis(400));
+    assert!(control_ops(&script).is_empty());
+
+    // Paste containing y during kill confirmation sends no kill.
+    press(&board, b"k");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("Kill worker 7? y/N")
+    ));
+    board.pty.send(b"\x1b[200~y\r\x1b[201~");
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        control_ops(&script).is_empty(),
+        "paste y cannot confirm kill"
+    );
+    press(&board, b"n");
+
+    // Multiline paste with hostile chars stays unsent until Enter, survives reorder.
+    press(&board, b"m");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("message: _  worker 7")
+    ));
+    board
+        .pty
+        .send("\x1b[200~alpha\x00\x07\u{202e}\r\nbeta\tgamma\x1b[201~".as_bytes());
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("2L 16B") && text.contains("worker 7")
+    ));
+    assert!(control_ops(&script).is_empty(), "paste never submits");
+    board.pty.send(b"\x1b[D\x1b[DX");
+    let mut reorder = snapshot("a1", &board.canon, "own/proj");
+    reorder["workers"][0]["permissionWaitMs"] = json!(500);
+    script.set_snapshot(reorder);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(4),
+        |text| text.contains("2L 17B") && text.contains("worker 7") && text.contains("500ms")
+    ));
+    press(&board, b"\r");
+    let msg = request_of(&script, "message");
+    assert_eq!(msg["worker"], json!(7));
+    assert_eq!(msg["prompt"], json!("alpha\nbeta\tgamXma"));
+    assert_eq!(control_ops(&script).len(), 1);
+
+    // Target loss dismisses open multiline editor.
+    press(&board, b"m");
+    board.pty.send(b"\x1b[200~one\ntwo\x1b[201~");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("2L 7B")
+    ));
+    let mut lost = snapshot("a1", &board.canon, "own/proj");
+    lost["workers"] = json!([lost["workers"][0]]);
+    script.set_snapshot(lost);
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(4),
+        |text| !text.contains("message: ")
+    ));
+    press(&board, b"\r");
+    assert_eq!(control_ops(&script).len(), 1);
+
+    // Disconnect drops multiline editor; reconnect sends nothing.
+    press(&board, b"m");
+    board.pty.send(b"\x1b[200~stale\ntext\x1b[201~");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("2L 10B")
+    ));
+    script.drop_connections();
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("disconnected") && !text.contains("message: ")
+    ));
+    assert!(wait_connected(&mut board, 10));
+    press(&board, b"\r");
+    assert_eq!(control_ops(&script).len(), 1);
+
+    // Instance change drops multiline editor without sending stale text.
+    press(&board, b"m");
+    board.pty.send(b"\x1b[200~old\ninst\x1b[201~");
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(3),
+        |text| text.contains("2L 8B")
+    ));
+    script.set_snapshot(snapshot("b2", &board.canon, "own/proj"));
+    assert!(wait_screen(
+        &board.pty,
+        &mut board.screen,
+        Duration::from_secs(4),
+        |text| !text.contains("message: ")
+    ));
+    press(&board, b"\r");
+    assert_eq!(control_ops(&script).len(), 1);
+    quit(board);
+}
+
+#[test]
+fn board_no_color_env_and_history_peak_latest_pty() {
+    require_prerequisites();
+    let check_case = |no_color: Option<&str>, expect_color: bool| {
+        let (runtime, canonical, mut command) = board_base(&[]);
+        if let Some(val) = no_color {
+            command.env("NO_COLOR", val);
+        }
+        let (fake, script) = Fake::start(runtime.path());
+        script.set_snapshot(snapshot("a1", &canonical.to_string_lossy(), "own/proj"));
+        let mut page = newest_page(&canonical.to_string_lossy(), "own/proj", "marker", None);
+        // Make newest row a gap so latest renders as unavailable (n/a).
+        if let Some(rows) = page["rows"].as_array_mut() {
+            rows[0] = json!({"at": 659 * 60, "state": "gap", "reason": "storage"});
+        }
+        script.set_page(
+            &format!("{}|-|-|-|-|-|60", canonical.to_string_lossy()),
+            page,
+        );
+        let pty = Pty::spawn(&mut command, 120, 40);
+        let mut board = Board {
+            canon: canonical.to_string_lossy().into_owned(),
+            runtime,
+            fake: Some(fake),
+            script: Some(script),
+            pty,
+            screen: Screen::new(120, 40),
+        };
+        assert!(wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(10),
+            |text| text.contains("Workers  waiting 1") && text.contains(">7")
+        ));
+        let (has_fg_bg, has_non_palette, seqs) = sgr_color_flags(&board.pty.output());
+        assert!(
+            !has_non_palette,
+            "NO_COLOR={no_color:?} must use terminal palette colors only: {seqs:?}"
+        );
+        assert_eq!(
+            has_fg_bg, expect_color,
+            "NO_COLOR={no_color:?} color mismatch: {seqs:?}"
+        );
+
+        // History peak/latest at 120x40 vs narrow 46x10.
+        press(&board, b"h");
+        assert!(wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(5),
+            |text| text.contains("peak 3/m  last n/a") && text.contains("peak 120B  last n/a")
+        ));
+        resize_to(&mut board, 46, 10);
+        assert!(wait_screen(
+            &board.pty,
+            &mut board.screen,
+            Duration::from_secs(3),
+            |text| text.contains("10:00..11:00")
+                && !text.contains("peak ")
+                && text.contains("turns")
+                && text.lines().last().is_some_and(|l| l.ends_with("? help"))
+        ));
+        quit(board);
+    };
+    check_case(Some("1"), false);
+    check_case(Some(""), true);
+    check_case(None, true);
 }

@@ -189,10 +189,18 @@ Example:
         body: "Open the live terminal board.
 
 Needs a terminal. Without '--all' the board follows this
-directory; with it, every workspace the daemon serves. 'q' quits
-outside the editor and the kill confirmation, Ctrl-C quits from
-anywhere, and Esc cancels the editor or a full-content
-inspector.
+directory; with it, every workspace the daemon serves. Press '?'
+to open scrollable key help; Esc or '?' closes it and restores
+the previous view. 'q' quits outside editors and kill
+confirmation, Ctrl-C quits from anywhere, and Esc closes an
+editor, a text filter, or a full-content inspector.
+
+Navigation: Up and Down move in the focused list, Tab and
+Shift-Tab switch between Workers and Findings when findings are
+visible, Home and End jump to the first and last row, 'n' jumps
+to the next visible waiting worker (wrapping at the end), and
+'g' on a finding jumps to its exact live worker on the current
+daemon instance.
 
 Workers of two or more controllers group under foldable headers:
 Enter on a header toggles its fold, 'z' folds the controller of
@@ -207,24 +215,30 @@ as a bottom pane, else it stays hidden. 'p' hides or shows it,
 a row opens it full content when no split fits; Esc closes that
 again and keeps the selection.
 
-Main filters only the worker table: 'w' cycles the workspace
-('--all' only), 's' the source, 'f' the state, and 'o' toggles
-between id and priority order. The header counts, the findings
-feed and the History view ignore these filters. 'h' opens
-History; its 'w' and 's' pick what to query, PageUp fetches older
-pages, and Esc returns.
+Main filters only the worker table: '/' edits a live substring
+filter (Enter keeps, Esc restores previous filter and selection),
+'w' cycles the workspace ('--all' only), 's' the source, 'f' the
+state, 'c' clears all filters while keeping sort order, and 'o'
+toggles between id and priority order. The header counts, the
+findings feed and the History view ignore these filters. 'h'
+opens History; its 'w' and 's' pick what to query, PageUp/Left
+fetches older pages, PageDown/Right returns to newest, and Esc
+returns.
 
 Worker control needs the daemon's 'workerControl' capability and
 a fresh snapshot. On a selected worker row: 'k' arms a kill
 prompt that a plain 'y' confirms and any other key cancels ('q'
 and Ctrl-C quit), 'i' interrupts its running turn, and 'm' opens
-a prompt editor that names its worker; Enter sends one turn, an
-empty prompt sends nothing. A refused or malformed snapshot
-disarms the unsent controls until a valid sample arrives, a
-control attempt while another is in flight is refused without
-losing its notes, and a message turn's permission requests are
-declined with a note naming the worker; approve turns over the
-CLI instead.
+a prompt editor that names its worker. The message editor and
+text filter support Left, Right, Home, End, Backspace and Delete
+at grapheme boundaries; bracketed paste inserts multiline text in
+the message editor without submitting, Enter sends one turn, and
+an empty prompt sends nothing. Set NO_COLOR to a non-empty value
+to disable colors. A refused or malformed snapshot disarms the
+unsent controls until a valid sample arrives, a control attempt
+while another is in flight is refused without losing its notes,
+and a message turn's permission requests are declined with a note
+naming the worker; approve turns over the CLI instead.
 
   --all  Follow every workspace, not only this directory.
 

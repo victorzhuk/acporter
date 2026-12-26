@@ -1846,6 +1846,16 @@ pub fn assert_restored(pty: &Pty, status: ExitStatus) {
         .windows(8)
         .rposition(|part| part == b"\x1b[?1049l")
         .expect("the alternate screen is left");
+    if let Some(paste_on) = out.windows(8).rposition(|part| part == b"\x1b[?2004h") {
+        let paste_off = out
+            .windows(8)
+            .rposition(|part| part == b"\x1b[?2004l")
+            .expect("bracketed paste is disabled");
+        assert!(
+            paste_off > paste_on && paste_off < last,
+            "bracketed paste is disabled before leaving the alternate screen"
+        );
+    }
     assert!(
         out[last + 8..] == *b"\x1b[?25h",
         "only the cursor-show follows the alternate screen exit: {:?}",

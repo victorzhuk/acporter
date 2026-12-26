@@ -3,6 +3,8 @@
 //! addressed by display id when the daemon advertises them.
 
 mod data;
+mod editor;
+mod keys;
 mod link;
 mod model;
 mod terminal;
@@ -24,6 +26,7 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use link::Link;
 use model::{Action, Demand, Model};
 use terminal::{Screen, terminal_error};
+use theme::Theme;
 
 use crate::{endpoint, help};
 
@@ -64,6 +67,7 @@ fn drive(
         .expect("the terminal lives for the whole session");
     let mut link = Link::new(socket);
     let mut model = Model::new(all);
+    model.theme = Theme::from_env();
     let size = terminal.size().map_err(terminal_error)?;
     model.resize(size.width, size.height);
     let mut dirty = true;
@@ -123,6 +127,11 @@ fn drive(
                     model.resize(width, height);
                     dirty = true;
                     resized = true;
+                    false
+                }
+                Ok(Event::Paste(text)) => {
+                    dirty = true;
+                    model.handle_paste(&text);
                     false
                 }
                 Ok(_) => false,

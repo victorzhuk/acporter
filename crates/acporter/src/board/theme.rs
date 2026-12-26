@@ -1,58 +1,189 @@
+use std::ffi::OsStr;
+
 use ratatui::style::{Color, Style};
 
-pub(in crate::board) fn connection_alert() -> Style {
-    Style::default().fg(Color::Red)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::board) struct Theme {
+    color: bool,
 }
 
-pub(in crate::board) fn selected_row(focused: bool) -> Style {
-    if focused {
-        Style::default().reversed()
-    } else {
-        Style::default()
+impl Theme {
+    pub(in crate::board) fn from_env() -> Self {
+        Self::from_var(std::env::var_os("NO_COLOR").as_deref())
     }
-}
 
-pub(in crate::board) fn group_header() -> Style {
-    Style::default().bold()
-}
+    pub(in crate::board) fn from_var(no_color: Option<&OsStr>) -> Self {
+        Self {
+            color: no_color.is_none_or(|value| value.is_empty()),
+        }
+    }
 
-pub(in crate::board) fn worker_state(waiting: bool, state: &str) -> Style {
-    if waiting {
-        Style::default().fg(Color::Yellow)
-    } else {
-        match state {
-            "busy" => Style::default().fg(Color::Green),
-            "starting" => Style::default().fg(Color::Cyan),
-            "idle" => Style::default().fg(Color::DarkGray),
+    pub(in crate::board) fn with_color(color: bool) -> Self {
+        Self { color }
+    }
+
+    pub(in crate::board) fn connection_alert(self) -> Style {
+        if self.color {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default().bold()
+        }
+    }
+
+    pub(in crate::board) fn selected_row(self, focused: bool) -> Style {
+        if focused {
+            Style::default().reversed()
+        } else {
+            Style::default()
+        }
+    }
+
+    pub(in crate::board) fn group_header(self) -> Style {
+        Style::default().bold()
+    }
+
+    pub(in crate::board) fn worker_state(self, waiting: bool, state: &str) -> Style {
+        if !self.color {
+            return if waiting {
+                Style::default().bold()
+            } else {
+                Style::default()
+            };
+        }
+        if waiting {
+            Style::default().fg(Color::Yellow)
+        } else {
+            match state {
+                "busy" => Style::default().fg(Color::Green),
+                "starting" => Style::default().fg(Color::Cyan),
+                "idle" => Style::default().fg(Color::DarkGray),
+                _ => Style::default(),
+            }
+        }
+    }
+
+    pub(in crate::board) fn outcome(self, outcome: Option<&str>) -> Style {
+        if !self.color {
+            return Style::default();
+        }
+        match outcome {
+            Some("cancelled") => Style::default().fg(Color::Yellow),
+            Some(text)
+                if text.contains("error")
+                    || text.contains("failed")
+                    || text == "timeout"
+                    || text == "protocol" =>
+            {
+                Style::default().fg(Color::Red)
+            }
             _ => Style::default(),
         }
     }
-}
 
-pub(in crate::board) fn outcome(outcome: Option<&str>) -> Style {
-    match outcome {
-        Some("cancelled") => Style::default().fg(Color::Yellow),
-        Some(text)
-            if text.contains("error")
-                || text.contains("failed")
-                || text == "timeout"
-                || text == "protocol" =>
-        {
-            Style::default().fg(Color::Red)
+    pub(in crate::board) fn finding_severity(
+        self,
+        severity: &str,
+        selected_focused: bool,
+    ) -> Style {
+        let style = if self.color {
+            match severity {
+                "warning" => Style::default().fg(Color::Yellow),
+                "critical" => Style::default().fg(Color::Red),
+                _ => Style::default(),
+            }
+        } else if severity == "critical" {
+            Style::default().bold()
+        } else {
+            Style::default()
+        };
+        if selected_focused {
+            style.reversed()
+        } else {
+            style
         }
-        _ => Style::default(),
+    }
+
+    pub(in crate::board) fn pane_border(self, focused: bool) -> Style {
+        if !focused {
+            Style::default()
+        } else if self.color {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().bold()
+        }
+    }
+
+    pub(in crate::board) fn pane_title(self, focused: bool) -> Style {
+        if !focused {
+            Style::default()
+        } else if self.color {
+            Style::default().fg(Color::Cyan).bold()
+        } else {
+            Style::default().bold()
+        }
+    }
+
+    pub(in crate::board) fn stale(self) -> Style {
+        if self.color {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().bold()
+        }
+    }
+
+    pub(in crate::board) fn scrollbar_thumb(self) -> Style {
+        if self.color {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().bold()
+        }
+    }
+
+    pub(in crate::board) fn scrollbar_track(self) -> Style {
+        if self.color {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default()
+        }
     }
 }
 
-pub(in crate::board) fn finding_severity(severity: &str, selected_focused: bool) -> Style {
-    let style = match severity {
-        "warning" => Style::default().fg(Color::Yellow),
-        "critical" => Style::default().fg(Color::Red),
-        _ => Style::default(),
-    };
-    if selected_focused {
-        style.reversed()
-    } else {
-        style
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_color_disables_color_only_when_set_and_non_empty() {
+        assert!(Theme::from_var(None).color);
+        assert!(Theme::from_var(Some(OsStr::new(""))).color);
+        assert!(!Theme::from_var(Some(OsStr::new("1"))).color);
+        assert!(!Theme::from_var(Some(OsStr::new("0"))).color);
+    }
+
+    #[test]
+    fn disabled_theme_never_sets_fg_or_bg() {
+        let theme = Theme::with_color(false);
+        for style in [
+            theme.connection_alert(),
+            theme.selected_row(true),
+            theme.selected_row(false),
+            theme.group_header(),
+            theme.worker_state(true, "busy"),
+            theme.worker_state(false, "busy"),
+            theme.worker_state(false, "starting"),
+            theme.worker_state(false, "idle"),
+            theme.outcome(Some("cancelled")),
+            theme.outcome(Some("failed")),
+            theme.finding_severity("warning", false),
+            theme.finding_severity("critical", true),
+            theme.pane_border(true),
+            theme.pane_title(true),
+            theme.stale(),
+            theme.scrollbar_thumb(),
+            theme.scrollbar_track(),
+        ] {
+            assert_eq!(style.fg, None);
+            assert_eq!(style.bg, None);
+        }
     }
 }

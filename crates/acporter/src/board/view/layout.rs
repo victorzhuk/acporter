@@ -1,4 +1,8 @@
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Span},
+};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::board::{
     data::Engine,
@@ -8,6 +12,44 @@ use crate::board::{
 pub(in crate::board) const MIN_WIDTH: u16 = 46;
 pub(in crate::board) const MIN_WIDTH_ALL: u16 = 52;
 pub(in crate::board) const MIN_HEIGHT: u16 = 10;
+
+pub(in crate::board) fn min_width(all: bool) -> u16 {
+    if all { MIN_WIDTH_ALL } else { MIN_WIDTH }
+}
+
+pub(in crate::board) fn wrapped_line_count(lines: &[Line<'_>], width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for line in lines {
+        let mut col = 0usize;
+        let mut rows = 1usize;
+        for span in &line.spans {
+            for word in span.content.split_inclusive(' ') {
+                let word_w = Span::raw(word).width();
+                if col > 0 && col + word_w > width {
+                    rows += 1;
+                    col = 0;
+                }
+                if word_w > width {
+                    for g in word.graphemes(true) {
+                        let gw = Span::raw(g).width();
+                        if col > 0 && col + gw > width {
+                            rows += 1;
+                            col = 0;
+                        }
+                        col += gw;
+                    }
+                } else {
+                    col += word_w;
+                }
+            }
+        }
+        total += rows;
+    }
+    total
+}
 
 pub(in crate::board) struct MainLayout {
     pub(in crate::board) footer: Rect,
@@ -20,7 +62,6 @@ pub(in crate::board) struct MainLayout {
     pub(in crate::board) findings_compact: bool,
     pub(in crate::board) findings_visible: bool,
     pub(in crate::board) inspector: Option<Rect>,
-    pub(in crate::board) inspector_inner_height: u16,
 }
 
 /// The inspector pane width of a Right split: about two fifths of the
@@ -180,7 +221,6 @@ pub(in crate::board) fn main_layout(model: &Model, area: Rect) -> Option<MainLay
             findings_compact: false,
             findings_visible,
             inspector: Some(body),
-            inspector_inner_height: body.height.saturating_sub(2),
         });
     }
     let (workers, findings) = if findings_rows == 0 {
@@ -191,8 +231,6 @@ pub(in crate::board) fn main_layout(model: &Model, area: Rect) -> Option<MainLay
         (Some(chunks[0]), Some(chunks[1]))
     };
     let findings_compact = findings_rows == 1 && !model.live.main_findings.is_empty();
-    let inspector_inner_height =
-        underlying_inspector.map_or(0, |rect| rect.height.saturating_sub(2));
     Some(MainLayout {
         footer,
         fits_right,
@@ -204,7 +242,6 @@ pub(in crate::board) fn main_layout(model: &Model, area: Rect) -> Option<MainLay
         findings_compact,
         findings_visible,
         inspector: underlying_inspector,
-        inspector_inner_height,
     })
 }
 
@@ -237,7 +274,7 @@ mod tests {
         assert!(wide.findings_visible);
         assert!(!wide.findings_compact);
         assert!(wide.inspector.is_some());
-        assert_eq!(wide.inspector_inner_height, 34);
+        assert_eq!(wide.inspector.map(|r| r.height.saturating_sub(2)), Some(34));
 
         ws.main.inspector.overlay = true;
         let overlay = main_layout(&ws, Rect::new(0, 0, 46, 10)).expect("overlay fits 46x10");
@@ -245,7 +282,10 @@ mod tests {
         assert!(overlay.findings_visible);
         assert_eq!(overlay.workers, None);
         assert_eq!(overlay.findings, None);
-        assert_eq!(overlay.inspector_inner_height, 4);
+        assert_eq!(
+            overlay.inspector.map(|r| r.height.saturating_sub(2)),
+            Some(4)
+        );
 
         let mut all = Model::new(true);
         assert!(main_layout(&all, Rect::new(0, 0, 51, 10)).is_none());
@@ -255,6 +295,6 @@ mod tests {
         assert!(!min_all.fits_bottom);
         assert_eq!(min_all.effective_split, None);
         all.main.inspector.overlay = false;
-        assert_eq!(min_all.inspector_inner_height, 0);
+        assert_eq!(min_all.inspector, None);
     }
 }

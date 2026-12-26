@@ -7,10 +7,12 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
     data::{Page, parse_page, parse_snapshot},
+    editor::TextEditor,
     model::{
         Action, BACKOFF, Demand, FEED_MAX_PAGES, FindingsState, Focus, HeaderSelection,
         InspectorLayout, InspectorSplit, MainLine, MainSort, Model, PAGE_EVERY, PageDemand,
-        PageKind, SNAPSHOT_EVERY, SourceFilter, StateFilter, TREND_SECONDS, View, WorkspaceFilter,
+        PageKind, SNAPSHOT_EVERY, SourceFilter, StateFilter, TREND_SECONDS, TextFilterSession,
+        View, WorkspaceFilter,
     },
     view::format::hhmm,
 };
@@ -21,6 +23,10 @@ impl Model {
         if self.main_layout().is_some() && !self.findings_focusable() {
             self.main.focus = Focus::Workers;
         }
+        if self.help.open {
+            let max = super::view::help::help_max_scroll(self, width, height);
+            self.help.scroll = self.help.scroll.min(max);
+        }
         self.sync_inspector_scroll();
     }
 
@@ -30,6 +36,7 @@ impl Model {
         self.connection.control_generation += 1;
         self.connection.snapshot_fresh = false;
         self.discard_controls();
+        self.connection.pending_connect = false;
         self.connection.pending_snapshot = false;
         self.connection.pending_page = false;
         self.connection.pending_feed = false;
@@ -48,12 +55,14 @@ impl Model {
 
     pub(super) fn connect_failed(&mut self, message: String, now: Instant) {
         self.connection.connected = false;
+        self.connection.pending_connect = false;
         self.connection.connect_error = Some(format!("daemon: {message}"));
         self.schedule_reconnect(now);
     }
 
     pub(super) fn connection_lost(&mut self, now: Instant) {
         self.connection.connected = false;
+        self.connection.pending_connect = false;
         self.connection.snapshot_fresh = false;
         self.discard_controls();
         self.connection.connect_error = None;
@@ -114,7 +123,9 @@ impl Model {
             }
         };
         if !self.connection.connected {
-            consider(self.connection.next_connect);
+            if !self.connection.pending_connect {
+                consider(self.connection.next_connect);
+            }
             return earliest;
         }
         if !self.connection.pending_snapshot {
@@ -296,7 +307,13 @@ impl Model {
                 return;
             }
             let row = &self.live.rows[row_index];
-            let controller = self.main.filter.matches(row).then(|| Self::bucket_of(row));
+            let labels = self.workspace_labels();
+            let multi = self.controller_names().len() > 1;
+            let controller = self
+                .main
+                .filter
+                .matches(row, &labels, multi)
+                .then(|| Self::bucket_of(row));
             if let Some(controller) = controller
                 && let Some(cursor) = lines
                     .iter()
@@ -450,8 +467,11 @@ impl Model {
     pub(super) fn due_requests(&mut self, now: Instant) -> Vec<Demand> {
         let mut due = Vec::new();
         if !self.connection.connected {
-            if self.connection.next_connect.is_some_and(|at| now >= at) {
+            if !self.connection.pending_connect
+                && self.connection.next_connect.is_some_and(|at| now >= at)
+            {
                 self.connection.next_connect = None;
+                self.connection.pending_connect = true;
                 due.push(Demand::Connect);
             }
             return due;
@@ -506,6 +526,22 @@ impl Model {
         due
     }
 
+    pub(super) fn handle_paste(&mut self, text: &str) {
+        if self.control.confirm_kill.is_some() {
+            return;
+        }
+        if let Some(editor) = self.control.input.as_mut() {
+            editor.insert_paste(text);
+            return;
+        }
+        if let Some(session) = self.main.filter_session.as_mut() {
+            session.editor.insert_paste(text);
+            self.main.filter.text = session.editor.text().to_owned();
+            self.resolve_selection();
+            self.sync_inspector_scroll();
+        }
+    }
+
     pub(super) fn handle(&mut self, key: KeyEvent) -> Action {
         if key.kind != KeyEventKind::Press {
             return Action::None;
@@ -513,6 +549,7 @@ impl Model {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        self.main.feedback = None;
         let code = key.code;
         // The kill confirmation handles every key before the shortcut
         // filter: only a plain y confirms, any modified key cancels
@@ -543,16 +580,29 @@ impl Model {
         {
             return Action::None;
         }
-        // The editor swallows every key before the Main shortcuts see it.
+        // Editors swallow every key before navigation or shortcuts see it.
         if self.control.input.is_some() {
             self.handle_input(code);
             return Action::None;
         }
-        if code == KeyCode::Esc {
-            self.history.page_note = None;
+        if self.main.filter_session.is_some() {
+            self.handle_filter_input(code);
+            return Action::None;
         }
         if code == KeyCode::Char('q') {
             return Action::Quit;
+        }
+        if self.help.open {
+            self.handle_help(code);
+            return Action::None;
+        }
+        if code == KeyCode::Char('?') {
+            self.help.open = true;
+            self.help.scroll = 0;
+            return Action::None;
+        }
+        if code == KeyCode::Esc {
+            self.history.page_note = None;
         }
         match self.view {
             View::Main => self.handle_main(code),
@@ -561,9 +611,26 @@ impl Model {
         Action::None
     }
 
-    /// The message editor: every key is text until `Esc` cancels or
-    /// `Enter` submits, and submitting revalidates the binding before the
-    /// demand queues.
+    fn handle_help(&mut self, code: KeyCode) {
+        let (width, height) = self.size.unwrap_or((80, 24));
+        let max = super::view::help::help_max_scroll(self, width, height);
+        let page = height.saturating_sub(3).max(1);
+        match code {
+            KeyCode::Esc | KeyCode::Char('?') => self.help.open = false,
+            KeyCode::Up => self.help.scroll = self.help.scroll.saturating_sub(1),
+            KeyCode::Down => self.help.scroll = self.help.scroll.saturating_add(1).min(max),
+            KeyCode::PageUp => self.help.scroll = self.help.scroll.saturating_sub(page),
+            KeyCode::PageDown => {
+                self.help.scroll = self.help.scroll.saturating_add(page).min(max);
+            }
+            KeyCode::Home => self.help.scroll = 0,
+            KeyCode::End => self.help.scroll = max,
+            _ => {}
+        }
+    }
+
+    /// The message editor: every key edits until `Esc` cancels or `Enter`
+    /// submits, and submitting revalidates the binding before queuing.
     fn handle_input(&mut self, code: KeyCode) {
         if self.control.input.is_none() {
             return;
@@ -573,13 +640,43 @@ impl Model {
                 self.control.input = None;
                 self.control.input_binding = None;
             }
+            KeyCode::Left => {
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.move_right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.move_home();
+                }
+            }
+            KeyCode::End => {
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.move_end();
+                }
+            }
             KeyCode::Backspace => {
-                if let Some(text) = self.control.input.as_mut() {
-                    text.pop();
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.backspace();
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.delete();
                 }
             }
             KeyCode::Enter => {
-                let prompt = self.control.input.take().unwrap_or_default();
+                let prompt = self
+                    .control
+                    .input
+                    .take()
+                    .map(TextEditor::into_text)
+                    .unwrap_or_default();
                 let binding = self.control.input_binding.take();
                 if !prompt.is_empty()
                     && let Some(binding) = binding
@@ -590,8 +687,71 @@ impl Model {
                 }
             }
             KeyCode::Char(c) => {
-                if let Some(text) = self.control.input.as_mut() {
-                    text.push(c);
+                if let Some(editor) = self.control.input.as_mut() {
+                    editor.insert_char(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_filter_input(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter => {
+                self.main.filter_session = None;
+            }
+            KeyCode::Esc => {
+                if let Some(session) = self.main.filter_session.take() {
+                    self.main.filter.text = session.previous_text;
+                    self.main.selection = session.previous_selection;
+                    self.main.header = session.previous_header;
+                    self.main.focus = session.previous_focus;
+                    self.resolve_selection();
+                    self.sync_inspector_scroll();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.move_right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.move_home();
+                }
+            }
+            KeyCode::End => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.move_end();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.backspace();
+                    self.main.filter.text = session.editor.text().to_owned();
+                    self.resolve_selection();
+                    self.sync_inspector_scroll();
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.delete();
+                    self.main.filter.text = session.editor.text().to_owned();
+                    self.resolve_selection();
+                    self.sync_inspector_scroll();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(session) = self.main.filter_session.as_mut() {
+                    session.editor.insert_char(c);
+                    self.main.filter.text = session.editor.text().to_owned();
+                    self.resolve_selection();
+                    self.sync_inspector_scroll();
                 }
             }
             _ => {}
@@ -602,6 +762,32 @@ impl Model {
         match code {
             KeyCode::Up => self.move_cursor(-1),
             KeyCode::Down => self.move_cursor(1),
+            KeyCode::Home => self.jump_edge(false),
+            KeyCode::End => self.jump_edge(true),
+            KeyCode::Char('n') => self.jump_next_waiting(),
+            KeyCode::Char('g')
+                if self.main.focus == Focus::Findings && self.findings_focusable() =>
+            {
+                self.goto_finding_worker();
+            }
+            KeyCode::Char('/') => {
+                self.main.filter_session = Some(TextFilterSession {
+                    editor: TextEditor::single_line(&self.main.filter.text),
+                    previous_text: self.main.filter.text.clone(),
+                    previous_selection: self.main.selection.clone(),
+                    previous_header: self.main.header.clone(),
+                    previous_focus: self.main.focus,
+                });
+                self.main.focus = Focus::Workers;
+            }
+            KeyCode::Char('c') => {
+                self.main.filter.text.clear();
+                self.main.filter.workspace = WorkspaceFilter::All;
+                self.main.filter.source = SourceFilter::All;
+                self.main.filter.state = StateFilter::All;
+                self.resolve_selection();
+                self.sync_inspector_scroll();
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.main.focus = match self.main.focus {
                     Focus::Workers if self.findings_focusable() => Focus::Findings,
@@ -644,7 +830,7 @@ impl Model {
             }
             KeyCode::Char('m') => {
                 if let Some(binding) = self.control_gate() {
-                    self.control.input = Some(String::new());
+                    self.control.input = Some(TextEditor::multiline());
                     self.control.input_binding = Some(binding);
                 }
             }
@@ -826,11 +1012,12 @@ impl Model {
         }
         let labels = self.workspace_labels();
         let (_, lines) = super::view::inspector::inspector_content(self, &labels);
-        let view = self
-            .main_layout()
-            .map_or(0, |layout| layout.inspector_inner_height);
-        let view = usize::from(view).max(1);
-        let max = u16::try_from(lines.len().saturating_sub(view)).unwrap_or(u16::MAX);
+        let layout = self.main_layout();
+        let Some(area) = layout.as_ref().and_then(|layout| layout.inspector) else {
+            return;
+        };
+        let overlay = layout.as_ref().is_some_and(|layout| layout.overlay);
+        let max = super::view::inspector::inspector_max_scroll(self, area, &lines, overlay);
         self.main.inspector.scroll = self.main.inspector.scroll.min(max);
     }
 
@@ -907,6 +1094,114 @@ impl Model {
         self.request_newest();
     }
 
+    fn select_worker_line(&mut self, cursor: usize, lines: &[MainLine]) {
+        self.main.worker_cursor = cursor;
+        match lines.get(cursor) {
+            Some(MainLine::Worker(index)) => {
+                self.main.header = None;
+                if let Some(row) = self.live.rows.get(*index) {
+                    self.main.selection = Some((self.live.instance.clone(), row.id));
+                }
+            }
+            Some(MainLine::Header(name)) => {
+                self.main.header = Some(HeaderSelection {
+                    name: name.clone(),
+                    parked: false,
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn jump_edge(&mut self, end: bool) {
+        match self.main.focus {
+            Focus::Workers => {
+                let lines = self.visible_lines();
+                if lines.is_empty() {
+                    return;
+                }
+                let target = if end { lines.len() - 1 } else { 0 };
+                self.select_worker_line(target, &lines);
+            }
+            Focus::Findings => {
+                if !self.findings_focusable() || self.live.main_findings.is_empty() {
+                    return;
+                }
+                self.main.finding_cursor = if end {
+                    self.live.main_findings.len() - 1
+                } else {
+                    0
+                };
+            }
+        }
+        self.sync_inspector_scroll();
+    }
+
+    fn jump_next_waiting(&mut self) {
+        let lines = self.visible_lines();
+        if lines.is_empty() {
+            self.main.feedback = Some("no visible worker waits".to_owned());
+            return;
+        }
+        let start = if self.main.focus == Focus::Workers {
+            (self.main.worker_cursor + 1) % lines.len()
+        } else {
+            self.main.worker_cursor.min(lines.len() - 1)
+        };
+        for offset in 0..lines.len() {
+            let pos = (start + offset) % lines.len();
+            if let MainLine::Worker(index) = lines[pos]
+                && self.live.rows[index].wait_ms.is_some()
+            {
+                self.main.focus = Focus::Workers;
+                self.select_worker_line(pos, &lines);
+                self.sync_inspector_scroll();
+                return;
+            }
+        }
+        self.main.feedback = Some("no visible worker waits".to_owned());
+    }
+
+    fn goto_finding_worker(&mut self) {
+        let Some(finding) = self.live.main_findings.get(self.main.finding_cursor) else {
+            return;
+        };
+        let Some((instance, id)) = finding.worker_ref.as_ref() else {
+            self.main.feedback = Some("finding has no worker reference".to_owned());
+            return;
+        };
+        let id = *id;
+        if instance != &self.live.instance {
+            self.main.feedback = Some(format!("worker {id} is from another daemon instance"));
+            return;
+        }
+        let Some(row_index) = self.live.rows.iter().position(|row| row.id == id) else {
+            self.main.feedback = Some(format!("worker {id} is no longer live"));
+            return;
+        };
+        let lines = self.visible_lines();
+        if let Some(pos) = lines
+            .iter()
+            .position(|line| matches!(line, MainLine::Worker(index) if *index == row_index))
+        {
+            self.main.focus = Focus::Workers;
+            self.select_worker_line(pos, &lines);
+            self.sync_inspector_scroll();
+            return;
+        }
+        let labels = self.workspace_labels();
+        let multi = self.controller_names().len() > 1;
+        let row = &self.live.rows[row_index];
+        if !self.main.filter.matches(row, &labels, multi) {
+            self.main.feedback = Some(format!("worker {id} is hidden by filters"));
+        } else {
+            self.main.feedback = Some(format!(
+                "worker {id} is hidden in folded group {}",
+                Self::bucket_of(row)
+            ));
+        }
+    }
+
     fn move_cursor(&mut self, delta: isize) {
         match self.main.focus {
             Focus::Workers => {
@@ -915,23 +1210,7 @@ impl Model {
                 if next >= 0 {
                     let next = next as usize;
                     if next < lines.len() {
-                        self.main.worker_cursor = next;
-                        match lines.get(next) {
-                            Some(MainLine::Worker(index)) => {
-                                self.main.header = None;
-                                if let Some(row) = self.live.rows.get(*index) {
-                                    self.main.selection =
-                                        Some((self.live.instance.clone(), row.id));
-                                }
-                            }
-                            Some(MainLine::Header(name)) => {
-                                self.main.header = Some(HeaderSelection {
-                                    name: name.clone(),
-                                    parked: false,
-                                });
-                            }
-                            None => {}
-                        }
+                        self.select_worker_line(next, &lines);
                     }
                 }
             }
@@ -1161,7 +1440,10 @@ mod tests {
             Action::None,
             "q types into the editor"
         );
-        assert_eq!(model.control.input, Some("q".to_owned()));
+        assert_eq!(
+            model.control.input.as_ref().map(|editor| editor.text()),
+            Some("q")
+        );
         assert_eq!(model.handle(ctrl(KeyCode::Char('c'))), Action::Quit);
         model.handle(key(KeyCode::Esc));
         assert_eq!(
@@ -1604,6 +1886,138 @@ mod tests {
             [13, 21, 27, 31],
             "equal rank and activity tie on the display id"
         );
+    }
+
+    #[test]
+    fn paste_safety_respects_input_layer_order() {
+        let (mut model, _) = model_with_f8();
+        model.control.available = true;
+
+        // Paste outside an editor starts no action.
+        model.handle_paste("qkimh/?c");
+        assert_eq!(model.control.due, None);
+        assert_eq!(model.control.confirm_kill, None);
+        assert!(model.control.input.is_none());
+        assert!(!model.help.open);
+        assert_eq!(model.view, View::Main);
+
+        // Paste containing 'y' during kill confirmation sends no kill.
+        model.handle(key(KeyCode::Char('k')));
+        assert_eq!(model.control.confirm_kill, Some(binding(&model, 7)));
+        model.handle_paste("y\r");
+        assert_eq!(model.control.due, None);
+        assert_eq!(model.control.confirm_kill, Some(binding(&model, 7)));
+        model.handle(key(KeyCode::Char('?')));
+        assert_eq!(model.control.confirm_kill, None);
+        assert!(
+            !model.help.open,
+            "? cancels kill confirm without opening help"
+        );
+
+        // Multiline paste in message editor strips hostile chars, retains \n/\t,
+        // and submits only on explicit Enter.
+        model.handle(key(KeyCode::Char('m')));
+        model.handle_paste("line1\x00\x07\x1b\u{202e}\r\nline2\tend");
+        assert_eq!(model.control.due, None, "paste alone never submits");
+        assert_eq!(
+            model.control.input.as_ref().map(TextEditor::text),
+            Some("line1\nline2\tend")
+        );
+        model.handle(key(KeyCode::Char('?')));
+        assert_eq!(
+            model.control.input.as_ref().map(TextEditor::text),
+            Some("line1\nline2\tend?")
+        );
+        assert!(!model.help.open);
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(
+            model.control.due,
+            Some((
+                binding(&model, 7),
+                Demand::Message(7, "line1\nline2\tend?".to_owned())
+            ))
+        );
+
+        // Single-line text filter converts pasted newlines/tabs to spaces.
+        model.handle(key(KeyCode::Char('/')));
+        model.handle_paste("co\r\ndex\t");
+        assert_eq!(model.main.filter.text, "co dex ");
+        model.handle(key(KeyCode::Esc));
+        assert_eq!(model.main.filter.text, "");
+    }
+
+    #[test]
+    fn multiline_message_editor_obeys_all_pending_control_safety_rules() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        let open_edited = |model: &mut Model| {
+            model.handle(key(KeyCode::Char('m')));
+            model.handle_paste("first\nsecond");
+            model.handle(key(KeyCode::Left));
+            model.handle(key(KeyCode::Left));
+            model.handle(key(KeyCode::Char('X')));
+            assert_eq!(
+                model.control.input.as_ref().map(TextEditor::text),
+                Some("first\nsecoXnd")
+            );
+        };
+
+        // Reorder preserves bound target and full edited multiline buffer.
+        open_edited(&mut model);
+        let mut reorder = f8();
+        reorder["workers"][0]["permissionWaitMs"] = json!(1000);
+        model.apply_snapshot(&reorder, now);
+        assert_eq!(model.control.input_binding, Some(binding(&model, 7)));
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(
+            model.control.due,
+            Some((
+                binding(&model, 7),
+                Demand::Message(7, "first\nsecoXnd".into())
+            ))
+        );
+        model.control.due = None;
+
+        // Lost target dismisses editor without sending to another worker.
+        open_edited(&mut model);
+        let mut lost = f8();
+        lost["workers"] = json!([lost["workers"][0]]);
+        model.apply_snapshot(&lost, now);
+        assert!(model.control.input.is_none());
+        assert_eq!(model.control.input_binding, None);
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.control.due, None);
+
+        // Malformed and refused snapshots revoke freshness and drop buffer.
+        model.apply_snapshot(&f8(), now);
+        open_edited(&mut model);
+        model.snapshot_refused("busy");
+        assert!(model.control.input.is_none());
+        model.apply_snapshot(&f8(), now);
+        open_edited(&mut model);
+        let mut malformed = f8();
+        malformed.as_object_mut().unwrap().remove("workers");
+        model.apply_snapshot(&malformed, now);
+        assert!(model.control.input.is_none());
+
+        // Disconnect drops buffer; reconnect + fresh snapshot never sends stale text.
+        model.apply_snapshot(&f8(), now);
+        open_edited(&mut model);
+        model.connection_lost(now);
+        assert!(model.control.input.is_none());
+        model.connected(now);
+        model.apply_snapshot(&f8(), now);
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.control.due, None);
+
+        // Instance change drops buffer and refuses stale binding.
+        open_edited(&mut model);
+        let mut replaced = f8();
+        replaced["instance"] = json!("b2");
+        model.apply_snapshot(&replaced, now);
+        assert!(model.control.input.is_none());
+        model.handle(key(KeyCode::Enter));
+        assert_eq!(model.control.due, None);
     }
 
     #[test]
