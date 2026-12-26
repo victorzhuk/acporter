@@ -136,6 +136,41 @@ impl RegistryBudgets {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OmpMeshConfig {
+    pub enabled: bool,
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendsConfig {
+    pub omp_mesh: OmpMeshConfig,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OmpMeshPatch {
+    enabled: Option<bool>,
+    dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BackendsPatch {
+    omp_mesh: Option<OmpMeshPatch>,
+}
+
+impl BackendsConfig {
+    fn merge(&mut self, patch: BackendsPatch) {
+        if let Some(omp) = patch.omp_mesh {
+            if let Some(enabled) = omp.enabled {
+                self.omp_mesh.enabled = enabled;
+            }
+            if let Some(dir) = omp.dir {
+                self.omp_mesh.dir = Some(dir);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControllerConfig {
     pub known: Option<Vec<String>>,
     pub aliases: BTreeMap<String, String>,
@@ -355,6 +390,7 @@ pub struct Registry {
     limits: RegistryLimits,
     budgets: RegistryBudgets,
     controllers: Option<ControllerConfig>,
+    backends: BackendsConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -482,6 +518,7 @@ impl Registry {
         let mut limits = RegistryLimits::default();
         let mut budgets = RegistryBudgets::default();
         let mut controllers: Option<ControllerConfig> = None;
+        let mut backends = BackendsConfig::default();
         let mut staged_agents: Vec<(PathBuf, Agent)> = Vec::new();
         let mut seen_agents: BTreeSet<String> = BTreeSet::new();
         let mut staged_fleets: BTreeMap<String, (PathBuf, Fleet)> = BTreeMap::new();
@@ -525,6 +562,9 @@ impl Registry {
                     entry.known = parsed_controllers.known;
                 }
                 entry.aliases.extend(parsed_controllers.aliases);
+            }
+            if let Some(parsed_backends) = doc.backends {
+                backends.merge(parsed_backends);
             }
             for agent in doc.agents {
                 if !seen_agents.insert(agent.name.clone()) {
@@ -622,6 +662,7 @@ impl Registry {
             limits,
             budgets,
             controllers,
+            backends,
         })
     }
 
@@ -707,6 +748,11 @@ impl Registry {
         self.controllers.as_ref()
     }
 
+    /// Resolved `[backends]` configuration.
+    pub fn backends(&self) -> &BackendsConfig {
+        &self.backends
+    }
+
     /// Whether `binding` satisfies `agent.read_only`, honoring
     /// `[sources.<name>.read_only]` first and falling back to
     /// `QUALIFIED_READ_ONLY` when no per-source rule is configured.
@@ -759,6 +805,15 @@ fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, 
     let path = PathBuf::from(format!("crates/session/profiles/{name}.toml"));
     let doc = parse_doc(text, &path)?;
     debug_assert!(doc.telemetry.is_none(), "a packaged profile sets telemetry");
+    if doc.backends.is_some() {
+        return Err(RegistryError::Invalid {
+            path,
+            reason: Invalid::Shape {
+                subject: "`backends`".to_owned(),
+                expected: "absent, because packaged profiles do not configure backends",
+            },
+        });
+    }
     if !doc.fleets.is_empty() {
         return Err(RegistryError::Invalid {
             path: path.clone(),
@@ -799,6 +854,7 @@ struct ParsedDoc {
     limits: Option<RegistryLimits>,
     budgets: Option<RegistryBudgets>,
     controllers: Option<ControllerConfig>,
+    backends: Option<BackendsPatch>,
 }
 
 #[cfg(test)]
@@ -842,7 +898,14 @@ fn parse_doc(text: &str, path: &Path) -> Result<ParsedDoc, RegistryError> {
     for key in table.keys() {
         if !matches!(
             key.as_str(),
-            "sources" | "telemetry" | "agent" | "fleets" | "limits" | "budgets" | "controllers"
+            "sources"
+                | "telemetry"
+                | "agent"
+                | "fleets"
+                | "limits"
+                | "budgets"
+                | "controllers"
+                | "backends"
         ) {
             return Err(invalid(Invalid::Setting { key: key.clone() }));
         }
@@ -887,6 +950,16 @@ fn parse_doc(text: &str, path: &Path) -> Result<ParsedDoc, RegistryError> {
             }));
         }
     };
+    let backends = match table.get("backends") {
+        None => None,
+        Some(toml::Value::Table(entries)) => Some(backends_table(entries).map_err(invalid)?),
+        Some(_) => {
+            return Err(invalid(Invalid::Shape {
+                subject: "`backends`".to_owned(),
+                expected: "a table",
+            }));
+        }
+    };
     let agents = match table.get("agent") {
         None => Vec::new(),
         Some(value) => agents(value).map_err(invalid)?,
@@ -911,6 +984,7 @@ fn parse_doc(text: &str, path: &Path) -> Result<ParsedDoc, RegistryError> {
                 limits,
                 budgets,
                 controllers,
+                backends,
             });
         }
         Some(toml::Value::Table(sources)) => sources,
@@ -946,7 +1020,60 @@ fn parse_doc(text: &str, path: &Path) -> Result<ParsedDoc, RegistryError> {
         limits,
         budgets,
         controllers,
+        backends,
     })
+}
+
+fn backends_table(table: &toml::Table) -> Result<BackendsPatch, Invalid> {
+    let mut patch = BackendsPatch::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "omp-mesh" => {
+                let Some(entries) = value.as_table() else {
+                    return Err(invalid_shape("`backends.omp-mesh`", "a table"));
+                };
+                patch.omp_mesh = Some(omp_mesh_table(entries)?);
+            }
+            other => {
+                return Err(Invalid::Setting {
+                    key: format!("backends.{other}"),
+                });
+            }
+        }
+    }
+    Ok(patch)
+}
+
+fn omp_mesh_table(table: &toml::Table) -> Result<OmpMeshPatch, Invalid> {
+    let mut patch = OmpMeshPatch::default();
+    for (key, value) in table {
+        match key.as_str() {
+            "enabled" => match value.as_bool() {
+                Some(enabled) => patch.enabled = Some(enabled),
+                None => {
+                    return Err(invalid_shape("`backends.omp-mesh.enabled`", "a boolean"));
+                }
+            },
+            "dir" => match value.as_str() {
+                Some(dir)
+                    if dir.starts_with('/')
+                        && (1..=BINDING_BODY_CAP).contains(&dir.chars().count())
+                        && !dir.chars().any(char::is_control) =>
+                {
+                    patch.dir = Some(PathBuf::from(dir));
+                }
+                _ => {
+                    return Err(invalid_shape("`backends.omp-mesh.dir`", BINDING_BODY_SHAPE));
+                }
+            },
+            other => {
+                return Err(Invalid::Setting {
+                    key: format!("backends.omp-mesh.{other}"),
+                });
+            }
+        }
+    }
+    Ok(patch)
 }
 
 fn positive_usize(value: &toml::Value, subject: &str, max: usize) -> Result<usize, Invalid> {
@@ -1022,7 +1149,9 @@ fn budgets_table(table: &toml::Table) -> Result<RegistryBudgets, Invalid> {
                     Some(positive_u64(value, "`budgets.review_window_secs`", 86_400)?);
             }
             "duplicate_open_review" => match value.as_str() {
-                Some("reject") => budgets.duplicate_open_review = Some(DuplicateReviewPolicy::Reject),
+                Some("reject") => {
+                    budgets.duplicate_open_review = Some(DuplicateReviewPolicy::Reject)
+                }
                 Some("allow") => budgets.duplicate_open_review = Some(DuplicateReviewPolicy::Allow),
                 _ => {
                     return Err(invalid_shape(
@@ -1380,7 +1509,11 @@ fn read_only_rule(name: &str, table: &toml::Table) -> Result<ReadOnlyRule, Inval
     let req_array = table
         .get("required")
         .and_then(toml::Value::as_array)
-        .filter(|list| !list.is_empty() && list.len() <= AGENT_SET_CAP && list.iter().all(toml::Value::is_table))
+        .filter(|list| {
+            !list.is_empty()
+                && list.len() <= AGENT_SET_CAP
+                && list.iter().all(toml::Value::is_table)
+        })
         .ok_or_else(|| {
             shape(
                 name,
@@ -1425,7 +1558,9 @@ fn read_only_rule(name: &str, table: &toml::Table) -> Result<ReadOnlyRule, Inval
     let allowed_extra = match table.get("allowed_extra") {
         None => Vec::new(),
         Some(value) => strings(value)
-            .filter(|list| list.len() <= AGENT_SET_CAP && list.iter().all(|id| valid_selection_id(id)))
+            .filter(|list| {
+                list.len() <= AGENT_SET_CAP && list.iter().all(|id| valid_selection_id(id))
+            })
             .ok_or_else(|| {
                 shape(
                     name,

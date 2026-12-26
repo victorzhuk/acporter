@@ -12,12 +12,14 @@ const ROOT: &str = "acporter brokers turns between a parent agent and local ACP 
 Usage: acporter [--json] COMMAND [ARGS]
 
 Sessions:
-  spawn   Start a session in this directory and run its first prompt.
-  agents  List the agent catalog and its bindings.
-  send    Send a follow-up prompt to a session of this directory.
-  status  List the sessions of this directory, or show one.
-  close   Close a session.
-  board   Open the live terminal board for this directory.
+  spawn      Start a session in this directory and run its first prompt.
+  agents     List the agent catalog and its bindings.
+  send       Send a follow-up prompt to a session of this directory.
+  status     List the sessions of this directory, or show one.
+  close      Close a session.
+  board      Open the live terminal board for this directory.
+  peers      List live OMP mesh peers.
+  peer-send  Send one message to a live OMP mesh peer.
 
 Setup and service:
   config   Check a registry configuration offline.
@@ -42,7 +44,8 @@ Options:
   -h, --help  Show this page; 'acporter help COMMAND' shows one command.
   --version   Print the version and exit.
   --json      Force machine output for spawn, send, status, close,
-              agents, config, reload, telemetry, history, events.
+              agents, peers, peer-send, config, reload, telemetry,
+              history, events.
 
 Next steps:
   acporter setup codex
@@ -57,8 +60,7 @@ pub(crate) const MISSING: &str = "missing command. Run 'acporter --help'.";
 
 /// `acporter:` body when the global machine-output prefix aims at a
 /// command without machine output, or at nothing.
-pub(crate) const JSON_SCOPE: &str =
-    "--json applies only to spawn, send, status, close, agents, config, reload, telemetry, history, events. Run 'acporter --help'.";
+pub(crate) const JSON_SCOPE: &str = "--json applies only to spawn, send, status, close, agents, peers, peer-send, config, reload, telemetry, history, events. Run 'acporter --help'.";
 
 /// `acporter:` body for a repeated global machine-output prefix.
 pub(crate) const JSON_REPEATED: &str = "--json given more than once. Run 'acporter --help'.";
@@ -69,7 +71,7 @@ struct Command {
     body: &'static str,
 }
 
-const COMMANDS: [Command; 19] = [
+const COMMANDS: [Command; 21] = [
     Command {
         name: "daemon",
         synopsis: "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]",
@@ -351,6 +353,45 @@ the live configuration stays intact.
 Example:
   acporter reload
   acporter --json reload",
+    },
+    Command {
+        name: "peers",
+        synopsis: "acporter peers [--all]",
+        body: "List live OMP sessions exposed by the enabled omp-mesh backend.
+
+Without '--all', lists only peers in this directory's workspace.
+Peers keep their own lifecycle; acporter cannot spawn, close,
+interrupt or approve them.
+
+  --all  List peers from every workspace.
+
+Machine output:
+'acporter --json peers [--all]' prints one compact JSON line.
+
+Example:
+  acporter peers
+  acporter --json peers --all",
+    },
+    Command {
+        name: "peer-send",
+        synopsis: "acporter peer-send [--all] [--wait <SECONDS>] <PEER> <PROMPT>",
+        body: "Send one message to a live OMP peer's main agent.
+
+PEER is an opaque reference returned by 'acporter peers'. The
+message is sent at most once and never retried automatically. An
+unconfirmed result means the peer may have received it; repeating
+could duplicate work.
+
+  --all             Match PEER across every workspace.
+  --wait <SECONDS>  Reply wait after receipt, 0 to 1800 (default 120).
+                    0 returns after the delivery receipt.
+
+Exit status is 0 for 'replied' and 'no_reply', nonzero for
+'rejected', 'unconfirmed' and preflight errors.
+
+Example:
+  acporter peer-send --wait 0 \"$peer\" \"ping\"
+  acporter --json peer-send --wait 30 \"$peer\" \"report status\"",
     },
     Command {
         name: "install",

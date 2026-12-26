@@ -240,7 +240,11 @@ fn command_grammar_errors_name_their_syntax() {
             EVENTS,
             "events",
         ),
-        (vec!["events", "--cursor", "t", "--to", "5"], EVENTS, "events"),
+        (
+            vec!["events", "--cursor", "t", "--to", "5"],
+            EVENTS,
+            "events",
+        ),
         (vec!["events", "--instance", ""], EVENTS, "events"),
         (vec!["events", "--from", "0"], EVENTS, "events"),
         (
@@ -513,7 +517,7 @@ fn the_global_json_prefix_dispatches_the_session_command() {
 
 #[test]
 fn the_global_json_prefix_stays_scoped() {
-    let scope = "acporter: --json applies only to spawn, send, status, close, agents, config, reload, telemetry, history, events. Run 'acporter --help'.\n";
+    let scope = "acporter: --json applies only to spawn, send, status, close, agents, peers, peer-send, config, reload, telemetry, history, events. Run 'acporter --help'.\n";
     for args in [
         vec!["--json"],
         vec!["--json", "help"],
@@ -631,11 +635,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 mod support;
 
-use support::{private_dir, Pty};
+use support::{Pty, private_dir};
 
 /// One scripted reply of the fixture daemon: the payload under `ok`,
 /// or the static code and message under `error`.
@@ -791,7 +795,10 @@ fn serve(
 
 fn run_in(args: &[&str], runtime: &std::path::Path, cwd: Option<&std::path::Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_acporter"));
-    command.args(args).env_clear().env("XDG_RUNTIME_DIR", runtime);
+    command
+        .args(args)
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", runtime);
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
@@ -805,7 +812,10 @@ fn analyst_reads_print_compact_json_and_scoped_frames() {
     let events_ok = json!({"events": [], "coverage": {"gaps": 0}});
     let fixture = fixture_daemon(vec![
         ("analyst-snapshot", Scripted::Ok(snapshot_ok.clone())),
-        ("analyst-history", Scripted::Ok(json!({"rows": [], "findings": []}))),
+        (
+            "analyst-history",
+            Scripted::Ok(json!({"rows": [], "findings": []})),
+        ),
         ("events", Scripted::Ok(events_ok.clone())),
         ("events", Scripted::Ok(events_ok.clone())),
     ]);
@@ -819,14 +829,22 @@ fn analyst_reads_print_compact_json_and_scoped_frames() {
         "--json prints the daemon ok value as one compact line"
     );
 
-    let output = run_in(&["--json", "history", "--all", "--source", "peer"], dir, None);
+    let output = run_in(
+        &["--json", "history", "--all", "--source", "peer"],
+        dir,
+        None,
+    );
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "{\"rows\":[],\"findings\":[]}\n"
     );
 
-    let output = run_in(&["events", "--from", "1000", "--to", "2000"], dir, Some(ws.path()));
+    let output = run_in(
+        &["events", "--from", "1000", "--to", "2000"],
+        dir,
+        Some(ws.path()),
+    );
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -835,7 +853,15 @@ fn analyst_reads_print_compact_json_and_scoped_frames() {
     );
 
     let output = run_in(
-        &["events", "--cursor", "t1", "--instance", "i", "--worker", "1"],
+        &[
+            "events",
+            "--cursor",
+            "t1",
+            "--instance",
+            "i",
+            "--worker",
+            "1",
+        ],
         dir,
         None,
     );
@@ -856,7 +882,10 @@ fn analyst_reads_print_compact_json_and_scoped_frames() {
     );
     assert_eq!(requests[2]["from"], json!(1000));
     assert_eq!(requests[2]["to"], json!(2000));
-    assert!(requests[2].get("limit").is_none(), "an omitted limit stays unset");
+    assert!(
+        requests[2].get("limit").is_none(),
+        "an omitted limit stays unset"
+    );
     assert!(requests[2].get("workspace").is_none());
     assert_eq!(requests[3]["cursor"], json!("t1"));
     assert_eq!(requests[3]["instance"], json!("i"));
@@ -901,9 +930,15 @@ fn analyst_failures_print_one_static_line_without_retry() {
     let fixture = fixture_daemon(vec![
         (
             "analyst-history",
-            Scripted::Error("invalid_workspace", "the daemon's own words are never echoed"),
+            Scripted::Error(
+                "invalid_workspace",
+                "the daemon's own words are never echoed",
+            ),
         ),
-        ("events", Scripted::Error("foreign_cursor", "more daemon words")),
+        (
+            "events",
+            Scripted::Error("foreign_cursor", "more daemon words"),
+        ),
     ]);
     let dir = fixture._dir.path();
 
@@ -917,7 +952,15 @@ fn analyst_failures_print_one_static_line_without_retry() {
     assert!(output.stdout.is_empty());
 
     let output = run_in(
-        &["events", "--instance", "i", "--from", "1000", "--to", "2000"],
+        &[
+            "events",
+            "--instance",
+            "i",
+            "--from",
+            "1000",
+            "--to",
+            "2000",
+        ],
         dir,
         None,
     );
@@ -927,7 +970,11 @@ fn analyst_failures_print_one_static_line_without_retry() {
         "acporter: events: foreign_cursor\n"
     );
 
-    assert_eq!(fixture.requests().len(), 2, "one request per command, no retry");
+    assert_eq!(
+        fixture.requests().len(),
+        2,
+        "one request per command, no retry"
+    );
     assert_eq!(fixture.connections(), 2);
 }
 
@@ -949,10 +996,7 @@ fn a_non_utf8_working_directory_is_a_static_failure() {
 #[test]
 fn analyst_reads_fail_as_one_static_line_without_a_daemon() {
     for (args, line) in [
-        (
-            vec!["telemetry"],
-            "acporter: telemetry: daemon_unavailable",
-        ),
+        (vec!["telemetry"], "acporter: telemetry: daemon_unavailable"),
         (
             vec!["--json", "telemetry"],
             "acporter: telemetry: daemon_unavailable",
@@ -995,7 +1039,10 @@ fn unknown_fault_codes_collapse_to_daemon_error() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stderr, "acporter: history: daemon_error\n", "{stderr}");
-    assert!(!stderr.contains("MARK"), "the marker never prints: {stderr}");
+    assert!(
+        !stderr.contains("MARK"),
+        "the marker never prints: {stderr}"
+    );
     assert!(output.stdout.is_empty());
 
     let output = run_in(&["events", "--from", "1000", "--to", "2000"], dir, None);
@@ -1035,7 +1082,10 @@ fn a_relative_workspace_joins_the_calling_directory() {
     let fixture = fixture_daemon(vec![
         ("analyst-snapshot", Scripted::Ok(json!({"scope": {}}))),
         ("analyst-snapshot", Scripted::Ok(json!({"scope": {}}))),
-        ("analyst-history", Scripted::Ok(json!({"rows": [], "findings": []}))),
+        (
+            "analyst-history",
+            Scripted::Ok(json!({"rows": [], "findings": []})),
+        ),
     ]);
     let dir = fixture._dir.path();
     let sub = dir.join("probe-rel");
@@ -1199,7 +1249,10 @@ fn run_tty(
     known: &str,
 ) -> (std::process::ExitStatus, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_acporter"));
-    command.args(args).env_clear().env("XDG_RUNTIME_DIR", runtime);
+    command
+        .args(args)
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", runtime);
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
@@ -1354,7 +1407,11 @@ fn turn_telemetry_never_reaches_the_json_events_page() {
     let fixture = fixture_daemon(vec![("events", Scripted::Ok(page.clone()))]);
     let dir = fixture._dir.path();
 
-    let output = run_in(&["--json", "events", "--from", "1000", "--to", "2000"], dir, None);
+    let output = run_in(
+        &["--json", "events", "--from", "1000", "--to", "2000"],
+        dir,
+        None,
+    );
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1745,7 +1802,10 @@ fn config_check_reports_a_candidate_file() {
     assert_eq!(agents[0]["name"], json!("sleeper"));
     assert_eq!(agents[0]["disabled"], json!(true));
     assert_eq!(agents[0]["eligible"], json!(false));
-    assert_eq!(agents[0]["binds"], json!([{ "source": "alpha", "set": [{ "id": "role", "value": "sleeper" }] }]));
+    assert_eq!(
+        agents[0]["binds"],
+        json!([{ "source": "alpha", "set": [{ "id": "role", "value": "sleeper" }] }])
+    );
     assert_eq!(agents[1]["name"], json!("writer"));
     assert_eq!(agents[1]["readOnly"], json!(false));
     assert_eq!(agents[1]["eligible"], json!(true));
@@ -1775,18 +1835,27 @@ fn config_check_reports_a_candidate_file() {
         json!({ "agents": null, "sources": null })
     );
     assert_eq!(fleets[0]["effective"], json!({ "agents": 1, "sources": 6 }));
-    assert_eq!(fleets[1]["configured"], json!({ "agents": null, "sources": 1 }));
+    assert_eq!(
+        fleets[1]["configured"],
+        json!({ "agents": null, "sources": 1 })
+    );
     assert_eq!(fleets[1]["effective"], json!({ "agents": 1, "sources": 1 }));
     assert_eq!(
         fleets[2]["configured"],
         json!({ "agents": null, "sources": null })
     );
     assert_eq!(fleets[2]["effective"], json!({ "agents": 1, "sources": 6 }));
-    assert_eq!(fleets[3]["configured"], json!({ "agents": 0, "sources": 0 }));
+    assert_eq!(
+        fleets[3]["configured"],
+        json!({ "agents": 0, "sources": 0 })
+    );
     assert_eq!(fleets[3]["effective"], json!({ "agents": 0, "sources": 0 }));
     // `unbound` omits the agents list but admits only agy, which no
     // agent binds: the omission alone yields no effective agents.
-    assert_eq!(fleets[4]["configured"], json!({ "agents": null, "sources": 1 }));
+    assert_eq!(
+        fleets[4]["configured"],
+        json!({ "agents": null, "sources": 1 })
+    );
     assert_eq!(fleets[4]["effective"], json!({ "agents": 0, "sources": 1 }));
     assert_eq!(report["telemetry"], json!({ "export": "noop" }));
     assert_eq!(
@@ -1844,7 +1913,10 @@ fn config_check_reports_telemetry_export() {
         &["--json", "config", "check", "--file", file],
         &[("PATH", &search)],
     );
-    assert_eq!(assert_config_ok(&output)["telemetry"], json!({ "export": "otlp" }));
+    assert_eq!(
+        assert_config_ok(&output)["telemetry"],
+        json!({ "export": "otlp" })
+    );
 
     let human = run_config(&["config", "check", "--file", file], &[("PATH", &search)]);
     assert_eq!(human.status.code(), Some(0));
@@ -1888,7 +1960,13 @@ fn config_check_rejects_a_missing_explicit_file() {
     let missing = format!("{}: registry file does not exist", absent.display());
 
     let output = run_config(
-        &["--json", "config", "check", "--file", absent.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            absent.to_str().unwrap(),
+        ],
         &[],
     );
     assert_eq!(output.status.code(), Some(1));
@@ -1940,7 +2018,13 @@ fn config_check_rejects_a_missing_explicit_file() {
 fn config_check_rejects_invalid_content() {
     let (dir, path) = config_fixture("[sources.bad\ncommand = \"/x\"\n");
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[],
     );
     assert_eq!(output.status.code(), Some(1));
@@ -1961,7 +2045,13 @@ fn config_check_rejects_an_untrusted_file() {
     let (dir, path) = config_fixture("[sources.ok]\ncommand = \"/bin/true\"\n");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[],
     );
     assert_eq!(output.status.code(), Some(1));
@@ -1986,7 +2076,11 @@ fn config_check_resolves_the_implicit_path() {
         "[sources.homeonly]\ncommand = \"/bin/true\"\n",
     );
     let xdg = tempfile::tempdir().unwrap();
-    planted_config(xdg.path(), &[], "[sources.xdgonly]\ncommand = \"/bin/true\"\n");
+    planted_config(
+        xdg.path(),
+        &[],
+        "[sources.xdgonly]\ncommand = \"/bin/true\"\n",
+    );
     let empty = tempfile::tempdir().unwrap();
     let search = OsString::from(empty.path().as_os_str());
     let home_var = OsString::from(home.path().as_os_str());
@@ -2055,7 +2149,13 @@ fn config_check_warns_about_missing_executables() {
     let (dir, path) =
         config_fixture("[sources.absent]\ncommand = \"/nonexistent/acporter-absent-cmd\"\n");
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[("PATH", &search)],
     );
     assert_eq!(
@@ -2073,7 +2173,13 @@ fn config_check_warns_about_missing_executables() {
     // A PATH-relative command resolves against the entries.
     let (dir, path) = config_fixture("[sources.rel]\ncommand = \"acporter-rel-cmd\"\n");
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[("PATH", &search)],
     );
     assert_eq!(
@@ -2096,7 +2202,13 @@ fn config_check_warns_about_missing_executables() {
     );
     let broken = OsString::from(format!("{}::", empty.path().display()));
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[("PATH", &broken)],
     );
     assert_eq!(
@@ -2116,7 +2228,13 @@ fn config_check_warns_about_missing_executables() {
          [[agent.bind.set]]\nid = \"task\"\nvalue = \"hope\"\n",
     );
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[("PATH", &search)],
     );
     let report = assert_config_ok(&output);
@@ -2128,7 +2246,13 @@ fn config_check_warns_about_missing_executables() {
     let (dir, path) =
         config_fixture("[sources.absent]\ncommand = \"/nonexistent/acporter-absent-cmd\"\n");
     let output = run_config(
-        &["--json", "config", "check", "--file", path.to_str().unwrap()],
+        &[
+            "--json",
+            "config",
+            "check",
+            "--file",
+            path.to_str().unwrap(),
+        ],
         &[],
     );
     assert_eq!(
@@ -2241,11 +2365,7 @@ fn config_check_help_forms() {
         let output = run(&args);
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         assert!(output.stderr.is_empty(), "{args:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            stdout,
-            "{args:?}"
-        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{args:?}");
     }
 
     let root = run(&["--help"]);
@@ -2255,7 +2375,9 @@ fn config_check_help_forms() {
         "{root}"
     );
     assert!(
-        root.contains("agents, config, reload, telemetry, history, events"),
+        root.contains(
+            "agents, peers, peer-send, config, reload, telemetry,\n              history, events."
+        ),
         "{root}"
     );
 }
@@ -2265,8 +2387,8 @@ fn skill_files_declare_name_and_description() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for dir in ["acporter-analyze", "acporter-configure"] {
         let path = root.join("skills").join(dir).join("SKILL.md");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mut front = text.lines();
         assert_eq!(
             front.next(),
@@ -2295,8 +2417,8 @@ fn skill_files_declare_name_and_description() {
             "{}: name does not match the directory",
             path.display()
         );
-        let description = description
-            .unwrap_or_else(|| panic!("{}: missing description", path.display()));
+        let description =
+            description.unwrap_or_else(|| panic!("{}: missing description", path.display()));
         assert!(
             !description.is_empty()
                 && !description.starts_with('>')

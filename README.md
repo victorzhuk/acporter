@@ -113,4 +113,4 @@ Use the swarm ID printed by setup. The anchor selects the local daemon. Do not c
 
 ## More
 
-[Agent catalog](docs/agents.md) · [Skills](docs/skills.md) · [Live board](docs/live-board.md) · [Telemetry access](docs/telemetry-access.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)
+[Agent catalog](docs/agents.md) · [OMP mesh peers](docs/mesh-peers.md) · [Skills](docs/skills.md) · [Live board](docs/live-board.md) · [Telemetry access](docs/telemetry-access.md) · [Native telemetry](docs/native-telemetry.md) · [Anomaly engines](docs/anomaly-engines.md) · [Source compatibility](docs/source-compatibility.md) · [Release](docs/release.md)

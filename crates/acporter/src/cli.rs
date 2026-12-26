@@ -47,7 +47,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
     // `--source` pairs of `spawn` and the leading `--fleet` pair of
     // `agents` are selections; a flag-looking word in the prompt
     // position stays data.
-    let (fleet, role, agent, pin, args) = match command {
+    let (fleet, role, agent, pin, all, wait_secs, args) = match command {
         "spawn" => {
             let mut fleet = None;
             let mut role = None;
@@ -90,7 +90,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             if agent.is_some() && role.is_some() {
                 return Err((2, help::usage_error(command)));
             }
-            (fleet, role, agent, pin, rest)
+            (fleet, role, agent, pin, false, None, rest)
         }
         "agents" => {
             let mut fleet = None;
@@ -102,26 +102,74 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 fleet = Some((*value).to_owned());
                 rest = tail;
             }
-            (fleet, None, None, None, rest)
+            (fleet, None, None, None, false, None, rest)
         }
-        _ => (None, None, None, None, args),
+        "peers" => match args {
+            [] => (None, None, None, None, false, None, args),
+            ["--all"] => (None, None, None, None, true, None, &args[1..]),
+            _ => return Err((2, help::usage_error(command))),
+        },
+        "peer-send" => {
+            let mut all = false;
+            let mut wait_secs = None;
+            let mut rest = args;
+            loop {
+                match rest {
+                    ["--all", tail @ ..] => {
+                        if all {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        all = true;
+                        rest = tail;
+                    }
+                    ["--wait", value, tail @ ..] => {
+                        if wait_secs.is_some()
+                            || value.is_empty()
+                            || !value.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        let Ok(parsed) = value.parse::<u64>() else {
+                            return Err((2, help::usage_error(command)));
+                        };
+                        if parsed > crate::daemon::omp_mesh::MAX_WAIT_SECS {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        wait_secs = Some(parsed);
+                        rest = tail;
+                    }
+                    [flag, ..] if flag.starts_with('-') => {
+                        return Err((2, help::usage_error(command)));
+                    }
+                    _ => break,
+                }
+            }
+            (None, None, None, None, all, wait_secs, rest)
+        }
+        _ => (None, None, None, None, false, None, args),
     };
     match (command, args, agent.is_some()) {
         // An empty source names no profile; the grammar refuses it
         // offline like an empty option value.
         ("spawn", [source, _], false) if !source.is_empty() => {}
+        ("peer-send", [peer, prompt], false) if !peer.is_empty() && !prompt.is_empty() => {}
         ("spawn", [_], true)
         | ("send", [_, _], _)
         | ("close", [_], _)
         | ("status", [], _)
         | ("status", [_], _)
         | ("agents", [], _)
+        | ("peers", [], _)
         | ("reload", [], _) => {}
         _ => return Err((2, help::usage_error(command))),
     }
-    let cwd = env::current_dir()
-        .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
-    let workspace = cwd.to_string_lossy().into_owned();
+    let workspace = if matches!(command, "peers" | "peer-send") && all {
+        None
+    } else {
+        let cwd = env::current_dir()
+            .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
+        Some(cwd.to_string_lossy().into_owned())
+    };
     let socket =
         endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let client = Client::connect(&socket, CALL).map_err(|error| (1, error.to_string()))?;
@@ -131,10 +179,24 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         Output::Human
     };
     match (command, args) {
+        ("peers", []) => simple(
+            &client,
+            Request::Peers { cwd: workspace },
+            if all { peers_table_all } else { peers_table },
+            output,
+        ),
+        ("peer-send", [peer, prompt]) => peer_send(
+            &client,
+            workspace.as_deref(),
+            peer,
+            prompt,
+            wait_secs,
+            output,
+        ),
         ("spawn", [source, prompt]) if agent.is_none() => turn(
             &client,
             Request::Spawn {
-                cwd: workspace.clone(),
+                cwd: workspace.clone().expect("scoped command"),
                 source: Some(source.to_string()),
                 role,
                 agent: None,
@@ -142,13 +204,13 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 prompt: prompt.to_string(),
             },
             true,
-            &workspace,
+            workspace.as_deref().expect("scoped command"),
             output,
         ),
         ("spawn", [prompt]) => turn(
             &client,
             Request::Spawn {
-                cwd: workspace.clone(),
+                cwd: workspace.clone().expect("scoped command"),
                 source: pin,
                 role: None,
                 agent,
@@ -156,7 +218,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                 prompt: prompt.to_string(),
             },
             true,
-            &workspace,
+            workspace.as_deref().expect("scoped command"),
             output,
         ),
         ("agents", []) => simple(&client, Request::Agents { fleet }, agents_table, output),
@@ -164,18 +226,18 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         ("send", [handle, prompt]) => turn(
             &client,
             Request::Send {
-                cwd: workspace.clone(),
+                cwd: workspace.clone().expect("scoped command"),
                 handle: handle.to_string(),
                 prompt: prompt.to_string(),
             },
             false,
-            &workspace,
+            workspace.as_deref().expect("scoped command"),
             output,
         ),
         ("close", [handle]) => simple(
             &client,
             Request::Close {
-                cwd: workspace.clone(),
+                cwd: workspace.clone().expect("scoped command"),
                 handle: handle.to_string(),
             },
             close_line,
@@ -184,7 +246,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         ("status", []) => simple(
             &client,
             Request::Status {
-                cwd: workspace.clone(),
+                cwd: workspace.clone().expect("scoped command"),
                 handle: None,
             },
             status_table,
@@ -193,7 +255,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         ("status", [handle]) => simple(
             &client,
             Request::Status {
-                cwd: workspace.clone(),
+                cwd: workspace.clone().expect("scoped command"),
                 handle: Some(handle.to_string()),
             },
             status_table,
@@ -515,6 +577,163 @@ fn close_line(value: &Value) -> String {
     match value.as_object() {
         Some(map) if map.is_empty() => "Session closed.".to_owned(),
         _ => json_line(value),
+    }
+}
+
+const PEER_COLUMNS: [&str; 5] = ["PEER", "WORKSPACE", "STATUS", "SUBAGENTS", "TITLE"];
+
+fn peers_table(value: &Value) -> String {
+    render_peers(value, "No peers in this workspace.")
+}
+
+fn peers_table_all(value: &Value) -> String {
+    render_peers(value, "No live peers.")
+}
+
+fn render_peers(value: &Value, empty: &str) -> String {
+    let Some(peers) = value.get("peers").and_then(Value::as_array) else {
+        return json_line(value);
+    };
+    if peers.is_empty() {
+        return empty.to_owned();
+    }
+    let rows: Vec<[String; 5]> = peers
+        .iter()
+        .map(|peer| {
+            [
+                cell(peer, "peer"),
+                cell(peer, "workspaceLabel"),
+                cell(peer, "status"),
+                number(peer, "subagents"),
+                cell(peer, "title"),
+            ]
+        })
+        .collect();
+    let mut widths = [0usize; 5];
+    for (column, heading) in PEER_COLUMNS.iter().enumerate() {
+        widths[column] = heading.chars().count();
+    }
+    for cells in &rows {
+        for (column, cell) in cells.iter().enumerate() {
+            widths[column] = widths[column].max(cell.chars().count());
+        }
+    }
+    let mut table = String::new();
+    for cells in std::iter::once(PEER_COLUMNS.map(str::to_owned)).chain(rows) {
+        for (column, cell) in cells.iter().enumerate() {
+            if column > 0 {
+                table.push_str("  ");
+            }
+            table.push_str(cell);
+            if column < 4 {
+                for _ in cell.chars().count()..widths[column] {
+                    table.push(' ');
+                }
+            }
+        }
+        table.push('\n');
+    }
+    table.pop();
+    table
+}
+
+fn peer_send(
+    client: &Client,
+    workspace: Option<&str>,
+    peer: &str,
+    prompt: &str,
+    wait_secs: Option<u64>,
+    output: Output,
+) -> Result<(), (i32, String)> {
+    let op = client
+        .peer_send(workspace, peer, prompt, wait_secs)
+        .map_err(|error| (1, error.to_string()))?;
+    let wait = wait_secs.unwrap_or(crate::daemon::omp_mesh::DEFAULT_WAIT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(wait.saturating_add(60));
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((1, "the daemon did not answer in time".to_owned()));
+        }
+        match op
+            .next(deadline - now)
+            .map_err(|error| (1, error.to_string()))?
+        {
+            Some(Frame::Ok(value)) => return emit_peer_send(&value, output),
+            Some(Frame::Error { message, .. }) => return Err((1, message)),
+            Some(_) => {}
+            None => return Err((1, "the daemon did not answer in time".to_owned())),
+        }
+    }
+}
+
+fn emit_peer_send(value: &Value, output: Output) -> Result<(), (i32, String)> {
+    let outcome = value.get("outcome").and_then(Value::as_str).unwrap_or("");
+    let ok = matches!(outcome, "replied" | "no_reply");
+    match output {
+        Output::Json => {
+            print_result(&json_line(value))?;
+            if ok { Ok(()) } else { Err((1, String::new())) }
+        }
+        Output::Human => match outcome {
+            "replied" => {
+                let truncated = value.get("truncated") == Some(&Value::Bool(true));
+                let reply = value
+                    .get("reply")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let header = if truncated {
+                    "Outcome: replied (truncated)"
+                } else {
+                    "Outcome: replied"
+                };
+                if reply.is_empty() {
+                    print_result(&format!("{header}\n\n(no reply text)"))
+                } else {
+                    print_result(&format!("{header}\n\n{}", answer_text(reply)))
+                }
+            }
+            "no_reply" => {
+                let reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                print_result(&format!("Outcome: no_reply ({})", clean(reason)))
+            }
+            "rejected" => {
+                let reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let detail = value
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rejected");
+                Err((
+                    1,
+                    format!("peer-send rejected ({}): {}", clean(reason), clean(detail)),
+                ))
+            }
+            "unconfirmed" => {
+                let reason = value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let warning = value
+                    .get("warning")
+                    .and_then(Value::as_str)
+                    .unwrap_or(crate::daemon::omp_mesh::UNCONFIRMED_WARNING);
+                Err((
+                    1,
+                    format!(
+                        "peer-send unconfirmed ({}): {}",
+                        clean(reason),
+                        clean(warning)
+                    ),
+                ))
+            }
+            _ => Err((1, json_line(value))),
+        },
     }
 }
 
@@ -936,7 +1155,10 @@ mod tests {
             "turnTelemetry": {"turnMs": 9, "usageSource": "none", "usage": null}
         });
         let mut stripped = session.clone();
-        stripped.as_object_mut().expect("an object").remove("turnTelemetry");
+        stripped
+            .as_object_mut()
+            .expect("an object")
+            .remove("turnTelemetry");
         assert_eq!(row(&session), row(&stripped));
         assert_eq!(
             row(&session),

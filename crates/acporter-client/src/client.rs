@@ -253,6 +253,8 @@ pub struct Client {
     early_handle: bool,
     // True only when the daemon's hello announced `progressOptOut: true`.
     progress_opt_out: bool,
+    // True only when the daemon's hello announced `peerMessaging: true`.
+    peer_messaging: bool,
 }
 
 /// The parsed hello reply.
@@ -264,6 +266,7 @@ struct Hello {
     fleets: bool,
     early_handle: bool,
     progress_opt_out: bool,
+    peer_messaging: bool,
 }
 
 /// The refusal text for an agent spawn or catalog listing against a daemon
@@ -281,10 +284,18 @@ fn unsupported_catalog() -> io::Error {
 const FLEET_UNSUPPORTED: &str =
     "the connected daemon does not support fleets; upgrade the daemon to use --fleet";
 
+/// The refusal text for a mesh peer operation against a daemon whose
+/// hello announced no `peerMessaging` capability.
+const PEER_MESSAGING_UNSUPPORTED: &str = "the connected daemon does not support peer messaging; enable [backends.omp-mesh] or upgrade the daemon";
+
 /// The shared refusal every fleet-scoped operation returns on such a
 /// daemon.
 fn unsupported_fleet() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, FLEET_UNSUPPORTED)
+}
+
+fn unsupported_peer_messaging() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, PEER_MESSAGING_UNSUPPORTED)
 }
 
 impl Client {
@@ -302,10 +313,7 @@ impl Client {
     /// recompute the stream timeout from the remaining time before every
     /// syscall. Reply parsing and error categories are the ones of
     /// `from_stream`.
-    pub fn connect_bounded(
-        socket: &Path,
-        deadline: Instant,
-    ) -> Result<Client, ConnectError> {
+    pub fn connect_bounded(socket: &Path, deadline: Instant) -> Result<Client, ConnectError> {
         let stream = transport_bounded(socket, deadline).map_err(ConnectError::Io)?;
         Self::handshake_bounded(stream, deadline)
     }
@@ -398,6 +406,8 @@ impl Client {
         let early_handle = ok.get("earlyHandle") == Some(&Value::Bool(true));
         // Progress opt-out follows the same exact boolean pattern.
         let progress_opt_out = ok.get("progressOptOut") == Some(&Value::Bool(true));
+        // Peer messaging follows the same exact boolean pattern.
+        let peer_messaging = ok.get("peerMessaging") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
             Some(build) if !build.is_empty() => Ok(Hello {
                 build: build.to_owned(),
@@ -407,6 +417,7 @@ impl Client {
                 fleets,
                 early_handle,
                 progress_opt_out,
+                peer_messaging,
             }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -443,6 +454,7 @@ impl Client {
             fleets: hello.fleets,
             early_handle: hello.early_handle,
             progress_opt_out: hello.progress_opt_out,
+            peer_messaging: hello.peer_messaging,
         })
     }
 
@@ -465,6 +477,37 @@ impl Client {
     /// True only when the daemon's hello announced `progressOptOut: true`.
     pub fn progress_opt_out(&self) -> bool {
         self.progress_opt_out
+    }
+
+    /// True only when the daemon's hello announced `peerMessaging: true`.
+    pub fn peer_messaging(&self) -> bool {
+        self.peer_messaging
+    }
+
+    /// Lists live OMP mesh peers, scoped to `cwd` when supplied.
+    pub fn peers(&self, cwd: Option<&str>, timeout: Duration) -> Result<Value, CallError> {
+        self.call(
+            Request::Peers {
+                cwd: cwd.map(str::to_owned),
+            },
+            timeout,
+        )
+    }
+
+    /// Submits one peer message to a live OMP peer reference.
+    pub fn peer_send(
+        &self,
+        cwd: Option<&str>,
+        peer: &str,
+        prompt: &str,
+        wait_seconds: Option<u64>,
+    ) -> Result<Op, Failure> {
+        self.request(Request::PeerSend {
+            cwd: cwd.map(str::to_owned),
+            peer: peer.to_owned(),
+            prompt: prompt.to_owned(),
+            wait_seconds,
+        })
     }
 
     /// False once the connection failed or the client dropped.
@@ -523,6 +566,9 @@ impl Client {
                 if !self.fleets =>
             {
                 return Err(unsupported_fleet());
+            }
+            Request::Peers { .. } | Request::PeerSend { .. } if !self.peer_messaging => {
+                return Err(unsupported_peer_messaging());
             }
             _ => {}
         }
@@ -1793,7 +1839,9 @@ mod tests {
                 prompt: "echo".to_owned(),
             })
             .expect("the spawn goes out");
-        let parked = client.request(status_request()).expect("the status goes out");
+        let parked = client
+            .request(status_request())
+            .expect("the status goes out");
         // The status reply is routed after every frame of the spawn, so
         // once it arrives the spawn queue is final: the test reads no
         // update while the queue fills, which makes the cap reached at
@@ -2114,7 +2162,10 @@ mod tests {
                 let val: Value = serde_json::from_str(&sent).unwrap();
                 let _ = ipc::write_frame(
                     &b,
-                    &format!("{{\"id\":{},\"ok\":{{\"stopReason\":\"end_turn\",\"answer\":\"\"}}}}\n", val["id"]),
+                    &format!(
+                        "{{\"id\":{},\"ok\":{{\"stopReason\":\"end_turn\",\"answer\":\"\"}}}}\n",
+                        val["id"]
+                    ),
                 );
                 val
             });
@@ -2136,6 +2187,75 @@ mod tests {
                 assert_eq!(seen["progress"], serde_json::json!(false));
             } else {
                 assert!(seen.get("progress").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn peer_messaging_requires_exact_boolean_true_and_refuses_without_writing() {
+        for (reply, expected) in [
+            (
+                ipc::hello_reply_capabilities(
+                    ipc::REVISION,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                ),
+                true,
+            ),
+            (
+                r#"{"ok":{"revision":1,"build":"b","peerMessaging":"true"}}"#.to_owned() + "\n",
+                false,
+            ),
+            (
+                r#"{"ok":{"revision":1,"build":"b","peerMessaging":1}}"#.to_owned() + "\n",
+                false,
+            ),
+            (
+                r#"{"ok":{"revision":1,"build":"b","peerMessaging":false}}"#.to_owned() + "\n",
+                false,
+            ),
+            (
+                ipc::hello_reply(ipc::REVISION, false, false, false, false, false),
+                false,
+            ),
+        ] {
+            let (a, b) = UnixStream::pair().expect("pair");
+            let peer = thread::spawn(move || {
+                let mut reader = FrameReader::new(&b).unwrap();
+                let _ = reader.read_frame().unwrap();
+                ipc::write_frame(&b, &reply).unwrap();
+                let mut rest = Vec::new();
+                let mut stream = b;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let _ = stream.read_to_end(&mut rest);
+                String::from_utf8_lossy(&rest).into_owned()
+            });
+            let client = Client::from_stream(a, Duration::from_secs(5)).expect("connected");
+            assert_eq!(client.peer_messaging(), expected);
+            if !expected {
+                assert!(matches!(
+                    client.peers(Some("/w"), Duration::from_secs(1)),
+                    Err(CallError::Io(ref e)) if e.kind() == io::ErrorKind::Unsupported
+                ));
+                assert!(matches!(
+                    client.peer_send(Some("/w"), "p-1", "hi", None),
+                    Err(Failure::Io(ref e)) if e.kind() == io::ErrorKind::Unsupported
+                ));
+            }
+            drop(client);
+            let received = peer.join().unwrap();
+            if !expected {
+                assert!(
+                    received.is_empty(),
+                    "refused peer request wrote bytes: {received:?}"
+                );
             }
         }
     }

@@ -1823,7 +1823,10 @@ env = { FX_WORKER_STEP_LIMIT = "40" }
 
     let owner = fs::metadata(dir.path()).unwrap().uid();
     let reg = Registry::load(&base, owner).expect("drop-ins load cleanly");
-    assert!(reg.source("omp").is_err(), "disabled packaged source removed");
+    assert!(
+        reg.source("omp").is_err(),
+        "disabled packaged source removed"
+    );
     assert!(reg.source("fx").is_ok());
     assert_eq!(reg.limits().max_sessions, Some(16));
     assert_eq!(reg.limits().review_idle_ttl_secs, Some(1800));
@@ -1833,7 +1836,11 @@ env = { FX_WORKER_STEP_LIMIT = "40" }
         Some(DuplicateReviewPolicy::Reject)
     );
     assert_eq!(
-        reg.controllers().unwrap().aliases.get("my-ctrl").map(String::as_str),
+        reg.controllers()
+            .unwrap()
+            .aliases
+            .get("my-ctrl")
+            .map(String::as_str),
         Some("dsh")
     );
 
@@ -1906,4 +1913,67 @@ fn drop_ins_reject_symlinks_writable_and_duplicate_agents() {
         Registry::load(&base, owner),
         Err(RegistryError::Untrusted { .. })
     ));
+}
+
+#[test]
+fn backends_omp_mesh_parses_defaults_drop_ins_and_rejections() {
+    let (_, default_reg) = user("");
+    assert!(!default_reg.backends().omp_mesh.enabled);
+    assert_eq!(default_reg.backends().omp_mesh.dir, None);
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let conf_d = dir.path().join("conf.d");
+    fs::create_dir(&conf_d).unwrap();
+    fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = owner_of(dir.path());
+    let base = registry_path(
+        dir.path(),
+        "[backends.omp-mesh]\nenabled = false\ndir = \"/tmp/omp-base\"\n",
+    );
+    let drop_in = conf_d.join("10-mesh.toml");
+    fs::write(&drop_in, "[backends.omp-mesh]\nenabled = true\n").unwrap();
+    fs::set_permissions(&drop_in, fs::Permissions::from_mode(0o600)).unwrap();
+    let merged = Registry::load(&base, owner).unwrap();
+    assert!(merged.backends().omp_mesh.enabled);
+    assert_eq!(
+        merged.backends().omp_mesh.dir,
+        Some(PathBuf::from("/tmp/omp-base"))
+    );
+
+    let drop_in2 = conf_d.join("20-dir.toml");
+    fs::write(
+        &drop_in2,
+        "[backends.omp-mesh]\ndir = \"/tmp/omp-override\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&drop_in2, fs::Permissions::from_mode(0o600)).unwrap();
+    let merged2 = Registry::load(&base, owner).unwrap();
+    assert!(merged2.backends().omp_mesh.enabled);
+    assert_eq!(
+        merged2.backends().omp_mesh.dir,
+        Some(PathBuf::from("/tmp/omp-override"))
+    );
+
+    for bad in [
+        "backends = true\n",
+        "[backends.unknown]\nenabled = true\n",
+        "[backends]\nomp-mesh = true\n",
+        "[backends.omp-mesh]\nextra = 1\n",
+        "[backends.omp-mesh]\nenabled = \"yes\"\n",
+        "[backends.omp-mesh]\ndir = 42\n",
+        "[backends.omp-mesh]\ndir = \"relative/path\"\n",
+        "[backends.omp-mesh]\ndir = \"\"\n",
+        "[backends.omp-mesh]\ndir = \"/tmp/bad\\npath\"\n",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = registry_path(tmp.path(), bad);
+        assert!(
+            matches!(
+                Registry::load(&path, owner_of(tmp.path())),
+                Err(RegistryError::Invalid { .. })
+            ),
+            "expected invalid for {bad:?}"
+        );
+    }
 }

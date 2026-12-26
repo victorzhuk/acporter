@@ -57,7 +57,10 @@ pub fn window_error(from: u64, to: u64) -> Option<&'static str> {
     (to - from > EVENTS_MAX_WINDOW).then_some("an events window spans at most 24 hours")
 }
 
-const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents, reload";
+const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents, reload, peers, peer-send";
+const PEER_SEND_MAX_WAIT_SECS: u64 = 1800;
+const PEERS_FIELDS: [&str; 3] = ["id", "op", "cwd"];
+const PEER_SEND_FIELDS: [&str; 6] = ["id", "op", "cwd", "peer", "prompt", "waitSeconds"];
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
 const EVENTS_MAX_LIMIT: u64 = 2000;
 const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
@@ -200,6 +203,15 @@ pub enum Request {
         prompt: String,
     },
     Reload,
+    Peers {
+        cwd: Option<String>,
+    },
+    PeerSend {
+        cwd: Option<String>,
+        peer: String,
+        prompt: String,
+        wait_seconds: Option<u64>,
+    },
 }
 
 /// `Err` carries the message of an `invalid_request` frame.
@@ -238,6 +250,54 @@ pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str>
                 return Err("reload accepts no arguments");
             }
             Ok(Input::Request(id_of(object)?, Request::Reload))
+        }
+        "peers" => {
+            if object
+                .keys()
+                .any(|key| !PEERS_FIELDS.contains(&key.as_str()))
+            {
+                return Err("a peers request carries an unknown field");
+            }
+            Ok(Input::Request(
+                id_of(object)?,
+                Request::Peers {
+                    cwd: optional_cwd(object)?,
+                },
+            ))
+        }
+        "peer-send" => {
+            if object
+                .keys()
+                .any(|key| !PEER_SEND_FIELDS.contains(&key.as_str()))
+            {
+                return Err("a peer-send request carries an unknown field");
+            }
+            let id = id_of(object)?;
+            let cwd = optional_cwd(object)?;
+            let peer = string_of(object, "peer", "peer must be a non-empty string")?;
+            if peer.is_empty() {
+                return Err("peer must be a non-empty string");
+            }
+            let prompt = string_of(object, "prompt", "prompt must be a non-empty string")?;
+            if prompt.is_empty() {
+                return Err("prompt must be a non-empty string");
+            }
+            let wait_seconds = match object.get("waitSeconds") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_u64() {
+                    Some(secs) if secs <= PEER_SEND_MAX_WAIT_SECS => Some(secs),
+                    _ => return Err("waitSeconds must be an integer between 0 and 1800"),
+                },
+            };
+            Ok(Input::Request(
+                id,
+                Request::PeerSend {
+                    cwd,
+                    peer,
+                    prompt,
+                    wait_seconds,
+                },
+            ))
         }
         "snapshot" | "analyst-snapshot" | "observe" => {
             let id = id_of(object)?;
@@ -637,6 +697,30 @@ pub fn hello_reply_with(
     early_handle: bool,
     progress_opt_out: bool,
 ) -> String {
+    hello_reply_capabilities(
+        revision,
+        spawn_role,
+        worker_control,
+        spawn_agent,
+        fleets,
+        early_handle,
+        progress_opt_out,
+        false,
+    )
+}
+
+/// Non-breaking `hello_reply` variant that also advertises `peerMessaging`.
+#[allow(clippy::too_many_arguments)]
+pub fn hello_reply_capabilities(
+    revision: u64,
+    spawn_role: bool,
+    worker_control: bool,
+    spawn_agent: bool,
+    fleets: bool,
+    early_handle: bool,
+    progress_opt_out: bool,
+    peer_messaging: bool,
+) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
         ok["spawnRole"] = json!(true);
@@ -655,6 +739,9 @@ pub fn hello_reply_with(
     }
     if progress_opt_out {
         ok["progressOptOut"] = json!(true);
+    }
+    if peer_messaging {
+        ok["peerMessaging"] = json!(true);
     }
     line(&json!({ "ok": ok }))
 }
@@ -915,6 +1002,29 @@ impl Request {
                 None => line(&json!({ "id": id, "op": "agents" })),
             },
             Request::Reload => line(&json!({ "id": id, "op": "reload" })),
+            Request::Peers { cwd } => {
+                let mut frame = json!({ "id": id, "op": "peers" });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                line(&frame)
+            }
+            Request::PeerSend {
+                cwd,
+                peer,
+                prompt,
+                wait_seconds,
+            } => {
+                let mut frame =
+                    json!({ "id": id, "op": "peer-send", "peer": peer, "prompt": prompt });
+                if let Some(cwd) = cwd {
+                    frame["cwd"] = json!(cwd);
+                }
+                if let Some(wait) = wait_seconds {
+                    frame["waitSeconds"] = json!(wait);
+                }
+                line(&frame)
+            }
             Request::Send {
                 cwd,
                 handle,
@@ -3120,20 +3230,26 @@ mod properties {
             fleet: None,
             prompt: "hi".into(),
         };
-        let encoded_false: Value = serde_json::from_str(&req_spawn.frame_with_progress(1, false)).unwrap();
+        let encoded_false: Value =
+            serde_json::from_str(&req_spawn.frame_with_progress(1, false)).unwrap();
         assert_eq!(encoded_false["progress"], json!(false));
-        let encoded_true: Value = serde_json::from_str(&req_spawn.frame_with_progress(1, true)).unwrap();
+        let encoded_true: Value =
+            serde_json::from_str(&req_spawn.frame_with_progress(1, true)).unwrap();
         assert!(encoded_true.get("progress").is_none());
         let req_status = Request::Status {
             cwd: "/w".into(),
             handle: None,
         };
-        let encoded_status: Value = serde_json::from_str(&req_status.frame_with_progress(2, false)).unwrap();
+        let encoded_status: Value =
+            serde_json::from_str(&req_status.frame_with_progress(2, false)).unwrap();
         assert!(encoded_status.get("progress").is_none());
         // Escaped op name still decodes as spawn and trips repeated_key.
         let escaped = r#"{"id":1,"\u006fp":"\u0073pawn","cwd":"/w","source":"peer","prompt":"a","prompt":"b"}"#;
         let val: Value = serde_json::from_str(escaped).unwrap();
-        assert!(matches!(parse(&val), Ok(Input::Request(_, Request::Spawn { .. }))));
+        assert!(matches!(
+            parse(&val),
+            Ok(Input::Request(_, Request::Spawn { .. }))
+        ));
         assert!(repeated_key(escaped));
     }
 
@@ -3162,5 +3278,77 @@ mod properties {
             assert_eq!(reader.read_frame().expect("EOF read"), None);
         });
         report.assert_passed();
+    }
+
+    #[test]
+    fn peers_and_peer_send_round_trip_and_reject_invalid_fields() {
+        let peers = Request::Peers {
+            cwd: Some("/ws".into()),
+        };
+        let encoded: Value = serde_json::from_str(&peers.frame(11)).unwrap();
+        assert_eq!(encoded, json!({"id": 11, "op": "peers", "cwd": "/ws"}));
+        assert_eq!(parse(&encoded), Ok(Input::Request(11, peers)));
+        assert_eq!(
+            parse(&json!({"id": 12, "op": "peers"})),
+            Ok(Input::Request(12, Request::Peers { cwd: None }))
+        );
+        for bad in [
+            json!({"id": 1, "op": "peers", "extra": true}),
+            json!({"id": 1, "op": "peers", "cwd": 5}),
+            json!({"id": 1, "op": "peers", "progress": false}),
+        ] {
+            assert!(parse(&bad).is_err(), "bad frame accepted: {bad}");
+        }
+
+        let send = Request::PeerSend {
+            cwd: Some("/ws".into()),
+            peer: "p-abc".into(),
+            prompt: "hello".into(),
+            wait_seconds: Some(0),
+        };
+        let encoded: Value = serde_json::from_str(&send.frame(13)).unwrap();
+        assert_eq!(
+            encoded,
+            json!({"id": 13, "op": "peer-send", "cwd": "/ws", "peer": "p-abc", "prompt": "hello", "waitSeconds": 0})
+        );
+        assert_eq!(parse(&encoded), Ok(Input::Request(13, send)));
+        assert_eq!(
+            parse(
+                &json!({"id": 14, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": 1800})
+            ),
+            Ok(Input::Request(
+                14,
+                Request::PeerSend {
+                    cwd: None,
+                    peer: "p-1".into(),
+                    prompt: "hi".into(),
+                    wait_seconds: Some(1800),
+                }
+            ))
+        );
+        for bad in [
+            json!({"id": 1, "op": "peer-send", "prompt": "hi"}),
+            json!({"id": 1, "op": "peer-send", "peer": "", "prompt": "hi"}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": ""}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": -1}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": 1801}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": "5"}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": true}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "extra": 1}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "progress": false}),
+        ] {
+            assert!(parse(&bad).is_err(), "bad frame accepted: {bad}");
+        }
+
+        let caps_on: Value = serde_json::from_str(&hello_reply_capabilities(
+            REVISION, false, false, false, false, false, false, true,
+        ))
+        .unwrap();
+        assert_eq!(caps_on["ok"]["peerMessaging"], json!(true));
+        let caps_off: Value = serde_json::from_str(&hello_reply_capabilities(
+            REVISION, false, false, false, false, false, false, false,
+        ))
+        .unwrap();
+        assert!(caps_off["ok"].get("peerMessaging").is_none());
     }
 }

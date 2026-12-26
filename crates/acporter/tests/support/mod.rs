@@ -3,6 +3,8 @@
 //! Harness for the daemon scenarios: the daemon process, a socket client,
 //! registry fixture, and helpers around the user manager.
 
+pub mod omp_mesh;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};

@@ -6,6 +6,7 @@
 mod acp;
 mod backends;
 mod connection;
+pub(crate) mod omp_mesh;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -73,6 +74,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         limits.clone(),
         controllers.clone(),
     );
+    let peer_messaging = registry.backends().omp_mesh.enabled;
     let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
     let backends = Backends::start(
         registry,
@@ -80,6 +82,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         endpoint.state_root.clone(),
         search_path,
         collector.clone(),
+        uid,
     )?;
     let limits = backends.acp.limits();
     let shared = Arc::new(Shared {
@@ -94,6 +97,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             fleets,
             known_sources,
             controllers,
+            peer_messaging,
         })),
         collector,
         thought_flusher: ThoughtFlusher::start(),
@@ -117,6 +121,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             drop(stopped);
             sweeper.backends.acp.expire_unclaimed();
             sweeper.backends.acp.reap();
+            sweeper.backends.tick_mesh();
             let now = SystemTime::now();
             sweeper.collector.collect_engine_findings();
             let samples = sweeper.backends.sample();
@@ -174,7 +179,9 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             if reload {
                 match shared.reload() {
                     Ok(summary) => eprintln!("acporter: reloaded registry ({summary})"),
-                    Err(error) => eprintln!("acporter: reload rejected (kept live config): {error}"),
+                    Err(error) => {
+                        eprintln!("acporter: reload rejected (kept live config): {error}")
+                    }
                 }
             }
             continue;
@@ -202,9 +209,9 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         let live = shared.live();
         // Best-effort host attribution for the board's grouping; it never
         // gates control.
-        let controller = credentials
-            .as_ref()
-            .and_then(|credentials| peer::controller_name_with(credentials.pid, live.controllers.as_ref()));
+        let controller = credentials.as_ref().and_then(|credentials| {
+            peer::controller_name_with(credentials.pid, live.controllers.as_ref())
+        });
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= live.limits.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             shared.collector.rejection(Rejection::Connections);
@@ -218,6 +225,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             continue;
         };
+        let caller_pid = credentials.as_ref().map(|credentials| credentials.pid);
         let connection = Connection::new(
             shared.next_connection.fetch_add(1, Ordering::SeqCst),
             Arc::clone(&shared),
@@ -225,6 +233,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             writer,
             nested,
             controller,
+            caller_pid,
         );
         thread::spawn(move || connection.serve());
     }
@@ -300,6 +309,7 @@ struct LiveConfig {
     fleets: BTreeMap<String, Value>,
     known_sources: BTreeSet<String>,
     controllers: Option<ControllerConfig>,
+    peer_messaging: bool,
 }
 
 fn build_fleets(registry: &Registry) -> BTreeMap<String, Value> {
@@ -330,7 +340,10 @@ struct Shared {
 
 impl Shared {
     fn live(&self) -> Arc<LiveConfig> {
-        let _gate = self.publish_gate.read().unwrap_or_else(PoisonError::into_inner);
+        let _gate = self
+            .publish_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -352,15 +365,20 @@ impl Shared {
         let agent_count = registry.agents().count();
         let source_count = known_sources.len();
         let fleet_count = fleets.len();
+        let peer_messaging = registry.backends().omp_mesh.enabled;
         let next = Arc::new(LiveConfig {
             limits: limits.clone(),
             catalog: unscoped,
             fleets,
             known_sources: known_sources.clone(),
             controllers: controllers.clone(),
+            peer_messaging,
         });
         {
-            let _gate = self.publish_gate.write().unwrap_or_else(PoisonError::into_inner);
+            let _gate = self
+                .publish_gate
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             self.collector
                 .reload(known_sources, approval, limits.clone(), controllers);
             self.backends.reload(registry, limits);

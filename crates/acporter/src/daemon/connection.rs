@@ -17,9 +17,12 @@ use session::acp::{Decision, Update};
 use session::supervisor::{Fault, Spawn, TurnTelemetry, TurnToken, canonical_workspace};
 
 use crate::ipc::{self, FrameReader, Input, Request};
-use crate::telemetry::{self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal};
+use crate::telemetry::{
+    self, Collector, Link, Operation, Rejection, Scope, Traffic, Way, history, journal,
+};
 
 use super::acp::IpcSink;
+use super::omp_mesh::{DEFAULT_WAIT_SECS, MeshCancel};
 use super::{Shared, lock};
 
 /// Operations one connection may keep in flight.
@@ -54,6 +57,7 @@ pub(super) struct Connection {
     /// The parent host the connecting process belongs to, resolved once at
     /// accept time for the board's grouping; `None` is unattributed.
     controller: Option<String>,
+    caller_pid: Option<libc::pid_t>,
     ops: Mutex<HashMap<u64, Arc<Op>>>,
     _guard: Guard,
 }
@@ -212,7 +216,13 @@ fn emit_thought_chunk(connection: &Connection, op: &Op, id: u64, text: &str) {
     }
 }
 
-pub(super) fn push_thought(connection: &Arc<Connection>, op: &Arc<Op>, id: u64, raw: &str, now: Instant) {
+pub(super) fn push_thought(
+    connection: &Arc<Connection>,
+    op: &Arc<Op>,
+    id: u64,
+    raw: &str,
+    now: Instant,
+) {
     let conn_weak = Arc::downgrade(connection);
     let op_weak = Arc::downgrade(op);
     push_thought_with(
@@ -395,6 +405,13 @@ pub(super) enum Kind {
         handle: String,
     },
     Observe,
+    Peers,
+    PeerSend {
+        peer: String,
+        prompt: String,
+        wait_secs: u64,
+        cancel: Arc<MeshCancel>,
+    },
 }
 
 /// The pending permission of one operation: the action id the client answers,
@@ -459,6 +476,7 @@ impl Op {
             Kind::Send { .. } => Operation::Send,
             Kind::Close { .. } => Operation::Close,
             Kind::Observe => return Class::Observation,
+            Kind::Peers | Kind::PeerSend { .. } => return Class::Unclassified,
         };
         let (source, agent, controller) = lock(&self.labels).clone();
         Class::Workload {
@@ -491,6 +509,7 @@ impl Connection {
         writer: UnixStream,
         nested: bool,
         controller: Option<String>,
+        caller_pid: Option<libc::pid_t>,
     ) -> Arc<Self> {
         let connections = Arc::clone(&shared.connections);
         Arc::new(Self {
@@ -501,6 +520,7 @@ impl Connection {
             dead: AtomicBool::new(false),
             nested,
             controller,
+            caller_pid,
             ops: Mutex::new(HashMap::new()),
             _guard: Guard(connections),
         })
@@ -566,9 +586,10 @@ impl Connection {
         match reader.read_frame() {
             Ok(Some(line)) => match parse_line(&line) {
                 Ok((Input::Hello { versions }, _)) if versions.contains(&ipc::REVISION) => {
+                    let peer_messaging = self.shared.live().peer_messaging;
                     if self
                         .write(
-                            &ipc::hello_reply_with(
+                            &ipc::hello_reply_capabilities(
                                 ipc::REVISION,
                                 true,
                                 true,
@@ -576,6 +597,7 @@ impl Connection {
                                 true,
                                 true,
                                 true,
+                                peer_messaging,
                             ),
                             Class::Handshake,
                         )
@@ -673,7 +695,13 @@ impl Connection {
                         controller: None,
                     };
                     self.count_class(&class, bytes);
-                    self.claim(id, cwd.as_str(), canonical.as_deref(), handle.as_str(), class);
+                    self.claim(
+                        id,
+                        cwd.as_str(),
+                        canonical.as_deref(),
+                        handle.as_str(),
+                        class,
+                    );
                 }
                 Ok((Input::Hello { .. }, _)) => {
                     self.count_unclassified(bytes);
@@ -747,7 +775,10 @@ impl Connection {
         workspace: &Path,
         canonical: Option<&Path>,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        self.shared.backends.acp.session_labels(handle, workspace, canonical)
+        self.shared
+            .backends
+            .acp
+            .session_labels(handle, workspace, canonical)
     }
 
     fn workspace_key_canonical(&self, canonical: Option<&Path>) -> Option<String> {
@@ -762,11 +793,12 @@ impl Connection {
         op: Operation,
         worker: u64,
         cwd: Option<&str>,
-    ) -> (
-        Result<(String, PathBuf), Fault>,
-        Class,
-    ) {
-        let resolved = self.shared.backends.acp.worker_session(worker, cwd.map(Path::new));
+    ) -> (Result<(String, PathBuf), Fault>, Class) {
+        let resolved = self
+            .shared
+            .backends
+            .acp
+            .worker_session(worker, cwd.map(Path::new));
         let class = match &resolved {
             Ok((handle, workspace)) => {
                 let (source, agent, controller) =
@@ -863,6 +895,9 @@ impl Connection {
                 let (_, class) =
                     self.resolve_worker_class(Operation::Send, *worker, cwd.as_deref());
                 self.count_class(&class, bytes);
+            }
+            Request::Peers { .. } | Request::PeerSend { .. } => {
+                self.count_unclassified(bytes);
             }
         }
     }
@@ -1211,7 +1246,9 @@ impl Connection {
             Request::Interrupt { .. }
             | Request::Kill { .. }
             | Request::Message { .. }
-            | Request::Reload => Some((
+            | Request::Reload
+            | Request::Peers { .. }
+            | Request::PeerSend { .. } => Some((
                 "nested_control",
                 "a process inside a broker-owned worker cannot control a session",
             )),
@@ -1228,7 +1265,13 @@ impl Connection {
         }
     }
 
-    fn request(self: &Arc<Self>, id: u64, request: Request, canonical: Option<PathBuf>, progress: bool) {
+    fn request(
+        self: &Arc<Self>,
+        id: u64,
+        request: Request,
+        canonical: Option<PathBuf>,
+        progress: bool,
+    ) {
         let refusal_class = match &request {
             Request::Agents { .. }
             | Request::Observe { .. }
@@ -1289,6 +1332,142 @@ impl Connection {
                         );
                     }
                 }
+                return;
+            }
+            Request::Peers { cwd } => {
+                let Some(mesh) = self.shared.backends.mesh() else {
+                    let _ = self.write(
+                        &ipc::error(Some(id), "mesh_disabled", "OMP mesh backend is disabled"),
+                        Class::Unclassified,
+                    );
+                    return;
+                };
+                let scope = match cwd.as_deref() {
+                    None => None,
+                    Some(text) => match canonical_workspace(Path::new(text)) {
+                        Ok(path) => Some(path),
+                        Err(_) => {
+                            let _ = self.write(&invalid_workspace(id), Class::Unclassified);
+                            return;
+                        }
+                    },
+                };
+                let Some(op) = self.open(
+                    id,
+                    Kind::Peers,
+                    scope.clone().unwrap_or_default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                ) else {
+                    return;
+                };
+                let connection = Arc::clone(self);
+                thread::spawn(move || {
+                    let reply = match mesh.peers(scope.as_deref()) {
+                        Ok(peers) => {
+                            let frame = ipc::ok(id, json!({ "peers": peers }));
+                            if frame.len() - 1 > ipc::MAX_FRAME {
+                                ipc::error(
+                                    Some(id),
+                                    "response_too_large",
+                                    "the peer list exceeds the IPC frame limit",
+                                )
+                            } else {
+                                frame
+                            }
+                        }
+                        Err(err) => ipc::error(Some(id), err.code, &err.message),
+                    };
+                    let _ = connection.write(&reply, Class::Unclassified);
+                    drop(op);
+                    lock(&connection.ops).remove(&id);
+                });
+                return;
+            }
+            Request::PeerSend {
+                cwd,
+                peer,
+                prompt,
+                wait_seconds,
+            } => {
+                let Some(mesh) = self.shared.backends.mesh() else {
+                    let _ = self.write(
+                        &ipc::error(Some(id), "mesh_disabled", "OMP mesh backend is disabled"),
+                        Class::Unclassified,
+                    );
+                    return;
+                };
+                let scope = match cwd.as_deref() {
+                    None => None,
+                    Some(text) => match canonical_workspace(Path::new(text)) {
+                        Ok(path) => Some(path),
+                        Err(_) => {
+                            let _ = self.write(&invalid_workspace(id), Class::Unclassified);
+                            return;
+                        }
+                    },
+                };
+                if let Some(limit) = self.shared.live().limits.max_prompt_bytes
+                    && prompt.len() > limit
+                {
+                    let _ = self.write(
+                        &ipc::error(
+                            Some(id),
+                            "prompt_too_large",
+                            &format!("prompt exceeds the {limit}-byte limit"),
+                        ),
+                        Class::Unclassified,
+                    );
+                    return;
+                }
+                let cancel = MeshCancel::new();
+                let Some(op) = self.open(
+                    id,
+                    Kind::PeerSend {
+                        peer,
+                        prompt,
+                        wait_secs: wait_seconds.unwrap_or(DEFAULT_WAIT_SECS),
+                        cancel,
+                    },
+                    scope.clone().unwrap_or_default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                ) else {
+                    return;
+                };
+                let connection = Arc::clone(self);
+                thread::spawn(move || {
+                    let Kind::PeerSend {
+                        peer,
+                        prompt,
+                        wait_secs,
+                        cancel,
+                    } = &op.kind
+                    else {
+                        return;
+                    };
+                    let reply = match mesh.send(
+                        scope.as_deref(),
+                        connection.caller_pid,
+                        peer,
+                        prompt,
+                        *wait_secs,
+                        Arc::clone(cancel),
+                    ) {
+                        Ok(outcome) => ipc::ok(id, outcome.to_value()),
+                        Err(err) => ipc::error(Some(id), err.code, &err.message),
+                    };
+                    let _ = connection.write(&reply, Class::Unclassified);
+                    lock(&connection.ops).remove(&id);
+                });
                 return;
             }
             Request::Snapshot { cwd } => {
@@ -1431,10 +1610,12 @@ impl Connection {
                 let (resolved, class) =
                     self.resolve_worker_class(Operation::Interrupt, worker, cwd.as_deref());
                 let reply = match resolved {
-                    Ok((handle, workspace)) => match self.shared.backends.acp.cancel(&handle, &workspace) {
-                        Ok(()) => ipc::ok(id, json!({})),
-                        Err(fault) => fault_frame(id, &fault),
-                    },
+                    Ok((handle, workspace)) => {
+                        match self.shared.backends.acp.cancel(&handle, &workspace) {
+                            Ok(()) => ipc::ok(id, json!({})),
+                            Err(fault) => fault_frame(id, &fault),
+                        }
+                    }
                     Err(fault) => fault_frame(id, &fault),
                 };
                 let _ = self.write(&reply, class);
@@ -1707,18 +1888,22 @@ impl Connection {
                 op.wake_action();
             }
             Kind::Send { handle, .. } => {
-                let _ = self
-                    .shared
-                    .backends
-                    .acp
-                    .cancel_with_token(handle, &op.workspace, &op.token);
+                let _ =
+                    self.shared
+                        .backends
+                        .acp
+                        .cancel_with_token(handle, &op.workspace, &op.token);
                 op.wake_action();
             }
             Kind::Observe => {
                 op.abort.store(true, Ordering::Release);
                 op.wake_action();
             }
-            Kind::Close { .. } => {}
+            Kind::PeerSend { cancel, .. } => {
+                op.abort.store(true, Ordering::Release);
+                cancel.cancel();
+            }
+            Kind::Close { .. } | Kind::Peers => {}
         }
     }
 
@@ -1756,7 +1941,11 @@ impl Connection {
                     op.abort.store(true, Ordering::Release);
                     op.wake_action();
                 }
-                Kind::Close { .. } => {}
+                Kind::PeerSend { cancel, .. } => {
+                    op.abort.store(true, Ordering::Release);
+                    cancel.cancel();
+                }
+                Kind::Close { .. } | Kind::Peers => {}
             }
         }
         self.shared.backends.acp.drop_connection(self.id);
@@ -1815,12 +2004,14 @@ impl Connection {
                         Err(fault) => Terminal::Fault(fault),
                     }
                 }
-                Kind::Close { handle } => match self.shared.backends.acp.close(handle, &op.workspace) {
-                    Ok(()) => Terminal::Closed,
-                    Err(fault) => Terminal::Fault(fault),
-                },
-                // The observe thread ends itself; operate never runs for it.
-                Kind::Observe => return,
+                Kind::Close { handle } => {
+                    match self.shared.backends.acp.close(handle, &op.workspace) {
+                        Ok(()) => Terminal::Closed,
+                        Err(fault) => Terminal::Fault(fault),
+                    }
+                }
+                // The observe, peers and peer-send threads end themselves; operate never runs for them.
+                Kind::Observe | Kind::Peers | Kind::PeerSend { .. } => return,
             }
         };
         match outcome {
@@ -1834,11 +2025,11 @@ impl Connection {
                 // a claim or an EOF that arrives first can no longer find a
                 // registry without its entry, and a registration that a
                 // closed connection refuses closes the session here.
-                let published = self
-                    .shared
-                    .backends
-                    .acp
-                    .register(self.as_ref(), &handle, op.workspace.clone());
+                let published =
+                    self.shared
+                        .backends
+                        .acp
+                        .register(self.as_ref(), &handle, op.workspace.clone());
                 if !published {
                     finish_thought(self.as_ref(), &op, id, false, Instant::now());
                     let _ = self.shared.backends.acp.close_unclaimed(&handle);
@@ -2121,10 +2312,10 @@ fn fault_frame(id: u64, fault: &Fault) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use session::supervisor::Limits;
     use std::collections::BTreeSet;
     use std::io::Read as _;
     use std::time::Instant;
-    use session::supervisor::Limits;
 
     #[test]
     fn write_counts_partial_bytes_without_a_frame() {
@@ -2460,7 +2651,10 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         flusher.stop();
-        assert_eq!(*lock(&emitted), vec!["first".to_owned(), "second".to_owned()]);
+        assert_eq!(
+            *lock(&emitted),
+            vec!["first".to_owned(), "second".to_owned()]
+        );
     }
 
     #[test]
@@ -2612,7 +2806,8 @@ mod tests {
         let nested_dup = r#"{"id":2,"op":"\u0073pawn","cwd":"/tmp","source":"peer","prompt":"hi","extra":{"a":1,"a":2}}"#;
         assert_eq!(parse_line(nested_dup), Err("a spawn field repeats"));
 
-        let non_spawn_progress = r#"{"id":3,"op":"send","cwd":"/tmp","handle":"h1","prompt":"hi","progress":false}"#;
+        let non_spawn_progress =
+            r#"{"id":3,"op":"send","cwd":"/tmp","handle":"h1","prompt":"hi","progress":false}"#;
         let (input, progress) = parse_line(non_spawn_progress).expect("send with progress=false");
         assert!(!progress);
         assert!(matches!(input, Input::Request(3, Request::Send { .. })));

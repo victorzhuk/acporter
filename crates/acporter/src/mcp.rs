@@ -145,11 +145,50 @@ const AGENTS_TOOL: Tool = Tool {
     read_only: true,
 };
 
+const MESH_PEERS_DESCRIPTION: &str = "List live OMP sessions in the current workspace from the local OMP agent mesh. Peers are external sessions not owned by acporter; acporter cannot spawn, close, interrupt, or approve them.";
+const MESH_SEND_DESCRIPTION: &str = "Send one message to the main agent of an external live OMP session in the current workspace and wait for a delivery receipt and optional correlated reply. Peers are external sessions not owned by acporter. Each message is sent at most once and never retried automatically. Delivery is unconfirmed: the peer may have received this message; repeating it could duplicate work.";
+
+const MESH_PEERS_TOOL: Tool = Tool {
+    name: "mesh_peers",
+    title: "List OMP mesh peers",
+    description: MESH_PEERS_DESCRIPTION,
+    fields: &[],
+    required: &[],
+    read_only: true,
+};
+
+const MESH_SEND_TOOL: Tool = Tool {
+    name: "mesh_send",
+    title: "Send OMP mesh message",
+    description: MESH_SEND_DESCRIPTION,
+    fields: &["peer", "prompt", "waitSeconds"],
+    required: &["peer", "prompt"],
+    read_only: false,
+};
+
 fn find_tool(name: &str) -> Option<&'static Tool> {
     TOOLS
         .iter()
-        .chain(std::iter::once(&AGENTS_TOOL))
+        .chain([&AGENTS_TOOL, &MESH_PEERS_TOOL, &MESH_SEND_TOOL])
         .find(|tool| tool.name == name)
+}
+
+fn mesh_send_tool_entry() -> Value {
+    json!({
+        "name": MESH_SEND_TOOL.name,
+        "title": MESH_SEND_TOOL.title,
+        "description": MESH_SEND_TOOL.description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "peer": {"type": "string"},
+                "prompt": {"type": "string"},
+                "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 1800},
+            },
+            "required": ["peer", "prompt"],
+            "additionalProperties": false,
+        },
+    })
 }
 
 fn tools_value() -> Value {
@@ -910,12 +949,16 @@ fn handle_text(server: &Arc<Server>, text: &str) {
     if spawn_arguments_repeat(&message, text) {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("acp_spawn");
         tool_failure(
             server,
             &id,
             is_modern(&params),
             "invalid_arguments",
-            "acp_spawn: an argument repeats",
+            &format!("{name}: an argument repeats"),
         );
         return;
     }
@@ -938,12 +981,12 @@ fn handle_text(server: &Arc<Server>, text: &str) {
 /// text. The check runs before the request routes: the daemon closes a
 /// connection on such a frame, so the caller needs the refusal here.
 fn spawn_arguments_repeat(message: &Value, text: &str) -> bool {
+    let tool = message
+        .get("params")
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str);
     message.get("method").and_then(Value::as_str) == Some("tools/call")
-        && message
-            .get("params")
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            == Some("acp_spawn")
+        && matches!(tool, Some("acp_spawn" | "mesh_send"))
         && ipc::repeated_key(text)
 }
 
@@ -1157,20 +1200,32 @@ pub(crate) fn tools_list_result(modern: bool, tools: &Value) -> Value {
 fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
     let deadline = Instant::now() + DISCOVERY;
     let listing = connected_until(server, deadline).ok().map(|client| {
-        client.call_bounded(
+        let peer_messaging = client.peer_messaging();
+        let catalog = client.call_bounded(
             Request::Agents {
                 fleet: server.fleet.clone(),
             },
             deadline,
-        )
+        );
+        (peer_messaging, catalog)
     });
     match listing {
-        Some(Ok(catalog)) => Ok(tools_with_spawn(&spawn_description(Some(&catalog)), true)),
-        Some(Err(CallError::Fault { code, message })) if server.fleet.is_some() => Err(McpError {
-            code: -32603,
-            message: format!("{code}: {message}"),
-            data: Some(json!({"code": code})),
-        }),
+        Some((peer_messaging, Ok(catalog))) => {
+            let mut tools = tools_with_spawn(&spawn_description(Some(&catalog)), true);
+            if server.fleet.is_none() && peer_messaging {
+                let arr = tools.as_array_mut().expect("the tool list is an array");
+                arr.push(tool_entry(&MESH_PEERS_TOOL));
+                arr.push(mesh_send_tool_entry());
+            }
+            Ok(tools)
+        }
+        Some((_, Err(CallError::Fault { code, message }))) if server.fleet.is_some() => {
+            Err(McpError {
+                code: -32603,
+                message: format!("{code}: {message}"),
+                data: Some(json!({"code": code})),
+            })
+        }
         _ => Ok(tools_with_spawn(&spawn_description(None), false)),
     }
 }
@@ -1211,13 +1266,24 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             &McpError::invalid_params("requestState must be a string"),
         );
     }
-    if matches!(tool.name, "acp_close" | "acp_status" | "acp_agents")
-        && params.get("requestState").is_some()
+    if matches!(
+        tool.name,
+        "acp_close" | "acp_status" | "acp_agents" | "mesh_peers" | "mesh_send"
+    ) && params.get("requestState").is_some()
     {
         return tool_error(
             server,
             id,
             &McpError::invalid_params(format!("requestState is not valid for {}", tool.name)),
+        );
+    }
+    if matches!(tool.name, "mesh_peers" | "mesh_send") && server.fleet.is_some() {
+        return tool_failure(
+            server,
+            id,
+            modern,
+            "mesh_forbidden",
+            "mesh tools are unavailable on named fleets",
         );
     }
     // The catalog call carries only the fleet scope, so it answers
@@ -1323,6 +1389,16 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             },
             None,
         ),
+        ("mesh_peers", None) => simple_call(
+            server,
+            id,
+            modern,
+            Request::Peers {
+                cwd: Some(site.text.clone()),
+            },
+            None,
+        ),
+        ("mesh_send", None) => mesh_send_call(server, id, modern, &site, &arguments),
         _ => unreachable!("validated tool and request state"),
     }
 }
@@ -1330,6 +1406,34 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
 /// Schema validation of one call's arguments; failures are tool
 /// execution errors, not protocol errors.
 fn validate_arguments(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), String> {
+    if tool.name == "mesh_send" {
+        for key in arguments.keys() {
+            if !tool.fields.contains(&key.as_str()) {
+                return Err(format!("mesh_send: unknown argument `{key}`"));
+            }
+        }
+        for required in ["peer", "prompt"] {
+            match arguments.get(required).and_then(Value::as_str) {
+                Some(text) if !text.is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "mesh_send: `{required}` must be a non-empty string"
+                    ));
+                }
+            }
+        }
+        if let Some(wait) = arguments.get("waitSeconds") {
+            let valid = wait
+                .as_u64()
+                .is_some_and(|secs| secs <= crate::daemon::omp_mesh::MAX_WAIT_SECS);
+            if !valid {
+                return Err(
+                    "mesh_send: `waitSeconds` must be an integer between 0 and 1800".to_owned(),
+                );
+            }
+        }
+        return Ok(());
+    }
     for field in tool.fields {
         match arguments.get(*field) {
             None => {
@@ -1429,6 +1533,84 @@ pub(crate) fn envelope(
         result["_meta"] = Value::Object(meta);
     }
     result
+}
+
+fn mesh_send_call(
+    server: &Arc<Server>,
+    id: &Value,
+    modern: bool,
+    site: &Site,
+    arguments: &Map<String, Value>,
+) {
+    let peer = arguments["peer"].as_str().expect("validated").to_owned();
+    let prompt = arguments["prompt"].as_str().expect("validated").to_owned();
+    let wait_seconds = arguments.get("waitSeconds").and_then(Value::as_u64);
+    let client = match connected(server) {
+        Ok(client) => client,
+        Err(message) => {
+            return tool_failure(server, id, modern, "daemon_unavailable", &message);
+        }
+    };
+    let op = match client.peer_send(Some(&site.text), &peer, &prompt, wait_seconds) {
+        Ok(op) => Arc::new(op),
+        Err(failure) => {
+            let code = match &failure {
+                Failure::Io(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    "mesh_unavailable"
+                }
+                _ => "daemon_unavailable",
+            };
+            return tool_failure(server, id, modern, code, &daemon_message(&failure));
+        }
+    };
+    let (key, gate) = register_live(server, &op, id);
+    let wait = wait_seconds.unwrap_or(crate::daemon::omp_mesh::DEFAULT_WAIT_SECS);
+    let end = Instant::now() + Duration::from_secs(wait.saturating_add(60));
+    let outcome = loop {
+        let now = Instant::now();
+        if now >= end {
+            break Drive::Fault {
+                code: "daemon_timeout".to_owned(),
+                message: TIMEOUT_MESSAGE.to_owned(),
+            };
+        }
+        match op.next(end - now) {
+            Ok(Some(Frame::Ok(value))) => break Drive::Ok(value),
+            Ok(Some(Frame::Error { code, message })) => break Drive::Fault { code, message },
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                break Drive::Fault {
+                    code: "daemon_timeout".to_owned(),
+                    message: TIMEOUT_MESSAGE.to_owned(),
+                };
+            }
+            Err(failure) => {
+                break Drive::Fault {
+                    code: daemon_code(&failure),
+                    message: daemon_message(&failure),
+                };
+            }
+        }
+    };
+    let cancelled = finish_live(server, key);
+    server.cancelled.lock().unwrap().remove(&id.to_string());
+    if cancelled || gate.cancelled.load(Ordering::Acquire) {
+        return;
+    }
+    match outcome {
+        Drive::Ok(value) => {
+            let is_error = matches!(
+                value.get("outcome").and_then(Value::as_str),
+                Some("rejected" | "unconfirmed")
+            );
+            reply(
+                server,
+                &json!({"jsonrpc": "2.0", "id": id, "result": envelope(&server.identity, modern, &value, is_error)}),
+            );
+        }
+        Drive::Fault { code, message } => tool_failure(server, id, modern, &code, &message),
+        Drive::InputRequired(_) => unreachable!("mesh_send never emits input_required"),
+    }
 }
 
 fn simple_call(
@@ -3751,7 +3933,10 @@ mod tests {
                 assert!(cont.pending.contains_key("late"));
                 break;
             }
-            assert!(Instant::now() < end, "earlier deadline did not wake sweeper");
+            assert!(
+                Instant::now() < end,
+                "earlier deadline did not wake sweeper"
+            );
             drop(cont);
             thread::sleep(Duration::from_millis(10));
         }

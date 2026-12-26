@@ -191,7 +191,7 @@ pub(crate) fn workspace_key(canonical: &Path) -> String {
     format!("{forward:016x}{:016x}", fnv1a(&reversed))
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 14_695_981_039_346_656_037;
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -811,7 +811,9 @@ impl Collector {
         let cumulative = state.traffic.entry(traffic_key).or_default();
         cumulative.bytes += amount.bytes;
         cumulative.frames += amount.frames;
-        record_minute_traffic(&mut state, &key, &source, agent, controller, link, way, amount);
+        record_minute_traffic(
+            &mut state, &key, &source, agent, controller, link, way, amount,
+        );
     }
 
     /// Counts a refused request at the daemon boundary.
@@ -1406,7 +1408,9 @@ impl Collector {
         };
         let rows_len: usize = page.encoded_rows.iter().map(|s| s.len() + 1).sum();
         let findings_len: usize = page.encoded_findings.iter().map(|s| s.len() + 1).sum();
-        let mut out = String::with_capacity(128 + ws_json.len() + cursor_json.len() + rows_len + findings_len);
+        let mut out = String::with_capacity(
+            128 + ws_json.len() + cursor_json.len() + rows_len + findings_len,
+        );
         use std::fmt::Write as _;
         let _ = write!(
             out,
@@ -1731,12 +1735,7 @@ impl Collector {
         }
     }
 
-    fn drain_worker_atomics_locked(
-        &self,
-        state: &mut State,
-        only: Option<WorkerId>,
-        remove: bool,
-    ) {
+    fn drain_worker_atomics_locked(&self, state: &mut State, only: Option<WorkerId>, remove: bool) {
         let mut map = self
             .worker_atomics
             .write()
@@ -2818,8 +2817,11 @@ impl Observer for Collector {
                             } else if entry.turn_tools.len() < TURN_TOOL_KEYS
                                 && entry.turn_tools.insert(key)
                             {
-                                let name =
-                                    format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                                let name = format!(
+                                    "{}.{}",
+                                    tool_kind_name(kind),
+                                    tool_status_name(status)
+                                );
                                 *entry.tools.entry(name.clone()).or_default() += 1;
                                 Some(false)
                             } else {
@@ -2840,8 +2842,11 @@ impl Observer for Collector {
                                 );
                             }
                             Some(false) => {
-                                let name =
-                                    format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                                let name = format!(
+                                    "{}.{}",
+                                    tool_kind_name(kind),
+                                    tool_status_name(status)
+                                );
                                 sample_update(
                                     &mut state,
                                     &workspace,
@@ -3072,7 +3077,9 @@ impl Observer for Collector {
                 }
             }
             for (detection, key, source, agent, controller, worker) in detections {
-                self.retain_finding(&mut state, &key, source, agent, controller, detection, worker);
+                self.retain_finding(
+                    &mut state, &key, source, agent, controller, detection, worker,
+                );
             }
         }
         if let Some((mut value, key)) = observation {
@@ -3773,7 +3780,10 @@ mod tests {
             json!({"acp": {"in": {"bytes": 0, "frames": 0}, "out": {"bytes": 0, "frames": 0}}}),
             "a fresh worker carries no traffic: {first}"
         );
-        assert!(first["uptimeMs"].is_u64(), "uptime starts monotonic: {first}");
+        assert!(
+            first["uptimeMs"].is_u64(),
+            "uptime starts monotonic: {first}"
+        );
         thread::sleep(Duration::from_millis(5));
         assert!(
             row(&collector, 1)["uptimeMs"].as_u64() >= first["uptimeMs"].as_u64(),
@@ -3847,7 +3857,9 @@ mod tests {
             status: ToolStatus::Completed,
         });
         assert_eq!(
-            row(&collector, 1)["tools"].as_object().map(|tools| tools.len()),
+            row(&collector, 1)["tools"]
+                .as_object()
+                .map(|tools| tools.len()),
             Some(1),
             "a late call lands after the turn closed and never counts"
         );
@@ -3901,7 +3913,11 @@ mod tests {
             json!({"acp": {"in": {"bytes": 120, "frames": 2}, "out": {"bytes": 30, "frames": 1}}}),
         );
         assert_eq!(two["turns"], json!(1));
-        assert_eq!(two["lastTurnMs"], json!(40), "workers keep their own counters");
+        assert_eq!(
+            two["lastTurnMs"],
+            json!(40),
+            "workers keep their own counters"
+        );
         assert_eq!(
             two["traffic"],
             json!({"acp": {"in": {"bytes": 7, "frames": 1}, "out": {"bytes": 0, "frames": 0}}}),
@@ -3928,7 +3944,11 @@ mod tests {
             replacement["traffic"],
             json!({"acp": {"in": {"bytes": 0, "frames": 0}, "out": {"bytes": 0, "frames": 0}}})
         );
-        assert_eq!(row(&collector, 2)["turns"], json!(1), "worker two is untouched");
+        assert_eq!(
+            row(&collector, 2)["turns"],
+            json!(1),
+            "worker two is untouched"
+        );
     }
 
     #[test]
@@ -4142,8 +4162,16 @@ mod tests {
             read_only: true,
         });
         let row = collector.snapshot(&scope)["workers"][0].clone();
-        assert_eq!(row["model"], Value::Null, "a path label never publishes: {row}");
-        assert_eq!(row["role"], Value::Null, "an unapproved label never publishes");
+        assert_eq!(
+            row["model"],
+            Value::Null,
+            "a path label never publishes: {row}"
+        );
+        assert_eq!(
+            row["role"],
+            Value::Null,
+            "an unapproved label never publishes"
+        );
         assert_eq!(row["provider"], Value::Null);
         assert_eq!(row["effort"], Value::Null);
         assert_eq!(row["mode"], Value::Null, "a handle never publishes");
@@ -4346,7 +4374,9 @@ mod tests {
             1,
             "the boundary page carries its minute row"
         );
-        let findings = first["findings"].as_array().expect("the page lists findings");
+        let findings = first["findings"]
+            .as_array()
+            .expect("the page lists findings");
         assert_eq!(
             findings.len(),
             1,
@@ -4364,7 +4394,10 @@ mod tests {
             page_cost <= budget,
             "the emitted boundary page fits: {page_cost} <= {budget}"
         );
-        assert!(first["cursor"].is_string(), "the citation continues: {first}");
+        assert!(
+            first["cursor"].is_string(),
+            "the citation continues: {first}"
+        );
 
         let mut refs = 0;
         let mut total = findings.len();
@@ -4380,7 +4413,9 @@ mod tests {
                     controller: None,
                 })
                 .expect("the continuation answers");
-            let rows = page["rows"].as_array().expect("the continuation lists rows");
+            let rows = page["rows"]
+                .as_array()
+                .expect("the continuation lists rows");
             let carried = page["findings"]
                 .as_array()
                 .expect("the continuation lists findings");

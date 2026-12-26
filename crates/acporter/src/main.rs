@@ -53,7 +53,8 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         "install" => install::run(rest),
         "stdio-bridge" => mcp::run(rest),
         "setup" => setup::run(rest),
-        "spawn" | "send" | "close" | "status" | "board" | "agents" | "reload" => {
+        "spawn" | "send" | "close" | "status" | "board" | "agents" | "reload" | "peers"
+        | "peer-send" => {
             let Some(rest) = rest
                 .iter()
                 .map(|arg| arg.to_str())
@@ -106,8 +107,18 @@ fn global_json<'a>(
     };
     if !matches!(
         command,
-        "spawn" | "send" | "status" | "close" | "agents" | "config" | "reload" | "telemetry"
-            | "history" | "events"
+        "spawn"
+            | "send"
+            | "status"
+            | "close"
+            | "agents"
+            | "config"
+            | "reload"
+            | "telemetry"
+            | "history"
+            | "events"
+            | "peers"
+            | "peer-send"
     ) {
         return Err((2, help::JSON_SCOPE.to_owned()));
     }

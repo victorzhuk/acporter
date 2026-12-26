@@ -68,6 +68,7 @@ const KNOWN_HOSTS: [&str; 8] = [
 
 /// How many ancestry hops `/proc/<pid>` walk may take before giving up.
 const ANCESTRY_HOPS: usize = 16;
+const ANCESTOR_HOPS: usize = 64;
 
 fn host_name_with(comm: &str, cfg: Option<&ControllerConfig>) -> Option<String> {
     let name = comm
@@ -135,6 +136,31 @@ pub fn controller_name_with(pid: libc::pid_t, cfg: Option<&ControllerConfig>) ->
     None
 }
 
+/// True when `target_pid` is `pid` itself or one of its ancestors within
+/// `ANCESTOR_HOPS` `/proc/<pid>/stat` hops.
+pub fn is_ancestor(pid: libc::pid_t, target_pid: libc::pid_t) -> bool {
+    if pid <= 0 || target_pid <= 0 {
+        return false;
+    }
+    let mut current = pid;
+    for _ in 0..ANCESTOR_HOPS {
+        if current == target_pid {
+            return true;
+        }
+        let Ok(text) = fs::read_to_string(format!("/proc/{current}/stat")) else {
+            return false;
+        };
+        let Some((parent, _)) = parse_stat(&text) else {
+            return false;
+        };
+        if parent <= 1 || parent == current {
+            return parent == target_pid;
+        }
+        current = parent;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::{host_name, parse_control_group, parse_stat};
@@ -186,18 +212,34 @@ mod tests {
 
     #[test]
     fn host_names_honor_controller_config() {
-        use std::collections::BTreeMap;
         use super::host_name_with;
         use crate::registry::ControllerConfig;
+        use std::collections::BTreeMap;
 
         let cfg = ControllerConfig {
             known: Some(vec!["agy".to_owned(), "codex".to_owned(), "dsh".to_owned()]),
             aliases: BTreeMap::from([("my-ctrl".to_owned(), "dsh".to_owned())]),
         };
         assert_eq!(host_name_with("agy", Some(&cfg)), Some("agy".to_owned()));
-        assert_eq!(host_name_with("my-ctrl", Some(&cfg)), Some("dsh".to_owned()));
+        assert_eq!(
+            host_name_with("my-ctrl", Some(&cfg)),
+            Some("dsh".to_owned())
+        );
         assert_eq!(host_name_with("omp", Some(&cfg)), None);
         assert_eq!(host_name_with("tern", Some(&cfg)), None);
+    }
+
+    #[test]
+    fn is_ancestor_checks_self_parent_and_invalid_pids() {
+        let me = std::process::id() as libc::pid_t;
+        let parent = unsafe { libc::getppid() };
+        assert!(super::is_ancestor(me, me));
+        if parent > 1 {
+            assert!(super::is_ancestor(me, parent));
+        }
+        assert!(!super::is_ancestor(me, libc::pid_t::MAX - 1));
+        assert!(!super::is_ancestor(0, me));
+        assert!(!super::is_ancestor(me, 0));
     }
 
     #[test]
