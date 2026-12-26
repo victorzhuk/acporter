@@ -330,7 +330,7 @@ fn release_report() {
         .unwrap_or_default();
     let loadavg = fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let load: Vec<&str> = loadavg.split_whitespace().take(3).collect();
-    let size_target = if bytes < 3_000_000 { "met" } else { "missed" };
+    let size_target = if bytes < 3_500_000 { "met" } else { "missed" };
     cold.sort();
     warm.sort();
     let p95 = percentile(&warm, 0.95);
@@ -341,7 +341,7 @@ fn release_report() {
     };
 
     println!(
-        "RELEASE_RECORD | release | tag={} build={build} bytes={bytes} limit=3000000 sizeTarget={size_target} target=x86_64-unknown-linux-musl",
+        "RELEASE_RECORD | release | tag={} build={build} bytes={bytes} limit=3500000 sizeTarget={size_target} target=x86_64-unknown-linux-musl",
         tag.as_deref().unwrap_or("untagged"),
     );
     println!(

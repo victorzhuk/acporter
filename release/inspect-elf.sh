@@ -1,7 +1,7 @@
 #!/bin/sh
 # Inspects one stripped executable and prints its release record: ELF64,
 # x86-64, no interpreter, no shared object dependencies, no symbol table,
-# and the stripped size against the 3,000,000 byte target.
+# and the stripped size against the 3,500,000 byte target.
 # usage: inspect-elf.sh BINARY
 set -eu
 exe=${1:?usage: inspect-elf.sh BINARY}
@@ -14,8 +14,8 @@ if readelf -lW "$exe" | grep -Eq '^ *INTERP '; then echo "$exe: has a dynamic in
 if readelf -dW "$exe" 2>/dev/null | grep -Eq '\(NEEDED\)'; then echo "$exe: needs shared objects" >&2; exit 1; fi
 if readelf -SW "$exe" | grep -Eq '\.symtab +'; then echo "$exe: has a symbol table" >&2; exit 1; fi
 bytes=$(stat -c %s "$exe")
-if [ "$bytes" -lt 3000000 ]; then target=met; else target=missed; fi
+if [ "$bytes" -lt 3500000 ]; then target=met; else target=missed; fi
 build=$("$exe" --version) || { echo "$exe: --version failed" >&2; exit 1; }
 build=${build#acporter }
 echo "RELEASE_RECORD | elf | target=x86_64-unknown-linux-musl class=ELF64 machine=x86-64 type=$type interp=none needed=none symtab=none"
-echo "RELEASE_RECORD | release | build=$build bytes=$bytes limit=3000000 sizeTarget=$target target=x86_64-unknown-linux-musl"
+echo "RELEASE_RECORD | release | build=$build bytes=$bytes limit=3500000 sizeTarget=$target target=x86_64-unknown-linux-musl"

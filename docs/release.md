@@ -41,6 +41,8 @@ A workflow failure before publication leaves no release, so the tag can be delet
 
 ## Acceptance record
 
+The current release targets are a stripped binary below 3,500,000 bytes and warm-status p95 below 1,000 microseconds. The historical record below reflects the 3,000,000-byte size limit active when it was captured.
+
 Recorded 2026-11-28. acporter 0.1.0 on x86-64 Linux 7.3.6-1-cachyos-bore, systemd 262.2-1-arch, AMD Ryzen 5 9600X 6-Core Processor. Host load averages during the run: 2.34, 5.72, 8.48. The candidate is the stripped static x86_64-unknown-linux-musl executable built from this change, before any tag exists, so the release records read `tag=untagged`.
 
 ```text

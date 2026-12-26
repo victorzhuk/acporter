@@ -96,6 +96,8 @@ After an observation gap, the mirror discards any pending roster request. It wai
 
 ## Acceptance record
 
+The current release targets are a stripped binary below 3,500,000 bytes and warm-status p95 below 1,000 microseconds. The historical records below reflect the 3,000,000-byte size limit active when they were captured.
+
 2026-11-28. acporter 0.1.0 on x86-64 Linux 7.3.6-1-cachyos-bore, systemd 262 (262.2-1-arch), AMD Ryzen 5 9600X 6-Core Processor. Host load averages sampled between verification waves: 9.05, 8.32, 6.59.
 
 The PTY scenarios verified restoration after quit, Ctrl-C, and a draw failure. A separate input terminal let the failure scenario compare its termios before and after loss of the output terminal. The live daemon scenarios verified workspace isolation and retained history across restart. In traffic runs A and B, all four counter pairs matched the independent workload counts. Run A used workspace scope without export. Run B used all-workspace scope with OTLP export.

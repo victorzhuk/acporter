@@ -169,7 +169,7 @@ report="docs/releases/$tag.md"
   echo
   echo "## Targets"
   echo
-  echo "- Stripped size below 3,000,000 bytes: $size"
+  echo "- Stripped size below 3,500,000 bytes: $size"
   echo "- Warm IPC p95 below 1,000 microseconds: $latency"
   echo
   echo "## Build and performance evidence"

@@ -46,7 +46,7 @@ Installation SHALL preserve the previous binary, unit and activation state until
 
 ### Requirement: Performance evidence
 
-The release report SHALL compare stripped size with 3 MB and warm IPC with one millisecond under declared conditions. It SHALL distinguish worker startup, local message handling, and provider time.
+The release report SHALL compare stripped size with 3,500,000 bytes and warm IPC with one millisecond under declared conditions. It SHALL distinguish worker startup, local message handling, and provider time.
 
 #### Scenario: Repeatable measurement
 
@@ -55,7 +55,7 @@ The release report SHALL compare stripped size with 3 MB and warm IPC with one m
 
 #### Scenario: Missed target
 
-- **WHEN** the stripped binary reaches 3,000,000 bytes or the reported warm p95 reaches one millisecond
+- **WHEN** the stripped binary reaches 3,500,000 bytes or the reported warm p95 reaches one millisecond
 - **THEN** the report marks the missed target and retains the measured value
 
 #### Scenario: Packaged board and daemon

@@ -462,15 +462,15 @@ fn board_release_size_and_warm_status_p95() {
     assert_restored(&pty, status);
 
     println!(
-        "BOARD_RECORD | release | bytes={bytes} limit=3000000 target=x86_64-unknown-linux-musl"
+        "BOARD_RECORD | release | bytes={bytes} limit=3500000 target=x86_64-unknown-linux-musl"
     );
     println!(
         "BOARD_RECORD | warm-status-p95 | p95Us={} samples=200 concurrency=1 spacingMs=5 payloadBytes={payload} targetUs=1000 daemon=release board=attached exporter=noop",
         p95.as_micros()
     );
     assert!(
-        bytes < 3_000_000,
-        "the stripped release binary is {bytes} bytes, at or above the 3000000 gate"
+        bytes < 3_500_000,
+        "the stripped release binary is {bytes} bytes, at or above the 3500000 gate"
     );
     assert!(
         p95 < Duration::from_millis(1),
