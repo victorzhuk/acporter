@@ -209,7 +209,7 @@ impl Link {
             return;
         }
         if let Demand::Peers = demand {
-            match client.request(Request::Peers { cwd }) {
+            match client.request(Request::Peers { cwd, fleet: None }) {
                 Ok(op) => {
                     self.peers_list = Some((
                         model.peers.view_generation,
@@ -234,6 +234,7 @@ impl Link {
             }
             match client.request(Request::PeerSend {
                 cwd,
+                fleet: None,
                 peer: binding.peer_ref.clone(),
                 prompt,
                 wait_seconds: None,
@@ -1007,7 +1008,6 @@ mod tests {
             now,
         );
         let _second_id = read_op("peer-send");
-        drop(read_op);
         drop(reader);
         drop(stream);
         let deadline = Instant::now() + CONNECT;

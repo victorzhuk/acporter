@@ -255,6 +255,8 @@ pub struct Client {
     progress_opt_out: bool,
     // True only when the daemon's hello announced `peerMessaging: true`.
     peer_messaging: bool,
+    // True only when the daemon's hello announced `fleetMesh: true`.
+    fleet_mesh: bool,
 }
 
 /// The parsed hello reply.
@@ -267,6 +269,7 @@ struct Hello {
     early_handle: bool,
     progress_opt_out: bool,
     peer_messaging: bool,
+    fleet_mesh: bool,
 }
 
 /// The refusal text for an agent spawn or catalog listing against a daemon
@@ -408,6 +411,8 @@ impl Client {
         let progress_opt_out = ok.get("progressOptOut") == Some(&Value::Bool(true));
         // Peer messaging follows the same exact boolean pattern.
         let peer_messaging = ok.get("peerMessaging") == Some(&Value::Bool(true));
+        // Fleet-scoped peer operations follow the same exact boolean pattern.
+        let fleet_mesh = ok.get("fleetMesh") == Some(&Value::Bool(true));
         match ok.get("build").and_then(Value::as_str) {
             Some(build) if !build.is_empty() => Ok(Hello {
                 build: build.to_owned(),
@@ -418,6 +423,7 @@ impl Client {
                 early_handle,
                 progress_opt_out,
                 peer_messaging,
+                fleet_mesh,
             }),
             _ => Err(ConnectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -455,6 +461,7 @@ impl Client {
             early_handle: hello.early_handle,
             progress_opt_out: hello.progress_opt_out,
             peer_messaging: hello.peer_messaging,
+            fleet_mesh: hello.fleet_mesh,
         })
     }
 
@@ -484,14 +491,30 @@ impl Client {
         self.peer_messaging
     }
 
-    /// Lists live OMP mesh peers, scoped to `cwd` when supplied.
-    pub fn peers(&self, cwd: Option<&str>, timeout: Duration) -> Result<Value, CallError> {
+    /// True only when the daemon's hello announced `fleetMesh: true`.
+    pub fn fleet_mesh(&self) -> bool {
+        self.fleet_mesh
+    }
+
+    /// Lists live OMP mesh peers, scoped to `cwd` and an optional fleet.
+    pub fn peers_for_fleet(
+        &self,
+        cwd: Option<&str>,
+        fleet: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
         self.call(
             Request::Peers {
                 cwd: cwd.map(str::to_owned),
+                fleet: fleet.map(str::to_owned),
             },
             timeout,
         )
+    }
+
+    /// Lists live OMP mesh peers, scoped to `cwd` when supplied.
+    pub fn peers(&self, cwd: Option<&str>, timeout: Duration) -> Result<Value, CallError> {
+        self.peers_for_fleet(cwd, None, timeout)
     }
 
     /// Submits one peer message to a live OMP peer reference.
@@ -502,8 +525,21 @@ impl Client {
         prompt: &str,
         wait_seconds: Option<u64>,
     ) -> Result<Op, Failure> {
+        self.peer_send_for_fleet(cwd, None, peer, prompt, wait_seconds)
+    }
+
+    /// Submits one peer message under an optional named fleet scope.
+    pub fn peer_send_for_fleet(
+        &self,
+        cwd: Option<&str>,
+        fleet: Option<&str>,
+        peer: &str,
+        prompt: &str,
+        wait_seconds: Option<u64>,
+    ) -> Result<Op, Failure> {
         self.request(Request::PeerSend {
             cwd: cwd.map(str::to_owned),
+            fleet: fleet.map(str::to_owned),
             peer: peer.to_owned(),
             prompt: prompt.to_owned(),
             wait_seconds,
@@ -562,13 +598,26 @@ impl Client {
             Request::Spawn { agent: Some(_), .. } | Request::Agents { .. } if !self.spawn_agent => {
                 return Err(unsupported_catalog());
             }
-            Request::Spawn { fleet: Some(_), .. } | Request::Agents { fleet: Some(_) }
+            Request::Peers { .. } | Request::PeerSend { .. }
+                if !self.peer_messaging && !self.fleet_mesh =>
+            {
+                return Err(unsupported_peer_messaging());
+            }
+            Request::Peers { fleet: Some(_), .. } | Request::PeerSend { fleet: Some(_), .. }
+                if !self.fleet_mesh =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the connected daemon does not support fleet-scoped mesh peer operations; upgrade the daemon to use --fleet with mesh",
+                ));
+            }
+            Request::Spawn { fleet: Some(_), .. }
+            | Request::Agents { fleet: Some(_) }
+            | Request::Peers { fleet: Some(_), .. }
+            | Request::PeerSend { fleet: Some(_), .. }
                 if !self.fleets =>
             {
                 return Err(unsupported_fleet());
-            }
-            Request::Peers { .. } | Request::PeerSend { .. } if !self.peer_messaging => {
-                return Err(unsupported_peer_messaging());
             }
             _ => {}
         }
@@ -2257,6 +2306,91 @@ mod tests {
                     "refused peer request wrote bytes: {received:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fleet_mesh_requires_exact_boolean_true_and_gates_fleet_peers() {
+        for (reply, expected) in [
+            (
+                ipc::hello_reply_fleet_mesh(
+                    ipc::REVISION,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    true,
+                    true,
+                ),
+                true,
+            ),
+            (
+                r#"{"ok":{"revision":1,"build":"b","peerMessaging":true,"fleetMesh":"true"}}"#
+                    .to_owned()
+                    + "\n",
+                false,
+            ),
+            (
+                r#"{"ok":{"revision":1,"build":"b","peerMessaging":true,"fleetMesh":1}}"#
+                    .to_owned()
+                    + "\n",
+                false,
+            ),
+            (
+                ipc::hello_reply_capabilities(
+                    ipc::REVISION,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                ),
+                false,
+            ),
+        ] {
+            let (a, b) = UnixStream::pair().expect("pair");
+            let peer = thread::spawn(move || {
+                let mut reader = FrameReader::new(&b).expect("reader");
+                let _ = reader.read_frame().expect("hello");
+                ipc::write_frame(&b, &reply).expect("hello reply");
+                if expected {
+                    let line = reader.read_frame().expect("frame").expect("request");
+                    let frame: Value = serde_json::from_str(&line).expect("json");
+                    assert_eq!(frame["op"], "peers");
+                    assert_eq!(frame["fleet"], "default");
+                    ipc::write_frame(
+                        &b,
+                        &format!("{{\"id\":{},\"ok\":{{\"peers\":[]}}}}\n", frame["id"]),
+                    )
+                    .expect("reply");
+                } else {
+                    let mut rest = Vec::new();
+                    let mut stream = &b;
+                    std::io::Read::read_to_end(&mut stream, &mut rest).expect("eof");
+                    assert!(
+                        rest.is_empty(),
+                        "refused fleet request wrote bytes: {rest:?}"
+                    );
+                }
+            });
+            let client = Client::from_stream(a, Duration::from_secs(5)).expect("connected");
+            assert_eq!(client.fleet_mesh(), expected);
+            let result =
+                client.peers_for_fleet(Some("/w"), Some("default"), Duration::from_secs(2));
+            if expected {
+                assert_eq!(result.expect("reply")["peers"], serde_json::json!([]));
+            } else {
+                assert!(matches!(
+                    &result,
+                    Err(CallError::Io(e)) if e.kind() == io::ErrorKind::Unsupported
+                ));
+            }
+            drop(client);
+            peer.join().unwrap();
         }
     }
 }

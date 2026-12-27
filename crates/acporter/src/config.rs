@@ -127,6 +127,7 @@ fn page() -> Result<(), (i32, String)> {
 
 fn fleet_row(name: &str, fleet: &Fleet, registry: &Registry) -> Value {
     let (agents, sources) = effective(registry, fleet);
+    let (mesh, mesh_scope) = fleet_mesh(registry, name, fleet);
     json!({
         "name": name,
         "configured": {
@@ -134,7 +135,22 @@ fn fleet_row(name: &str, fleet: &Fleet, registry: &Registry) -> Value {
             "sources": fleet.sources.as_ref().map(Vec::len),
         },
         "effective": { "agents": agents, "sources": sources },
+        "mesh": mesh,
+        "mesh_scope": mesh_scope,
     })
+}
+
+fn fleet_mesh(registry: &Registry, name: &str, fleet: &Fleet) -> (bool, &'static str) {
+    let enabled =
+        registry.backends().omp_mesh.enabled && (name == "default" || fleet.allows_mesh());
+    (enabled, mesh_scope_name(fleet))
+}
+
+fn mesh_scope_name(fleet: &Fleet) -> &'static str {
+    match fleet.mesh_scope() {
+        session::registry::MeshScope::Workspace => "workspace",
+        session::registry::MeshScope::Subtree => "subtree",
+    }
 }
 
 /// The `daemon::catalog` fleet scope as counts: enabled agents the
@@ -176,6 +192,11 @@ fn human(registry: &Registry, catalog: &Value, warnings: &[String]) -> Result<()
             "\n  {name:<width$}  agents {}  sources {}  effective {agents} agents, {sources} sources",
             list(fleet.agents.as_ref().map(Vec::len)),
             list(fleet.sources.as_ref().map(Vec::len)),
+        ));
+        let (mesh, mesh_scope) = fleet_mesh(registry, name, fleet);
+        text.push_str(&format!(
+            "  mesh {}, scope {mesh_scope}",
+            if mesh { "on" } else { "off" }
         ));
     }
     text.push_str(&format!(
@@ -271,5 +292,61 @@ fn probe(
         }
         Err(LaunchError::SearchPathEntry { index }) if entry.is_none() => *entry = Some(index),
         Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fleet_rows_report_mesh_and_scope() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("private dir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[fleets.review]\nmesh = true\nmesh_scope = \"subtree\"\n\
+             [fleets.plain]\nmesh = false\n",
+        )
+        .expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private file");
+        let uid = endpoint::current_uid().expect("uid");
+        let registry = Registry::load(&path, uid).expect("registry");
+        let review = registry.fleet("review").expect("review");
+        let row = fleet_row("review", review, &registry);
+        assert_eq!(row["mesh"], json!(false));
+        assert_eq!(row["mesh_scope"], json!("subtree"));
+        let plain = registry.fleet("plain").expect("plain");
+        let row = fleet_row("plain", plain, &registry);
+        assert_eq!(row["mesh"], json!(false));
+        assert_eq!(row["mesh_scope"], json!("workspace"));
+        let default = fleet_row("default", &Fleet::DEFAULT, &registry);
+        assert_eq!(default["mesh"], json!(false));
+        assert_eq!(default["mesh_scope"], json!("workspace"));
+        assert_eq!(mesh_scope_name(review), "subtree");
+
+        fs::write(
+            &path,
+            "[backends.omp-mesh]\nenabled = true\n\n\
+             [fleets.review]\nmesh = true\nmesh_scope = \"subtree\"\n\
+             [fleets.plain]\nmesh = false\n",
+        )
+        .expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private file");
+        let registry = Registry::load(&path, uid).expect("registry");
+        let review = registry.fleet("review").expect("review");
+        let row = fleet_row("review", review, &registry);
+        assert_eq!(row["mesh"], json!(true));
+        assert_eq!(row["mesh_scope"], json!("subtree"));
+        let plain = registry.fleet("plain").expect("plain");
+        let row = fleet_row("plain", plain, &registry);
+        assert_eq!(row["mesh"], json!(false));
+        assert_eq!(row["mesh_scope"], json!("workspace"));
+        let default = fleet_row("default", &Fleet::DEFAULT, &registry);
+        assert_eq!(default["mesh"], json!(true));
+        assert_eq!(default["mesh_scope"], json!("workspace"));
     }
 }

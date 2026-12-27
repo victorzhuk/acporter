@@ -25,6 +25,9 @@ const POLL: Duration = Duration::from_millis(200);
 
 const CHOOSE_AGAIN: &str = "Choose a listed number.\n";
 
+/// The diagnostic for a working directory the wire cannot carry as UTF-8.
+pub(crate) const CWD_UTF8_ERROR: &str = "the working directory is not valid UTF-8";
+
 /// Where a result goes: people read text on a terminal, everywhere
 /// else the compact JSON line is kept.
 #[derive(Clone, Copy)]
@@ -104,12 +107,8 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
             }
             (fleet, None, None, None, false, None, rest)
         }
-        "peers" => match args {
-            [] => (None, None, None, None, false, None, args),
-            ["--all"] => (None, None, None, None, true, None, &args[1..]),
-            _ => return Err((2, help::usage_error(command))),
-        },
-        "peer-send" => {
+        "peers" | "peer-send" => {
+            let mut fleet = None;
             let mut all = false;
             let mut wait_secs = None;
             let mut rest = args;
@@ -122,7 +121,14 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                         all = true;
                         rest = tail;
                     }
-                    ["--wait", value, tail @ ..] => {
+                    ["--fleet", value, tail @ ..] => {
+                        if fleet.is_some() || !session::registry::valid_fleet_name(value) || all {
+                            return Err((2, help::usage_error(command)));
+                        }
+                        fleet = Some((*value).to_owned());
+                        rest = tail;
+                    }
+                    ["--wait", value, tail @ ..] if command == "peer-send" => {
                         if wait_secs.is_some()
                             || value.is_empty()
                             || !value.bytes().all(|b| b.is_ascii_digit())
@@ -144,7 +150,10 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                     _ => break,
                 }
             }
-            (None, None, None, None, all, wait_secs, rest)
+            if all && fleet.is_some() {
+                return Err((2, help::usage_error(command)));
+            }
+            (fleet, None, None, None, all, wait_secs, rest)
         }
         _ => (None, None, None, None, false, None, args),
     };
@@ -163,8 +172,22 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         | ("reload", [], _) => {}
         _ => return Err((2, help::usage_error(command))),
     }
-    let workspace = if matches!(command, "peers" | "peer-send") && all {
-        None
+    let workspace = if matches!(command, "peers" | "peer-send") {
+        if all {
+            None
+        } else {
+            let cwd = env::current_dir().map_err(|error| {
+                (
+                    1,
+                    format!("invalid_workspace: cannot read the working directory: {error}"),
+                )
+            })?;
+            Some(
+                cwd.to_str()
+                    .ok_or_else(|| (1, format!("invalid_workspace: {CWD_UTF8_ERROR}")))?
+                    .to_owned(),
+            )
+        }
     } else {
         let cwd = env::current_dir()
             .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
@@ -181,13 +204,17 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
     match (command, args) {
         ("peers", []) => simple(
             &client,
-            Request::Peers { cwd: workspace },
+            Request::Peers {
+                cwd: workspace,
+                fleet,
+            },
             if all { peers_table_all } else { peers_table },
             output,
         ),
         ("peer-send", [peer, prompt]) => peer_send(
             &client,
             workspace.as_deref(),
+            fleet.as_deref(),
             peer,
             prompt,
             wait_secs,
@@ -640,13 +667,14 @@ fn render_peers(value: &Value, empty: &str) -> String {
 fn peer_send(
     client: &Client,
     workspace: Option<&str>,
+    fleet: Option<&str>,
     peer: &str,
     prompt: &str,
     wait_secs: Option<u64>,
     output: Output,
 ) -> Result<(), (i32, String)> {
     let op = client
-        .peer_send(workspace, peer, prompt, wait_secs)
+        .peer_send_for_fleet(workspace, fleet, peer, prompt, wait_secs)
         .map_err(|error| (1, error.to_string()))?;
     let wait = wait_secs.unwrap_or(crate::daemon::omp_mesh::DEFAULT_WAIT_SECS);
     let deadline = Instant::now() + Duration::from_secs(wait.saturating_add(60));

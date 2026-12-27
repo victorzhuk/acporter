@@ -41,14 +41,20 @@ pub fn run(args: &[&str]) -> Result<(), (i32, String)> {
     if !io::stdout().is_terminal() {
         return Err((1, "the board needs a terminal".to_owned()));
     }
-    let cwd = env::current_dir()
-        .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
+    let scope = if all {
+        None
+    } else {
+        let cwd = env::current_dir()
+            .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
+        let workspace = cwd
+            .to_str()
+            .ok_or_else(|| (1, crate::cli::CWD_UTF8_ERROR.to_owned()))?;
+        Some(workspace.to_owned())
+    };
     let socket =
         endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
     let mut screen =
         Screen::enter().map_err(|error| (1, format!("cannot use the terminal: {error}")))?;
-    let workspace = cwd.to_string_lossy().into_owned();
-    let scope = (!all).then_some(workspace);
     drive(&mut screen, scope, socket, all)
 }
 

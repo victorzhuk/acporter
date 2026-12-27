@@ -3,13 +3,15 @@
 
 mod support;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -50,6 +52,147 @@ fn err_code(reply: Reply) -> String {
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn tool_names(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn peer_titles(peers: &Value) -> Vec<&str> {
+    let mut titles: Vec<&str> = peers
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap())
+        .collect();
+    titles.sort_unstable();
+    titles
+}
+
+struct LiveMcp {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: std::sync::mpsc::Receiver<Value>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveMcp {
+    fn start(runtime: &Path, cwd: &Path, extra_args: &[&str]) -> Self {
+        let mut cmd = Command::new(exe());
+        cmd.arg("stdio-bridge")
+            .args(extra_args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buf = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match buf.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if !line.trim().is_empty() => {
+                        let val: Value =
+                            serde_json::from_str(line.trim()).expect("valid json-rpc line");
+                        if tx.send(val).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    fn open(runtime: &Path, cwd: &Path, fleet: &str) -> Self {
+        let mut bridge = Self::start(runtime, cwd, &["--fleet", fleet]);
+        let init = bridge.request(
+            1,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+        );
+        assert!(init.get("result").is_some(), "{init}");
+        bridge.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        bridge
+    }
+
+    fn send(&mut self, value: &Value) {
+        let stdin = self.stdin.as_mut().expect("bridge input stays open");
+        writeln!(stdin, "{value}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn reply(&self, id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("stdio-bridge did not answer id={id}");
+            };
+            let value = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("stdio-bridge did not answer id={id}"));
+            if value["id"] == id {
+                return value;
+            }
+        }
+    }
+
+    fn request(&mut self, id: u64, value: Value) -> Value {
+        self.send(&value);
+        self.reply(id)
+    }
+
+    fn list_tools(&mut self, id: u64) -> Value {
+        self.request(
+            id,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}),
+        )
+    }
+
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        self.request(
+            id,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+        )
+    }
+
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match self.child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    panic!("stdio-bridge did not exit after stdin closed");
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        assert!(status.success(), "stdio-bridge exited with {status}");
+    }
 }
 
 #[test]
@@ -101,6 +244,153 @@ fn mesh_cli_help_and_grammar_offline() {
         let out = run_offline(&args);
         assert_eq!(out.status.code(), Some(1), "args {args:?}");
         assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn non_utf8_mesh_workspace_cli_and_board_reject_locally() {
+    let root = private_dir();
+    let bad = root.path().join(OsStr::from_bytes(b"workspace-\xff"));
+    fs::create_dir(&bad).unwrap();
+    set_mode(&bad, 0o700);
+
+    let run = |args: &[&str]| {
+        Command::new(exe())
+            .args(args)
+            .current_dir(&bad)
+            .env_clear()
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec!["peers"],
+        vec!["--json", "peers"],
+        vec!["peer-send", "p-1", "hi"],
+        vec!["--json", "peer-send", "p-1", "hi"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "args {args:?}");
+        assert!(out.stdout.is_empty(), "args {args:?} wrote stdout");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "acporter: invalid_workspace: the working directory is not valid UTF-8\n",
+            "args {args:?}"
+        );
+    }
+    for args in [
+        vec!["peers", "--all"],
+        vec!["peer-send", "--all", "p-1", "hi"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "args {args:?}");
+        assert!(out.stdout.is_empty(), "args {args:?} wrote stdout");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("XDG_RUNTIME_DIR is not set"),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut command = Command::new(exe());
+    command.args(["board"]).current_dir(&bad).env_clear();
+    let mut pty = support::Pty::spawn(&mut command, 120, 40);
+    let status = pty.wait(Duration::from_secs(10)).expect("board exits");
+    assert_eq!(status.code(), Some(1));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let rendered = String::from_utf8_lossy(&pty.output()).replace("\r\n", "\n");
+        if rendered.contains("the working directory is not valid UTF-8") {
+            break rendered;
+        }
+        assert!(Instant::now() < deadline, "board wrote {rendered:?}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        output.contains("acporter: the working directory is not valid UTF-8"),
+        "board wrote {output:?}"
+    );
+
+    let mut command = Command::new(exe());
+    command
+        .args(["board", "--all"])
+        .current_dir(&bad)
+        .env_clear();
+    let mut pty = support::Pty::spawn(&mut command, 120, 40);
+    let status = pty.wait(Duration::from_secs(10)).expect("board exits");
+    assert_eq!(status.code(), Some(1));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let rendered = String::from_utf8_lossy(&pty.output()).replace("\r\n", "\n");
+        if rendered.contains("XDG_RUNTIME_DIR is not set") {
+            break rendered;
+        }
+        assert!(Instant::now() < deadline, "board wrote {rendered:?}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !output.contains("not valid UTF-8"),
+        "board --all must ignore the scoped workspace: {output:?}"
+    );
+}
+
+#[test]
+fn removed_mesh_workspace_cli_rejects_locally() {
+    let root = private_dir();
+    let run = |name: &str, args: &[&str]| -> Output {
+        let cwd = root.path().join(name);
+        fs::create_dir(&cwd).unwrap();
+        set_mode(&cwd, 0o700);
+        Command::new("sh")
+            .args(["-c", "rmdir -- \"$1\" || exit 97; shift; exec \"$@\"", "sh"])
+            .arg(&cwd)
+            .arg(exe())
+            .args(args)
+            .current_dir(&cwd)
+            .env_clear()
+            .output()
+            .unwrap()
+    };
+    for (name, args) in [
+        ("peers", vec!["peers"]),
+        ("peer-send", vec!["peer-send", "p-1", "hi"]),
+    ] {
+        let out = run(name, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{name} wrote stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("acporter: invalid_workspace: cannot read the working directory: "),
+            "{name}: {stderr:?}"
+        );
+        assert!(stderr.ends_with('\n'), "{name}: {stderr:?}");
+    }
+    for (name, args) in [
+        ("peers-all", vec!["peers", "--all"]),
+        ("peer-send-all", vec!["peer-send", "--all", "p-1", "hi"]),
+    ] {
+        let out = run(name, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{name} wrote stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("XDG_RUNTIME_DIR is not set"),
+            "{name}: {stderr:?}"
+        );
+        assert!(!stderr.contains("invalid_workspace"), "{name}: {stderr:?}");
+        assert!(
+            !stderr.contains("cannot read the working directory"),
+            "{name}: {stderr:?}"
+        );
     }
 }
 
@@ -175,6 +465,23 @@ impl ScriptedDaemon {
         agents_ok: bool,
         handler: impl Fn(&Value) -> Value + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_fleet_mesh(peer_messaging, agents_ok, true, handler)
+    }
+
+    fn start_legacy(
+        peer_messaging: bool,
+        agents_ok: bool,
+        handler: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_with_fleet_mesh(peer_messaging, agents_ok, false, handler)
+    }
+
+    fn start_with_fleet_mesh(
+        peer_messaging: bool,
+        agents_ok: bool,
+        fleet_mesh: bool,
+        handler: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> Self {
         let dir = private_dir();
         let socket = dir.path().join("acporter.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -202,7 +509,7 @@ impl ScriptedDaemon {
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
                         return;
                     }
-                    let hello = ipc::hello_reply_capabilities(
+                    let hello = ipc::hello_reply_fleet_mesh(
                         ipc::REVISION,
                         true,
                         true,
@@ -211,6 +518,7 @@ impl ScriptedDaemon {
                         true,
                         true,
                         peer_messaging,
+                        fleet_mesh,
                     );
                     let _ = writer.write_all(hello.as_bytes());
                     let _ = writer.flush();
@@ -228,7 +536,11 @@ impl ScriptedDaemon {
                         let id = req["id"].as_u64().unwrap_or(0);
                         let reply = if op == "agents" {
                             if agents_ok {
-                                ipc::ok(id, json!({"agents": [], "sources": ["dsh"]}))
+                                let mut catalog = json!({"agents": [], "sources": ["dsh"]});
+                                if fleet_mesh {
+                                    catalog["peerMessaging"] = Value::Bool(peer_messaging);
+                                }
+                                ipc::ok(id, catalog)
                             } else {
                                 ipc::error(Some(id), "busy", "catalog failed")
                             }
@@ -259,6 +571,15 @@ impl ScriptedDaemon {
 
     fn runtime(&self) -> &Path {
         self.socket.parent().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(exe());
+        cmd.args(args)
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", self.runtime())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        cmd
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -667,8 +988,20 @@ fn mcp_tool_matrix_revisions_validation_and_base_byte_identity() {
         vec!["acp_spawn", "acp_send", "acp_close", "acp_status"]
     );
 
-    // Named fleet omits mesh tools AND refuses direct calls before contacting the daemon.
-    let d_fleet = ScriptedDaemon::start(true, true, |req| json!({"id": req["id"], "ok": {}}));
+    // Named fleet without mesh tools forwards direct calls and shows the daemon refusal.
+    let d_fleet = ScriptedDaemon::start(true, true, |req| {
+        let id = req["id"].as_u64().unwrap();
+        match req["op"].as_str().unwrap() {
+            "peers" | "peer-send" => json!({
+                "id": id,
+                "error": {
+                    "code": "mesh_forbidden",
+                    "message": "mesh tools are unavailable on this fleet"
+                }
+            }),
+            _ => json!({"id": id, "ok": {}}),
+        }
+    });
     let res_fleet = mcp_exchange(
         d_fleet.runtime(),
         ws.path(),
@@ -697,9 +1030,16 @@ fn mcp_tool_matrix_revisions_validation_and_base_byte_identity() {
         find_id(&res_fleet, 4)["result"]["structuredContent"]["code"],
         "mesh_forbidden"
     );
+    let fleet_requests = d_fleet.requests();
+    let mut ops: Vec<&str> = fleet_requests
+        .iter()
+        .filter_map(|r| r["op"].as_str())
+        .collect();
+    ops.sort_unstable();
+    assert_eq!(ops, vec!["agents", "peer-send", "peers"]);
     assert!(
-        d_fleet.requests().iter().all(|r| r["op"] == "agents"),
-        "fleet bridge must never forward mesh requests"
+        fleet_requests.iter().all(|r| r["fleet"] == json!("review")),
+        "every fleet bridge request carries the launch fleet: {fleet_requests:?}"
     );
 
     // Offline daemon returns ONLY the 4 base tools.
@@ -2069,4 +2409,601 @@ fn mesh_privacy_and_warm_status_p95_with_32_pending_waits() {
             "marker {needle} leaked into retained data"
         );
     }
+}
+
+#[test]
+#[ignore]
+fn named_fleet_mesh_opt_in_and_subtree_scope() {
+    let ws = private_dir();
+    let ws_root = ws.path().join("projects");
+    let ws_child = ws_root.join("sub").join("repo");
+    let ws_sibling = ws_root.with_file_name("projects-other");
+    let ws_outside = ws.path().join("outside");
+    for dir in [&ws_root, &ws_child, &ws_sibling, &ws_outside] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let escape_link = ws_root.join("escape-link");
+    symlink(&ws_outside, &escape_link).unwrap();
+    let dangling_link = ws_root.join("dangling-link");
+    symlink(ws.path().join("missing"), &dangling_link).unwrap();
+
+    let root_s = ws_root.to_string_lossy().into_owned();
+    let child_s = ws_child.to_string_lossy().into_owned();
+    let sibling_s = ws_sibling.to_string_lossy().into_owned();
+    let outside_s = ws_outside.to_string_lossy().into_owned();
+    let symlink_s = escape_link.to_string_lossy().into_owned();
+    let dangling_s = dangling_link.to_string_lossy().into_owned();
+    let traversal_s = format!("{}/sub/../../outside", root_s);
+    let fake = FakeOmpDaemon::start(
+        Behavior::default(),
+        vec![
+            FakePeer::new(8101, &root_s, Some("sid-root"), Some("root")),
+            FakePeer::new(8102, &child_s, Some("sid-child"), Some("child")),
+            FakePeer::new(8103, &sibling_s, Some("sid-sibling"), Some("sibling")),
+            FakePeer::new(8104, &outside_s, Some("sid-outside"), Some("outside")),
+            FakePeer::new(8105, &symlink_s, Some("sid-symlink"), Some("symlink")),
+            FakePeer::new(8106, &traversal_s, Some("sid-traversal"), Some("traversal")),
+            FakePeer::new(8107, &dangling_s, Some("sid-dangling"), Some("dangling")),
+        ],
+    );
+    let h = fake.handle();
+    h.set_default_receipt(ReceiptMode::AdmitAndReply {
+        outcome: "injected",
+        reply: "pong-child".to_owned(),
+        reply_delay: Duration::from_millis(10),
+    });
+
+    let rt = private_dir();
+    let d = launch_with_mesh(
+        rt.path(),
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n\
+             [fleets.subtree-ok]\nmesh = true\nmesh_scope = \"subtree\"\n\
+             [fleets.exact-ok]\nmesh = true\n\
+             [fleets.no-mesh]\n",
+            fake.path()
+        ),
+    );
+    fn find_id(res: &[Value], id: u64) -> &Value {
+        res.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("expected id={id} in {res:?}"))
+    }
+    // Fleet with mesh=true and mesh_scope="subtree" sees root + child, excludes sibling prefix + outside.
+    let res_sub = mcp_exchange(
+        rt.path(),
+        &ws_root,
+        &["--fleet", "subtree-ok"],
+        &legacy_session(vec![
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_peers","arguments":{}}}),
+        ]),
+    );
+    assert_eq!(
+        tool_names(&find_id(&res_sub, 2)["result"]["tools"]),
+        vec![
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents",
+            "mesh_peers",
+            "mesh_send"
+        ]
+    );
+    let sub_peers = find_id(&res_sub, 3)["result"]["structuredContent"]["peers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut sub_titles: Vec<&str> = sub_peers
+        .iter()
+        .map(|p| p["title"].as_str().unwrap())
+        .collect();
+    sub_titles.sort();
+    assert_eq!(sub_titles, vec!["child", "root"]);
+    let child_ref = sub_peers.iter().find(|p| p["title"] == "child").unwrap()["peer"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Send reaches child peer via subtree fleet bridge.
+    let res_send = mcp_exchange(
+        rt.path(),
+        &ws_root,
+        &["--fleet", "subtree-ok"],
+        &legacy_session(vec![
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_send","arguments":{"peer":child_ref,"prompt":"ping-child","waitSeconds":10}}}),
+        ]),
+    );
+    assert_eq!(
+        find_id(&res_send, 3)["result"]["structuredContent"]["outcome"],
+        "replied"
+    );
+    assert_eq!(
+        find_id(&res_send, 3)["result"]["structuredContent"]["reply"],
+        "pong-child"
+    );
+
+    // Get leaked peer refs via unscoped daemon call and confirm subtree fleet refuses them.
+    let all_peers = ok_of(d.client().call(json!({"id":0,"op":"peers"}), CALL))["peers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let peer_ref = |title: &str| -> String {
+        all_peers
+            .iter()
+            .find(|p| p["title"] == title)
+            .unwrap_or_else(|| panic!("missing peer {title} in {all_peers:?}"))["peer"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for title in ["outside", "sibling", "symlink", "traversal", "dangling"] {
+        let peer = peer_ref(title);
+        assert_eq!(
+            err_code(d.client().call(
+                json!({"id":0,"op":"peer-send","cwd":root_s,"fleet":"subtree-ok","peer":peer,"prompt":"blocked"}),
+                CALL
+            )),
+            "unknown_peer",
+            "subtree fleet accepted {title}"
+        );
+    }
+
+    // Explicit default matches the unscoped workspace mesh view, CLI and daemon alike.
+    let default_peers = ok_of(d.client().call(
+        json!({"id":0,"op":"peers","cwd":root_s,"fleet":"default"}),
+        CALL,
+    ))["peers"]
+        .clone();
+    let omitted_peers = ok_of(
+        d.client()
+            .call(json!({"id":0,"op":"peers","cwd":root_s}), CALL),
+    )["peers"]
+        .clone();
+    assert_eq!(default_peers, omitted_peers);
+    assert_eq!(peer_titles(&default_peers), vec!["root"]);
+    let out = d
+        .command(&["--json", "peers", "--fleet", "default"])
+        .current_dir(&ws_root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_peers: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(peer_titles(&cli_peers["peers"]), vec!["root"]);
+
+    // CLI peer-send matches the default workspace view for both flag forms.
+    let root_ref = peer_ref("root");
+    let child_ref_cli = peer_ref("child");
+    for args in [
+        vec!["--json", "peer-send", root_ref.as_str(), "ping-root"],
+        vec![
+            "--json",
+            "peer-send",
+            "--fleet",
+            "default",
+            root_ref.as_str(),
+            "ping-root",
+        ],
+    ] {
+        let out = d.command(&args).current_dir(&ws_root).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(sent["outcome"], "replied", "args {args:?}");
+        assert_eq!(sent["reply"], "pong-child", "args {args:?}");
+    }
+    for args in [
+        vec!["--json", "peer-send", child_ref_cli.as_str(), "blocked"],
+        vec![
+            "--json",
+            "peer-send",
+            "--fleet",
+            "default",
+            child_ref_cli.as_str(),
+            "blocked",
+        ],
+    ] {
+        let out = d.command(&args).current_dir(&ws_root).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "args {args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no live peer matches this reference in scope"),
+            "args {args:?}: {stderr}"
+        );
+    }
+
+    // Fleet with mesh=true (default workspace scope) sees only exact root.
+    let res_exact = mcp_exchange(
+        rt.path(),
+        &ws_root,
+        &["--fleet", "exact-ok"],
+        &legacy_session(vec![
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_peers","arguments":{}}}),
+        ]),
+    );
+    let exact_peers = find_id(&res_exact, 3)["result"]["structuredContent"]["peers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(exact_peers.len(), 1);
+    assert_eq!(exact_peers[0]["title"], "root");
+    assert_eq!(
+        err_code(d.client().call(
+            json!({"id":0,"op":"peer-send","cwd":root_s,"fleet":"exact-ok","peer":child_ref,"prompt":"blocked"}),
+            CALL
+        )),
+        "unknown_peer"
+    );
+
+    // Fleet without mesh=true omits tools and fails with mesh_forbidden at both bridge and daemon.
+    let res_no = mcp_exchange(
+        rt.path(),
+        &ws_root,
+        &["--fleet", "no-mesh"],
+        &legacy_session(vec![
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_peers","arguments":{}}}),
+        ]),
+    );
+    assert_eq!(
+        tool_names(&find_id(&res_no, 2)["result"]["tools"]),
+        vec![
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents"
+        ]
+    );
+    assert_eq!(
+        find_id(&res_no, 3)["result"]["structuredContent"]["code"],
+        "mesh_forbidden"
+    );
+    assert_eq!(
+        err_code(d.client().call(
+            json!({"id":0,"op":"peers","cwd":root_s,"fleet":"no-mesh"}),
+            CALL
+        )),
+        "mesh_forbidden"
+    );
+    assert_eq!(
+        err_code(d.client().call(
+            json!({"id":0,"op":"peer-send","cwd":root_s,"fleet":"no-mesh","peer":child_ref,"prompt":"blocked"}),
+            CALL
+        )),
+        "mesh_forbidden"
+    );
+    assert_eq!(
+        err_code(
+            d.client()
+                .call(json!({"id":0,"op":"peers","fleet":"subtree-ok"}), CALL)
+        ),
+        "invalid_workspace"
+    );
+    assert_eq!(
+        err_code(d.client().call(
+            json!({"id":0,"op":"peers","cwd":root_s,"fleet":"missing-fleet"}),
+            CALL
+        )),
+        "unknown_fleet"
+    );
+
+    let bad = reload_config(
+        &d,
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n\
+             [fleets.bad]\nmesh_scope = \"subtree\"\n",
+            fake.path()
+        ),
+    );
+    match bad {
+        Reply::Err { code, message } => {
+            assert_eq!(code, "reload_failed");
+            assert!(
+                message.contains("fleets.bad.mesh_scope must be empty when mesh is false"),
+                "unexpected reload error: {message}"
+            );
+        }
+        other => panic!("expected reload_failed, got {other:?}"),
+    }
+    assert_eq!(ok_of(d.agents_in("subtree-ok"))["mesh"], true);
+
+    h.drop_room_connection();
+}
+
+#[test]
+#[ignore]
+fn fleet_mesh_live_bridge_reload_and_scope() {
+    let ws = private_dir();
+    let ws_root = ws.path().join("projects");
+    let ws_child = ws_root.join("sub").join("repo");
+    for dir in [&ws_root, &ws_child] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let root_s = ws_root.to_string_lossy().into_owned();
+    let child_s = ws_child.to_string_lossy().into_owned();
+    let fake = FakeOmpDaemon::start(
+        Behavior::default(),
+        vec![
+            FakePeer::new(8201, &root_s, Some("sid-root"), Some("root")),
+            FakePeer::new(8202, &child_s, Some("sid-child"), Some("child")),
+        ],
+    );
+    let rt = private_dir();
+    let d = launch_with_mesh(
+        rt.path(),
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = false\ndir = {:?}\n\
+             [fleets.live]\nmesh = true\n",
+            fake.path()
+        ),
+    );
+    let base_tools = || {
+        vec![
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents",
+        ]
+    };
+    let mesh_tools = || {
+        vec![
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents",
+            "mesh_peers",
+            "mesh_send",
+        ]
+    };
+    let mut bridge = LiveMcp::open(rt.path(), &ws_root, "live");
+
+    let listed = bridge.list_tools(2);
+    assert_eq!(tool_names(&listed["result"]["tools"]), base_tools());
+    let denied = bridge.call_tool(3, "mesh_peers", json!({}));
+    assert_eq!(
+        denied["result"]["structuredContent"]["code"],
+        "mesh_disabled"
+    );
+
+    ok_of(reload_config(
+        &d,
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n\
+             [fleets.live]\nmesh = true\nmesh_scope = \"workspace\"\n",
+            fake.path()
+        ),
+    ));
+    let listed = bridge.list_tools(4);
+    assert_eq!(tool_names(&listed["result"]["tools"]), mesh_tools());
+    let peers_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mesh_peers")
+        .unwrap();
+    let description = peers_tool["description"].as_str().unwrap();
+    assert!(
+        description.contains("the current workspace from"),
+        "{description}"
+    );
+    assert!(!description.contains("subdirectories"), "{description}");
+    let listed_peers = bridge.call_tool(5, "mesh_peers", json!({}));
+    assert_eq!(
+        peer_titles(&listed_peers["result"]["structuredContent"]["peers"]),
+        vec!["root"]
+    );
+    let root_peer = listed_peers["result"]["structuredContent"]["peers"][0]["peer"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.handle().push_receipt_mode(ReceiptMode::Admit("woken"));
+    let sent = bridge.call_tool(
+        6,
+        "mesh_send",
+        json!({"peer": root_peer, "prompt": "ping-root", "waitSeconds": 0}),
+    );
+    assert_eq!(
+        sent["result"]["structuredContent"],
+        json!({"outcome": "no_reply", "reason": "not_requested"})
+    );
+
+    ok_of(reload_config(
+        &d,
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n\
+             [fleets.live]\nmesh = true\nmesh_scope = \"subtree\"\n",
+            fake.path()
+        ),
+    ));
+    let listed = bridge.list_tools(7);
+    assert_eq!(tool_names(&listed["result"]["tools"]), mesh_tools());
+    let peers_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mesh_peers")
+        .unwrap();
+    let description = peers_tool["description"].as_str().unwrap();
+    assert!(
+        description.contains("the current workspace and its subdirectories from"),
+        "{description}"
+    );
+    let listed_peers = bridge.call_tool(8, "mesh_peers", json!({}));
+    assert_eq!(
+        peer_titles(&listed_peers["result"]["structuredContent"]["peers"]),
+        vec!["child", "root"]
+    );
+
+    ok_of(reload_config(
+        &d,
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n\
+             [fleets.live]\nmesh = false\n",
+            fake.path()
+        ),
+    ));
+    let listed = bridge.list_tools(9);
+    assert_eq!(tool_names(&listed["result"]["tools"]), base_tools());
+    let denied = bridge.call_tool(10, "mesh_peers", json!({}));
+    assert_eq!(
+        denied["result"]["structuredContent"]["code"],
+        "mesh_forbidden"
+    );
+
+    ok_of(reload_config(
+        &d,
+        &format!(
+            "\n[backends.omp-mesh]\nenabled = false\ndir = {:?}\n\
+             [fleets.live]\nmesh = true\n",
+            fake.path()
+        ),
+    ));
+    let listed = bridge.list_tools(11);
+    assert_eq!(tool_names(&listed["result"]["tools"]), base_tools());
+    let denied = bridge.call_tool(12, "mesh_peers", json!({}));
+    assert_eq!(
+        denied["result"]["structuredContent"]["code"],
+        "mesh_disabled"
+    );
+    let denied = bridge.call_tool(
+        13,
+        "mesh_send",
+        json!({"peer": root_peer, "prompt": "blocked", "waitSeconds": 0}),
+    );
+    assert_eq!(
+        denied["result"]["structuredContent"]["code"],
+        "mesh_disabled"
+    );
+
+    bridge.finish();
+    fake.handle().drop_room_connection();
+}
+
+#[test]
+#[ignore]
+fn drop_in_fleet_patch_merges_and_preserves_allow_lists() {
+    let ws = private_dir();
+    let ws_root = ws.path().join("projects");
+    let ws_child = ws_root.join("sub").join("repo");
+    for dir in [&ws_root, &ws_child] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let root_s = ws_root.to_string_lossy().into_owned();
+    let child_s = ws_child.to_string_lossy().into_owned();
+    let fake = FakeOmpDaemon::start(
+        Behavior::default(),
+        vec![
+            FakePeer::new(8301, &root_s, Some("sid-root"), Some("root")),
+            FakePeer::new(8302, &child_s, Some("sid-child"), Some("child")),
+        ],
+    );
+    let rt = private_dir();
+    let base = format!(
+        "\n[backends.omp-mesh]\nenabled = true\ndir = {:?}\n\
+         [fleets.review]\nsources = []\n",
+        fake.path()
+    );
+    let d = launch_with_mesh(rt.path(), &base);
+    let conf_d = d.runtime.join("xdg/acporter/conf.d");
+    fs::create_dir(&conf_d).unwrap();
+    set_mode(&conf_d, 0o700);
+    let patch = conf_d.join("10-mesh.toml");
+    fs::write(
+        &patch,
+        "[fleets.review]\nmesh = true\nmesh_scope = \"subtree\"\n",
+    )
+    .unwrap();
+    set_mode(&patch, 0o600);
+
+    ok_of(reload_config(&d, &base));
+    let catalog = ok_of(d.agents_in("review"));
+    assert_eq!(catalog["mesh"], true);
+    assert_eq!(catalog["meshScope"], "subtree");
+    assert_eq!(catalog["sources"], json!([]));
+    assert_eq!(catalog["agents"], json!([]));
+    let peers = ok_of(d.client().call(
+        json!({"id":0,"op":"peers","cwd":root_s,"fleet":"review"}),
+        CALL,
+    ));
+    assert_eq!(peer_titles(&peers["peers"]), vec!["child", "root"]);
+    fake.handle().drop_room_connection();
+}
+
+#[test]
+fn legacy_daemon_refuses_fleet_mesh_requests() {
+    let d = ScriptedDaemon::start_legacy(true, true, |req| json!({"id": req["id"], "ok": {}}));
+    let ws = private_dir();
+    let refusal = "acporter: the connected daemon does not support fleet-scoped mesh peer operations; upgrade the daemon to use --fleet with mesh\n";
+    for args in [
+        vec!["--json", "peers", "--fleet", "default"],
+        vec!["peer-send", "--fleet", "default", "p-1", "hi"],
+    ] {
+        let out = d.command(&args).current_dir(ws.path()).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "args {args:?}");
+        assert!(out.stdout.is_empty(), "args {args:?} wrote stdout");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            refusal,
+            "args {args:?}"
+        );
+    }
+    assert!(
+        d.requests().is_empty(),
+        "fleet mesh refusal must not write a request frame"
+    );
+
+    let res = mcp_exchange(
+        d.runtime(),
+        ws.path(),
+        &["--fleet", "review"],
+        &legacy_session(vec![
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mesh_peers","arguments":{}}}),
+        ]),
+    );
+    fn by_id(res: &[Value], id: u64) -> &Value {
+        res.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("expected id={id} in {res:?}"))
+    }
+    assert_eq!(
+        tool_names(&by_id(&res, 2)["result"]["tools"]),
+        vec![
+            "acp_spawn",
+            "acp_send",
+            "acp_close",
+            "acp_status",
+            "acp_agents"
+        ]
+    );
+    assert_eq!(
+        by_id(&res, 3)["result"]["structuredContent"]["code"],
+        "mesh_unavailable"
+    );
+    let requests = d.requests();
+    let ops: Vec<&str> = requests.iter().filter_map(|r| r["op"].as_str()).collect();
+    assert_eq!(
+        ops,
+        vec!["agents"],
+        "legacy bridge must not send mesh frames"
+    );
 }

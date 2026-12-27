@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use session::peer;
-use session::registry::{Binding, ControllerConfig, Fleet, Pick, Registry};
+use session::registry::{Binding, ControllerConfig, Fleet, MeshScope, Pick, Registry};
 use session::supervisor::Limits;
 
 use crate::endpoint::{Endpoint, current_uid};
@@ -29,6 +29,7 @@ use crate::telemetry::{self, Collector, Rejection, history};
 
 use self::backends::Backends;
 use self::connection::{Connection, ThoughtFlusher};
+use self::omp_mesh::CloseReason;
 
 const SHUTDOWN: Duration = Duration::from_secs(60);
 
@@ -42,6 +43,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     limits.apply_registry(registry.limits(), registry.budgets());
     let unscoped = validated_catalog(&registry).map_err(|error| (1, error))?;
     let fleets = build_fleets(&registry);
+    let fleet_mesh = build_fleet_mesh(&registry);
     let controllers = registry.controllers().cloned();
     let telemetry_settings = registry.telemetry().clone();
     let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
@@ -95,6 +97,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             limits,
             catalog: unscoped,
             fleets,
+            fleet_mesh,
             known_sources,
             controllers,
             peer_messaging,
@@ -102,6 +105,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         collector,
         thought_flusher: ThoughtFlusher::start(),
         connections: Arc::new(AtomicUsize::new(0)),
+        mesh_slots: AtomicUsize::new(0),
         next_connection: AtomicU64::new(1),
     });
     let sweeper = Arc::clone(&shared);
@@ -307,21 +311,42 @@ struct LiveConfig {
     limits: Limits,
     catalog: Value,
     fleets: BTreeMap<String, Value>,
+    fleet_mesh: BTreeMap<String, Option<MeshScope>>,
     known_sources: BTreeSet<String>,
     controllers: Option<ControllerConfig>,
     peer_messaging: bool,
+}
+
+fn default_mesh_fleet() -> Fleet {
+    Fleet {
+        mesh: true,
+        mesh_scope: MeshScope::Workspace,
+        ..Fleet::DEFAULT
+    }
 }
 
 fn build_fleets(registry: &Registry) -> BTreeMap<String, Value> {
     let mut fleets = BTreeMap::new();
     fleets.insert(
         "default".to_owned(),
-        catalog(registry, Some(&Fleet::DEFAULT)),
+        catalog(registry, Some(&default_mesh_fleet())),
     );
     for (name, fleet) in registry.fleets() {
         fleets.insert(name.to_owned(), catalog(registry, Some(fleet)));
     }
     fleets
+}
+
+fn build_fleet_mesh(registry: &Registry) -> BTreeMap<String, Option<MeshScope>> {
+    let mut mesh = BTreeMap::new();
+    mesh.insert("default".to_owned(), Some(MeshScope::Workspace));
+    for (name, fleet) in registry.fleets() {
+        mesh.insert(
+            name.to_owned(),
+            fleet.allows_mesh().then_some(fleet.mesh_scope()),
+        );
+    }
+    mesh
 }
 
 /// Daemon-wide state shared by every connection thread and the reaper.
@@ -335,6 +360,7 @@ struct Shared {
     collector: Arc<Collector>,
     thought_flusher: ThoughtFlusher,
     connections: Arc<AtomicUsize>,
+    mesh_slots: AtomicUsize,
     next_connection: AtomicU64,
 }
 
@@ -347,16 +373,30 @@ impl Shared {
         Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Captures the published live config and mesh backend under one publish
+    /// read guard, so request admission sees a single generation.
+    fn snapshot(&self) -> (Arc<LiveConfig>, Option<Arc<omp_mesh::OmpMesh>>) {
+        let _gate = self
+            .publish_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            Arc::clone(&self.live.read().unwrap_or_else(PoisonError::into_inner)),
+            self.backends.mesh(),
+        )
+    }
+
     /// Reloads the user registry and drop-ins off-lock, validates the catalog,
     /// and atomically swaps live config, supervisor, and collector together
     /// for future spawns and queries. On error the live configuration stays
     /// untouched.
     fn reload(&self) -> Result<Value, String> {
-        let _reloading = lock(&self.reload_lock);
+        let reloading = lock(&self.reload_lock);
         let registry = Registry::load_user(|name| std::env::var_os(name), self.uid)
             .map_err(|error| error.to_string())?;
         let unscoped = validated_catalog(&registry)?;
         let fleets = build_fleets(&registry);
+        let fleet_mesh = build_fleet_mesh(&registry);
         let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
         let controllers = registry.controllers().cloned();
         let approval = session::supervisor::IdentityApproval::from_registry(&registry);
@@ -370,19 +410,28 @@ impl Shared {
             limits: limits.clone(),
             catalog: unscoped,
             fleets,
+            fleet_mesh,
             known_sources: known_sources.clone(),
             controllers: controllers.clone(),
             peer_messaging,
         });
-        {
+        let retired = {
             let _gate = self
                 .publish_gate
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            if self.backends.is_stopping() {
+                return Err("the daemon is stopping".to_owned());
+            }
             self.collector
                 .reload(known_sources, approval, limits.clone(), controllers);
-            self.backends.reload(registry, limits);
+            let retired = self.backends.reload(registry, limits);
             *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
+            retired
+        };
+        drop(reloading);
+        if let Some(old) = retired {
+            old.close(CloseReason::Disabled);
         }
         Ok(json!({
             "reloaded": true,
@@ -397,6 +446,14 @@ pub(crate) fn validated_catalog(registry: &Registry) -> Result<Value, String> {
     let value = catalog(registry, None);
     if let Some(error) = catalog_overflow(&value) {
         return Err(error);
+    }
+    if let Some(error) = catalog_overflow(&catalog(registry, Some(&default_mesh_fleet()))) {
+        return Err(format!("fleet `default`: {error}"));
+    }
+    for (name, fleet) in registry.fleets() {
+        if let Some(error) = catalog_overflow(&catalog(registry, Some(fleet))) {
+            return Err(format!("fleet `{name}`: {error}"));
+        }
     }
     telemetry::export_endpoint(registry.telemetry())?;
     Ok(value)
@@ -449,7 +506,21 @@ pub(crate) fn catalog(registry: &Registry, fleet: Option<&Fleet>) -> Value {
         .names()
         .filter(|name| fleet.is_none_or(|fleet| fleet.allows_source(name)))
         .collect::<Vec<_>>();
-    json!({ "agents": agents, "sources": sources })
+    let mut value = json!({ "agents": agents, "sources": sources });
+    if registry.backends().omp_mesh.enabled {
+        value["peerMessaging"] = Value::Bool(true);
+    }
+    if let Some(fleet) = fleet.filter(|fleet| fleet.allows_mesh()) {
+        value["mesh"] = Value::Bool(true);
+        value["meshScope"] = Value::String(
+            match fleet.mesh_scope() {
+                MeshScope::Workspace => "workspace",
+                MeshScope::Subtree => "subtree",
+            }
+            .to_owned(),
+        );
+    }
+    value
 }
 
 /// One `binds` entry of a catalog row: `body` and the sorted `env` names
@@ -694,6 +765,35 @@ mod tests {
         assert_eq!(names, expected);
     }
 
+    #[test]
+    fn catalog_exposes_live_mesh_and_default_fleet_matches_omitted() {
+        let registry = registry_from(
+            "[backends.omp-mesh]\nenabled = true\n\
+             [fleets.sub]\nmesh = true\nmesh_scope = \"subtree\"\n\
+             [fleets.plain]\nmesh = false\n",
+        );
+        let unscoped = catalog(&registry, None);
+        assert_eq!(unscoped["peerMessaging"], json!(true));
+        assert!(unscoped.get("mesh").is_none());
+        let sub = registry.fleet("sub").expect("sub");
+        let scoped = catalog(&registry, Some(sub));
+        assert_eq!(scoped["mesh"], json!(true));
+        assert_eq!(scoped["meshScope"], json!("subtree"));
+        assert_eq!(scoped["peerMessaging"], json!(true));
+        let plain = registry.fleet("plain").expect("plain");
+        let scoped = catalog(&registry, Some(plain));
+        assert!(scoped.get("mesh").is_none());
+        assert!(scoped.get("meshScope").is_none());
+        assert_eq!(scoped["peerMessaging"], json!(true));
+        let fleets = build_fleets(&registry);
+        assert_eq!(fleets["default"]["mesh"], json!(true));
+        assert_eq!(fleets["default"]["meshScope"], json!("workspace"));
+        let mesh = build_fleet_mesh(&registry);
+        assert_eq!(mesh["default"], Some(MeshScope::Workspace));
+        assert_eq!(mesh["plain"], None);
+        assert_eq!(mesh["sub"], Some(MeshScope::Subtree));
+    }
+
     /// The reply payload in the units of the guard and of `read_frame`:
     /// the largest possible reply id, without the framing newline.
     fn measured_of(catalog: &Value) -> usize {
@@ -716,6 +816,61 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("is 1048577 bytes"), "{message}");
+    }
+
+    #[test]
+    fn catalog_overflow_counts_body_padding_at_the_config_caps() {
+        const AGENTS: usize = 64;
+        // 64 agents with a dsh and a zed binding each: every body backslash
+        // serializes as two JSON bytes, so one backslash per binding adds
+        // 128 * 2 = 256 payload bytes.
+        let build = |padding: usize, suffix: &str| {
+            let mut text = String::from("[sources.zed]\ncommand = \"zed\"\n");
+            let pad = "\\".repeat(padding);
+            for index in 0..AGENTS {
+                let description = if index == 0 {
+                    format!("agent {index:02}{suffix}")
+                } else {
+                    format!("agent {index:02}")
+                };
+                text.push_str(&format!(
+                    "[[agent]]\nname = \"agent-{index:02}\"\ndescription = \"{description}\"\n\
+                     [[agent.bind]]\nsource = \"dsh\"\nbody = '/dsh-{index:02}{pad}'\n\
+                     set = [{{ id = \"role\", value = \"worker\" }}]\n\
+                     [[agent.bind]]\nsource = \"zed\"\nbody = '/zed-{index:02}{pad}'\n\
+                     set = [{{ id = \"role\", value = \"worker\" }}]\n"
+                ));
+            }
+            text
+        };
+        let base = measured_of(&catalog(&registry_from(&build(0, "")), None));
+        let slack = ipc::MAX_FRAME - base;
+        let padding = slack / 256;
+        let remainder = slack % 256;
+        assert!(padding + "/dsh-00".len() <= 4096);
+        assert!(remainder + "agent 00".len() <= 1024);
+        let text = build(padding, &"a".repeat(remainder));
+        assert!(text.len() <= 1 << 20);
+        let registry = registry_from(&text);
+        let unscoped = catalog(&registry, None);
+        assert_eq!(measured_of(&unscoped), ipc::MAX_FRAME);
+        assert_eq!(catalog_overflow(&unscoped), None);
+        let scoped = catalog(&registry, Some(&default_mesh_fleet()));
+        let rows = scoped["agents"].as_array().expect("scoped agent rows");
+        assert_eq!(rows.len(), AGENTS);
+        assert!(
+            rows.iter()
+                .all(|row| row["disabled"] == json!(false) && row["eligible"] == json!(true))
+        );
+        assert_eq!(scoped["mesh"], json!(true));
+        assert_eq!(scoped["meshScope"], json!("workspace"));
+        assert!(measured_of(&scoped) > ipc::MAX_FRAME);
+        let error = validated_catalog(&registry).expect_err("the default fleet is over budget");
+        assert!(error.starts_with("fleet `default`: "), "{error}");
+        assert!(
+            error.contains("above the 1048576-byte IPC frame"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -807,7 +962,7 @@ fn install_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// to a handler whose pipe is gone.
 fn restore_signal_pipe() {
     let default = libc::sigaction {
-        sa_sigaction: libc::SIG_DFL as usize,
+        sa_sigaction: libc::SIG_DFL,
         sa_mask: unsafe { std::mem::zeroed() },
         sa_flags: 0,
         sa_restorer: None,

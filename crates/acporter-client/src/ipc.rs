@@ -59,8 +59,8 @@ pub fn window_error(from: u64, to: u64) -> Option<&'static str> {
 
 const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents, reload, peers, peer-send";
 const PEER_SEND_MAX_WAIT_SECS: u64 = 1800;
-const PEERS_FIELDS: [&str; 3] = ["id", "op", "cwd"];
-const PEER_SEND_FIELDS: [&str; 6] = ["id", "op", "cwd", "peer", "prompt", "waitSeconds"];
+const PEERS_FIELDS: [&str; 4] = ["id", "op", "cwd", "fleet"];
+const PEER_SEND_FIELDS: [&str; 7] = ["id", "op", "cwd", "peer", "prompt", "waitSeconds", "fleet"];
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
 const EVENTS_MAX_LIMIT: u64 = 2000;
 const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
@@ -205,9 +205,11 @@ pub enum Request {
     Reload,
     Peers {
         cwd: Option<String>,
+        fleet: Option<String>,
     },
     PeerSend {
         cwd: Option<String>,
+        fleet: Option<String>,
         peer: String,
         prompt: String,
         wait_seconds: Option<u64>,
@@ -262,6 +264,7 @@ pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str>
                 id_of(object)?,
                 Request::Peers {
                     cwd: optional_cwd(object)?,
+                    fleet: fleet_of(object)?,
                 },
             ))
         }
@@ -274,6 +277,7 @@ pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str>
             }
             let id = id_of(object)?;
             let cwd = optional_cwd(object)?;
+            let fleet = fleet_of(object)?;
             let peer = string_of(object, "peer", "peer must be a non-empty string")?;
             if peer.is_empty() {
                 return Err("peer must be a non-empty string");
@@ -293,6 +297,7 @@ pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str>
                 id,
                 Request::PeerSend {
                     cwd,
+                    fleet,
                     peer,
                     prompt,
                     wait_seconds,
@@ -721,6 +726,33 @@ pub fn hello_reply_capabilities(
     progress_opt_out: bool,
     peer_messaging: bool,
 ) -> String {
+    hello_reply_fleet_mesh(
+        revision,
+        spawn_role,
+        worker_control,
+        spawn_agent,
+        fleets,
+        early_handle,
+        progress_opt_out,
+        peer_messaging,
+        false,
+    )
+}
+
+/// Non-breaking `hello_reply_capabilities` variant that advertises
+/// `fleetMesh` for fleet-scoped peer operations.
+#[allow(clippy::too_many_arguments)]
+pub fn hello_reply_fleet_mesh(
+    revision: u64,
+    spawn_role: bool,
+    worker_control: bool,
+    spawn_agent: bool,
+    fleets: bool,
+    early_handle: bool,
+    progress_opt_out: bool,
+    peer_messaging: bool,
+    fleet_mesh: bool,
+) -> String {
     let mut ok = json!({ "revision": revision, "build": BUILD });
     if spawn_role {
         ok["spawnRole"] = json!(true);
@@ -742,6 +774,9 @@ pub fn hello_reply_capabilities(
     }
     if peer_messaging {
         ok["peerMessaging"] = json!(true);
+    }
+    if fleet_mesh {
+        ok["fleetMesh"] = json!(true);
     }
     line(&json!({ "ok": ok }))
 }
@@ -1002,15 +1037,19 @@ impl Request {
                 None => line(&json!({ "id": id, "op": "agents" })),
             },
             Request::Reload => line(&json!({ "id": id, "op": "reload" })),
-            Request::Peers { cwd } => {
+            Request::Peers { cwd, fleet } => {
                 let mut frame = json!({ "id": id, "op": "peers" });
                 if let Some(cwd) = cwd {
                     frame["cwd"] = json!(cwd);
+                }
+                if let Some(fleet) = fleet {
+                    frame["fleet"] = json!(fleet);
                 }
                 line(&frame)
             }
             Request::PeerSend {
                 cwd,
+                fleet,
                 peer,
                 prompt,
                 wait_seconds,
@@ -1019,6 +1058,9 @@ impl Request {
                     json!({ "id": id, "op": "peer-send", "peer": peer, "prompt": prompt });
                 if let Some(cwd) = cwd {
                     frame["cwd"] = json!(cwd);
+                }
+                if let Some(fleet) = fleet {
+                    frame["fleet"] = json!(fleet);
                 }
                 if let Some(wait) = wait_seconds {
                     frame["waitSeconds"] = json!(wait);
@@ -1270,11 +1312,13 @@ pub fn parse_permission(frame: &Value) -> Option<(String, Permission, Duration)>
 }
 
 /// The announced session of a `session` frame: handle, worker, source and
+/// the optional agent and model names.
+pub type SessionFields = (String, u64, String, Option<String>, Option<String>);
+
+/// The announced session of a `session` frame: handle, worker, source and
 /// the optional agent and model names. `agent` and `model` are strings,
 /// absent or `null`; any other shape is `None`.
-pub fn parse_session(
-    frame: &Value,
-) -> Option<(String, u64, String, Option<String>, Option<String>)> {
+pub fn parse_session(frame: &Value) -> Option<SessionFields> {
     let session = frame.get("session")?.as_object()?;
     let named = |key: &str| match session.get(key) {
         None | Some(Value::Null) => Some(None),
@@ -3284,17 +3328,35 @@ mod properties {
     fn peers_and_peer_send_round_trip_and_reject_invalid_fields() {
         let peers = Request::Peers {
             cwd: Some("/ws".into()),
+            fleet: None,
         };
         let encoded: Value = serde_json::from_str(&peers.frame(11)).unwrap();
         assert_eq!(encoded, json!({"id": 11, "op": "peers", "cwd": "/ws"}));
         assert_eq!(parse(&encoded), Ok(Input::Request(11, peers)));
+        let peers_fleet = Request::Peers {
+            cwd: Some("/ws".into()),
+            fleet: Some("agy".into()),
+        };
+        let encoded_fleet: Value = serde_json::from_str(&peers_fleet.frame(15)).unwrap();
+        assert_eq!(
+            encoded_fleet,
+            json!({"id": 15, "op": "peers", "cwd": "/ws", "fleet": "agy"})
+        );
+        assert_eq!(parse(&encoded_fleet), Ok(Input::Request(15, peers_fleet)));
         assert_eq!(
             parse(&json!({"id": 12, "op": "peers"})),
-            Ok(Input::Request(12, Request::Peers { cwd: None }))
+            Ok(Input::Request(
+                12,
+                Request::Peers {
+                    cwd: None,
+                    fleet: None
+                }
+            ))
         );
         for bad in [
             json!({"id": 1, "op": "peers", "extra": true}),
             json!({"id": 1, "op": "peers", "cwd": 5}),
+            json!({"id": 1, "op": "peers", "fleet": "Bad_Fleet"}),
             json!({"id": 1, "op": "peers", "progress": false}),
         ] {
             assert!(parse(&bad).is_err(), "bad frame accepted: {bad}");
@@ -3302,6 +3364,7 @@ mod properties {
 
         let send = Request::PeerSend {
             cwd: Some("/ws".into()),
+            fleet: None,
             peer: "p-abc".into(),
             prompt: "hello".into(),
             wait_seconds: Some(0),
@@ -3312,6 +3375,22 @@ mod properties {
             json!({"id": 13, "op": "peer-send", "cwd": "/ws", "peer": "p-abc", "prompt": "hello", "waitSeconds": 0})
         );
         assert_eq!(parse(&encoded), Ok(Input::Request(13, send)));
+        let send_fleet = Request::PeerSend {
+            cwd: Some("/ws".into()),
+            fleet: Some("agy".into()),
+            peer: "p-abc".into(),
+            prompt: "hello".into(),
+            wait_seconds: None,
+        };
+        let encoded_send_fleet: Value = serde_json::from_str(&send_fleet.frame(16)).unwrap();
+        assert_eq!(
+            encoded_send_fleet,
+            json!({"id": 16, "op": "peer-send", "cwd": "/ws", "fleet": "agy", "peer": "p-abc", "prompt": "hello"})
+        );
+        assert_eq!(
+            parse(&encoded_send_fleet),
+            Ok(Input::Request(16, send_fleet))
+        );
         assert_eq!(
             parse(
                 &json!({"id": 14, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": 1800})
@@ -3320,6 +3399,7 @@ mod properties {
                 14,
                 Request::PeerSend {
                     cwd: None,
+                    fleet: None,
                     peer: "p-1".into(),
                     prompt: "hi".into(),
                     wait_seconds: Some(1800),
@@ -3330,6 +3410,7 @@ mod properties {
             json!({"id": 1, "op": "peer-send", "prompt": "hi"}),
             json!({"id": 1, "op": "peer-send", "peer": "", "prompt": "hi"}),
             json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": ""}),
+            json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "fleet": "Bad_Fleet"}),
             json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": -1}),
             json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": 1801}),
             json!({"id": 1, "op": "peer-send", "peer": "p-1", "prompt": "hi", "waitSeconds": "5"}),
@@ -3350,5 +3431,13 @@ mod properties {
         ))
         .unwrap();
         assert!(caps_off["ok"].get("peerMessaging").is_none());
+        let fleet_on: Value = serde_json::from_str(&hello_reply_fleet_mesh(
+            REVISION, false, false, false, false, false, false, true, true,
+        ))
+        .unwrap();
+        assert_eq!(fleet_on["ok"]["peerMessaging"], json!(true));
+        assert_eq!(fleet_on["ok"]["fleetMesh"], json!(true));
+        assert!(caps_on["ok"].get("fleetMesh").is_none());
+        assert!(caps_off["ok"].get("fleetMesh").is_none());
     }
 }

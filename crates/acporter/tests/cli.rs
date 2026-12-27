@@ -1744,7 +1744,7 @@ fn config_check_reports_the_packaged_defaults() {
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "{\"ok\":true,\"sources\":[\"agy\",\"droid\",\"dsh\",\"omp\"],\"agents\":[],\"fleets\":[{\"name\":\"default\",\"configured\":{\"agents\":null,\"sources\":null},\"effective\":{\"agents\":0,\"sources\":4}}],\"telemetry\":{\"export\":\"noop\"},\"warnings\":[\"PATH is not set; PATH-relative executables were not checked\"]}\n",
+        "{\"ok\":true,\"sources\":[\"agy\",\"droid\",\"dsh\",\"omp\"],\"agents\":[],\"fleets\":[{\"name\":\"default\",\"configured\":{\"agents\":null,\"sources\":null},\"effective\":{\"agents\":0,\"sources\":4},\"mesh\":false,\"mesh_scope\":\"workspace\"}],\"telemetry\":{\"export\":\"noop\"},\"warnings\":[\"PATH is not set; PATH-relative executables were not checked\"]}\n",
     );
 
     let human = run(&["config", "check"]);
@@ -1756,7 +1756,7 @@ fn config_check_reports_the_packaged_defaults() {
             "No agents are defined.",
             "Sources: agy, droid, dsh, omp",
             "Fleets:",
-            "  default  agents all  sources all  effective 0 agents, 4 sources",
+            "  default  agents all  sources all  effective 0 agents, 4 sources  mesh off, scope workspace",
             "Telemetry export: noop",
             "Warnings:",
             "  PATH is not set; PATH-relative executables were not checked",
@@ -1767,7 +1767,8 @@ fn config_check_reports_the_packaged_defaults() {
 #[test]
 fn config_check_reports_a_candidate_file() {
     let (dir, path) = config_fixture(
-        "[sources.alpha]\ncommand = \"/nonexistent/acporter-fixture-alpha\"\n\n\
+        "[backends.omp-mesh]\nenabled = true\n\n\
+         [sources.alpha]\ncommand = \"/nonexistent/acporter-fixture-alpha\"\n\n\
          [sources.beta]\ncommand = \"acporter-fixture-beta\"\n\n\
          [[agent]]\nname = \"sleeper\"\ndescription = \"Fixture sleeper\"\ndisabled = true\n\n\
          [[agent.bind]]\nsource = \"alpha\"\n\n\
@@ -1778,6 +1779,7 @@ fn config_check_reports_a_candidate_file() {
          [[agent.bind.set]]\nid = \"role\"\nvalue = \"writer\"\n\n\
          [[agent.bind]]\nsource = \"beta\"\n\n\
          [[agent.bind.set]]\nid = \"mode\"\nname = \"Read-only\"\n\n\
+         [fleets.mesh]\nmesh = true\nmesh_scope = \"subtree\"\n\n\
          [fleets.narrow]\nsources = [\"beta\"]\n\n\
          [fleets.open]\ndescription = \"Everything admitted\"\n\n\
          [fleets.shut]\nagents = []\nsources = []\n\n\
@@ -1829,34 +1831,54 @@ fn config_check_reports_a_candidate_file() {
         .iter()
         .map(|fleet| fleet["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["default", "narrow", "open", "shut", "unbound"]);
+    assert_eq!(
+        names,
+        ["default", "mesh", "narrow", "open", "shut", "unbound"]
+    );
+    assert_eq!(fleets[0]["mesh"], json!(true));
+    assert_eq!(fleets[0]["mesh_scope"], json!("workspace"));
     assert_eq!(
         fleets[0]["configured"],
         json!({ "agents": null, "sources": null })
     );
     assert_eq!(fleets[0]["effective"], json!({ "agents": 1, "sources": 6 }));
+    assert_eq!(fleets[1]["mesh"], json!(true));
+    assert_eq!(fleets[1]["mesh_scope"], json!("subtree"));
     assert_eq!(
         fleets[1]["configured"],
-        json!({ "agents": null, "sources": 1 })
-    );
-    assert_eq!(fleets[1]["effective"], json!({ "agents": 1, "sources": 1 }));
-    assert_eq!(
-        fleets[2]["configured"],
         json!({ "agents": null, "sources": null })
     );
-    assert_eq!(fleets[2]["effective"], json!({ "agents": 1, "sources": 6 }));
+    assert_eq!(fleets[1]["effective"], json!({ "agents": 1, "sources": 6 }));
+    assert_eq!(fleets[2]["mesh"], json!(false));
+    assert_eq!(fleets[2]["mesh_scope"], json!("workspace"));
     assert_eq!(
-        fleets[3]["configured"],
-        json!({ "agents": 0, "sources": 0 })
-    );
-    assert_eq!(fleets[3]["effective"], json!({ "agents": 0, "sources": 0 }));
-    // `unbound` omits the agents list but admits only agy, which no
-    // agent binds: the omission alone yields no effective agents.
-    assert_eq!(
-        fleets[4]["configured"],
+        fleets[2]["configured"],
         json!({ "agents": null, "sources": 1 })
     );
-    assert_eq!(fleets[4]["effective"], json!({ "agents": 0, "sources": 1 }));
+    assert_eq!(fleets[2]["effective"], json!({ "agents": 1, "sources": 1 }));
+    assert_eq!(fleets[3]["mesh"], json!(false));
+    assert_eq!(fleets[3]["mesh_scope"], json!("workspace"));
+    assert_eq!(
+        fleets[3]["configured"],
+        json!({ "agents": null, "sources": null })
+    );
+    assert_eq!(fleets[3]["effective"], json!({ "agents": 1, "sources": 6 }));
+    assert_eq!(fleets[4]["mesh"], json!(false));
+    assert_eq!(fleets[4]["mesh_scope"], json!("workspace"));
+    assert_eq!(
+        fleets[4]["configured"],
+        json!({ "agents": 0, "sources": 0 })
+    );
+    assert_eq!(fleets[4]["effective"], json!({ "agents": 0, "sources": 0 }));
+    // `unbound` omits the agents list but admits only agy, which no
+    // agent binds: the omission alone yields no effective agents.
+    assert_eq!(fleets[5]["mesh"], json!(false));
+    assert_eq!(fleets[5]["mesh_scope"], json!("workspace"));
+    assert_eq!(
+        fleets[5]["configured"],
+        json!({ "agents": null, "sources": 1 })
+    );
+    assert_eq!(fleets[5]["effective"], json!({ "agents": 0, "sources": 1 }));
     assert_eq!(report["telemetry"], json!({ "export": "noop" }));
     assert_eq!(
         report["warnings"],
@@ -1882,11 +1904,12 @@ fn config_check_reports_a_candidate_file() {
             "writer   enabled   alpha, beta  Fixture writer",
             "Sources: agy, alpha, beta, droid, dsh, omp",
             "Fleets:",
-            "  default  agents all  sources all  effective 1 agents, 6 sources",
-            "  narrow   agents all  sources 1  effective 1 agents, 1 sources",
-            "  open     agents all  sources all  effective 1 agents, 6 sources",
-            "  shut     agents 0  sources 0  effective 0 agents, 0 sources",
-            "  unbound  agents all  sources 1  effective 0 agents, 1 sources",
+            "  default  agents all  sources all  effective 1 agents, 6 sources  mesh on, scope workspace",
+            "  mesh     agents all  sources all  effective 1 agents, 6 sources  mesh on, scope subtree",
+            "  narrow   agents all  sources 1  effective 1 agents, 1 sources  mesh off, scope workspace",
+            "  open     agents all  sources all  effective 1 agents, 6 sources  mesh off, scope workspace",
+            "  shut     agents 0  sources 0  effective 0 agents, 0 sources  mesh off, scope workspace",
+            "  unbound  agents all  sources 1  effective 0 agents, 1 sources  mesh off, scope workspace",
             "Telemetry export: noop",
             "Warnings:",
             "  agent sleeper: source alpha executable not found",

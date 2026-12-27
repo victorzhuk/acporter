@@ -589,7 +589,7 @@ impl Connection {
                     let peer_messaging = self.shared.live().peer_messaging;
                     if self
                         .write(
-                            &ipc::hello_reply_capabilities(
+                            &ipc::hello_reply_fleet_mesh(
                                 ipc::REVISION,
                                 true,
                                 true,
@@ -598,6 +598,7 @@ impl Connection {
                                 true,
                                 true,
                                 peer_messaging,
+                                true,
                             ),
                             Class::Handshake,
                         )
@@ -1334,23 +1335,31 @@ impl Connection {
                 }
                 return;
             }
-            Request::Peers { cwd } => {
-                let Some(mesh) = self.shared.backends.mesh() else {
+            Request::Peers { cwd, fleet } => {
+                let resolved = match resolve_fleet_mesh(self, fleet.as_deref(), cwd.as_deref()) {
+                    Ok(resolved) => resolved,
+                    Err((code, message)) => {
+                        let _ =
+                            self.write(&ipc::error(Some(id), code, &message), Class::Unclassified);
+                        return;
+                    }
+                };
+                let FleetMesh {
+                    mesh,
+                    mesh_scope,
+                    scope,
+                    ..
+                } = resolved;
+                let Some(slot) = self.acquire_mesh_slot() else {
                     let _ = self.write(
-                        &ipc::error(Some(id), "mesh_disabled", "OMP mesh backend is disabled"),
+                        &ipc::error(
+                            Some(id),
+                            "busy",
+                            "mesh request capacity reached (32 in flight)",
+                        ),
                         Class::Unclassified,
                     );
                     return;
-                };
-                let scope = match cwd.as_deref() {
-                    None => None,
-                    Some(text) => match canonical_workspace(Path::new(text)) {
-                        Ok(path) => Some(path),
-                        Err(_) => {
-                            let _ = self.write(&invalid_workspace(id), Class::Unclassified);
-                            return;
-                        }
-                    },
                 };
                 let Some(op) = self.open(
                     id,
@@ -1367,7 +1376,8 @@ impl Connection {
                 };
                 let connection = Arc::clone(self);
                 thread::spawn(move || {
-                    let reply = match mesh.peers(scope.as_deref()) {
+                    let _slot = slot;
+                    let reply = match mesh.peers(scope.as_deref(), mesh_scope) {
                         Ok(peers) => {
                             let frame = ipc::ok(id, json!({ "peers": peers }));
                             if frame.len() - 1 > ipc::MAX_FRAME {
@@ -1390,28 +1400,26 @@ impl Connection {
             }
             Request::PeerSend {
                 cwd,
+                fleet,
                 peer,
                 prompt,
                 wait_seconds,
             } => {
-                let Some(mesh) = self.shared.backends.mesh() else {
-                    let _ = self.write(
-                        &ipc::error(Some(id), "mesh_disabled", "OMP mesh backend is disabled"),
-                        Class::Unclassified,
-                    );
-                    return;
+                let resolved = match resolve_fleet_mesh(self, fleet.as_deref(), cwd.as_deref()) {
+                    Ok(resolved) => resolved,
+                    Err((code, message)) => {
+                        let _ =
+                            self.write(&ipc::error(Some(id), code, &message), Class::Unclassified);
+                        return;
+                    }
                 };
-                let scope = match cwd.as_deref() {
-                    None => None,
-                    Some(text) => match canonical_workspace(Path::new(text)) {
-                        Ok(path) => Some(path),
-                        Err(_) => {
-                            let _ = self.write(&invalid_workspace(id), Class::Unclassified);
-                            return;
-                        }
-                    },
-                };
-                if let Some(limit) = self.shared.live().limits.max_prompt_bytes
+                let FleetMesh {
+                    live,
+                    mesh,
+                    mesh_scope,
+                    scope,
+                } = resolved;
+                if let Some(limit) = live.limits.max_prompt_bytes
                     && prompt.len() > limit
                 {
                     let _ = self.write(
@@ -1424,6 +1432,17 @@ impl Connection {
                     );
                     return;
                 }
+                let Some(slot) = self.acquire_mesh_slot() else {
+                    let _ = self.write(
+                        &ipc::error(
+                            Some(id),
+                            "busy",
+                            "mesh request capacity reached (32 in flight)",
+                        ),
+                        Class::Unclassified,
+                    );
+                    return;
+                };
                 let cancel = MeshCancel::new();
                 let Some(op) = self.open(
                     id,
@@ -1445,6 +1464,7 @@ impl Connection {
                 };
                 let connection = Arc::clone(self);
                 thread::spawn(move || {
+                    let _slot = slot;
                     let Kind::PeerSend {
                         peer,
                         prompt,
@@ -1456,6 +1476,7 @@ impl Connection {
                     };
                     let reply = match mesh.send(
                         scope.as_deref(),
+                        mesh_scope,
                         connection.caller_pid,
                         peer,
                         prompt,
@@ -1779,6 +1800,25 @@ impl Connection {
         };
         let connection = Arc::clone(self);
         thread::spawn(move || connection.operate(id, op, progress));
+    }
+
+    fn acquire_mesh_slot(self: &Arc<Self>) -> Option<MeshSlot> {
+        let shared = Arc::clone(&self.shared);
+        let mut current = shared.mesh_slots.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= MAX_MESH_IN_FLIGHT {
+                return None;
+            }
+            match shared.mesh_slots.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(MeshSlot { shared }),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Admit an operation within the per-connection budget.
@@ -2185,7 +2225,7 @@ struct EventsRead {
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|span| span.as_secs() as u64 * 1000 + u64::from(span.subsec_millis()))
+        .map(|span| span.as_secs() * 1000 + u64::from(span.subsec_millis()))
         .unwrap_or(0)
 }
 
@@ -2277,6 +2317,82 @@ fn report_out(collector: &Collector, class: &Class, written: usize, complete: bo
 /// unclassified traffic; handshake and observation frames never do.
 fn counts_backpressure(class: &Class) -> bool {
     matches!(class, Class::Workload { .. } | Class::Unclassified)
+}
+
+const MAX_MESH_IN_FLIGHT: usize = 32;
+
+struct MeshSlot {
+    shared: Arc<Shared>,
+}
+
+impl Drop for MeshSlot {
+    fn drop(&mut self) {
+        self.shared
+            .mesh_slots
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct FleetMesh {
+    live: Arc<super::LiveConfig>,
+    mesh: Arc<super::omp_mesh::OmpMesh>,
+    mesh_scope: session::registry::MeshScope,
+    scope: Option<PathBuf>,
+}
+
+fn resolve_fleet_mesh(
+    connection: &Connection,
+    fleet: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<FleetMesh, (&'static str, String)> {
+    let (live, mesh) = connection.shared.snapshot();
+    let mesh_scope = match fleet {
+        None => session::registry::MeshScope::Workspace,
+        Some(name) => match live.fleet_mesh.get(name) {
+            None => {
+                return Err((
+                    "unknown_fleet",
+                    "no configured fleet matches this name".to_owned(),
+                ));
+            }
+            Some(None) => {
+                return Err((
+                    "mesh_forbidden",
+                    "mesh tools are unavailable on this fleet".to_owned(),
+                ));
+            }
+            Some(Some(_)) if cwd.is_none() => {
+                return Err((
+                    "invalid_workspace",
+                    "the workspace must be an existing directory named by an absolute path"
+                        .to_owned(),
+                ));
+            }
+            Some(Some(mode)) => *mode,
+        },
+    };
+    let Some(mesh) = mesh else {
+        return Err(("mesh_disabled", "OMP mesh backend is disabled".to_owned()));
+    };
+    let scope = match cwd {
+        None => None,
+        Some(text) => match canonical_workspace(Path::new(text)) {
+            Ok(path) => Some(path),
+            Err(_) => {
+                return Err((
+                    "invalid_workspace",
+                    "the workspace must be an existing directory named by an absolute path"
+                        .to_owned(),
+                ));
+            }
+        },
+    };
+    Ok(FleetMesh {
+        live,
+        mesh,
+        mesh_scope,
+        scope,
+    })
 }
 
 fn invalid_workspace(id: u64) -> String {

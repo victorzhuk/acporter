@@ -1484,8 +1484,9 @@ fn the_read_only_table_qualifies_only_its_rows() {
         max_rounds: None,
         window_secs: None,
     };
-    assert!(!read_only.binding_is_qualified(&binding));
-    assert!(!read_only.eligible());
+    let registry = packaged();
+    assert!(!registry.binding_is_qualified(&read_only, &binding));
+    assert!(!registry.agent_eligible(&read_only));
     let sealed = Agent {
         binds: vec![Binding {
             source: "codex".to_owned(),
@@ -1495,21 +1496,21 @@ fn the_read_only_table_qualifies_only_its_rows() {
         }],
         ..read_only.clone()
     };
-    assert!(sealed.binding_is_qualified(&sealed.binds[0]));
-    assert!(sealed.eligible());
+    assert!(registry.binding_is_qualified(&sealed, &sealed.binds[0]));
+    assert!(registry.agent_eligible(&sealed));
 
     let writable = Agent {
         read_only: false,
         ..read_only.clone()
     };
-    assert!(writable.binding_is_qualified(&binding));
-    assert!(writable.eligible());
+    assert!(registry.binding_is_qualified(&writable, &binding));
+    assert!(registry.agent_eligible(&writable));
 
     let disabled = Agent {
         disabled: true,
         ..writable
     };
-    assert!(!disabled.eligible());
+    assert!(!registry.agent_eligible(&disabled));
 }
 
 #[test]
@@ -1562,15 +1563,22 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         max_rounds: None,
         window_secs: None,
     };
-    assert!(read_only.binding_is_qualified(&qualified));
-    assert!(read_only.eligible());
+    let registry = packaged();
+    assert!(registry.binding_is_qualified(&read_only, &qualified));
+    assert!(registry.agent_eligible(&read_only));
 
     let with_body = Binding {
         body: Some("/roles/reviewer.md".to_owned()),
         ..qualified.clone()
     };
-    assert_eq!(read_only.binding_is_qualified(&with_body), allows_body);
-    assert_eq!(read_only.binding_is_qualified(&expanded), allows_body);
+    assert_eq!(
+        registry.binding_is_qualified(&read_only, &with_body),
+        allows_body
+    );
+    assert_eq!(
+        registry.binding_is_qualified(&read_only, &expanded),
+        allows_body
+    );
 
     let with_env = Binding {
         env: Some(BTreeMap::from([(
@@ -1579,13 +1587,13 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         )])),
         ..qualified.clone()
     };
-    assert!(!read_only.binding_is_qualified(&with_env));
+    assert!(!registry.binding_is_qualified(&read_only, &with_env));
     let with_both = Binding {
         body: with_body.body.clone(),
         env: with_env.env.clone(),
         ..qualified.clone()
     };
-    assert!(!read_only.binding_is_qualified(&with_both));
+    assert!(!registry.binding_is_qualified(&read_only, &with_both));
     let with_collab = Binding {
         set: vec![
             Selection {
@@ -1599,25 +1607,25 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         ],
         ..qualified.clone()
     };
-    assert!(!read_only.binding_is_qualified(&with_collab));
+    assert!(!registry.binding_is_qualified(&read_only, &with_collab));
     let with_collab_and_body = Binding {
         body: Some("/roles/reviewer.md".to_owned()),
         ..with_collab.clone()
     };
-    assert!(!read_only.binding_is_qualified(&with_collab_and_body));
+    assert!(!registry.binding_is_qualified(&read_only, &with_collab_and_body));
 
     let empty_env = Binding {
         env: Some(BTreeMap::new()),
         ..qualified.clone()
     };
-    assert!(read_only.binding_is_qualified(&empty_env));
+    assert!(registry.binding_is_qualified(&read_only, &empty_env));
     let empty_env_with_body = Binding {
         env: Some(BTreeMap::new()),
         body: Some("/roles/reviewer.md".to_owned()),
         ..qualified.clone()
     };
     assert_eq!(
-        read_only.binding_is_qualified(&empty_env_with_body),
+        registry.binding_is_qualified(&read_only, &empty_env_with_body),
         allows_body
     );
 
@@ -1626,27 +1634,27 @@ fn a_read_only_binding_with_a_body_or_env_is_not_qualified() {
         body: Some("/roles/reviewer.md".to_owned()),
         ..qualified.clone()
     };
-    assert!(!read_only.binding_is_qualified(&peer_with_body));
+    assert!(!registry.binding_is_qualified(&read_only, &peer_with_body));
 
     let writable = Agent {
         read_only: false,
         ..read_only.clone()
     };
-    assert!(writable.binding_is_qualified(&with_body));
-    assert!(writable.binding_is_qualified(&with_env));
-    assert!(writable.binding_is_qualified(&with_collab));
+    assert!(registry.binding_is_qualified(&writable, &with_body));
+    assert!(registry.binding_is_qualified(&writable, &with_env));
+    assert!(registry.binding_is_qualified(&writable, &with_collab));
 
     for bad in [with_env, with_collab] {
         let changed = Agent {
             binds: vec![bad.clone()],
             ..read_only.clone()
         };
-        assert!(!changed.eligible());
+        assert!(!registry.agent_eligible(&changed));
         let mixed = Agent {
             binds: vec![bad, qualified.clone()],
             ..read_only.clone()
         };
-        assert!(mixed.eligible());
+        assert!(registry.agent_eligible(&mixed));
     }
 }
 
@@ -1698,7 +1706,7 @@ set = [{ id = "autonomy_level", value = "auto-medium" }]
         agent.binds[0].set[0].pick,
         Pick::Value("auto-medium".into())
     );
-    assert!(!agent.eligible());
+    assert!(!registry.agent_eligible(agent));
 
     let (_, registry) = user(
         r#"[sources.codex]
@@ -1718,8 +1726,8 @@ set = [{ id = "mode", name = "Read-only" }]
     );
     let agent = registry.agent("z-review-general").unwrap();
     assert!(agent.read_only);
-    assert!(agent.binding_is_qualified(&agent.binds[0]));
-    assert!(agent.eligible());
+    assert!(registry.binding_is_qualified(agent, &agent.binds[0]));
+    assert!(registry.agent_eligible(agent));
 
     let (_, registry) = user(
         r#"[sources.codex]
@@ -1745,8 +1753,8 @@ body = "/roles/z-review-arch.md"
     );
     let arch = registry.agent("z-review-arch").unwrap();
     assert!(arch.read_only);
-    assert!(arch.binding_is_qualified(&arch.binds[0]));
-    assert!(arch.eligible());
+    assert!(registry.binding_is_qualified(arch, &arch.binds[0]));
+    assert!(registry.agent_eligible(arch));
 }
 
 #[test]

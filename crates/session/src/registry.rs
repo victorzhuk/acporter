@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{CStr, CString, OsString},
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{self, Read},
+    os::unix::ffi::OsStrExt,
+    os::unix::io::{FromRawFd, RawFd},
     path::{Path, PathBuf},
 };
 
@@ -55,6 +57,8 @@ const FLEET_NAME_SHAPE: &str =
     "1 to 64 characters of lowercase letters, digits or `-` that starts with a letter";
 const FLEET_DESCRIPTION_SHAPE: &str = "1 to 1024 characters";
 const FLEET_LIST_SHAPE: &str = "an array of at most 128 unique names";
+const INERT_MESH_SCOPE_SHAPE: &str = "empty when mesh is false";
+const MAX_CONFIG_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOnlyRule {
@@ -85,6 +89,9 @@ pub struct RegistryLimits {
     pub review_idle_ttl_secs: Option<u64>,
     pub turn_timeout_secs: Option<u64>,
     pub start_timeout_secs: Option<u64>,
+    /// Registry cap for a prompt, up to 64 MiB. The IPC transport still caps
+    /// one frame at 1 MiB (`ipc::MAX_FRAME`), so larger prompts cannot cross
+    /// the socket in a single frame.
     pub max_prompt_bytes: Option<usize>,
 }
 
@@ -227,7 +234,7 @@ pub struct Agent {
 impl Agent {
     /// A writable agent accepts every binding; a read-only agent accepts
     /// only a qualified bundle.
-    pub fn binding_is_qualified(&self, binding: &Binding) -> bool {
+    pub(crate) fn binding_is_qualified(&self, binding: &Binding) -> bool {
         !self.read_only
             || (binding.env.as_ref().is_none_or(BTreeMap::is_empty)
                 && selection_ids_distinct(&binding.set)
@@ -238,13 +245,21 @@ impl Agent {
     }
 
     /// Enabled with at least one qualified binding.
-    pub fn eligible(&self) -> bool {
+    pub(crate) fn eligible(&self) -> bool {
         !self.disabled
             && self
                 .binds
                 .iter()
                 .any(|binding| self.binding_is_qualified(binding))
     }
+}
+
+/// How a fleet filters OMP mesh peer workspaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeshScope {
+    #[default]
+    Workspace,
+    Subtree,
 }
 
 /// One `[fleets.<name>]` scope over the catalog: an absent list admits
@@ -254,6 +269,8 @@ pub struct Fleet {
     pub description: Option<String>,
     pub agents: Option<Vec<String>>,
     pub sources: Option<Vec<String>>,
+    pub mesh: bool,
+    pub mesh_scope: MeshScope,
 }
 
 impl Fleet {
@@ -262,6 +279,8 @@ impl Fleet {
         description: None,
         agents: None,
         sources: None,
+        mesh: false,
+        mesh_scope: MeshScope::Workspace,
     };
 
     /// Whether the fleet admits this agent.
@@ -277,6 +296,53 @@ impl Fleet {
             .as_ref()
             .is_none_or(|list| list.iter().any(|source| source.as_str() == name))
     }
+
+    /// Whether the fleet enables OMP mesh peer access.
+    pub fn allows_mesh(&self) -> bool {
+        self.mesh
+    }
+
+    /// Workspace matching mode for OMP mesh operations on this fleet.
+    pub fn mesh_scope(&self) -> MeshScope {
+        self.mesh_scope
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FleetPatch {
+    description: Option<String>,
+    agents: Option<Vec<String>>,
+    sources: Option<Vec<String>>,
+    mesh: Option<bool>,
+    mesh_scope: Option<MeshScope>,
+}
+
+impl FleetPatch {
+    fn apply(self, fleet: &mut Fleet) {
+        if let Some(description) = self.description {
+            fleet.description = Some(description);
+        }
+        if let Some(agents) = self.agents {
+            fleet.agents = Some(agents);
+        }
+        if let Some(sources) = self.sources {
+            fleet.sources = Some(sources);
+        }
+        if let Some(mesh) = self.mesh {
+            fleet.mesh = mesh;
+        }
+        if let Some(mesh_scope) = self.mesh_scope {
+            fleet.mesh_scope = mesh_scope;
+        }
+    }
+}
+
+struct StagedFleet {
+    file: PathBuf,
+    agents_file: Option<PathBuf>,
+    sources_file: Option<PathBuf>,
+    mesh_scope_file: Option<PathBuf>,
+    fleet: Fleet,
 }
 
 /// A source and control bundle proven to enforce a read-only workspace mount.
@@ -377,6 +443,31 @@ impl Default for Telemetry {
             endpoint: None,
             interval_secs: 60,
             detectors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct TelemetryPatch {
+    export: Option<Export>,
+    endpoint: Option<String>,
+    interval_secs: Option<u64>,
+    detectors: Option<Vec<Detector>>,
+}
+
+impl TelemetryPatch {
+    fn apply(self, telemetry: &mut Telemetry) {
+        if let Some(export) = self.export {
+            telemetry.export = export;
+        }
+        if let Some(endpoint) = self.endpoint {
+            telemetry.endpoint = Some(endpoint);
+        }
+        if let Some(interval_secs) = self.interval_secs {
+            telemetry.interval_secs = interval_secs;
+        }
+        if let Some(detectors) = self.detectors {
+            telemetry.detectors = detectors;
         }
     }
 }
@@ -521,21 +612,11 @@ impl Registry {
         let mut backends = BackendsConfig::default();
         let mut staged_agents: Vec<(PathBuf, Agent)> = Vec::new();
         let mut seen_agents: BTreeSet<String> = BTreeSet::new();
-        let mut staged_fleets: BTreeMap<String, (PathBuf, Fleet)> = BTreeMap::new();
+        let mut staged_fleets: BTreeMap<String, StagedFleet> = BTreeMap::new();
 
-        let mut files = Vec::new();
-        if let Some(real) = trust(path, owner)? {
-            files.push(real);
-        }
-        if let Some(dir) = drop_in_dir {
-            files.extend(trusted_drop_ins(dir, owner)?);
-        }
-
-        for file in files {
-            let text = fs::read_to_string(&file).map_err(|source| RegistryError::Io {
-                path: file.clone(),
-                source,
-            })?;
+        let mut apply_file = |trusted: TrustedFile| -> Result<(), RegistryError> {
+            let text = read_config(trusted.file, &trusted.path)?;
+            let file = trusted.path;
             let doc = parse_doc(&text, &file)?;
             for (name, patch) in doc.sources {
                 match patch {
@@ -548,7 +629,7 @@ impl Registry {
                 }
             }
             if let Some(parsed_telemetry) = doc.telemetry {
-                telemetry = parsed_telemetry;
+                parsed_telemetry.apply(&mut telemetry);
             }
             if let Some(parsed_limits) = doc.limits {
                 limits.merge(parsed_limits);
@@ -584,15 +665,52 @@ impl Registry {
                 }
                 staged_agents.push((file.clone(), agent));
             }
-            for (name, fleet) in doc.fleets {
+            for (name, patch) in doc.fleets {
                 if !staged_fleets.contains_key(&name) && staged_fleets.len() >= FLEET_CAP {
                     return Err(RegistryError::Invalid {
                         path: file.clone(),
                         reason: invalid_shape("`fleets`", FLEET_TABLE_SHAPE),
                     });
                 }
-                staged_fleets.insert(name, (file.clone(), fleet));
+                let agents_set = patch.agents.is_some();
+                let sources_set = patch.sources.is_some();
+                let scope_set = patch.mesh_scope.is_some();
+                let entry = staged_fleets.entry(name).or_insert_with(|| StagedFleet {
+                    file: file.clone(),
+                    agents_file: None,
+                    sources_file: None,
+                    mesh_scope_file: None,
+                    fleet: Fleet::DEFAULT,
+                });
+                entry.file = file.clone();
+                if agents_set {
+                    entry.agents_file = Some(file.clone());
+                }
+                if sources_set {
+                    entry.sources_file = Some(file.clone());
+                }
+                if scope_set {
+                    entry.mesh_scope_file = Some(file.clone());
+                }
+                patch.apply(&mut entry.fleet);
             }
+            Ok(())
+        };
+        if let Some(real) = trust(path, owner)? {
+            apply_file(real)?;
+        }
+        if let Some(dir) = drop_in_dir {
+            trusted_drop_ins(dir, owner, apply_file)?;
+        }
+
+        for (name, staged) in &staged_fleets {
+            let scope_file = staged.mesh_scope_file.as_deref();
+            validate_fleet_mesh_scope(
+                name,
+                &staged.fleet,
+                scope_file.unwrap_or(&staged.file),
+                scope_file.is_some(),
+            )?;
         }
 
         let mut agents = BTreeMap::new();
@@ -626,11 +744,20 @@ impl Registry {
         }
 
         let mut fleets = BTreeMap::new();
-        for (name, (file, fleet)) in staged_fleets {
+        for (name, staged) in staged_fleets {
+            let StagedFleet {
+                file,
+                agents_file,
+                sources_file,
+                fleet,
+                ..
+            } = staged;
+            let agents_file = agents_file.unwrap_or_else(|| file.clone());
+            let sources_file = sources_file.unwrap_or_else(|| file.clone());
             for agent_name in fleet.agents.iter().flatten() {
                 if !agents.contains_key(agent_name) {
                     return Err(RegistryError::Invalid {
-                        path: file.clone(),
+                        path: agents_file.clone(),
                         reason: Invalid::Member {
                             fleet: name.clone(),
                             kind: "agent",
@@ -642,7 +769,7 @@ impl Registry {
             for source_name in fleet.sources.iter().flatten() {
                 if !sources.contains_key(source_name) {
                     return Err(RegistryError::Invalid {
-                        path: file.clone(),
+                        path: sources_file.clone(),
                         reason: Invalid::Member {
                             fleet: name.clone(),
                             kind: "source",
@@ -777,6 +904,13 @@ impl Registry {
 
     /// Enabled with at least one binding qualified under this registry.
     pub fn agent_eligible(&self, agent: &Agent) -> bool {
+        if !self
+            .sources
+            .values()
+            .any(|source| source.read_only.is_some())
+        {
+            return agent.eligible();
+        }
         !agent.disabled
             && agent
                 .binds
@@ -807,12 +941,39 @@ fn packaged_profile(name: &str, text: &str) -> Result<BTreeMap<String, Source>, 
     debug_assert!(doc.telemetry.is_none(), "a packaged profile sets telemetry");
     if doc.backends.is_some() {
         return Err(RegistryError::Invalid {
-            path,
+            path: path.clone(),
             reason: Invalid::Shape {
                 subject: "`backends`".to_owned(),
                 expected: "absent, because packaged profiles do not configure backends",
             },
         });
+    }
+    for (subject, present, expected) in [
+        (
+            "`limits`",
+            doc.limits.is_some(),
+            "absent, because packaged profiles do not configure limits",
+        ),
+        (
+            "`budgets`",
+            doc.budgets.is_some(),
+            "absent, because packaged profiles do not configure budgets",
+        ),
+        (
+            "`controllers`",
+            doc.controllers.is_some(),
+            "absent, because packaged profiles do not configure controllers",
+        ),
+    ] {
+        if present {
+            return Err(RegistryError::Invalid {
+                path: path.clone(),
+                reason: Invalid::Shape {
+                    subject: subject.to_owned(),
+                    expected,
+                },
+            });
+        }
     }
     if !doc.fleets.is_empty() {
         return Err(RegistryError::Invalid {
@@ -848,9 +1009,9 @@ enum SourcePatch {
 
 struct ParsedDoc {
     sources: BTreeMap<String, SourcePatch>,
-    telemetry: Option<Telemetry>,
+    telemetry: Option<TelemetryPatch>,
     agents: Vec<Agent>,
-    fleets: BTreeMap<String, Fleet>,
+    fleets: BTreeMap<String, FleetPatch>,
     limits: Option<RegistryLimits>,
     budgets: Option<RegistryBudgets>,
     controllers: Option<ControllerConfig>,
@@ -876,7 +1037,22 @@ fn parse(text: &str, path: &Path) -> Result<Parsed, RegistryError> {
             SourcePatch::Disabled => None,
         })
         .collect();
-    Ok((sources, doc.telemetry, doc.agents, doc.fleets))
+    let telemetry = doc.telemetry.map(|patch| {
+        let mut telemetry = Telemetry::default();
+        patch.apply(&mut telemetry);
+        telemetry
+    });
+    let mut fleets = BTreeMap::new();
+    for (name, patch) in doc.fleets {
+        let scope_set = patch.mesh_scope.is_some();
+        let mut fleet = Fleet::DEFAULT;
+        patch.apply(&mut fleet);
+        if scope_set {
+            validate_fleet_mesh_scope(&name, &fleet, path, true)?;
+        }
+        fleets.insert(name, fleet);
+    }
+    Ok((sources, telemetry, doc.agents, fleets))
 }
 
 fn parse_doc(text: &str, path: &Path) -> Result<ParsedDoc, RegistryError> {
@@ -1077,9 +1253,13 @@ fn omp_mesh_table(table: &toml::Table) -> Result<OmpMeshPatch, Invalid> {
 }
 
 fn positive_usize(value: &toml::Value, subject: &str, max: usize) -> Result<usize, Invalid> {
-    match value.as_integer() {
-        Some(n) if n >= 1 && (n as usize) <= max => Ok(n as usize),
-        _ => Err(invalid_shape(subject, "a positive integer within bounds")),
+    match value
+        .as_integer()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=max).contains(n))
+    {
+        Some(n) => Ok(n),
+        None => Err(invalid_shape(subject, "a positive integer within bounds")),
     }
 }
 
@@ -1227,7 +1407,7 @@ fn controllers_table(table: &toml::Table) -> Result<ControllerConfig, Invalid> {
     Ok(cfg)
 }
 
-fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, Fleet>, Invalid> {
+fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, FleetPatch>, Invalid> {
     if entries.len() > FLEET_CAP {
         return Err(invalid_shape("`fleets`", FLEET_TABLE_SHAPE));
     }
@@ -1245,16 +1425,14 @@ fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, Fleet>, Invali
                 "absent, because `default` is the built-in fleet",
             ));
         }
-        let mut description = None;
-        let mut agents = None;
-        let mut sources = None;
+        let mut patch = FleetPatch::default();
         for (key, value) in table {
             match key.as_str() {
                 "description" => match value.as_str() {
                     Some(text)
                         if !text.is_empty() && text.chars().count() <= FLEET_DESCRIPTION_CAP =>
                     {
-                        description = Some(text.to_owned());
+                        patch.description = Some(text.to_owned());
                     }
                     _ => {
                         return Err(invalid_shape(
@@ -1284,11 +1462,27 @@ fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, Fleet>, Invali
                         _ => return Err(fleet_list_shape(name, key)),
                     };
                     if key == "agents" {
-                        agents = Some(list);
+                        patch.agents = Some(list);
                     } else {
-                        sources = Some(list);
+                        patch.sources = Some(list);
                     }
                 }
+                "mesh" => match value.as_bool() {
+                    Some(flag) => patch.mesh = Some(flag),
+                    None => {
+                        return Err(invalid_shape(&format!("`fleets.{name}.mesh`"), "a boolean"));
+                    }
+                },
+                "mesh_scope" => match value.as_str() {
+                    Some("workspace") => patch.mesh_scope = Some(MeshScope::Workspace),
+                    Some("subtree") => patch.mesh_scope = Some(MeshScope::Subtree),
+                    _ => {
+                        return Err(invalid_shape(
+                            &format!("`fleets.{name}.mesh_scope`"),
+                            "\"workspace\" or \"subtree\"",
+                        ));
+                    }
+                },
                 _ => {
                     return Err(Invalid::Setting {
                         key: format!("fleets.{name}.{key}"),
@@ -1296,16 +1490,24 @@ fn fleets_table(entries: &toml::Table) -> Result<BTreeMap<String, Fleet>, Invali
                 }
             }
         }
-        fleets.insert(
-            name.clone(),
-            Fleet {
-                description,
-                agents,
-                sources,
-            },
-        );
+        fleets.insert(name.clone(), patch);
     }
     Ok(fleets)
+}
+
+fn validate_fleet_mesh_scope(
+    name: &str,
+    fleet: &Fleet,
+    file: &Path,
+    mesh_scope_present: bool,
+) -> Result<(), RegistryError> {
+    if mesh_scope_present && !fleet.mesh {
+        return Err(RegistryError::Invalid {
+            path: file.to_path_buf(),
+            reason: invalid_shape(&format!("fleets.{name}.mesh_scope"), INERT_MESH_SCOPE_SHAPE),
+        });
+    }
+    Ok(())
 }
 
 fn fleet_list_shape(name: &str, key: &str) -> Invalid {
@@ -1338,7 +1540,7 @@ const DETECTOR_NAME_SHAPE: &str = "1 to 32 characters of lowercase letters, digi
 const DETECTOR_ARGV_SHAPE: &str =
     "an array of 1 to 16 strings without NUL that starts with an absolute path";
 
-fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
+fn telemetry_table(table: &toml::Table) -> Result<TelemetryPatch, Invalid> {
     for key in table.keys() {
         if !matches!(
             key.as_str(),
@@ -1349,9 +1551,9 @@ fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
             });
         }
     }
-    let mut telemetry = Telemetry::default();
+    let mut telemetry = TelemetryPatch::default();
     if let Some(value) = table.get("export") {
-        telemetry.export = match value.as_str() {
+        telemetry.export = Some(match value.as_str() {
             Some("noop") => Export::Noop,
             Some("otlp") => Export::Otlp,
             _ => {
@@ -1360,21 +1562,21 @@ fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
                     expected: EXPORT_SHAPE,
                 });
             }
-        };
+        });
     }
     if let Some(value) = table.get("endpoint") {
-        telemetry.endpoint = match value.as_str() {
-            Some(url) if valid_endpoint(url) => Some(url.to_owned()),
+        telemetry.endpoint = Some(match value.as_str() {
+            Some(url) if valid_endpoint(url) => url.to_owned(),
             _ => {
                 return Err(Invalid::Shape {
                     subject: "`telemetry.endpoint`".to_owned(),
                     expected: ENDPOINT_SHAPE,
                 });
             }
-        };
+        });
     }
     if let Some(value) = table.get("interval_secs") {
-        telemetry.interval_secs = match value.as_integer() {
+        telemetry.interval_secs = Some(match value.as_integer() {
             Some(secs) if (1..=3600).contains(&secs) => secs as u64,
             _ => {
                 return Err(Invalid::Shape {
@@ -1382,10 +1584,10 @@ fn telemetry_table(table: &toml::Table) -> Result<Telemetry, Invalid> {
                     expected: INTERVAL_SHAPE,
                 });
             }
-        };
+        });
     }
     if let Some(value) = table.get("detector") {
-        telemetry.detectors = detectors(value)?;
+        telemetry.detectors = Some(detectors(value)?);
     }
     Ok(telemetry)
 }
@@ -2045,115 +2247,274 @@ fn reserved_env(name: &str, source: &Source) -> bool {
         || source.state_env.as_deref() == Some(name)
 }
 
-fn trust(path: &Path, owner: u32) -> Result<Option<PathBuf>, RegistryError> {
-    let io = |source| RegistryError::Io {
+struct TrustedFile {
+    path: PathBuf,
+    file: fs::File,
+}
+
+struct Descriptor(RawFd);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // The descriptor comes straight from a successful open and is owned here alone.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+// Linux libc exposes the thread-local errno through this symbol.
+unsafe extern "C" {
+    fn __errno_location() -> *mut libc::c_int;
+}
+
+fn stat_of(fd: RawFd) -> Option<libc::stat> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // The caller owns the live descriptor from a successful open.
+    let filled = unsafe { libc::fstat(fd, &mut stat) };
+    (filled == 0).then_some(stat)
+}
+
+fn untrusted(path: &Path, reason: Untrusted) -> RegistryError {
+    RegistryError::Untrusted {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString, RegistryError> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| RegistryError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"),
+    })
+}
+
+fn read_config(mut file: fs::File, path: &Path) -> Result<String, RegistryError> {
+    let io_error = |source| RegistryError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                if bytes.len() + count > MAX_CONFIG_BYTES {
+                    return Err(io_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("registry file exceeds {MAX_CONFIG_BYTES} bytes"),
+                    )));
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "registry file is not UTF-8",
+        ))
+    })
+}
+
+fn open_trusted_leaf(
+    parent_fd: RawFd,
+    leaf: &CString,
+    path: &Path,
+    owner: u32,
+) -> Result<fs::File, RegistryError> {
+    // The nonblocking open keeps a FIFO from parking the caller; the type
+    // check below refuses it either way.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(untrusted(path, Untrusted::NotRegular));
+        }
+        return Err(RegistryError::Io {
+            path: path.to_path_buf(),
+            source: error,
+        });
+    }
+    let guard = Descriptor(fd);
+    let Some(meta) = stat_of(fd) else {
+        return Err(RegistryError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::last_os_error(),
+        });
+    };
+    if meta.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(untrusted(path, Untrusted::NotRegular));
+    }
+    if meta.st_uid != owner {
+        return Err(untrusted(path, Untrusted::Owner));
+    }
+    if meta.st_mode & 0o022 != 0 {
+        return Err(untrusted(path, Untrusted::Writable));
+    }
+    // One handover: `File` adopts the descriptor and the guard is disarmed.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    std::mem::forget(guard);
+    Ok(file)
+}
+
+fn trust(path: &Path, owner: u32) -> Result<Option<TrustedFile>, RegistryError> {
+    let io_error = |source| RegistryError::Io {
         path: path.to_path_buf(),
         source,
     };
     match fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io(error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(error)),
     }
-    let real = fs::canonicalize(path).map_err(io)?;
-    let file = fs::metadata(&real).map_err(io)?;
-    if !file.is_file() {
-        return Err(RegistryError::Untrusted {
-            path: real.clone(),
-            reason: Untrusted::NotRegular,
+    let real = fs::canonicalize(path).map_err(io_error)?;
+    let (Some(parent_path), Some(leaf)) = (real.parent(), real.file_name()) else {
+        return Err(untrusted(&real, Untrusted::NotRegular));
+    };
+    let parent_name = c_path(parent_path)?;
+    let parent_name_ptr = parent_name.as_ptr();
+    let parent_fd = unsafe {
+        libc::open(
+            parent_name_ptr,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if parent_fd < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(untrusted(&real, Untrusted::NotRegular));
+        }
+        return Err(RegistryError::Io {
+            path: path.to_path_buf(),
+            source: error,
         });
     }
-    let parent = fs::metadata(real.parent().unwrap_or(Path::new("/"))).map_err(io)?;
-    for metadata in [&file, &parent] {
-        let reason = if metadata.uid() != owner {
-            Untrusted::Owner
-        } else if metadata.permissions().mode() & 0o022 != 0 {
-            Untrusted::Writable
-        } else {
-            continue;
-        };
-        return Err(RegistryError::Untrusted {
-            path: real.clone(),
-            reason,
+    let parent = Descriptor(parent_fd);
+    let Some(parent_stat) = stat_of(parent.0) else {
+        return Err(RegistryError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::last_os_error(),
         });
+    };
+    if parent_stat.st_uid != owner {
+        return Err(untrusted(&real, Untrusted::Owner));
     }
-    Ok(Some(real))
+    if parent_stat.st_mode & 0o022 != 0 {
+        return Err(untrusted(&real, Untrusted::Writable));
+    }
+    let leaf = c_path(Path::new(leaf))?;
+    let file = open_trusted_leaf(parent_fd, &leaf, &real, owner)?;
+    Ok(Some(TrustedFile { path: real, file }))
 }
 
-fn trusted_drop_ins(dir: &Path, owner: u32) -> Result<Vec<PathBuf>, RegistryError> {
-    let io = |path: &Path, source| RegistryError::Io {
+fn trusted_drop_ins(
+    dir: &Path,
+    owner: u32,
+    mut visit: impl FnMut(TrustedFile) -> Result<(), RegistryError>,
+) -> Result<(), RegistryError> {
+    let io_error = |path: &Path, source| RegistryError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let dir_meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io(dir, error)),
+    let dir_name = c_path(dir)?;
+    let dir_fd = unsafe {
+        libc::open(
+            dir_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(RegistryError::Untrusted {
-            path: dir.to_path_buf(),
-            reason: Untrusted::NotRegular,
-        });
+    if dir_fd < 0 {
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(()),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                return Err(untrusted(dir, Untrusted::NotRegular));
+            }
+            _ => return Err(io_error(dir, error)),
+        }
     }
-    if dir_meta.uid() != owner {
-        return Err(RegistryError::Untrusted {
-            path: dir.to_path_buf(),
-            reason: Untrusted::Owner,
-        });
+    let dir_fd = Descriptor(dir_fd);
+    let Some(dir_stat) = stat_of(dir_fd.0) else {
+        return Err(io_error(dir, io::Error::last_os_error()));
+    };
+    if dir_stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(untrusted(dir, Untrusted::NotRegular));
     }
-    if dir_meta.permissions().mode() & 0o022 != 0 {
-        return Err(RegistryError::Untrusted {
-            path: dir.to_path_buf(),
-            reason: Untrusted::Writable,
-        });
+    if dir_stat.st_uid != owner {
+        return Err(untrusted(dir, Untrusted::Owner));
     }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| io(dir, e))? {
-        let entry = entry.map_err(|e| io(dir, e))?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+    if dir_stat.st_mode & 0o022 != 0 {
+        return Err(untrusted(dir, Untrusted::Writable));
+    }
+
+    let dup = unsafe { libc::fcntl(dir_fd.0, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(io_error(dir, io::Error::last_os_error()));
+    }
+    let stream = unsafe { libc::fdopendir(dup) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        // `fdopendir` failed, so `dup` is still ours to close.
+        unsafe { libc::close(dup) };
+        return Err(io_error(dir, error));
+    }
+    let mut names = Vec::new();
+    loop {
+        // POSIX requires clearing errno before `readdir` to detect an error.
+        unsafe { *__errno_location() = 0 };
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().is_some_and(|code| code != 0) {
+                // `closedir` owns `stream` and releases the duplicated descriptor.
+                unsafe { libc::closedir(stream) };
+                return Err(io_error(dir, error));
+            }
+            break;
+        }
+        // `readdir` returns a descriptor-owned entry valid until the next call.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let Ok(name) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with('.') || !name_str.ends_with(".toml") {
+        if name.starts_with('.') || !name.ends_with(".toml") {
             continue;
         }
-        entries.push((name_str.to_owned(), entry.path()));
+        names.push(name.to_owned());
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut paths = Vec::with_capacity(entries.len());
-    for (_, path) in entries {
-        let meta = fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(RegistryError::Untrusted {
-                path,
-                reason: Untrusted::NotRegular,
-            });
-        }
-        if meta.uid() != owner {
-            return Err(RegistryError::Untrusted {
-                path,
-                reason: Untrusted::Owner,
-            });
-        }
-        if meta.permissions().mode() & 0o022 != 0 {
-            return Err(RegistryError::Untrusted {
-                path,
-                reason: Untrusted::Writable,
-            });
-        }
-        paths.push(path);
+    // `closedir` owns `stream` and releases the duplicated descriptor.
+    unsafe { libc::closedir(stream) };
+    names.sort();
+    for name in names {
+        let leaf = c_path(Path::new(&name))?;
+        let path = dir.join(&name);
+        let file = open_trusted_leaf(dir_fd.0, &leaf, &path, owner)?;
+        visit(TrustedFile { path, file })?;
     }
-    Ok(paths)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        path::Path,
+    };
 
     use super::{
-        FLEET_DESCRIPTION_SHAPE, FLEET_LIST_SHAPE, FLEET_NAME_SHAPE, FLEET_TABLE_SHAPE, Fleet,
-        Invalid, RegistryError, line_column, packaged, packaged_profile, parse, valid_fleet_name,
+        Detector, Export, FLEET_DESCRIPTION_SHAPE, FLEET_LIST_SHAPE, FLEET_NAME_SHAPE,
+        FLEET_TABLE_SHAPE, Fleet, INERT_MESH_SCOPE_SHAPE, Invalid, MAX_CONFIG_BYTES, MeshScope,
+        Registry, RegistryError, Untrusted, line_column, packaged, packaged_profile, parse,
+        valid_fleet_name,
     };
 
     #[test]
@@ -2201,10 +2562,31 @@ mod tests {
                 description: Some("Reviews".to_owned()),
                 agents: Some(vec!["a".to_owned()]),
                 sources: Some(vec!["dsh".to_owned()]),
+                mesh: false,
+                mesh_scope: MeshScope::Workspace,
             })
         );
         let (_, _, _, fleets) = parse("[fleets.review]\n", path).unwrap();
         assert_eq!(fleets.get("review"), Some(&Fleet::DEFAULT));
+        let (_, _, _, fleets) = parse(
+            "[fleets.agy]\nmesh = true\nmesh_scope = \"subtree\"\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            fleets.get("agy"),
+            Some(&Fleet {
+                description: None,
+                agents: None,
+                sources: None,
+                mesh: true,
+                mesh_scope: MeshScope::Subtree,
+            })
+        );
+        assert!(fleets.get("agy").unwrap().allows_mesh());
+        assert_eq!(fleets.get("agy").unwrap().mesh_scope(), MeshScope::Subtree);
+        assert!(!Fleet::DEFAULT.allows_mesh());
+        assert_eq!(Fleet::DEFAULT.mesh_scope(), MeshScope::Workspace);
         let (_, _, _, fleets) = parse(
             "[fleets.review]\ndescription = \"alpha\\nbeta gamma\"\n",
             path,
@@ -2279,6 +2661,16 @@ mod tests {
             "`fleets.review.agents`",
             FLEET_LIST_SHAPE,
         );
+        shape(
+            "[fleets.review]\nmesh = \"true\"\n".to_owned(),
+            "`fleets.review.mesh`",
+            "a boolean",
+        );
+        shape(
+            "[fleets.review]\nmesh_scope = \"all\"\n".to_owned(),
+            "`fleets.review.mesh_scope`",
+            "\"workspace\" or \"subtree\"",
+        );
         let long_table: String = (0..33)
             .map(|index| format!("[fleets.f{index}]\n"))
             .collect();
@@ -2306,6 +2698,8 @@ mod tests {
             description: None,
             agents: Some(Vec::new()),
             sources: Some(Vec::new()),
+            mesh: false,
+            mesh_scope: MeshScope::Workspace,
         };
         assert!(!none.allows_agent("a"));
         assert!(!none.allows_source("dsh"));
@@ -2313,6 +2707,8 @@ mod tests {
             description: None,
             agents: Some(vec!["a".to_owned()]),
             sources: Some(vec!["dsh".to_owned()]),
+            mesh: true,
+            mesh_scope: MeshScope::Subtree,
         };
         assert!(some.allows_agent("a"));
         assert!(!some.allows_agent("b"));
@@ -2344,5 +2740,378 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn write_private(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn owner_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().uid()
+    }
+
+    #[test]
+    fn drop_in_patches_fleet_and_telemetry_fields() {
+        let dir = private_dir();
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        write_private(
+            &base,
+            r#"[[agent]]
+name = "coder"
+description = "Coder"
+
+[[agent.bind]]
+source = "dsh"
+set = [{ id = "role", value = "coder" }]
+
+[fleets.review]
+description = "Reviews"
+agents = ["coder"]
+sources = ["dsh"]
+
+[telemetry]
+export = "otlp"
+endpoint = "http://127.0.0.1:4318"
+interval_secs = 15
+
+[[telemetry.detector]]
+name = "probe"
+argv = ["/bin/true"]
+"#,
+        );
+        let drop_in = conf_d.join("10-mesh.toml");
+        write_private(
+            &drop_in,
+            "[fleets.review]\nmesh = true\nmesh_scope = \"subtree\"\n\n[telemetry]\ninterval_secs = 30\n",
+        );
+        let registry = Registry::load(&base, owner).unwrap();
+        let fleet = registry.fleet("review").unwrap();
+        assert_eq!(fleet.description.as_deref(), Some("Reviews"));
+        assert_eq!(fleet.agents, Some(vec!["coder".to_owned()]));
+        assert_eq!(fleet.sources, Some(vec!["dsh".to_owned()]));
+        assert!(fleet.allows_mesh());
+        assert_eq!(fleet.mesh_scope(), MeshScope::Subtree);
+        let telemetry = registry.telemetry();
+        assert_eq!(telemetry.export, Export::Otlp);
+        assert_eq!(telemetry.endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+        assert_eq!(telemetry.interval_secs, 30);
+        assert_eq!(
+            telemetry.detectors,
+            vec![Detector {
+                name: "probe".to_owned(),
+                argv: vec!["/bin/true".to_owned()],
+            }]
+        );
+    }
+
+    #[test]
+    fn drop_in_rejects_invalid_override_with_file_and_key() {
+        let dir = private_dir();
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        write_private(&base, "");
+        let drop_in = conf_d.join("10-bad.toml");
+        write_private(&drop_in, "[fleets.review]\nmesh = \"yes\"\n");
+        let error = Registry::load(&base, owner).unwrap_err();
+        match error {
+            RegistryError::Invalid { path, reason } => {
+                assert_eq!(path, drop_in);
+                assert!(
+                    matches!(
+                        &reason,
+                        Invalid::Shape { subject, expected }
+                            if subject == "`fleets.review.mesh`" && *expected == "a boolean"
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other}"),
+        }
+        write_private(&drop_in, "[telemetry]\nexport = \"stdout\"\n");
+        let error = Registry::load(&base, owner).unwrap_err();
+        match error {
+            RegistryError::Invalid { path, reason } => {
+                assert_eq!(path, drop_in);
+                assert!(
+                    matches!(
+                        &reason,
+                        Invalid::Shape { subject, .. } if subject == "`telemetry.export`"
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn invalid_fleet_member_names_the_list_defining_file() {
+        let dir = private_dir();
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        let patch = conf_d.join("20-description.toml");
+        write_private(
+            &patch,
+            "[fleets.review]\ndescription = \"Reviews\"\nmesh = true\n",
+        );
+        for (field, expected_kind) in [("agents", "agent"), ("sources", "source")] {
+            write_private(&base, &format!("[fleets.review]\n{field} = [\"ghost\"]\n"));
+            let error = Registry::load(&base, owner).unwrap_err();
+            match error {
+                RegistryError::Invalid { path, reason } => {
+                    assert_eq!(path, base);
+                    match reason {
+                        Invalid::Member { fleet, kind, name } => {
+                            assert_eq!(fleet, "review");
+                            assert_eq!(kind, expected_kind);
+                            assert_eq!(name, "ghost");
+                        }
+                        other => panic!("{other}"),
+                    }
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn inert_mesh_scope_is_rejected() {
+        let path = Path::new("synthetic");
+        for text in [
+            "[fleets.review]\nmesh_scope = \"subtree\"\n",
+            "[fleets.review]\nmesh = false\nmesh_scope = \"workspace\"\n",
+        ] {
+            let error = parse(text, path).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    RegistryError::Invalid {
+                        reason: Invalid::Shape { subject, expected },
+                        ..
+                    } if subject == "fleets.review.mesh_scope"
+                        && *expected == INERT_MESH_SCOPE_SHAPE
+                ),
+                "{error}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "synthetic: fleets.review.mesh_scope must be empty when mesh is false"
+            );
+        }
+        let dir = private_dir();
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        write_private(
+            &base,
+            "[fleets.review]\nmesh = true\nmesh_scope = \"subtree\"\n",
+        );
+        let drop_in = conf_d.join("10-off.toml");
+        write_private(&drop_in, "[fleets.review]\nmesh = false\n");
+        let error = Registry::load(&base, owner).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Invalid {
+                    reason: Invalid::Shape { subject, expected },
+                    ..
+                } if subject == "fleets.review.mesh_scope"
+                    && *expected == INERT_MESH_SCOPE_SHAPE
+            ),
+            "{error}"
+        );
+        write_private(&base, "");
+        write_private(&drop_in, "[fleets.review]\nmesh_scope = \"subtree\"\n");
+        let error = Registry::load(&base, owner).unwrap_err();
+        match error {
+            RegistryError::Invalid { path, reason } => {
+                assert_eq!(path, drop_in);
+                assert!(
+                    matches!(
+                        &reason,
+                        Invalid::Shape { subject, expected }
+                            if subject == "fleets.review.mesh_scope"
+                                && *expected == INERT_MESH_SCOPE_SHAPE
+                    ),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn packaged_profiles_refuse_global_tables() {
+        for (text, subject, expected) in [
+            (
+                "[limits]\nmax_sessions = 2\n",
+                "`limits`",
+                "absent, because packaged profiles do not configure limits",
+            ),
+            (
+                "[budgets]\nreview_max_rounds = 2\n",
+                "`budgets`",
+                "absent, because packaged profiles do not configure budgets",
+            ),
+            (
+                "[controllers]\nknown = [\"host\"]\n",
+                "`controllers`",
+                "absent, because packaged profiles do not configure controllers",
+            ),
+        ] {
+            let error = packaged_profile("synthetic", text).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    RegistryError::Invalid {
+                        reason: Invalid::Shape { subject: found, expected: found_expected },
+                        ..
+                    } if found == subject && *found_expected == expected
+                ),
+                "{text}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_usize_converts_without_truncation() {
+        assert_eq!(
+            super::positive_usize(&toml::Value::Integer(7), "`x`", 10).unwrap(),
+            7
+        );
+        for value in [0, -1, 11, i64::MAX] {
+            assert!(
+                super::positive_usize(&toml::Value::Integer(value), "`x`", 10).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_config_and_drop_in_are_rejected() {
+        let dir = private_dir();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        let mut text = String::from("[limits]\nmax_sessions = 2\n#");
+        text.push_str(&"x".repeat(MAX_CONFIG_BYTES));
+        write_private(&base, &text);
+        let error = Registry::load(&base, owner).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("exceeds"), "{error}");
+        write_private(&base, "");
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let drop_in = conf_d.join("10-big.toml");
+        write_private(&drop_in, &text);
+        let error = Registry::load(&base, owner).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Io { path, source }
+                    if path == &drop_in
+                        && source.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn drop_ins_reject_symlinks_and_fifos() {
+        let dir = private_dir();
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        write_private(&base, "");
+        let target = dir.path().join("target.toml");
+        write_private(&target, "");
+        let link = conf_d.join("10-link.toml");
+        symlink(&target, &link).unwrap();
+        let error = Registry::load(&base, owner).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Untrusted { path, reason: Untrusted::NotRegular }
+                    if path == &link
+            ),
+            "{error}"
+        );
+        fs::remove_file(&link).unwrap();
+        let fifo = conf_d.join("10-fifo.toml");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let error = Registry::load(&base, owner).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RegistryError::Untrusted { path, reason: Untrusted::NotRegular }
+                    if path == &fifo
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pinned_descriptors_ignore_post_trust_swaps() {
+        let dir = private_dir();
+        let owner = owner_of(dir.path());
+        let base = dir.path().join("config.toml");
+        let target = dir.path().join("first.toml");
+        write_private(&base, "[limits]\nmax_sessions = 2\n");
+        write_private(&target, "[limits]\nmax_sessions = 3\n");
+        let link = dir.path().join("config-link.toml");
+        symlink(&target, &link).unwrap();
+        let trusted = super::trust(&link, owner).unwrap().unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&base, &link).unwrap();
+        let text = super::read_config(trusted.file, &trusted.path).unwrap();
+        assert!(text.contains("max_sessions = 3"), "{text}");
+
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o700)).unwrap();
+        let drop_in = conf_d.join("10-swap.toml");
+        write_private(&drop_in, "[limits]\nmax_sessions = 4\n");
+        let outside = dir.path().join("outside.toml");
+        write_private(&outside, "[limits]\nmax_sessions = 5\n");
+        let mut visited = 0;
+        super::trusted_drop_ins(&conf_d, owner, |trusted| {
+            visited += 1;
+            fs::remove_file(&drop_in).unwrap();
+            symlink(&outside, &drop_in).unwrap();
+            let text = super::read_config(trusted.file, &trusted.path).unwrap();
+            assert!(text.contains("max_sessions = 4"), "{text}");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, 1);
     }
 }

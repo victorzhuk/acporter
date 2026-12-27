@@ -148,6 +148,10 @@ The table lists configured sources after the agent rows. Qualification does not 
 
 In unscoped and fleet-scoped catalog JSON, each binding includes `body` as the configured path when present and `env` as an ASCII-sorted list of names when present. The list never includes values.
 
+## Prompt limit
+
+`[limits] max_prompt_bytes` accepts 1 to 67,108,864 bytes (64 MiB) in the registry. The IPC transport caps one frame at `ipc::MAX_FRAME` = 1,048,576 bytes (1 MiB), including the JSON envelope overhead. A prompt that does not fit in one frame cannot cross the socket, so the effective wire ceiling is below 1 MiB. The supervisor still checks the configured limit on spawn, send, and Message before turn admission.
+
 ## Fleets
 
 Define fleets in the same trusted user registry as agents. Each fleet sets separate allow-lists for agent names and source names.
@@ -158,8 +162,12 @@ Define fleets in the same trusted user registry as agents. Each fleet sets separ
 | `description` | Optional string of 1 to 1024 Unicode characters. |
 | `agents` | Optional array of at most 128 distinct agent names. Each must name a defined agent. |
 | `sources` | Optional array of at most 128 distinct source names. Each must name a packaged or user-defined source. |
+| `mesh` | Optional boolean (default `false`). When `true`, `[backends.omp-mesh]` is enabled, and the daemon advertises `fleetMesh: true`, allows `mesh_peers` and `mesh_send` on bridges using this fleet. |
+| `mesh_scope` | Optional string: `"workspace"` (default, exact bridge cwd) or `"subtree"` (bridge cwd and child directories). Set it only when the effective `mesh` is `true`; otherwise the daemon rejects the registry with `fleets.<name>.mesh_scope must be empty when mesh is false`. |
 
 Omit a list to allow all registered names of that kind. Set it to `[]` to allow none. For example, `agents = []` permits raw source launches if the source list allows them. With `sources = []`, no raw source or agent binding can launch. The daemon rejects invalid definitions and unknown names at startup.
+
+`conf.d/*.toml` drop-ins merge each `[fleets.<name>]` table key by key over earlier definitions in sorted filename order. A drop-in that sets only `mesh` or `mesh_scope` keeps the fleet's earlier `agents` and `sources` allow-lists. Any drop-in validation error rejects the whole load and names the file and key.
 
 Add this fleet to the `z-architect` example above, then restart the daemon to load the registry changes:
 
@@ -187,7 +195,7 @@ Put `--fleet` before the spawn operands. A repeated flag, a missing value, or a 
 
 A scoped catalog lists permitted sources and enabled, permitted agents with at least one qualified binding to a permitted source. It keeps matching bindings in priority order. Qualification still does not check executable availability.
 
-The built-in `default` fleet permits all registered agents and sources. A spawn or bridge without a fleet flag adds no membership restriction. `acporter agents` without a flag is the full operator inventory, including disabled and unavailable rows. `acporter agents --fleet default` applies the scoped catalog rules instead. Explicit `--fleet` requires a fleet-capable daemon, even for `default`. The client never retries unscoped.
+The built-in `default` fleet permits all registered agents and sources. A spawn or bridge without a fleet flag adds no membership restriction. `acporter agents` without a flag is the full operator inventory, including disabled and unavailable rows. `acporter agents --fleet default` applies the scoped catalog rules instead. With the mesh backend enabled, `default` allows mesh in `workspace` scope, so `--fleet default` has the same mesh scope as omitting `--fleet` while still using the explicit fleet path. Explicit `--fleet` requires a fleet-capable daemon, even for `default`. Fleet-scoped mesh requests additionally require `fleetMesh: true`; an older daemon refuses them before writing a frame and MCP reports `mesh_unavailable`. The client never retries unscoped.
 
 An unpinned spawn skips excluded and non-runnable bindings before starting a worker. A pin never falls through to another binding. Once a worker starts, a failure does not trigger another launch. Fleet membership does not relax read-only requirements or let a nested worker spawn.
 
@@ -211,7 +219,7 @@ Register the host to launch `acporter stdio-bridge --fleet review`. See [Registe
 
 On each `tools/list` request, the bridge asks for that fleet's catalog. The `acp_spawn` description advertises only agents and sources from that catalog. An unknown fleet returns a discovery error with `error.data.code` set to `unknown_fleet`. If the daemon is unreachable or lacks fleet support, discovery lists only the four base tools without catalog entries. The bridge does not cache the fallback, retry unscoped, or let a spawn escape the fleet.
 
-A catalog answer also lists the read-only `acp_agents` tool. It takes no arguments. Its result has `agents` rows with `name`, `description`, `state`, `readOnly`, and `bindings`, plus the permitted `sources`. `state` is `disabled`, `unavailable`, `read-only`, or `enabled`. Without a catalog, the fallback list stays at the four base tools.
+A catalog answer also lists the read-only `acp_agents` tool. It takes no arguments. Its result has `agents` rows with `name`, `description`, `state`, `readOnly`, and `bindings`, plus the permitted `sources`. `state` is `disabled`, `unavailable`, `read-only`, or `enabled`. Without a catalog, the fallback list stays at the four base tools. When the live catalog reports `peerMessaging: true` and the selected fleet permits mesh, the listing also includes `mesh_peers` and `mesh_send` with the current scope. An unscoped bridge can use an older daemon's hello capability if its catalog omits `peerMessaging`. See [OMP mesh peers](mesh-peers.md).
 
 MCP discovery omits both binding keys: it shows neither body paths nor `env` names. `acp_spawn` does not accept `body` or `env` arguments.
 

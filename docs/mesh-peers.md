@@ -34,38 +34,45 @@ acporter config check
 acporter reload
 ```
 
-Restart MCP hosts that cache their tool list after enabling the backend.
+`acporter reload` applies config and drop-in changes to a running daemon. An active bridge reads the catalog again on each `tools/list`, so backend enablement, fleet `mesh`, and `mesh_scope` changes take effect on the same bridge. A host that caches the tool list may need a restart after enabling the backend.
+
+A `[fleets.<name>]` table in `conf.d/*.toml` patches earlier definitions key by key in sorted filename order. A drop-in that sets only `mesh` or `mesh_scope` keeps the fleet's earlier `agents` and `sources` allow-lists. `mesh_scope` requires effective `mesh = true`.
 
 ## CLI commands
 
 ```sh
 acporter peers
 acporter peers --all
+acporter peers --fleet review
 acporter --json peers
 acporter peer-send --wait 0 "$peer" "ping"
+acporter peer-send --fleet review "$peer" "ping"
 acporter --json peer-send --wait 30 "$peer" "report status"
 acporter peer-send --all --wait 120 "$peer" "report status"
 ```
 
-- Without `--all`, commands scope to the current working directory. A missing working directory fails locally before contacting the daemon.
+- Without `--all`, commands scope to the current working directory's exact workspace. `--all` matches every workspace and is mutually exclusive with `--fleet`: combining them exits 2 locally before contacting the daemon. A missing working directory fails locally before contacting the daemon.
+- `--fleet <NAME>` uses the named fleet's `mesh` access and `mesh_scope`. Default `workspace` scope matches the bridge cwd exactly. `subtree` includes child directories and applies only to a named fleet configured for it with `mesh_scope = "subtree"`. With the backend enabled, the built-in `--fleet default` uses `workspace` scope, the same mesh scope as omitting `--fleet`. A fleet without `mesh = true` fails with `mesh_forbidden`. A daemon that does not advertise `fleetMesh: true` fails a fleet-scoped request before writing a frame with `the connected daemon does not support fleet-scoped mesh peer operations`.
 - `--wait` ranges from `0` to `1800` seconds (default `120`). `0` returns right after the delivery receipt.
 - Exit status is `0` for `replied` and `no_reply`, and `1` for `rejected`, `unconfirmed`, and preflight errors.
 - With `--json`, started sends write their outcome JSON to stdout with empty stderr; preflight errors write to stderr with empty stdout.
 
 ## MCP tools
 
-When the daemon advertises `peerMessaging: true`, catalog discovery succeeds, and the bridge runs without `--fleet`, `stdio-bridge` lists two additional tools:
+When catalog discovery succeeds, the bridge reads `peerMessaging` and `meshScope` from the live catalog, not only from hello. An unscoped bridge lists two additional tools when the catalog reports `peerMessaging: true` and hello advertised `peerMessaging: true` or `fleetMesh: true`. A named fleet lists them only when hello advertised `fleetMesh: true`, the fleet catalog reports `mesh: true`, and the catalog reports `peerMessaging: true`. A successful catalog that omits `peerMessaging` uses the legacy unscoped hello fallback only when the bridge has no `--fleet`, hello advertised no `fleetMesh`, and hello advertised `peerMessaging: true`; named fleets never use that fallback.
 
-- `mesh_peers` (read-only): list live peers in the bridge workspace.
-- `mesh_send`: send one message (`peer`, `prompt`, optional `waitSeconds` `0..=1800`) to a peer in the bridge workspace.
+- `mesh_peers` (read-only): list live peers in the bridge workspace's exact directory (or its child subtree when the named fleet sets `mesh_scope = "subtree"`). The description states the active scope.
+- `mesh_send`: send one message (`peer`, `prompt`, optional `waitSeconds` `0..=1800`) to a peer in that scope. The description states the active scope.
 
-Named fleets (`--fleet`) omit both tools and refuse direct calls locally with `mesh_forbidden`. Calls never accept `cwd`, `workspace`, or `all`. On `rejected` and `unconfirmed`, `mesh_send` returns `isError: true` with the full outcome JSON.
+The bridge asks for the scoped catalog on each `tools/list` request, so a reload that changes backend enablement, `mesh`, or `mesh_scope` updates the tools and scope on the same bridge. Tool calls still carry the launch fleet, so the daemon enforces its current rules.
+
+Named fleets without `mesh = true` omit both tools. Direct calls still forward with the fleet, and the daemon refuses them with `mesh_forbidden`; the daemon also refuses mesh requests when the backend is disabled. An unknown fleet returns `unknown_fleet` from catalog discovery and from calls. A daemon that does not advertise `fleetMesh: true` refuses fleet-scoped mesh requests before writing a frame; MCP reports `mesh_unavailable`. Calls never accept `cwd`, `workspace`, or `all`. On `rejected` and `unconfirmed`, `mesh_send` returns `isError: true` with the full outcome JSON.
 
 If hello advertises `peerMessaging: true` but catalog discovery fails, the bridge falls back to the four base session tools only.
 
 ## Outcomes
 
-Preflight errors return an IPC error without a delivery outcome (`mesh_disabled`, `mesh_unavailable`, `mesh_untrusted`, `mesh_incompatible`, `unknown_peer`, `self_peer`, `nested_control`, `busy`, `prompt_too_large`, `response_too_large`, `invalid_workspace`, `cancelled`).
+Preflight errors return an IPC error without a delivery outcome (`mesh_disabled`, `mesh_forbidden`, `mesh_unavailable`, `mesh_untrusted`, `mesh_incompatible`, `unknown_fleet`, `unknown_peer`, `self_peer`, `nested_control`, `busy`, `prompt_too_large`, `response_too_large`, `invalid_workspace`, `cancelled`).
 
 Once the send frame starts writing, the message settles as one of:
 

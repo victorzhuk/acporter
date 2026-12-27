@@ -383,25 +383,29 @@ Example:
     },
     Command {
         name: "peers",
-        synopsis: "acporter peers [--all]",
+        synopsis: "acporter peers [--all | --fleet <NAME>]",
         body: "List live OMP sessions exposed by the enabled omp-mesh backend.
 
-Without '--all', lists only peers in this directory's workspace.
-Peers keep their own lifecycle; acporter cannot spawn, close,
-interrupt or approve them.
+Without '--all', lists peers in this directory's exact workspace.
+Only a named fleet configured with mesh_scope = \"subtree\" widens
+the scope to child directories. Peers keep their own lifecycle;
+acporter cannot spawn, close, interrupt or approve them.
 
-  --all  List peers from every workspace.
+  --all            List peers from every workspace.
+  --fleet <NAME>   Use the named fleet's mesh access and scope.
+                   Mutually exclusive with '--all'.
 
 Machine output:
-'acporter --json peers [--all]' prints one compact JSON line.
+'acporter --json peers [--all | --fleet <NAME>]' prints one compact JSON line.
 
 Example:
   acporter peers
+  acporter peers --fleet review
   acporter --json peers --all",
     },
     Command {
         name: "peer-send",
-        synopsis: "acporter peer-send [--all] [--wait <SECONDS>] <PEER> <PROMPT>",
+        synopsis: "acporter peer-send [--all | --fleet <NAME>] [--wait <SECONDS>] <PEER> <PROMPT>",
         body: "Send one message to a live OMP peer's main agent.
 
 PEER is an opaque reference returned by 'acporter peers'. The
@@ -409,7 +413,13 @@ message is sent at most once and never retried automatically. An
 unconfirmed result means the peer may have received it; repeating
 could duplicate work.
 
+Without '--all', matches PEER in this directory's exact workspace.
+Only a named fleet configured with mesh_scope = \"subtree\" widens
+the scope to child directories.
+
   --all             Match PEER across every workspace.
+  --fleet <NAME>    Use the named fleet's mesh access and scope.
+                    Mutually exclusive with '--all'.
   --wait <SECONDS>  Reply wait after receipt, 0 to 1800 (default 120).
                     0 returns after the delivery receipt.
 
@@ -418,6 +428,7 @@ Exit status is 0 for 'replied' and 'no_reply', nonzero for
 
 Example:
   acporter peer-send --wait 0 \"$peer\" \"ping\"
+  acporter peer-send --fleet review \"$peer\" \"ping\"
   acporter --json peer-send --wait 30 \"$peer\" \"report status\"",
     },
     Command {

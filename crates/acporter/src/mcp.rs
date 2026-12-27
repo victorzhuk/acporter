@@ -1201,25 +1201,35 @@ fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
     let deadline = Instant::now() + DISCOVERY;
     let listing = connected_until(server, deadline).ok().map(|client| {
         let peer_messaging = client.peer_messaging();
+        let fleet_mesh = client.fleet_mesh();
         let catalog = client.call_bounded(
             Request::Agents {
                 fleet: server.fleet.clone(),
             },
             deadline,
         );
-        (peer_messaging, catalog)
+        (peer_messaging, fleet_mesh, catalog)
     });
     match listing {
-        Some((peer_messaging, Ok(catalog))) => {
+        Some((hello_peer_messaging, fleet_mesh, Ok(catalog))) => {
+            let wire_allows = match &server.fleet {
+                Some(_) => fleet_mesh && catalog.get("mesh") == Some(&Value::Bool(true)),
+                None => hello_peer_messaging || fleet_mesh,
+            };
+            let live_enabled = match catalog.get("peerMessaging") {
+                Some(value) => value == &Value::Bool(true),
+                None => !fleet_mesh && server.fleet.is_none() && hello_peer_messaging,
+            };
+            let scope = catalog.get("meshScope").and_then(Value::as_str);
             let mut tools = tools_with_spawn(&spawn_description(Some(&catalog)), true);
-            if server.fleet.is_none() && peer_messaging {
+            if live_enabled && wire_allows {
                 let arr = tools.as_array_mut().expect("the tool list is an array");
-                arr.push(tool_entry(&MESH_PEERS_TOOL));
-                arr.push(mesh_send_tool_entry());
+                arr.push(mesh_peers_tool_entry(scope));
+                arr.push(mesh_send_tool_entry_for(scope));
             }
             Ok(tools)
         }
-        Some((_, Err(CallError::Fault { code, message }))) if server.fleet.is_some() => {
+        Some((_, _, Err(CallError::Fault { code, message }))) if server.fleet.is_some() => {
             Err(McpError {
                 code: -32603,
                 message: format!("{code}: {message}"),
@@ -1228,6 +1238,32 @@ fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
         }
         _ => Ok(tools_with_spawn(&spawn_description(None), false)),
     }
+}
+
+fn mesh_scope_phrase(scope: Option<&str>) -> &'static str {
+    if scope == Some("subtree") {
+        "the current workspace and its subdirectories"
+    } else {
+        "the current workspace"
+    }
+}
+
+fn mesh_peers_tool_entry(scope: Option<&str>) -> Value {
+    let mut entry = tool_entry(&MESH_PEERS_TOOL);
+    entry["description"] = Value::String(format!(
+        "List live OMP sessions in {} from the local OMP agent mesh. Peers are external sessions not owned by acporter; acporter cannot spawn, close, interrupt, or approve them.",
+        mesh_scope_phrase(scope)
+    ));
+    entry
+}
+
+fn mesh_send_tool_entry_for(scope: Option<&str>) -> Value {
+    let mut entry = mesh_send_tool_entry();
+    entry["description"] = Value::String(format!(
+        "Send one message to the main agent of an external live OMP session in {} and wait for a delivery receipt and optional correlated reply. Peers are external sessions not owned by acporter. Each message is sent at most once and never retried automatically. Delivery is unconfirmed: the peer may have received this message; repeating it could duplicate work.",
+        mesh_scope_phrase(scope)
+    ));
+    entry
 }
 
 fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
@@ -1277,15 +1313,6 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             &McpError::invalid_params(format!("requestState is not valid for {}", tool.name)),
         );
     }
-    if matches!(tool.name, "mesh_peers" | "mesh_send") && server.fleet.is_some() {
-        return tool_failure(
-            server,
-            id,
-            modern,
-            "mesh_forbidden",
-            "mesh tools are unavailable on named fleets",
-        );
-    }
     // The catalog call carries only the fleet scope, so it answers
     // without a workspace; every other tool resolves the site first.
     if tool.name == "acp_agents" {
@@ -1300,10 +1327,28 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
         );
     }
     let site = match &server.workspace {
-        Ok(dir) => Site {
-            text: dir.to_string_lossy().into_owned(),
-            path: dir.clone(),
-        },
+        Ok(dir) => {
+            let text = if matches!(tool.name, "mesh_peers" | "mesh_send") {
+                match dir.to_str() {
+                    Some(text) => text.to_owned(),
+                    None => {
+                        return tool_failure(
+                            server,
+                            id,
+                            modern,
+                            "invalid_workspace",
+                            crate::cli::CWD_UTF8_ERROR,
+                        );
+                    }
+                }
+            } else {
+                dir.to_string_lossy().into_owned()
+            };
+            Site {
+                text,
+                path: dir.clone(),
+            }
+        }
         Err(message) => {
             return tool_failure(server, id, modern, "invalid_workspace", message);
         }
@@ -1395,6 +1440,7 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
             modern,
             Request::Peers {
                 cwd: Some(site.text.clone()),
+                fleet: server.fleet.clone(),
             },
             None,
         ),
@@ -1551,7 +1597,13 @@ fn mesh_send_call(
             return tool_failure(server, id, modern, "daemon_unavailable", &message);
         }
     };
-    let op = match client.peer_send(Some(&site.text), &peer, &prompt, wait_seconds) {
+    let op = match client.peer_send_for_fleet(
+        Some(&site.text),
+        server.fleet.as_deref(),
+        &peer,
+        &prompt,
+        wait_seconds,
+    ) {
         Ok(op) => Arc::new(op),
         Err(failure) => {
             let code = match &failure {
@@ -1620,6 +1672,7 @@ fn simple_call(
     request: Request,
     shape: Option<fn(&Value) -> Option<Value>>,
 ) {
+    let mesh_request = matches!(&request, Request::Peers { .. } | Request::PeerSend { .. });
     let client = match connected(server) {
         Ok(client) => client,
         Err(message) => return tool_failure(server, id, modern, "daemon_unavailable", &message),
@@ -1655,7 +1708,12 @@ fn simple_call(
             tool_failure(server, id, modern, "daemon_unavailable", CLOSED_MESSAGE)
         }
         Err(CallError::Io(error)) => {
-            tool_failure(server, id, modern, "daemon_unavailable", &error.to_string())
+            let code = if mesh_request && error.kind() == std::io::ErrorKind::Unsupported {
+                "mesh_unavailable"
+            } else {
+                "daemon_unavailable"
+            };
+            tool_failure(server, id, modern, code, &error.to_string())
         }
     }
 }
@@ -3540,6 +3598,415 @@ mod tests {
     }
 
     #[test]
+    fn mesh_tools_fail_locally_without_a_workspace() {
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-missing-workspace.sock"),
+            Some("review".to_owned()),
+            Err("cannot read the working directory: gone".to_owned()),
+        );
+        tool_call(
+            &server,
+            &json!("p"),
+            &json!({"name": "mesh_peers", "arguments": {}}),
+        );
+        tool_call(
+            &server,
+            &json!("s"),
+            &json!({
+                "name": "mesh_send",
+                "arguments": {"peer": "p-1", "prompt": "hi"},
+            }),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            assert_eq!(reply["result"]["isError"], json!(true));
+            let content = &reply["result"]["structuredContent"];
+            assert_eq!(content["code"], json!("invalid_workspace"));
+            assert_eq!(
+                content["message"],
+                json!("cannot read the working directory: gone")
+            );
+        }
+    }
+
+    #[test]
+    fn non_utf8_mesh_workspace_rejects_mesh_tools() {
+        let raw = PathBuf::from(OsStr::from_bytes(b"/tmp/acporter-\xff-workspace"));
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-invalid-utf8.sock"),
+            Some("review".to_owned()),
+            Ok(raw),
+        );
+        tool_call(
+            &server,
+            &json!("p"),
+            &json!({"name": "mesh_peers", "arguments": {}}),
+        );
+        tool_call(
+            &server,
+            &json!("s"),
+            &json!({
+                "name": "mesh_send",
+                "arguments": {"peer": "p-1", "prompt": "hi"},
+            }),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            assert_eq!(reply["result"]["isError"], json!(true));
+            let content = &reply["result"]["structuredContent"];
+            assert_eq!(content["code"], json!("invalid_workspace"));
+            assert_eq!(
+                content["message"],
+                json!("the working directory is not valid UTF-8")
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_tools_report_a_daemon_outage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("absent.sock");
+        let (server, replies) =
+            capture_server_at(socket, Some("review".to_owned()), Ok(PathBuf::from("/tmp")));
+        tool_call(
+            &server,
+            &json!("p"),
+            &json!({"name": "mesh_peers", "arguments": {}}),
+        );
+        tool_call(
+            &server,
+            &json!("s"),
+            &json!({
+                "name": "mesh_send",
+                "arguments": {"peer": "p-1", "prompt": "hi"},
+            }),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            assert_eq!(reply["result"]["isError"], json!(true));
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                json!("daemon_unavailable")
+            );
+        }
+        drop(dir);
+    }
+
+    #[test]
+    fn discovery_follows_live_catalog_peer_messaging() {
+        let enabled = json!({
+            "agents": [],
+            "sources": [],
+            "peerMessaging": true,
+            "mesh": true,
+            "meshScope": "subtree",
+        });
+        let disabled = json!({"agents": [], "sources": []});
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply_fleet_mesh(
+                ipc::REVISION,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false,
+                false,
+                true,
+            ),
+            vec![
+                Box::new(move |frame| {
+                    assert_eq!(frame["op"], "agents");
+                    assert_eq!(frame["fleet"], json!("review"));
+                    crate::ipc::ok(frame["id"].as_u64().expect("id"), enabled)
+                }),
+                Box::new(move |frame| {
+                    assert_eq!(frame["op"], "agents");
+                    assert_eq!(frame["fleet"], json!("review"));
+                    crate::ipc::ok(frame["id"].as_u64().expect("id"), disabled)
+                }),
+            ],
+        );
+        let server = test_server_at(socket, Some("review".to_owned()));
+        let listed = discovered_tools(&server).expect("the enabled listing");
+        let entries = listed.as_array().expect("the tools array");
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents",
+                "mesh_peers",
+                "mesh_send"
+            ]
+        );
+        for name in ["mesh_peers", "mesh_send"] {
+            let tool = entries
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .expect("the mesh tool");
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .expect("the description")
+                    .contains("the current workspace and its subdirectories"),
+                "{tool}"
+            );
+        }
+        let listed = discovered_tools(&server).expect("the disabled listing");
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents"
+            ]
+        );
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn legacy_unscoped_discovery_falls_back_to_hello_peer_messaging() {
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply_capabilities(
+                ipc::REVISION,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                true,
+            ),
+            vec![
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "agents");
+                    assert!(frame.get("fleet").is_none());
+                    crate::ipc::ok(
+                        frame["id"].as_u64().expect("id"),
+                        json!({"agents": [], "sources": []}),
+                    )
+                }),
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "agents");
+                    assert!(frame.get("fleet").is_none());
+                    crate::ipc::ok(
+                        frame["id"].as_u64().expect("id"),
+                        json!({"agents": [], "sources": [], "peerMessaging": false}),
+                    )
+                }),
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "agents");
+                    assert!(frame.get("fleet").is_none());
+                    crate::ipc::ok(
+                        frame["id"].as_u64().expect("id"),
+                        json!({"agents": [], "sources": [], "peerMessaging": "true"}),
+                    )
+                }),
+            ],
+        );
+        let server = test_server_at(socket, None);
+        fn tool_names(tools: &Value) -> Vec<&str> {
+            tools
+                .as_array()
+                .expect("the tools array")
+                .iter()
+                .map(|tool| tool["name"].as_str().expect("the name"))
+                .collect()
+        }
+        let listed = discovered_tools(&server).expect("the legacy fallback listing");
+        assert_eq!(
+            tool_names(&listed),
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents",
+                "mesh_peers",
+                "mesh_send"
+            ]
+        );
+        for listed in [
+            discovered_tools(&server).expect("the explicit false listing"),
+            discovered_tools(&server).expect("the malformed listing"),
+        ] {
+            assert_eq!(
+                tool_names(&listed),
+                [
+                    "acp_spawn",
+                    "acp_send",
+                    "acp_close",
+                    "acp_status",
+                    "acp_agents"
+                ]
+            );
+        }
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn legacy_hello_without_wire_capabilities_never_exposes_mesh_tools() {
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply_capabilities(
+                ipc::REVISION,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ),
+            vec![Box::new(|frame| {
+                assert_eq!(frame["op"], "agents");
+                assert!(frame.get("fleet").is_none());
+                crate::ipc::ok(
+                    frame["id"].as_u64().expect("id"),
+                    json!({"agents": [], "sources": [], "peerMessaging": true}),
+                )
+            })],
+        );
+        let server = test_server_at(socket, None);
+        let listed = discovered_tools(&server).expect("the listing");
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents"
+            ]
+        );
+        drop((server, dir));
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn non_mesh_fleet_hides_and_refuses_mesh_tools() {
+        let catalog = json!({"agents": [], "sources": [], "peerMessaging": true});
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply_fleet_mesh(
+                ipc::REVISION,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false,
+                true,
+                true,
+            ),
+            vec![
+                Box::new(move |frame| {
+                    assert_eq!(frame["op"], "agents");
+                    assert_eq!(frame["fleet"], json!("review"));
+                    crate::ipc::ok(frame["id"].as_u64().expect("id"), catalog)
+                }),
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "peers");
+                    assert_eq!(frame["fleet"], json!("review"));
+                    assert_eq!(frame["cwd"], json!("/tmp"));
+                    crate::ipc::error(
+                        frame["id"].as_u64(),
+                        "mesh_forbidden",
+                        "mesh tools are unavailable on this fleet",
+                    )
+                }),
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "peer-send");
+                    assert_eq!(frame["fleet"], json!("review"));
+                    assert_eq!(frame["cwd"], json!("/tmp"));
+                    assert_eq!(frame["peer"], json!("p-1"));
+                    assert_eq!(frame["prompt"], json!("hi"));
+                    crate::ipc::error(
+                        frame["id"].as_u64(),
+                        "mesh_forbidden",
+                        "mesh tools are unavailable on this fleet",
+                    )
+                }),
+            ],
+        );
+        let (server, replies) =
+            capture_server_at(socket, Some("review".to_owned()), Ok(PathBuf::from("/tmp")));
+        let listed = discovered_tools(&server).expect("the non-mesh listing");
+        let names: Vec<&str> = listed
+            .as_array()
+            .expect("the tools array")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("the name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "acp_spawn",
+                "acp_send",
+                "acp_close",
+                "acp_status",
+                "acp_agents"
+            ]
+        );
+        tool_call(
+            &server,
+            &json!("p"),
+            &json!({"name": "mesh_peers", "arguments": {}}),
+        );
+        tool_call(
+            &server,
+            &json!("s"),
+            &json!({
+                "name": "mesh_send",
+                "arguments": {"peer": "p-1", "prompt": "hi"},
+            }),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            assert_eq!(reply["result"]["isError"], json!(true));
+            assert_eq!(
+                reply["result"]["structuredContent"]["code"],
+                json!("mesh_forbidden")
+            );
+            assert_eq!(
+                reply["result"]["structuredContent"]["message"],
+                json!("mesh tools are unavailable on this fleet")
+            );
+        }
+        drop(dir);
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
     fn labels_disambiguate_only_duplicates() {
         let distinct = labels(&[
             option("allow", "Allow", "allow_once"),
@@ -4237,15 +4704,12 @@ mod tests {
         (path, dir, peer)
     }
 
-    /// A daemon peer over a throwaway socket that reads the client hello,
-    /// advertises catalog support (and fleet support when a fleet is
-    /// expected), asserts the one `agents` frame against `fleet`, answers
-    /// with `answer` and keeps the connection open until the caller drops
-    /// the client. Returns the socket path, the retained directory and
-    /// the peer thread so the test can join it.
-    fn agents_peer(
-        fleet: Option<&'static str>,
-        answer: impl FnOnce(u64) -> String + Send + 'static,
+    /// A daemon peer over a throwaway socket that completes the hello
+    /// handshake, answers each scripted request in order, and keeps the
+    /// connection open until the caller drops the client.
+    fn scripted_peer(
+        hello: String,
+        answers: Vec<Box<dyn FnOnce(Value) -> String + Send>>,
     ) -> (PathBuf, tempfile::TempDir, thread::JoinHandle<()>) {
         const TIMEOUT: Duration = Duration::from_secs(5);
         let dir = tempfile::tempdir().expect("the temp directory");
@@ -4262,41 +4726,22 @@ mod tests {
             BufReader::new(&stream)
                 .read_until(b'\n', &mut line)
                 .expect("the client hello arrives");
-            let hello: Value = serde_json::from_slice(&line).expect("the client hello parses");
-            assert_eq!(hello["op"], "hello", "the peer reads the hello first");
-            let mut reply = json!({
-                "revision": crate::ipc::REVISION,
-                "build": "test",
-                "spawnAgent": true,
-            });
-            if fleet.is_some() {
-                reply["fleets"] = json!(true);
-            }
+            let frame: Value = serde_json::from_slice(&line).expect("the client hello parses");
+            assert_eq!(frame["op"], "hello", "the peer reads the hello first");
             stream
                 .set_write_timeout(Some(TIMEOUT))
                 .expect("the write timeout");
-            stream
-                .write_all(format!("{{\"ok\":{reply}}}\n").as_bytes())
-                .expect("the hello reply");
-            let mut line = Vec::new();
-            BufReader::new(&stream)
-                .read_until(b'\n', &mut line)
-                .expect("the agents request arrives");
-            let frame: Value = serde_json::from_slice(&line).expect("the request frame parses");
-            assert_eq!(frame["op"], "agents", "the bridge asks for the catalog");
-            match fleet {
-                Some(name) => {
-                    assert_eq!(frame["fleet"], json!(name), "the bridge scopes the fleet")
-                }
-                None => assert!(
-                    frame.get("fleet").is_none(),
-                    "the bare bridge sends no fleet"
-                ),
+            stream.write_all(hello.as_bytes()).expect("the hello reply");
+            for answer in answers {
+                let mut line = Vec::new();
+                BufReader::new(&stream)
+                    .read_until(b'\n', &mut line)
+                    .expect("the request arrives");
+                let frame: Value = serde_json::from_slice(&line).expect("the request frame parses");
+                stream
+                    .write_all(answer(frame).as_bytes())
+                    .expect("the reply");
             }
-            let id = frame["id"].as_u64().expect("the operation id");
-            stream
-                .write_all(answer(id).as_bytes())
-                .expect("the agents reply");
             let mut junk = [0u8; 1024];
             loop {
                 match (&stream).read(&mut junk) {
@@ -4308,6 +4753,46 @@ mod tests {
         (path, dir, peer)
     }
 
+    /// A daemon peer over a throwaway socket that reads the client hello,
+    /// advertises catalog support (and fleet support when a fleet is
+    /// expected), asserts the one `agents` frame against `fleet`, answers
+    /// with `answer` and keeps the connection open until the caller drops
+    /// the client. Returns the socket path, the retained directory and
+    /// the peer thread so the test can join it.
+    fn agents_peer(
+        fleet: Option<&'static str>,
+        answer: impl FnOnce(u64) -> String + Send + 'static,
+    ) -> (PathBuf, tempfile::TempDir, thread::JoinHandle<()>) {
+        let hello = ipc::hello_reply_fleet_mesh(
+            ipc::REVISION,
+            false,
+            false,
+            true,
+            fleet.is_some(),
+            false,
+            false,
+            false,
+            false,
+        );
+        scripted_peer(
+            hello,
+            vec![Box::new(move |frame| {
+                assert_eq!(frame["op"], "agents", "the bridge asks for the catalog");
+                match fleet {
+                    Some(name) => {
+                        assert_eq!(frame["fleet"], json!(name), "the bridge scopes the fleet")
+                    }
+                    None => assert!(
+                        frame.get("fleet").is_none(),
+                        "the bare bridge sends no fleet"
+                    ),
+                }
+                let id = frame["id"].as_u64().expect("the operation id");
+                answer(id)
+            })],
+        )
+    }
+
     /// A server for the pure request tables; nothing here touches the
     /// socket and the tests never write to its stdout.
     fn test_server() -> Arc<Server> {
@@ -4317,14 +4802,41 @@ mod tests {
     /// A server aimed at an arbitrary socket with an arbitrary launch
     /// fleet; the caller scripts the peer.
     fn test_server_at(socket: PathBuf, fleet: Option<String>) -> Arc<Server> {
+        test_server_with(socket, fleet, Ok(PathBuf::from("/tmp")), stdout_writer())
+    }
+
+    fn capture_server_at(
+        socket: PathBuf,
+        fleet: Option<String>,
+        workspace: Result<PathBuf, String>,
+    ) -> (Arc<Server>, thread::JoinHandle<Vec<Value>>) {
+        let (out, receiver) = mpsc::sync_channel::<Output>(MAX_INFLIGHT + 1);
+        let replies = thread::spawn(move || {
+            receiver
+                .into_iter()
+                .map(|output| {
+                    let _ = output.sent.send(true);
+                    serde_json::from_str(&output.line).expect("a bridge reply line")
+                })
+                .collect::<Vec<Value>>()
+        });
+        (test_server_with(socket, fleet, workspace, out), replies)
+    }
+
+    fn test_server_with(
+        socket: PathBuf,
+        fleet: Option<String>,
+        workspace: Result<PathBuf, String>,
+        out: mpsc::SyncSender<Output>,
+    ) -> Arc<Server> {
         Arc::new(Server {
-            workspace: Ok(PathBuf::from("/tmp")),
+            workspace,
             socket,
             fleet,
             identity: IDENTITY,
             client: Mutex::new(ClientSlot::default()),
             client_cv: Condvar::new(),
-            out: stdout_writer(),
+            out,
             inflight: AtomicUsize::new(0),
             next_live: AtomicU64::new(0),
             next_elicitation: AtomicU64::new(0),
