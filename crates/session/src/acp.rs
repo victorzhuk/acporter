@@ -1,13 +1,17 @@
 //! ACP v1 client over one worker's stdin and stdout.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -21,7 +25,23 @@ const DIAGNOSTIC_BYTES: usize = 4096;
 const MESSAGE_CUT: usize = 200;
 const TICK: Duration = Duration::from_millis(100);
 const POLL_SLICE: Duration = Duration::from_millis(50);
+const SEND_SLICE: Duration = Duration::from_millis(10);
 const SHORT_WRITE_BUDGET: Duration = Duration::from_secs(1);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait_timeout<'a, T>(
+    signal: &Condvar,
+    guard: MutexGuard<'a, T>,
+    timeout: Duration,
+) -> MutexGuard<'a, T> {
+    signal
+        .wait_timeout(guard, timeout)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+}
 
 /// The one ACP version this client requests and accepts.
 pub(crate) const PROTOCOL_VERSION: u64 = 1;
@@ -204,10 +224,14 @@ enum Event {
         id: u64,
         result: Result<Value, (i64, String)>,
     },
+    MalformedResponse {
+        id: u64,
+    },
     Request {
         id: Value,
         method: String,
         params: Value,
+        received: Instant,
     },
     Notification {
         method: String,
@@ -221,8 +245,22 @@ enum Handled {
     Done(Result<Value, AcpError>),
 }
 
+/// Exclusive receive access held by an exchange while its request frame is
+/// written, plus the non-notification frames set aside for after the write.
+struct Prefetch<'a> {
+    rx: &'a Receiver<Event>,
+    deferred: &'a mut Vec<Event>,
+}
+
+#[derive(Default)]
+struct WriteProgress {
+    written: usize,
+    retries: u32,
+}
+
 enum Outcome {
-    Line(Vec<u8>),
+    Line(Vec<u8>, Instant),
+    Discarded(u64),
     Overflow,
     Eof,
 }
@@ -240,11 +278,46 @@ struct Shared {
     end: Mutex<EndState>,
     end_signal: Condvar,
     diagnostics: Mutex<Vec<u8>>,
+    draining: AtomicBool,
+    drain_lock: Mutex<()>,
+    drain_signal: Condvar,
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            end: Mutex::new(EndState {
+                flag: false,
+                cause: None,
+            }),
+            end_signal: Condvar::new(),
+            diagnostics: Mutex::new(Vec::new()),
+            draining: AtomicBool::new(false),
+            drain_lock: Mutex::new(()),
+            drain_signal: Condvar::new(),
+        }
+    }
+
+    fn begin_drain(&self) {
+        let _guard = lock(&self.drain_lock);
+        self.draining.store(true, Ordering::Release);
+        self.drain_signal.notify_all();
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    fn await_send_slot(&self) {
+        let guard = lock(&self.drain_lock);
+        if self.is_draining() {
+            return;
+        }
+        drop(wait_timeout(&self.drain_signal, guard, SEND_SLICE));
+    }
+
     fn mark_ended(&self, cause: Option<&'static str>) {
-        let mut end = self.end.lock().unwrap();
+        let mut end = lock(&self.end);
         end.flag = true;
         if end.cause.is_none() {
             end.cause = cause;
@@ -253,18 +326,18 @@ impl Shared {
     }
 
     fn has_ended(&self) -> bool {
-        self.end.lock().unwrap().flag
+        lock(&self.end).flag
     }
 
     fn end_error(&self) -> AcpError {
-        match self.end.lock().unwrap().cause {
+        match lock(&self.end).cause {
             Some(reason) => AcpError::Protocol { reason },
             None => AcpError::Closed,
         }
     }
 
     fn record_stderr(&self, bytes: &[u8]) {
-        let mut ring = self.diagnostics.lock().unwrap();
+        let mut ring = lock(&self.diagnostics);
         ring.extend_from_slice(bytes);
         let excess = ring.len().saturating_sub(DIAGNOSTIC_BYTES);
         if excess > 0 {
@@ -325,14 +398,7 @@ impl Agent {
         let stderr = child.stderr.take().expect("checked piped stderr");
         set_nonblocking(&stdin)?;
         let (sender, receiver) = sync_channel::<Event>(QUEUE);
-        let shared = Arc::new(Shared {
-            end: Mutex::new(EndState {
-                flag: false,
-                cause: None,
-            }),
-            end_signal: Condvar::new(),
-            diagnostics: Mutex::new(Vec::new()),
-        });
+        let shared = Arc::new(Shared::new());
         spawn_reader(sender, shared.clone(), stdout, transfers.clone());
         spawn_stderr_reader(shared.clone(), stderr);
         Ok(Agent {
@@ -371,7 +437,7 @@ impl Agent {
         let version = negotiated_version(&result)?;
         // Each worker's own successful reply governs its capabilities, so
         // a second worker never reuses the first one's advertisement.
-        *self.caps.lock().unwrap() = Some(SessionCaps {
+        *lock(&self.caps) = Some(SessionCaps {
             version,
             agent_capabilities: result["agentCapabilities"].clone(),
         });
@@ -534,7 +600,7 @@ impl Agent {
         // pre-admitted turn keeps the admission instant its caller
         // recorded, so the first update and the turn span share one clock
         // origin.
-        let mut meter = self.meter.lock().unwrap();
+        let mut meter = lock(&self.meter);
         let admitted = match meter.as_ref() {
             Some(active) if active.session_id == session_id => active.admitted,
             _ => Instant::now(),
@@ -547,11 +613,11 @@ impl Agent {
         });
         drop(meter);
         let result = self.exchange("session/prompt", params, sink, timeout, cancelled);
-        let meter = self.meter.lock().unwrap().take();
+        let meter = lock(&self.meter).take();
         if result.is_ok()
             && let Some(meter) = meter
         {
-            *self.prompted.lock().unwrap() = Prompted {
+            *lock(&self.prompted) = Prompted {
                 first_update: meter.first_update,
                 usage: meter.usage,
             };
@@ -571,7 +637,7 @@ impl Agent {
     /// grace arms at the write either way.
     pub(crate) fn cancel(&self, turn: u64, session_id: &str, grace: Duration) {
         {
-            let mut gate = self.cancel_gate.lock().unwrap();
+            let mut gate = lock(&self.cancel_gate);
             if gate.turn != turn {
                 return;
             }
@@ -602,19 +668,26 @@ impl Agent {
     /// cancel: leftovers from the previous turn must not route a new
     /// interrupt or leak onto the next frame.
     pub(crate) fn reset_cancel_gate(&self, turn: u64) {
-        *self.cancel_gate.lock().unwrap() = CancelGate {
+        *lock(&self.cancel_gate) = CancelGate {
             turn,
             ..CancelGate::default()
         };
     }
 
+    /// Whether the prompt frame for `turn` was written completely to the
+    /// worker. A turn whose prompt never reached the wire reports false.
+    pub(crate) fn prompt_dispatched(&self, turn: u64) -> bool {
+        let gate = lock(&self.cancel_gate);
+        gate.turn == turn && gate.written
+    }
+
     pub(crate) fn cancel_deadline(&self) -> Option<Instant> {
-        self.cancel_gate.lock().unwrap().deadline
+        lock(&self.cancel_gate).deadline
     }
 
     fn dispatch_cancel(&self, turn: u64, session_id: &str, grace: Duration) {
         self.write_cancel(session_id, Some(turn));
-        let mut gate = self.cancel_gate.lock().unwrap();
+        let mut gate = lock(&self.cancel_gate);
         if gate.turn == turn {
             let deadline = Instant::now() + grace;
             gate.deadline = Some(gate.deadline.map_or(deadline, |held| held.min(deadline)));
@@ -631,41 +704,43 @@ impl Agent {
             Instant::now() + SHORT_WRITE_BUDGET,
             &|| false,
             turn,
+            None,
         );
     }
 
     pub fn close_input(&self) {
-        *self.stdin.lock().unwrap() = None;
+        self.shared.begin_drain();
+        *lock(&self.stdin) = None;
     }
 
     pub fn diagnostics(&self) -> Vec<u8> {
-        self.shared.diagnostics.lock().unwrap().clone()
+        lock(&self.shared.diagnostics).clone()
     }
 
     /// Whether this worker's own initialize reply advertised `name` under
     /// its negotiated version's session capability path.
     pub fn session_capability(&self, name: &str) -> bool {
-        let caps = self.caps.lock().unwrap();
+        let caps = lock(&self.caps);
         caps.as_ref()
             .is_some_and(|caps| session_capability(&caps.agent_capabilities, caps.version, name))
     }
 
     /// Whether this worker's own initialize reply marks it as fx.
     fn fx_worker(&self) -> bool {
-        let caps = self.caps.lock().unwrap();
+        let caps = lock(&self.caps);
         caps.as_ref()
             .is_some_and(|caps| fx_worker(&caps.agent_capabilities))
     }
 
     /// What the last completed prompt observed.
     pub fn last_prompt(&self) -> Prompted {
-        self.prompted.lock().unwrap().clone()
+        lock(&self.prompted).clone()
     }
 
     /// Publishes the admission instant of this session's next turn, so the
     /// turn span and the meter's first update share one clock origin.
     pub(crate) fn admit_turn(&self, session_id: &str, admitted: Instant) {
-        *self.meter.lock().unwrap() = Some(TurnMeter {
+        *lock(&self.meter) = Some(TurnMeter {
             session_id: session_id.to_owned(),
             admitted,
             first_update: None,
@@ -677,8 +752,8 @@ impl Agent {
     /// cost and the last prompt belong to the ACP session, never to the
     /// worker process.
     fn reset_session_state(&self) {
-        *self.cost.lock().unwrap() = None;
-        *self.prompted.lock().unwrap() = Prompted {
+        *lock(&self.cost) = None;
+        *lock(&self.prompted) = Prompted {
             first_update: None,
             usage: None,
         };
@@ -686,14 +761,13 @@ impl Agent {
 
     pub fn wait_end(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut end = self.shared.end.lock().unwrap();
+        let mut end = lock(&self.shared.end);
         while !end.flag {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let (guard, _) = self.shared.end_signal.wait_timeout(end, remaining).unwrap();
-            end = guard;
+            end = wait_timeout(&self.shared.end_signal, end, remaining);
         }
         end.flag
     }
@@ -708,6 +782,7 @@ impl Agent {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
         cancel_turn: Option<u64>,
+        prefetch: Option<Prefetch<'_>>,
     ) -> Result<Instant, AcpError> {
         let out_of_sync = || AcpError::Io {
             source: io::Error::new(
@@ -724,23 +799,22 @@ impl Agent {
         if self.desynced.load(Ordering::Acquire) {
             return Err(out_of_sync());
         }
-        let mut written = 0;
-        let mut retries = 0;
+        let mut progress = WriteProgress::default();
         let result = self.write_frame(
             &line,
-            &mut written,
-            &mut retries,
+            &mut progress,
             deadline,
             cancelled,
             cancel_turn,
+            prefetch,
         );
         (self.transfers)(Transfer {
             direction: Direction::Out,
-            bytes: written as u64,
+            bytes: progress.written as u64,
             frames: u64::from(result.is_ok()),
-            retries,
+            retries: progress.retries,
         });
-        if result.is_err() && written > 0 {
+        if result.is_err() && progress.written > 0 {
             self.desynced.store(true, Ordering::Release);
         }
         result
@@ -760,11 +834,11 @@ impl Agent {
     fn write_frame(
         &self,
         line: &[u8],
-        written: &mut usize,
-        retries: &mut u32,
+        progress: &mut WriteProgress,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
         cancel_turn: Option<u64>,
+        mut prefetch: Option<Prefetch<'_>>,
     ) -> Result<Instant, AcpError> {
         // The write can block on a backpressured worker: cancellation and
         // the deadline are polled before every attempt and between bounded
@@ -777,12 +851,12 @@ impl Agent {
                 return Err(AcpError::Timeout);
             }
             let (attempt, started, pipe_for_poll) = {
-                let guard = self.stdin.lock().unwrap();
+                let guard = lock(&self.stdin);
                 // Admission can invalidate a cancel while it waits on the pipe.
                 // A frame with bytes already written must still finish in order.
                 let gate = cancel_turn
-                    .filter(|_| *written == 0)
-                    .map(|_| self.cancel_gate.lock().unwrap());
+                    .filter(|_| progress.written == 0)
+                    .map(|_| lock(&self.cancel_gate));
                 if gate
                     .as_ref()
                     .is_some_and(|gate| Some(gate.turn) != cancel_turn)
@@ -793,9 +867,10 @@ impl Agent {
                 let started = Instant::now();
                 match guard.as_ref() {
                     Some(worker) => {
-                        let attempt = (&**worker).write(&line[*written..]);
-                        let poll_fd = matches!(&attempt, Err(error) if error.kind() == ErrorKind::WouldBlock)
-                            .then(|| Arc::clone(worker));
+                        let attempt = (&**worker).write(&line[progress.written..]);
+                        let poll_fd =
+                            matches!(&attempt, Err(error) if error.kind() == ErrorKind::WouldBlock)
+                                .then(|| Arc::clone(worker));
                         (attempt, started, poll_fd)
                     }
                     None => (
@@ -818,13 +893,16 @@ impl Agent {
                     });
                 }
                 Ok(n) => {
-                    *written += n;
-                    if *written == line.len() {
+                    progress.written += n;
+                    if progress.written == line.len() {
                         return Ok(started);
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    *retries += 1;
+                    progress.retries += 1;
+                    if let Some(prefetch) = prefetch.as_mut() {
+                        self.drain_prewrite(prefetch.rx, &mut *prefetch.deferred);
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Err(AcpError::Timeout);
@@ -851,6 +929,18 @@ impl Agent {
         }
     }
 
+    /// Frees queue slots for a blocked request write. Requests and responses
+    /// stay bounded in `deferred` for handling once the frame lock is free.
+    fn drain_prewrite(&self, rx: &Receiver<Event>, deferred: &mut Vec<Event>) {
+        while deferred.len() < QUEUE {
+            match rx.try_recv() {
+                Ok(Event::Notification { .. }) => {}
+                Ok(event) => deferred.push(event),
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
     fn exchange(
         &self,
         method: &str,
@@ -862,20 +952,38 @@ impl Agent {
         let deadline = Instant::now() + timeout;
         let id = self.next_id();
         let _rx_flag = acquire_flag(&self.rx_busy, &self.rx_cv, deadline, cancelled)?;
-        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = lock(&self.rx);
         self.drain(&rx, sink, deadline, cancelled)?;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let written = self.write_message(&request, deadline, cancelled, None)?;
+        let mut deferred = Vec::new();
+        let written = self.write_message(
+            &request,
+            deadline,
+            cancelled,
+            None,
+            Some(Prefetch {
+                rx: &rx,
+                deferred: &mut deferred,
+            }),
+        )?;
         // The prompt frame is on the wire: an interrupt held ahead of it
         // goes out now, right after the frame, and its grace starts here.
         if method == "session/prompt" {
-            let mut gate = self.cancel_gate.lock().unwrap();
+            let mut gate = lock(&self.cancel_gate);
             gate.written = true;
             let turn = gate.turn;
             let held = gate.pending.take();
             drop(gate);
             if let Some(held) = held {
                 self.dispatch_cancel(turn, &held.session_id, held.grace);
+            }
+        }
+        for event in deferred {
+            Self::gate(deadline, cancelled)?;
+            if let Handled::Done(result) = self.serve(id, written, event, sink, deadline, cancelled)
+            {
+                Self::gate(deadline, cancelled)?;
+                return result;
             }
         }
         loop {
@@ -910,10 +1018,12 @@ impl Agent {
     // No separate lock_receiver helper needed: acquire_flag handles cancellation and deadline.
 
     /// Drops stale notifications and replies so they cannot reach this sink.
+    /// Drained requests are answered through `PassSink`, so a stale permission
+    /// is cancelled instead of reaching the current turn's sink.
     fn drain(
         &self,
         rx: &Receiver<Event>,
-        sink: &mut dyn TurnSink,
+        _sink: &mut dyn TurnSink,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), AcpError> {
@@ -928,10 +1038,14 @@ impl Agent {
                 return Err(AcpError::Timeout);
             }
             match rx.try_recv() {
-                Ok(Event::Request { id, method, params }) => {
-                    self.answer(&id, &method, params, sink, deadline, cancelled)?;
+                Ok(Event::Request {
+                    id, method, params, ..
+                }) => {
+                    self.answer(&id, &method, params, &mut PassSink, deadline, cancelled)?;
                 }
-                Ok(Event::Notification { .. }) | Ok(Event::Response { .. }) => {}
+                Ok(Event::Notification { .. })
+                | Ok(Event::Response { .. })
+                | Ok(Event::MalformedResponse { .. }) => {}
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => return Err(AcpError::Closed),
             }
@@ -999,9 +1113,24 @@ impl Agent {
                 Ok(value) => Ok(value),
                 Err((code, message)) => Err(AcpError::Rpc { code, message }),
             }),
-            Event::Response { .. } => Handled::Continue,
-            Event::Request { id, method, params } => {
-                match self.answer(&id, &method, params, sink, deadline, cancelled) {
+            Event::MalformedResponse { id } if id == expected => {
+                Handled::Done(Err(AcpError::Protocol {
+                    reason: "malformed response",
+                }))
+            }
+            Event::Response { .. } | Event::MalformedResponse { .. } => Handled::Continue,
+            Event::Request {
+                id,
+                method,
+                params,
+                received,
+            } => {
+                let answered = if method == "session/request_permission" && received < written {
+                    self.answer(&id, &method, params, &mut PassSink, deadline, cancelled)
+                } else {
+                    self.answer(&id, &method, params, sink, deadline, cancelled)
+                };
+                match answered {
                     Ok(()) => Handled::Continue,
                     Err(error) => Handled::Done(Err(error)),
                 }
@@ -1029,31 +1158,38 @@ impl Agent {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), AcpError> {
         let reply = if method == "session/request_permission" {
-            let call = &params["toolCall"];
-            let options = params["options"]
-                .as_array()
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter_map(|entry| {
-                            let id = entry["optionId"].as_str()?;
-                            let name = entry["name"].as_str()?;
-                            let kind = entry["kind"].as_str()?;
-                            Some(PermissionOption {
-                                id: id.to_string(),
-                                name: name.to_string(),
-                                kind: kind.to_string(),
+            let decision = if self.is_active_session(&params) {
+                let call = &params["toolCall"];
+                let options = params["options"]
+                    .as_array()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|entry| {
+                                let id = entry["optionId"].as_str()?;
+                                let name = entry["name"].as_str()?;
+                                let kind = entry["kind"].as_str()?;
+                                Some(PermissionOption {
+                                    id: id.to_string(),
+                                    name: name.to_string(),
+                                    kind: kind.to_string(),
+                                })
                             })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let request = Permission {
-                tool_call_id: text_at(call, "toolCallId"),
-                title: text_at(call, "title"),
-                options,
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let request = Permission {
+                    tool_call_id: text_at(call, "toolCallId"),
+                    title: text_at(call, "title"),
+                    options,
+                };
+                sink.permission(request, cancelled)
+            } else {
+                // A permission for a missing or foreign session is cancelled
+                // directly, without offering it to the current turn's sink.
+                Decision::Cancel
             };
-            let outcome = match sink.permission(request, cancelled) {
+            let outcome = match decision {
                 Decision::Select(option) => json!({"outcome": "selected", "optionId": option}),
                 Decision::Cancel => json!({"outcome": "cancelled"}),
             };
@@ -1074,12 +1210,22 @@ impl Agent {
                 + SHORT_WRITE_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
             &|| false,
             None,
+            None,
         )
         .map(|_| ())
     }
 
+    /// Whether a frame's `sessionId` names the active turn's session.
+    fn is_active_session(&self, params: &Value) -> bool {
+        let session_id = params["sessionId"].as_str();
+        let meter = lock(&self.meter);
+        meter
+            .as_ref()
+            .is_some_and(|active| Some(active.session_id.as_str()) == session_id)
+    }
+
     fn notice(&self, method: &str, params: Value, sink: &mut dyn TurnSink) {
-        if method != "session/update" {
+        if method != "session/update" || !self.is_active_session(&params) {
             return;
         }
         self.track(
@@ -1122,7 +1268,7 @@ impl Agent {
     /// meter counts its own session only, a first activity latches once,
     /// and a malformed usage update is ignored as a whole.
     fn track(&self, params: &Value, kind: &str) {
-        let mut meter = self.meter.lock().unwrap();
+        let mut meter = lock(&self.meter);
         let Some(active) = meter.as_mut() else {
             return;
         };
@@ -1130,10 +1276,10 @@ impl Agent {
             return;
         }
         match kind {
-            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
-                if active.first_update.is_none() {
-                    active.first_update = Some(active.admitted.elapsed());
-                }
+            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+                if active.first_update.is_none() =>
+            {
+                active.first_update = Some(active.admitted.elapsed());
             }
             "usage_update" => {
                 if let Some(usage) = usage_update(&params["update"]) {
@@ -1141,10 +1287,10 @@ impl Agent {
                     // taken; nothing takes them the other way around.
                     let cost = match usage.cost {
                         Some(cost) => {
-                            *self.cost.lock().unwrap() = Some(cost.clone());
+                            *lock(&self.cost) = Some(cost.clone());
                             Some(cost)
                         }
-                        None => self.cost.lock().unwrap().clone(),
+                        None => lock(&self.cost).clone(),
                     };
                     active.usage = Some(TurnUsage {
                         context_used: usage.context_used,
@@ -1183,35 +1329,81 @@ fn cut(text: &str, limit: usize) -> String {
 fn parse_line(line: &str, received: Instant) -> Option<Event> {
     let value: Value = serde_json::from_str(line).ok()?;
     let object = value.as_object()?;
-    let method = object.get("method").and_then(Value::as_str);
-    let Some(method) = method else {
-        let id = object.get("id").and_then(Value::as_u64)?;
-        let result = if let Some(error) = object.get("error") {
-            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-            let message = cut(
-                error.get("message").and_then(Value::as_str).unwrap_or(""),
-                MESSAGE_CUT,
-            );
-            Err((code, message))
-        } else if object.contains_key("result") {
-            Ok(object.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            return None;
+    let id = object.get("id").and_then(Value::as_u64);
+    if let Some(method) = object.get("method") {
+        let mixed = object.contains_key("result")
+            || object.get("error").is_some_and(|error| !error.is_null());
+        if mixed {
+            return id.map(|id| Event::MalformedResponse { id });
+        }
+        if let Some(method) = method.as_str() {
+            let params = object.get("params").cloned().unwrap_or(Value::Null);
+            return match object.get("id") {
+                Some(id) if !id.is_null() => Some(Event::Request {
+                    id: id.clone(),
+                    method: method.to_string(),
+                    params,
+                    received,
+                }),
+                _ => Some(Event::Notification {
+                    method: method.to_string(),
+                    params,
+                    received,
+                }),
+            };
+        }
+    }
+    if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+        if object.contains_key("result") {
+            return id.map(|id| Event::MalformedResponse { id });
+        }
+        let Some(error) = error.as_object() else {
+            return id.map(|id| Event::MalformedResponse { id });
         };
-        return Some(Event::Response { id, result });
-    };
-    let params = object.get("params").cloned().unwrap_or(Value::Null);
-    match object.get("id") {
-        Some(id) => Some(Event::Request {
-            id: id.clone(),
-            method: method.to_string(),
-            params,
-        }),
-        None => Some(Event::Notification {
-            method: method.to_string(),
-            params,
-            received,
-        }),
+        let (Some(code), Some(message)) = (
+            error.get("code").and_then(Value::as_i64),
+            error.get("message").and_then(Value::as_str),
+        ) else {
+            return id.map(|id| Event::MalformedResponse { id });
+        };
+        return id.map(|id| Event::Response {
+            id,
+            result: Err((code, cut(message, MESSAGE_CUT))),
+        });
+    }
+    if let Some(result) = object.get("result") {
+        return id.map(|id| Event::Response {
+            id,
+            result: Ok(result.clone()),
+        });
+    }
+    id.map(|id| Event::MalformedResponse { id })
+}
+
+#[derive(Clone, Copy)]
+struct ReadStamp {
+    generation: u64,
+    at: Instant,
+}
+
+/// Stamps each successful read so buffered lines keep the read return
+/// instant instead of the later line-assembly instant.
+struct StampedReader<R> {
+    inner: R,
+    stamp: Rc<Cell<ReadStamp>>,
+}
+
+impl<R: Read> Read for StampedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if read > 0 {
+            let previous = self.stamp.get();
+            self.stamp.set(ReadStamp {
+                generation: previous.generation.wrapping_add(1),
+                at: Instant::now(),
+            });
+        }
+        Ok(read)
     }
 }
 
@@ -1222,57 +1414,132 @@ fn spawn_reader(
     transfers: TransferSink,
 ) {
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        loop {
+        let stamp = Rc::new(Cell::new(ReadStamp {
+            generation: 0,
+            at: Instant::now(),
+        }));
+        let mut reader = BufReader::new(StampedReader {
+            inner: stdout,
+            stamp: Rc::clone(&stamp),
+        });
+        let mut buffer_at = stamp.get().at;
+        let mut buffer_generation = 0u64;
+        let mut discarding = shared.is_draining();
+        'lines: loop {
             let mut line = Vec::new();
+            let mut line_at = None;
+            let mut discarded = 0u64;
             let outcome = 'assemble: loop {
+                if !discarding && shared.is_draining() {
+                    discarding = true;
+                }
+                if discarding && !line.is_empty() {
+                    discarded += line.len() as u64;
+                    line.clear();
+                    line_at = None;
+                }
                 let chunk = match reader.fill_buf() {
                     Ok([]) => break 'assemble Outcome::Eof,
-                    Ok(chunk) => chunk,
+                    Ok(chunk) => {
+                        let current = stamp.get();
+                        if current.generation != buffer_generation {
+                            buffer_generation = current.generation;
+                            buffer_at = current.at;
+                        }
+                        chunk
+                    }
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break 'assemble Outcome::Eof,
                 };
+                if !discarding && shared.is_draining() {
+                    discarding = true;
+                    if !line.is_empty() {
+                        discarded += line.len() as u64;
+                        line.clear();
+                        line_at = None;
+                    }
+                }
                 match chunk.iter().position(|byte| *byte == b'\n') {
                     Some(end) => {
+                        if discarding {
+                            discarded += end as u64 + 1;
+                            reader.consume(end + 1);
+                            break 'assemble Outcome::Discarded(discarded);
+                        }
                         if line.len() + end > MAX_LINE {
                             break 'assemble Outcome::Overflow;
                         }
+                        if line_at.is_none() {
+                            line_at = Some(buffer_at);
+                        }
                         line.extend_from_slice(&chunk[..end]);
                         reader.consume(end + 1);
-                        break 'assemble Outcome::Line(std::mem::take(&mut line));
+                        break 'assemble Outcome::Line(
+                            std::mem::take(&mut line),
+                            line_at.unwrap_or(buffer_at),
+                        );
                     }
                     None => {
-                        if line.len() + chunk.len() > MAX_LINE {
-                            break 'assemble Outcome::Overflow;
+                        if discarding {
+                            discarded += chunk.len() as u64;
+                            let buffered = chunk.len();
+                            reader.consume(buffered);
+                        } else {
+                            if line.len() + chunk.len() > MAX_LINE {
+                                break 'assemble Outcome::Overflow;
+                            }
+                            if line_at.is_none() {
+                                line_at = Some(buffer_at);
+                            }
+                            line.extend_from_slice(chunk);
+                            let buffered = chunk.len();
+                            reader.consume(buffered);
                         }
-                        line.extend_from_slice(chunk);
-                        let buffered = chunk.len();
-                        reader.consume(buffered);
                     }
                 }
             };
             match outcome {
-                Outcome::Line(line) => {
-                    let received = Instant::now();
+                Outcome::Line(line, received) => {
                     (transfers)(Transfer {
                         direction: Direction::In,
                         bytes: line.len() as u64 + 1,
                         frames: 1,
                         retries: 0,
                     });
-                    match std::str::from_utf8(&line) {
-                        Ok(text) => {
-                            if parse_line(text, received)
-                                .is_some_and(|event| sender.send(event).is_err())
-                            {
-                                break;
-                            }
-                        }
+                    if discarding || shared.is_draining() {
+                        discarding = true;
+                        continue;
+                    }
+                    let event = match std::str::from_utf8(&line) {
+                        Ok(text) => parse_line(text, received),
                         Err(_) => {
                             shared.mark_ended(Some("a line is not UTF-8"));
                             break;
                         }
+                    };
+                    let Some(mut event) = event else { continue };
+                    loop {
+                        if shared.is_draining() {
+                            discarding = true;
+                            break;
+                        }
+                        match sender.try_send(event) {
+                            Ok(()) => break,
+                            Err(TrySendError::Full(returned)) => {
+                                event = returned;
+                                shared.await_send_slot();
+                            }
+                            Err(TrySendError::Disconnected(_)) => break 'lines,
+                        }
                     }
+                }
+                Outcome::Discarded(bytes) => {
+                    (transfers)(Transfer {
+                        direction: Direction::In,
+                        bytes,
+                        frames: 1,
+                        retries: 0,
+                    });
                 }
                 Outcome::Overflow => {
                     (transfers)(Transfer {
@@ -1285,10 +1552,11 @@ fn spawn_reader(
                     break;
                 }
                 Outcome::Eof => {
-                    if !line.is_empty() {
+                    let bytes = discarded + line.len() as u64;
+                    if bytes > 0 {
                         (transfers)(Transfer {
                             direction: Direction::In,
-                            bytes: line.len() as u64,
+                            bytes,
                             frames: 0,
                             retries: 0,
                         });
@@ -1323,7 +1591,7 @@ struct FlagGuard<'a> {
 
 impl Drop for FlagGuard<'_> {
     fn drop(&mut self) {
-        *self.flag.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *lock(self.flag) = false;
         self.cv.notify_one();
     }
 }
@@ -1334,7 +1602,7 @@ fn acquire_flag<'a>(
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<FlagGuard<'a>, AcpError> {
-    let mut busy = flag.lock().unwrap_or_else(|e| e.into_inner());
+    let mut busy = lock(flag);
     while *busy {
         if cancelled() {
             return Err(AcpError::Closed);
@@ -1343,10 +1611,7 @@ fn acquire_flag<'a>(
         if remaining.is_zero() {
             return Err(AcpError::Timeout);
         }
-        busy = cv
-            .wait_timeout(busy, remaining.min(POLL_SLICE))
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+        busy = wait_timeout(cv, busy, remaining.min(POLL_SLICE));
     }
     *busy = true;
     Ok(FlagGuard { flag, cv })
@@ -1555,7 +1820,7 @@ mod tests {
         agent.reset_cancel_gate(1);
         agent.reset_cancel_gate(2);
         agent.cancel(1, "warm-session", Duration::ZERO);
-        let leaked = agent.cancel_gate.lock().unwrap().pending.is_some();
+        let leaked = lock(&agent.cancel_gate).pending.is_some();
         // A cancel may also have passed the gate before admission reset it.
         agent.dispatch_cancel(1, "warm-session", Duration::ZERO);
         agent.close_input();
@@ -1607,7 +1872,7 @@ mod tests {
         // the gate must hold it instead of writing.
         agent.cancel(1, &session_id, Duration::from_secs(1));
         assert!(
-            agent.cancel_gate.lock().unwrap().pending.is_some(),
+            lock(&agent.cancel_gate).pending.is_some(),
             "a cancel ahead of the prompt frame must be held"
         );
         assert!(
@@ -1638,6 +1903,308 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[derive(Default)]
+    pub(super) struct TurnRecorder {
+        pub(super) permissions: Vec<Permission>,
+        pub(super) updates: Vec<Update>,
+    }
+
+    impl TurnSink for TurnRecorder {
+        fn update(&mut self, update: Update) {
+            self.updates.push(update);
+        }
+
+        fn permission(&mut self, request: Permission, _cancelled: &dyn Fn() -> bool) -> Decision {
+            self.permissions.push(request);
+            Decision::Select("allow".into())
+        }
+    }
+
+    pub(super) fn recording_agent() -> (
+        Agent,
+        SyncSender<Event>,
+        std::process::Child,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
+        let dir = tempfile::tempdir().expect("wire tempdir");
+        let wire = dir.path().join("wire.jsonl");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\"")
+            .arg("sh")
+            .arg(&wire)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn wire recorder");
+        let stdin = child.stdin.take().expect("piped stdin");
+        set_nonblocking(&stdin).expect("nonblocking pipe");
+        let (sender, receiver) = sync_channel(QUEUE);
+        let agent = Agent {
+            shared: Arc::new(Shared::new()),
+            stdin: Mutex::new(Some(Arc::new(stdin))),
+            frames: Mutex::new(false),
+            frames_cv: Condvar::new(),
+            cancel_gate: Mutex::new(CancelGate::default()),
+            desynced: AtomicBool::new(false),
+            rx_busy: Mutex::new(false),
+            rx_cv: Condvar::new(),
+            rx: Mutex::new(receiver),
+            next_id: AtomicU64::new(1),
+            transfers: crate::observe::discard_transfers(),
+            caps: Mutex::new(None),
+            meter: Mutex::new(None),
+            cost: Mutex::new(None),
+            prompted: Mutex::new(Prompted {
+                first_update: None,
+                usage: None,
+            }),
+        };
+        (agent, sender, child, dir, wire)
+    }
+
+    pub(super) fn finish_wire(
+        agent: &Agent,
+        mut child: std::process::Child,
+        wire: &std::path::Path,
+    ) -> Vec<Value> {
+        agent.close_input();
+        assert!(child.wait().expect("wait wire recorder").success());
+        std::fs::read_to_string(wire)
+            .expect("read wire log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("wire frame is JSON"))
+            .collect()
+    }
+
+    fn permission_frame(id: u64, session_id: Option<&str>) -> Event {
+        permission_frame_at(id, session_id, Instant::now())
+    }
+
+    fn permission_frame_at(id: u64, session_id: Option<&str>, received: Instant) -> Event {
+        let mut params = json!({
+            "toolCall": {"toolCallId": "call-1", "title": "Run"},
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+        });
+        if let Some(session_id) = session_id {
+            params["sessionId"] = Value::String(session_id.to_owned());
+        }
+        Event::Request {
+            id: json!(id),
+            method: "session/request_permission".to_owned(),
+            params,
+            received,
+        }
+    }
+
+    fn cancelled_reply(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"outcome": {"outcome": "cancelled"}},
+        })
+    }
+
+    #[test]
+    fn stale_same_session_permission_is_cancelled_on_wire() {
+        let (agent, sender, child, _dir, wire) = recording_agent();
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        sender
+            .send(permission_frame(41, Some("session-a")))
+            .expect("queue stale permission");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let rx = lock(&agent.rx);
+            agent
+                .drain(&rx, &mut sink, deadline, &|| false)
+                .expect("drain stale request");
+        }
+        let frames = finish_wire(&agent, child, &wire);
+        assert!(
+            sink.permissions.is_empty(),
+            "a drained permission must not reach the turn sink"
+        );
+        assert_eq!(frames, vec![cancelled_reply(41)]);
+    }
+
+    #[test]
+    fn foreign_or_missing_session_permission_is_cancelled_on_wire() {
+        let (agent, _sender, child, _dir, wire) = recording_agent();
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let received = Instant::now();
+        for event in [
+            permission_frame_at(51, Some("session-b"), received),
+            permission_frame_at(52, None, received),
+        ] {
+            let handled = agent.serve(99, received, event, &mut sink, deadline, &|| false);
+            assert!(matches!(handled, Handled::Continue));
+        }
+        let frames = finish_wire(&agent, child, &wire);
+        assert!(
+            sink.permissions.is_empty(),
+            "a foreign permission must not reach the turn sink"
+        );
+        assert_eq!(frames, vec![cancelled_reply(51), cancelled_reply(52)]);
+    }
+
+    #[test]
+    fn active_session_permission_reaches_the_turn_sink() {
+        let (agent, _sender, child, _dir, wire) = recording_agent();
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let written = Instant::now();
+        let received = written + Duration::from_millis(1);
+        let handled = agent.serve(
+            99,
+            written,
+            permission_frame_at(61, Some("session-a"), received),
+            &mut sink,
+            deadline,
+            &|| false,
+        );
+        assert!(matches!(handled, Handled::Continue));
+        let frames = finish_wire(&agent, child, &wire);
+        assert_eq!(sink.permissions.len(), 1);
+        assert_eq!(sink.permissions[0].tool_call_id, "call-1");
+        assert_eq!(
+            frames,
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow"}},
+            })]
+        );
+    }
+
+    #[test]
+    fn pre_dispatch_permissions_are_cancelled_on_wire() {
+        let (agent, sender, child, _dir, wire) = recording_agent();
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let queued_received = Instant::now();
+        let queued_written = queued_received + Duration::from_millis(1);
+        let handled = agent.serve(
+            99,
+            queued_written,
+            permission_frame_at(81, Some("session-a"), queued_received),
+            &mut sink,
+            deadline,
+            &|| false,
+        );
+        assert!(matches!(handled, Handled::Continue));
+
+        let deferred_received = Instant::now();
+        let deferred_written = deferred_received + Duration::from_millis(1);
+        sender
+            .send(permission_frame_at(
+                82,
+                Some("session-a"),
+                deferred_received,
+            ))
+            .expect("queue permission for prewrite drain");
+        let mut deferred = Vec::new();
+        {
+            let rx = lock(&agent.rx);
+            agent.drain_prewrite(&rx, &mut deferred);
+        }
+        assert_eq!(deferred.len(), 1);
+        for event in deferred {
+            let handled = agent.serve(99, deferred_written, event, &mut sink, deadline, &|| false);
+            assert!(matches!(handled, Handled::Continue));
+        }
+
+        let frames = finish_wire(&agent, child, &wire);
+        assert!(
+            sink.permissions.is_empty(),
+            "pre-dispatch permissions must not reach the turn sink"
+        );
+        assert_eq!(frames, vec![cancelled_reply(81), cancelled_reply(82)]);
+    }
+
+    #[test]
+    fn unknown_method_keeps_the_method_not_found_reply() {
+        let (agent, _sender, child, _dir, wire) = recording_agent();
+        let mut sink = TurnRecorder::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        agent
+            .answer(
+                &json!(71),
+                "session/unknown",
+                json!({"sessionId": "session-a"}),
+                &mut sink,
+                deadline,
+                &|| false,
+            )
+            .expect("answer unknown method");
+        let frames = finish_wire(&agent, child, &wire);
+        assert!(sink.permissions.is_empty());
+        assert_eq!(
+            frames,
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 71,
+                "error": {"code": -32601, "message": "Method not found"},
+            })]
+        );
+    }
+
+    #[test]
+    fn foreign_updates_are_ignored_with_a_matched_update_control() {
+        let (agent, _sender, child, _dir, wire) = recording_agent();
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        agent.notice(
+            "session/update",
+            json!({
+                "sessionId": "session-b",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "foreign"}},
+            }),
+            &mut sink,
+        );
+        agent.notice(
+            "session/update",
+            json!({
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "missing"}},
+            }),
+            &mut sink,
+        );
+        assert!(
+            sink.updates.is_empty(),
+            "foreign and missing updates are dropped"
+        );
+        assert!(
+            lock(&agent.meter).as_ref().unwrap().first_update.is_none(),
+            "foreign updates must not reach track"
+        );
+        agent.notice(
+            "session/update",
+            json!({
+                "sessionId": "session-a",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "matched"}},
+            }),
+            &mut sink,
+        );
+        assert_eq!(
+            sink.updates,
+            vec![Update::Message {
+                text: "matched".to_owned(),
+            }]
+        );
+        assert!(
+            lock(&agent.meter).as_ref().unwrap().first_update.is_some(),
+            "the matched update reaches track"
+        );
+        let _ = finish_wire(&agent, child, &wire);
     }
 }
 
@@ -1847,11 +2414,9 @@ fn advertised_role(session: &Value, role: &str) -> Option<(String, ActiveOption,
         let (control_id, active) = resolved("model", option)?;
         return Some((control_id, active, ambiguous));
     }
-    let mut flat = options
-        .iter()
-        .filter(|option| {
-            option.get("group").is_none() && option.get("options").is_none() && named(option)
-        });
+    let mut flat = options.iter().filter(|option| {
+        option.get("group").is_none() && option.get("options").is_none() && named(option)
+    });
     let option = flat.next()?;
     let ambiguous = flat.next().is_some();
     let (control_id, active) = resolved("model", option)?;
@@ -2323,6 +2888,7 @@ mod startup_tests {
 
 #[cfg(test)]
 mod selection_tests {
+    use super::tests::{TurnRecorder, finish_wire, recording_agent};
     use super::*;
 
     fn named(id: &str, name: &str) -> Selection {
@@ -2546,15 +3112,14 @@ mod selection_tests {
         });
         // Larger than typical 64 KiB Linux pipe buffer so write blocks on WouldBlock.
         let payload = vec![b'x'; 512 * 1024];
-        let mut written = 0;
-        let mut retries = 0;
+        let mut progress = WriteProgress::default();
         let started = Instant::now();
         let result = agent.write_frame(
             &payload,
-            &mut written,
-            &mut retries,
+            &mut progress,
             Instant::now() + Duration::from_secs(5),
             &|| cancelled.load(Ordering::Acquire),
+            None,
             None,
         );
         let elapsed = started.elapsed();
@@ -2567,5 +3132,803 @@ mod selection_tests {
             elapsed < Duration::from_millis(200),
             "blocked write took {elapsed:?} to cancel"
         );
+    }
+
+    #[test]
+    fn unread_burst_before_close_reaches_eof() {
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("marker tempdir");
+        let marker = dir.path().join("ready");
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let transfers: TransferSink = Arc::new(move |transfer: Transfer| {
+            if transfer.direction == Direction::In && transfer.frames > 0 {
+                let _ = seen_tx.send(());
+            }
+        });
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+i=0
+while [ "$i" -lt 40 ]; do
+  printf '%s\n' '{"jsonrpc":"2.0","method":"session/update"}'
+  i=$((i + 1))
+done
+printf ready > "$1"
+cat >/dev/null
+"#,
+            )
+            .arg("sh")
+            .arg(&marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn burst worker");
+        let agent = Agent::from_child(&mut child, transfers).expect("agent over worker pipes");
+        for _ in 0..17 {
+            seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader reached the unread burst");
+        }
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(Instant::now() < limit, "worker did not finish its burst");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        agent.close_input();
+        let ended = agent.wait_end(Duration::from_secs(2));
+        let status = child.wait().expect("reap burst worker");
+        assert!(
+            ended,
+            "wait_end stalled on the full queue after close_input"
+        );
+        assert!(status.success(), "worker did not exit on stdin EOF");
+        let mut frames = 17u64;
+        while seen_rx.try_recv().is_ok() {
+            frames += 1;
+        }
+        assert_eq!(
+            frames, 40,
+            "discarded frames must keep inbound transfer records"
+        );
+    }
+
+    #[test]
+    fn oversized_output_while_closing_is_discarded_through_eof() {
+        use std::process::{Command, Stdio};
+
+        let size = MAX_LINE + 4096;
+        let line = r#"{"jsonrpc":"2.0","method":"session/update"}"#;
+        let inbound = Arc::new(Mutex::new(Vec::<Transfer>::new()));
+        let transfers: TransferSink = Arc::new({
+            let inbound = Arc::clone(&inbound);
+            move |transfer: Transfer| {
+                if transfer.direction == Direction::In {
+                    inbound.lock().unwrap().push(transfer);
+                }
+            }
+        });
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+cat >/dev/null
+head -c "$1" /dev/zero | tr '\0' 'x'
+printf '\n'
+printf '%s\n' "$2"
+"#,
+            )
+            .arg("sh")
+            .arg(size.to_string())
+            .arg(line)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn oversized output worker");
+        let agent = Agent::from_child(&mut child, transfers).expect("agent over worker pipes");
+        agent.close_input();
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "reader must reach the worker's actual EOF"
+        );
+        match agent.shared.end_error() {
+            AcpError::Closed => {}
+            other => panic!("a discarded oversized line must not fail the reader: {other:?}"),
+        }
+        let status = child.wait().expect("reap oversized output worker");
+        assert!(status.success(), "worker reaches its own exit");
+        let entries = inbound.lock().unwrap();
+        let bytes: u64 = entries.iter().map(|transfer| transfer.bytes).sum();
+        let frames: u64 = entries.iter().map(|transfer| transfer.frames).sum();
+        assert_eq!(
+            frames, 2,
+            "both complete lines count as frames: {entries:?}"
+        );
+        assert_eq!(
+            bytes,
+            size as u64 + 1 + line.len() as u64 + 1,
+            "discarded bytes still account for both lines: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_output_while_active_marks_the_reader_ended() {
+        use std::process::{Command, Stdio};
+
+        let size = MAX_LINE + 4096;
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"head -c "$1" /dev/zero | tr '\0' 'x'; printf '\n'"#)
+            .arg("sh")
+            .arg(size.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn overflowing worker");
+        let agent = Agent::from_child(&mut child, crate::observe::discard_transfers())
+            .expect("agent over worker pipes");
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "reader ends on active overflow"
+        );
+        match agent.shared.end_error() {
+            AcpError::Protocol { reason } => assert_eq!(reason, "a line exceeds 1 MiB"),
+            other => panic!("expected an overflow protocol error, got {other:?}"),
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn large_request_drains_pre_request_notifications() {
+        use std::process::{Command, Stdio};
+
+        let pad = "x".repeat(8192);
+        let params = json!({"blob": "y".repeat(256 * 1024)});
+        let request_len = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "test/request",
+            "params": params.clone(),
+        })
+        .to_string()
+        .len()
+            + 1;
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+pad=$ACP_TEST_PAD
+i=0
+while [ "$i" -lt 40 ]; do
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-a","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"%s"}}}}\n' "$pad"
+  i=$((i + 1))
+done
+head -c "$1" >/dev/null
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+cat >/dev/null
+"#,
+            )
+            .arg("sh")
+            .arg(request_len.to_string())
+            .env("ACP_TEST_PAD", &pad)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn notification burst worker");
+        let agent = Agent::from_child(&mut child, crate::observe::discard_transfers())
+            .expect("agent over worker pipes");
+        let mut sink = PassSink;
+        let result = agent
+            .exchange(
+                "test/request",
+                params,
+                &mut sink,
+                Duration::from_secs(5),
+                &|| false,
+            )
+            .expect("large request completes despite pre-request notifications");
+        assert_eq!(result, json!({"ok": true}));
+        agent.close_input();
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "worker ends on stdin EOF"
+        );
+        assert!(child.wait().expect("reap burst worker").success());
+    }
+
+    #[test]
+    fn null_error_is_absent_and_null_result_is_valid() {
+        let received = Instant::now();
+        let Some(Event::Response { id, result }) = parse_line(
+            r#"{"jsonrpc":"2.0","id":11,"error":null,"result":{"ok":true}}"#,
+            received,
+        ) else {
+            panic!("an error:null frame with a result is an ordinary response");
+        };
+        assert_eq!(id, 11);
+        assert_eq!(result, Ok(json!({"ok": true})));
+
+        let Some(Event::Response { id, result }) = parse_line(
+            r#"{"jsonrpc":"2.0","id":12,"error":null,"result":null}"#,
+            received,
+        ) else {
+            panic!("a result:null response is valid");
+        };
+        assert_eq!(id, 12);
+        assert_eq!(result, Ok(Value::Null));
+
+        let long = "m".repeat(MESSAGE_CUT + 25);
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "error": {"code": -32001, "message": long},
+        })
+        .to_string();
+        let Some(Event::Response { id, result }) = parse_line(&line, received) else {
+            panic!("a valid RPC error keeps its code and message");
+        };
+        assert_eq!(id, 13);
+        assert_eq!(result, Err((-32001, "m".repeat(MESSAGE_CUT))));
+
+        let Some(Event::MalformedResponse { id }) =
+            parse_line(r#"{"jsonrpc":"2.0","id":14,"error":null}"#, received)
+        else {
+            panic!("a null error without a result is malformed");
+        };
+        assert_eq!(id, 14);
+    }
+
+    #[test]
+    fn malformed_error_fields_and_result_combinations_are_rejected() {
+        let received = Instant::now();
+        for (expected, line) in [
+            (
+                31,
+                r#"{"jsonrpc":"2.0","id":31,"error":{"message":"missing code"}}"#,
+            ),
+            (
+                32,
+                r#"{"jsonrpc":"2.0","id":32,"error":{"code":"-32000","message":"string code"}}"#,
+            ),
+            (
+                33,
+                r#"{"jsonrpc":"2.0","id":33,"error":{"code":-32000.5,"message":"float code"}}"#,
+            ),
+            (34, r#"{"jsonrpc":"2.0","id":34,"error":{"code":-32000}}"#),
+            (
+                35,
+                r#"{"jsonrpc":"2.0","id":35,"error":{"code":-32000,"message":7}}"#,
+            ),
+            (
+                36,
+                r#"{"jsonrpc":"2.0","id":36,"error":{"code":-32000,"message":"both"},"result":null}"#,
+            ),
+            (
+                37,
+                r#"{"jsonrpc":"2.0","id":37,"error":{"code":-32000,"message":"both"},"result":{"ok":true}}"#,
+            ),
+            (
+                38,
+                r#"{"jsonrpc":"2.0","id":38,"method":"session/update","result":null}"#,
+            ),
+            (
+                39,
+                r#"{"jsonrpc":"2.0","id":39,"method":"session/request_permission","error":{"code":-32000,"message":"mixed"}}"#,
+            ),
+            (
+                40,
+                r#"{"jsonrpc":"2.0","id":40,"method":"session/update","error":null,"result":{"ok":true}}"#,
+            ),
+        ] {
+            let Some(Event::MalformedResponse { id }) = parse_line(line, received) else {
+                panic!("a malformed RPC error must stay malformed: {line}");
+            };
+            assert_eq!(id, expected, "malformed response id: {line}");
+        }
+        let Some(Event::Response { id, result }) = parse_line(
+            r#"{"jsonrpc":"2.0","id":41,"error":{"code":-32000,"message":"fine"}}"#,
+            received,
+        ) else {
+            panic!("a fully formed RPC error keeps its code and message");
+        };
+        assert_eq!(id, 41);
+        assert_eq!(result, Err((-32000, "fine".to_owned())));
+        let Some(Event::Response { id, result }) = parse_line(
+            r#"{"jsonrpc":"2.0","id":43,"error":null,"result":{"ok":true}}"#,
+            received,
+        ) else {
+            panic!("a null error without a method still carries a response");
+        };
+        assert_eq!(id, 43);
+        assert_eq!(result, Ok(json!({"ok": true})));
+        let Some(Event::Request {
+            id, method, params, ..
+        }) = parse_line(
+            r#"{"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{"sessionId":"session-a"}}"#,
+            received,
+        )
+        else {
+            panic!("a reverse request with a colliding numeric id stays a request");
+        };
+        assert_eq!(id, json!(42));
+        assert_eq!(method, "session/request_permission");
+        assert_eq!(params, json!({"sessionId": "session-a"}));
+        assert!(
+            parse_line(
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":"bad","message":"bad"}}"#,
+                received
+            )
+            .is_none(),
+            "a null id cannot correlate a malformed error reply"
+        );
+    }
+
+    #[test]
+    fn a_null_id_method_frame_is_not_answered() {
+        let received = Instant::now();
+        let Some(event) = parse_line(
+            r#"{"jsonrpc":"2.0","id":null,"method":"session/request_permission","params":{"sessionId":"session-a","toolCall":{"toolCallId":"call-1","title":"Run"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+            received,
+        ) else {
+            panic!("an id:null method frame is parsed");
+        };
+        assert!(
+            matches!(&event, Event::Notification { method, .. } if method == "session/request_permission"),
+            "an id:null method frame must not become a request"
+        );
+        let (agent, _sender, child, _dir, wire) = recording_agent();
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let handled = agent.serve(99, Instant::now(), event, &mut sink, deadline, &|| false);
+        assert!(matches!(handled, Handled::Continue));
+        let frames = finish_wire(&agent, child, &wire);
+        assert!(
+            frames.is_empty(),
+            "an id:null request must never be answered on the wire"
+        );
+    }
+
+    #[test]
+    fn malformed_response_correlates_by_numeric_id_only() {
+        let received = Instant::now();
+        let Some(Event::MalformedResponse { id }) =
+            parse_line(r#"{"jsonrpc":"2.0","id":21}"#, received)
+        else {
+            panic!("a structurally invalid response with a numeric id is retained");
+        };
+        assert_eq!(id, 21);
+        assert!(
+            parse_line(r#"{"jsonrpc":"2.0","id":21"#, received).is_none(),
+            "invalid JSON bytes never imply a response id"
+        );
+        assert!(
+            parse_line(r#"{"jsonrpc":"2.0","id":null}"#, received).is_none(),
+            "a null id cannot correlate a response"
+        );
+
+        let (agent, _sender, child, _dir, wire) = recording_agent();
+        let mut sink = TurnRecorder::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let event =
+            parse_line(r#"{"jsonrpc":"2.0","id":21}"#, received).expect("malformed response");
+        let foreign = agent.serve(22, Instant::now(), event, &mut sink, deadline, &|| false);
+        assert!(matches!(foreign, Handled::Continue));
+        let event =
+            parse_line(r#"{"jsonrpc":"2.0","id":21}"#, received).expect("malformed response");
+        let matched = agent.serve(21, Instant::now(), event, &mut sink, deadline, &|| false);
+        assert!(
+            matches!(matched, Handled::Done(Err(AcpError::Protocol { .. }))),
+            "the matching malformed response is a protocol error"
+        );
+        let frames = finish_wire(&agent, child, &wire);
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn exchange_fails_immediately_on_a_matching_malformed_response() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1}'
+cat >/dev/null
+"#,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn malformed responder");
+        let agent = Agent::from_child(&mut child, crate::observe::discard_transfers())
+            .expect("agent over responder pipes");
+        let mut sink = PassSink;
+        let result = agent.exchange(
+            "test/request",
+            json!({}),
+            &mut sink,
+            Duration::from_secs(5),
+            &|| false,
+        );
+        agent.close_input();
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "worker ends on stdin EOF"
+        );
+        assert!(child.wait().expect("reap responder").success());
+        match result {
+            Err(AcpError::Protocol { .. }) => {}
+            other => panic!("expected an immediate protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exchange_ignores_a_foreign_malformed_response() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":99}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+cat >/dev/null
+"#,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn foreign responder");
+        let agent = Agent::from_child(&mut child, crate::observe::discard_transfers())
+            .expect("agent over responder pipes");
+        let mut sink = PassSink;
+        let result = agent.exchange(
+            "test/request",
+            json!({}),
+            &mut sink,
+            Duration::from_secs(5),
+            &|| false,
+        );
+        agent.close_input();
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "worker ends on stdin EOF"
+        );
+        assert!(child.wait().expect("reap responder").success());
+        assert_eq!(
+            result.expect("a foreign malformed response does not fail the matching request"),
+            json!({"ok": true})
+        );
+    }
+
+    #[test]
+    fn exchange_rejects_matching_mixed_method_and_response_frames() {
+        use std::process::{Command, Stdio};
+
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"session-a"},"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"session-a"},"error":{"code":-32000,"message":"mixed"}}"#,
+        ] {
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(
+                    r#"
+read line
+printf '%s\n' "$1"
+cat >/dev/null
+"#,
+                )
+                .arg("sh")
+                .arg(frame)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn mixed responder");
+            let agent = Agent::from_child(&mut child, crate::observe::discard_transfers())
+                .expect("agent over responder pipes");
+            let mut sink = PassSink;
+            let result = agent.exchange(
+                "test/request",
+                json!({}),
+                &mut sink,
+                Duration::from_secs(5),
+                &|| false,
+            );
+            agent.close_input();
+            assert!(
+                agent.wait_end(Duration::from_secs(5)),
+                "worker ends on stdin EOF"
+            );
+            assert!(child.wait().expect("reap mixed responder").success());
+            match result {
+                Err(AcpError::Protocol { reason }) => assert_eq!(reason, "malformed response"),
+                other => panic!("expected a protocol error for {frame}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exchange_keeps_a_colliding_reverse_request_and_null_error_response() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("reverse request tempdir");
+        let wire = dir.path().join("wire.jsonl");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+IFS= read -r line
+printf '%s\n' "$line" > "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"session-a","toolCall":{"toolCallId":"call-1","title":"Run"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":null,"result":{"ok":true}}'
+cat >> "$1"
+"#,
+            )
+            .arg("sh")
+            .arg(&wire)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn reverse requester");
+        let agent = Agent::from_child(&mut child, crate::observe::discard_transfers())
+            .expect("agent over requester pipes");
+        agent.admit_turn("session-a", Instant::now());
+        let mut sink = TurnRecorder::default();
+        let result = agent.exchange(
+            "test/request",
+            json!({}),
+            &mut sink,
+            Duration::from_secs(5),
+            &|| false,
+        );
+        agent.close_input();
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "worker ends on stdin EOF"
+        );
+        assert!(child.wait().expect("reap requester").success());
+        assert_eq!(
+            result.expect("null-error response succeeds"),
+            json!({"ok": true})
+        );
+        assert_eq!(sink.permissions.len(), 1);
+        assert_eq!(sink.permissions[0].tool_call_id, "call-1");
+        let frames: Vec<Value> = std::fs::read_to_string(&wire)
+            .expect("read wire log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("wire frame is JSON"))
+            .collect();
+        assert_eq!(frames.len(), 2, "request and permission reply: {frames:?}");
+        assert_eq!(frames[0]["method"], "test/request");
+        assert_eq!(frames[1]["id"], 1);
+        assert_eq!(frames[1]["result"]["outcome"]["outcome"], "selected");
+    }
+
+    struct GateState {
+        inbound: u64,
+        outbound: u64,
+        at_seventeen: bool,
+        release_seventeen: bool,
+        request_written: bool,
+    }
+
+    struct ReaderGates {
+        state: Mutex<GateState>,
+        signal: Condvar,
+    }
+
+    impl ReaderGates {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(GateState {
+                    inbound: 0,
+                    outbound: 0,
+                    at_seventeen: false,
+                    release_seventeen: false,
+                    request_written: false,
+                }),
+                signal: Condvar::new(),
+            }
+        }
+
+        fn wait_for(&self, what: &str, ready: impl Fn(&GateState) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut state = lock(&self.state);
+            while !ready(&state) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for {what}");
+                state = wait_timeout(
+                    &self.signal,
+                    state,
+                    remaining.min(Duration::from_millis(100)),
+                );
+            }
+        }
+
+        fn release_seventeen(&self) {
+            lock(&self.state).release_seventeen = true;
+            self.signal.notify_all();
+        }
+
+        fn observe(&self, transfer: &Transfer) {
+            let mut state = lock(&self.state);
+            match transfer.direction {
+                Direction::In if transfer.frames > 0 => {
+                    state.inbound += 1;
+                    if state.inbound == 17 {
+                        state.at_seventeen = true;
+                        self.signal.notify_all();
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !state.release_seventeen {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            assert!(
+                                !remaining.is_zero(),
+                                "reader stalled at the seventeenth frame"
+                            );
+                            state = wait_timeout(
+                                &self.signal,
+                                state,
+                                remaining.min(Duration::from_millis(100)),
+                            );
+                        }
+                    }
+                }
+                Direction::Out if transfer.frames > 0 => {
+                    state.outbound += 1;
+                    if state.outbound == 17 {
+                        state.request_written = true;
+                        self.signal.notify_all();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_permission_backlog_is_cancelled_and_a_fresh_permission_reaches_the_sink() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("permission burst tempdir");
+        let marker = dir.path().join("ready");
+        let wire = dir.path().join("wire.jsonl");
+        let gates = Arc::new(ReaderGates::new());
+        let transfers: TransferSink = Arc::new({
+            let gates = Arc::clone(&gates);
+            move |transfer: Transfer| gates.observe(&transfer)
+        });
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+i=0
+while [ "$i" -lt 20 ]; do
+  printf '{"jsonrpc":"2.0","id":"s%s","method":"session/request_permission","params":{"sessionId":"session-a"}}\n' "$i"
+  i=$((i + 1))
+done
+printf ready > "$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$2"
+  case "$line" in
+    *test/request*) break;;
+  esac
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":"fresh-1","method":"session/request_permission","params":{"sessionId":"session-a","toolCall":{"toolCallId":"fresh","title":"Fresh"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+cat >> "$2"
+"#,
+            )
+            .arg("sh")
+            .arg(&marker)
+            .arg(&wire)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn permission burst worker");
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < limit,
+                "worker did not finish writing its burst"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let agent = Agent::from_child(&mut child, transfers).expect("agent over worker pipes");
+        gates.wait_for("the seventeenth permission frame", |state| {
+            state.at_seventeen
+        });
+        agent.admit_turn("session-a", Instant::now());
+        let agent = Arc::new(agent);
+        let exchange_agent = Arc::clone(&agent);
+        let exchange = std::thread::spawn(move || {
+            let mut sink = TurnRecorder::default();
+            let result = exchange_agent.exchange(
+                "test/request",
+                json!({}),
+                &mut sink,
+                Duration::from_secs(10),
+                &|| false,
+            );
+            (result, sink)
+        });
+        gates.wait_for("the request frame write", |state| state.request_written);
+        gates.release_seventeen();
+        let (result, sink) = exchange.join().expect("exchange thread");
+        agent.close_input();
+        assert!(
+            agent.wait_end(Duration::from_secs(5)),
+            "worker ends on stdin EOF"
+        );
+        assert!(
+            child
+                .wait()
+                .expect("reap permission burst worker")
+                .success()
+        );
+        assert_eq!(
+            result.expect("mixed exchange completes"),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            sink.permissions.len(),
+            1,
+            "only the post-dispatch permission reaches the sink: {:?}",
+            sink.permissions
+        );
+        assert_eq!(sink.permissions[0].tool_call_id, "fresh");
+        let frames: Vec<Value> = std::fs::read_to_string(&wire)
+            .expect("read wire log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("wire frame is JSON"))
+            .collect();
+        let request = frames
+            .iter()
+            .find(|frame| frame["method"] == "test/request")
+            .expect("request frame on the wire");
+        assert_eq!(request["id"], 1);
+        let stale: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| frame["id"].as_str().is_some_and(|id| id.starts_with('s')))
+            .collect();
+        assert_eq!(
+            stale.len(),
+            20,
+            "every stale permission is answered: {frames:?}"
+        );
+        for i in 0..20 {
+            let id = format!("s{i}");
+            let replies: Vec<&Value> = stale
+                .iter()
+                .copied()
+                .filter(|frame| frame["id"] == id.as_str())
+                .collect();
+            assert_eq!(replies.len(), 1, "exactly one reply for {id}: {frames:?}");
+            assert_eq!(
+                replies[0]["result"]["outcome"]["outcome"], "cancelled",
+                "stale permission must be cancelled: {}",
+                replies[0]
+            );
+        }
+        let fresh: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| frame["id"] == "fresh-1")
+            .collect();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0]["result"]["outcome"]["outcome"], "selected");
     }
 }

@@ -64,10 +64,7 @@ Before the first prompt, the daemon SHALL use one absolute startup deadline to a
 
 ### Requirement: Runnable binding order
 
-The daemon SHALL check membership, pin, read-only qualification and executable availability before inspecting a candidate body.
-It SHALL select the first remaining binding with a runnable or absent body, in configured order.
-A pin SHALL try only its bound source. No failure after process start SHALL trigger fallback.
-Raw-source spawns SHALL use only source settings.
+The daemon SHALL check membership, pin, read-only qualification, and executable availability before inspecting a candidate body, selecting the first runnable binding. Unpinned agents MAY retry later runnable bindings only for configured `fallback_on` triggers (`start_failed`, `worker_error`, `timeout`). Protocol, version-mismatch, read-only bundle, and capability failures SHALL NOT trigger fallback.
 
 #### Scenario: First runnable wins
 
@@ -129,6 +126,16 @@ Raw-source spawns SHALL use only source settings.
 - **THEN** the message has at most 8 clauses and 1,400 characters including the prefix. Each clause keeps the original one-based binding index and a fixed reason
 - **AND** logs and clauses show at most 64 Unicode scalars per source label and use `<source>` for path-shaped labels
 
+#### Scenario: Opt-in fallback skips protocol and capability refusals
+
+- **WHEN** an unpinned agent sets `fallback_on = ["start_failed"]` and candidate 1 fails with `Fault::Protocol`, `AcpError::ProtocolVersion`, or `Fault::AgentNoCapability`
+- **THEN** the daemon returns that failure immediately without emitting `Fact::Fallback` or trying candidate 2
+
+#### Scenario: Fallback checks next runnable body before emitting Fact::Fallback
+
+- **WHEN** candidate 1 fails with a matching `fallback_on` trigger and candidate 2 fails `body::read`
+- **THEN** the daemon does not emit a premature `Fact::Fallback` to candidate 2 and surfaces the prior fault or `BodySkip`s instead of bare `agent_unavailable`
+
 ### Requirement: Catalog listing
 
 The CLI SHALL list complete unscoped agent definitions in human-readable and JSON forms, including disabled entries and structured `readOnly`. Source names SHALL be safe strings sorted by name. Agent rows SHALL be sorted by name and bindings SHALL retain configured priority. Startup SHALL reject an inventory whose complete serialized response envelope exceeds the 1-MiB IPC frame.
@@ -160,22 +167,25 @@ The CLI SHALL list complete unscoped agent definitions in human-readable and JSO
 
 ### Requirement: Enforced read-only agents
 
-A read-only agent SHALL use a trusted, independently qualified profile and exact confirmed refusal-preserving bundle. The worker process tree SHALL use a verified read-only bind mount of the canonical workspace and descendants before ACP launch. No pin, fallback, fleet omission, escalation, or later turn SHALL lift the restriction. Ordinary workers retain their current unit policy.
+A read-only agent SHALL use a trusted, independently qualified profile (built-in or `[sources.<name>.read_only]`) and exact confirmed refusal-preserving bundle. The worker process tree SHALL mount the canonical workspace and descendants read-only before ACP launch. No pin, fallback, fleet omission, escalation, or later turn SHALL lift confinement.
 
 #### Scenario: Qualification with positive control
 
 - **WHEN** a disposable candidate attempts creation, modification, and deletion through built-in edit and process tools
 - **THEN** all workspace writes are denied, including supported aliases and descendants
 - **AND** a writable role succeeds on the same fixture with identical filesystem permissions
-- **AND** initial qualification applies only to the proven Codex `Read-only` bundle, which requires `{ id = "mode", name = "Read-only" }`, admits distinct non-privilege controls (`model`, `reasoning_effort`, `fast-mode`) and a trusted `body` when covered by live qualification proof, and rejects nonempty `env` and unlisted controls
+- **AND** the built-in Codex `Read-only` row requires `{ id = "mode", name = "Read-only" }`, admits `model`, `reasoning_effort`, `fast-mode`, and a trusted `body` when qualified, and rejects nonempty `env` and unlisted controls
 - **AND** actual provider tools cannot delegate writes outside the worker namespace through approval or escalation
-- **AND** qualification does not cover external paths, provider authentication or session bookkeeping, credential isolation, or a malicious same-user operator
+
+#### Scenario: Operator-qualified read_only profile row
+
+- **WHEN** a trusted source defines `[sources.<name>.read_only]` with explicit `required`, `allowed_extra`, `allows_body`, and `allow_env`
+- **THEN** `Registry::binding_is_qualified` evaluates bindings against that source's configured qualification row
 
 #### Scenario: Unqualified binding
 
-- **WHEN** confinement or exact profile qualification is missing or changes, or a read-only binding adds nonempty `env` or an unlisted control such as `collaboration_mode`
+- **WHEN** confinement or exact profile qualification is missing or changes, or a read-only binding adds nonempty `env` or an unlisted control without qualification
 - **THEN** the binding is absent from runnable discovery and a pinned agent request fails without a prompt
-- **AND** a name, prompt, absent worker MCP server, permission prompt, or successful config RPC does not qualify a binding
 - **AND** agy `Default`, droid `normal`, and droid `spec` do not qualify as confinement
 
 #### Scenario: Static qualification and runtime confirmation
@@ -215,7 +225,6 @@ A read-only agent SHALL use a trusted, independently qualified profile and exact
 - **WHEN** the worker namespace cannot enforce the workspace mount
 - **THEN** launch fails through the isolation failure path without starting ACP or sending a prompt
 - **AND** the daemon does not proceed without the mount
-- **AND** uncontained delegation, failed isolation, changed profiles without requalification, and unknown coverage prevent runnable advertisement and launch
 
 #### Scenario: Launch guard succeeds
 

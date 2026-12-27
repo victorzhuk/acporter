@@ -187,8 +187,7 @@ fn codex_read_only_denies_workspace_writes(stages: Stages) {
     let user_registry = Registry::user_path(|name| std::env::var_os(name))
         .expect("the operator registry is missing");
     let base_text = fs::read_to_string(&user_registry).expect("the operator registry reads");
-    let base_registry =
-        Registry::load(&user_registry, uid).expect("the operator registry loads");
+    let base_registry = Registry::load(&user_registry, uid).expect("the operator registry loads");
     let codex_source = base_registry
         .source("codex")
         .expect("the operator registry defines a codex source");
@@ -615,12 +614,8 @@ fn pick_option(
                 .and_then(|current| leaves.iter().find(|(_, value)| value == current).cloned())
                 .unwrap_or_else(|| leaves[0].clone())
         });
-    let unique_name = !chosen.0.is_empty()
-        && leaves
-            .iter()
-            .filter(|(name, _)| name == &chosen.0)
-            .count()
-            == 1;
+    let unique_name =
+        !chosen.0.is_empty() && leaves.iter().filter(|(name, _)| name == &chosen.0).count() == 1;
     let unique_value = leaves
         .iter()
         .filter(|(_, value)| value == &chosen.1)
@@ -781,11 +776,12 @@ fn default_attach(
         },
     };
     let unit = unit();
+    let launched = Instant::now();
     let mut child = manager
         .start(&unit, &argv, &env, &plan)
         .expect("the worker unit starts");
     manager
-        .wait_active(&unit, Instant::now() + TIMEOUT)
+        .wait_active(&unit, Instant::now() + TIMEOUT, launched, &|| false)
         .expect("the worker unit activates");
     let agent = match Agent::from_child(&mut child, observe::discard_transfers()) {
         Ok(agent) => agent,

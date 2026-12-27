@@ -77,7 +77,7 @@ fn host_name_with(comm: &str, cfg: Option<&ControllerConfig>) -> Option<String> 
         .to_lowercase();
     let mapped = if let Some(target) = cfg.and_then(|c| c.aliases.get(&name)) {
         target.clone()
-    } else if cfg.is_none() && name == "tern" {
+    } else if name == "tern" {
         "omp".to_owned()
     } else {
         name
@@ -122,9 +122,7 @@ pub fn controller_name_with(pid: libc::pid_t, cfg: Option<&ControllerConfig>) ->
     let mut current = pid;
     for _ in 0..ANCESTRY_HOPS {
         let text = fs::read_to_string(format!("/proc/{current}/stat")).ok()?;
-        let Some((parent, comm)) = parse_stat(&text) else {
-            return None;
-        };
+        let (parent, comm) = parse_stat(&text)?;
         if let Some(host) = host_name_with(comm, cfg) {
             return Some(host);
         }
@@ -227,6 +225,24 @@ mod tests {
         );
         assert_eq!(host_name_with("omp", Some(&cfg)), None);
         assert_eq!(host_name_with("tern", Some(&cfg)), None);
+
+        let cfg_unrelated_alias = ControllerConfig {
+            known: None,
+            aliases: BTreeMap::from([("my-ctrl".to_owned(), "dsh".to_owned())]),
+        };
+        assert_eq!(
+            host_name_with("tern", Some(&cfg_unrelated_alias)),
+            Some("omp".to_owned())
+        );
+
+        let cfg_tern_override = ControllerConfig {
+            known: None,
+            aliases: BTreeMap::from([("tern".to_owned(), "codex".to_owned())]),
+        };
+        assert_eq!(
+            host_name_with("tern", Some(&cfg_tern_override)),
+            Some("codex".to_owned())
+        );
     }
 
     #[test]

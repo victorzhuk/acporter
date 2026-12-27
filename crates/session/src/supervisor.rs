@@ -61,17 +61,25 @@ pub struct Limits {
     pub stop_timeout: Duration,
 }
 
+fn review_max_rounds_env() -> Option<usize> {
+    std::env::var("ACPORTER_REVIEW_MAX_ROUNDS")
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn review_window_secs_env() -> Option<u64> {
+    std::env::var("ACPORTER_REVIEW_WINDOW_SECS")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|&value| value > 0)
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        let review_max_rounds = std::env::var("ACPORTER_REVIEW_MAX_ROUNDS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(3);
-        let review_window_secs = std::env::var("ACPORTER_REVIEW_WINDOW_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(2 * 60 * 60);
+        let review_max_rounds = review_max_rounds_env().unwrap_or(3);
+        let review_window_secs = review_window_secs_env().unwrap_or(2 * 60 * 60);
         Self {
             memory_max: 2 * 1024 * 1024 * 1024,
             memory_swap_max: 0,
@@ -121,14 +129,10 @@ impl Limits {
         if let Some(v) = limits.start_timeout_secs {
             self.start_timeout = Duration::from_secs(v);
         }
-        if std::env::var_os("ACPORTER_REVIEW_MAX_ROUNDS").is_none()
-            && let Some(v) = budgets.review_max_rounds
-        {
+        if let Some(v) = review_max_rounds_env().or(budgets.review_max_rounds) {
             self.review_max_rounds = v;
         }
-        if std::env::var_os("ACPORTER_REVIEW_WINDOW_SECS").is_none()
-            && let Some(v) = budgets.review_window_secs
-        {
+        if let Some(v) = review_window_secs_env().or(budgets.review_window_secs) {
             self.review_window = Duration::from_secs(v);
         }
         if let Some(v) = budgets.duplicate_open_review {
@@ -272,7 +276,7 @@ impl IdentityApproval {
     /// structurally valid identity label.
     pub fn from_registry(registry: &Registry) -> Self {
         let mut picks = BTreeSet::new();
-        for agent in registry.agents() {
+        for agent in registry.agents().filter(|agent| !agent.disabled) {
             for binding in &agent.binds {
                 for selection in &binding.set {
                     let text = match &selection.pick {
@@ -390,10 +394,6 @@ impl Spawn {
     }
 }
 
-/// `wait_active` is polled in slices of at most this long so spawn can react
-/// to cancellation between slices.
-const START_SLICE: Duration = Duration::from_millis(250);
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub handle: Option<String>,
@@ -470,7 +470,7 @@ pub enum Fault {
     AgentBodySkipped(Vec<BodySkip>),
     #[error(
         "the agent has no runnable binding: {agent}: binding {index} ({binding_source}): capability `{capability}` is missing",
-        binding_source = source_label(&.r#source),
+        binding_source = source_label(.r#source),
     )]
     AgentNoCapability {
         agent: String,
@@ -508,9 +508,10 @@ pub enum Fault {
 
 impl Fault {
     /// `invalid_workspace`, `launch_failed`, `unknown_source`, `unknown_agent`, `agent_unavailable`,
-    /// `unknown_fleet`, `not_in_fleet`, `capacity`, `busy`, `unknown_handle`, `unknown_worker`,
-    /// `isolation_unavailable`, `start_failed`, `worker_failed`, `worker_error`, `worker_protocol`,
-    /// `timeout`, `cancelled`, `output_limit`, `manager_unavailable`.
+    /// `unknown_fleet`, `not_in_fleet`, `capacity`, `prompt_too_large`, `busy`, `unknown_handle`,
+    /// `unknown_worker`, `isolation_unavailable`, `start_failed`, `worker_failed`, `worker_error`,
+    /// `worker_protocol`, `timeout`, `cancelled`, `output_limit`, `budget_exceeded`,
+    /// `manager_unavailable`.
     pub fn code(&self) -> &'static str {
         match self {
             Fault::InvalidWorkspace => "invalid_workspace",
@@ -754,8 +755,11 @@ fn track_tool_call(
             }
             let status_changed = tool.last_status != Some(next_status);
             tool.last_status = Some(next_status);
-            (kind_changed || status_changed)
-                .then_some((tool.key, tool.kind.unwrap_or(ToolKind::Unknown), next_status))
+            (kind_changed || status_changed).then_some((
+                tool.key,
+                tool.kind.unwrap_or(ToolKind::Unknown),
+                next_status,
+            ))
         }
         None => {
             if keys.len() >= TOOL_CAP {
@@ -889,6 +893,14 @@ impl TurnSink for Assembler<'_> {
 
 type ReviewKey = (PathBuf, String, String);
 
+fn review_key(workspace: &Path, controller: Option<&str>, agent: &str) -> ReviewKey {
+    (
+        workspace.to_path_buf(),
+        controller.unwrap_or("default").to_owned(),
+        agent.to_owned(),
+    )
+}
+
 struct BudgetEntry {
     window: Duration,
     stamps: VecDeque<SystemTime>,
@@ -907,26 +919,24 @@ impl ReviewBudget {
         }
     }
 
+    fn reset_mark(&self) -> Option<SystemTime> {
+        fs::metadata(&self.reset_file)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+    }
+
     fn check_and_record(
         &self,
-        workspace: &Path,
-        controller: Option<&str>,
-        agent: &str,
+        key: &ReviewKey,
         max_rounds: usize,
         window: Duration,
         now: SystemTime,
+        reset_at: Option<SystemTime>,
     ) -> Result<(), Fault> {
         if max_rounds == 0 {
             return Ok(());
         }
-        let reset_at = fs::metadata(&self.reset_file)
-            .ok()
-            .and_then(|meta| meta.modified().ok());
-        let key: ReviewKey = (
-            workspace.to_path_buf(),
-            controller.unwrap_or("default").to_owned(),
-            agent.to_owned(),
-        );
+        let agent = &key.2;
         let mut map = lock(&self.rounds);
         // Sweep dormant keys with their own window so a shorter window on
         // another admission never truncates an unrelated controller's budget.
@@ -960,9 +970,6 @@ impl ReviewBudget {
         if entry.stamps.len() >= max_rounds {
             let mins = window.as_secs().div_ceil(60);
             let count = entry.stamps.len();
-            if count == 0 {
-                map.remove(&key);
-            }
             return Err(Fault::BudgetExceeded {
                 reason: format!(
                     "review budget exceeded for `{agent}` ({count}/{max_rounds} rounds in {mins}m); \
@@ -975,14 +982,9 @@ impl ReviewBudget {
         Ok(())
     }
 
-    fn rollback(&self, workspace: &Path, controller: Option<&str>, agent: &str, stamp: SystemTime) {
-        let key: ReviewKey = (
-            workspace.to_path_buf(),
-            controller.unwrap_or("default").to_owned(),
-            agent.to_owned(),
-        );
+    fn rollback(&self, key: &ReviewKey, stamp: SystemTime) {
         let mut map = lock(&self.rounds);
-        let remove = if let Some(entry) = map.get_mut(&key) {
+        let remove = if let Some(entry) = map.get_mut(key) {
             if let Some(pos) = entry.stamps.iter().rposition(|t| *t == stamp) {
                 entry.stamps.remove(pos);
             }
@@ -991,7 +993,41 @@ impl ReviewBudget {
             false
         };
         if remove {
-            map.remove(&key);
+            map.remove(key);
+        }
+    }
+}
+
+/// One review round reserved before a prompt was dispatched. Dropping a
+/// reservation that was never retained returns the round to the budget, so
+/// every failure or cancellation before the prompt reaches the worker frees
+/// it while a dispatched attempt stays charged.
+struct ReviewReservation<'a> {
+    budget: &'a ReviewBudget,
+    key: ReviewKey,
+    stamp: SystemTime,
+    retained: bool,
+}
+
+impl<'a> ReviewReservation<'a> {
+    fn new(budget: &'a ReviewBudget, key: ReviewKey, stamp: SystemTime) -> Self {
+        Self {
+            budget,
+            key,
+            stamp,
+            retained: false,
+        }
+    }
+
+    fn retain(mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for ReviewReservation<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.budget.rollback(&self.key, self.stamp);
         }
     }
 }
@@ -1039,6 +1075,110 @@ struct CloseCore {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     observer: Arc<FencedObserver>,
     log: Log,
+}
+
+fn create_state_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+        let _ = fs::remove_dir(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Removes a newly created state directory unless a session takes ownership.
+struct PendingStateDir {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PendingStateDir {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingStateDir {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+/// Removes a state directory tree owned by `uid`, relaxing `u+rwx` on owned
+/// non-symlink directories after `PermissionDenied` and retrying once.
+fn remove_state_dir(path: &Path, uid: u32) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            relax_owned_dirs(path, uid)?;
+            fs::remove_dir_all(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn relax_owned_dirs(path: &Path, uid: u32) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != uid {
+        return Ok(());
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let metadata = match fs::symlink_metadata(&child) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != uid {
+            continue;
+        }
+        relax_owned_dirs(&child, uid)?;
+    }
+    Ok(())
+}
+
+fn unit_is_reclaimable(info: &UnitInfo) -> bool {
+    matches!(info.load.as_str(), "not-found" | "loaded")
+        && matches!(info.active.as_str(), "inactive" | "failed")
+}
+
+/// Emits `Fact::Ready` only while the session is still `Starting` and has not
+/// been aborted. The phase lock is held across the transition so a concurrent
+/// close cannot emit `Fact::Closed` first.
+fn announce_ready(
+    session: &Session,
+    control: &Control,
+    abort: &dyn Fn() -> bool,
+    observer: &dyn Observer,
+    ready: Fact,
+) -> bool {
+    let mut phase = lock(&session.phase);
+    if abort() || !matches!(*phase, Phase::Starting) {
+        return false;
+    }
+    control.begin_turn();
+    *phase = Phase::Busy;
+    observer.fact(ready);
+    true
 }
 
 impl CloseCore {
@@ -1102,11 +1242,8 @@ impl CloseCore {
         }
         let outcome = unit_outcome(&info);
         (self.log)(&format!("worker {} ended ({outcome})", session.unit));
-        match fs::remove_dir_all(&session.state_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(ManagerError::Io { source }),
-        }
+        remove_state_dir(&session.state_dir, self.manager.uid())
+            .map_err(|source| ManagerError::Io { source })?;
         Ok(UnitExit {
             outcome,
             exit: unit_exit(&info),
@@ -1135,17 +1272,21 @@ struct ReaperPermit<'a> {
     submitted: bool,
 }
 
-impl ReaperPermit<'_> {
-    fn submit(mut self, job: ReaperJob) {
+impl<'a> ReaperPermit<'a> {
+    fn submit(mut self, job: ReaperJob) -> Option<(ReaperJob, ActiveGuard<'a>)> {
         self.submitted = true;
         let mut state = lock(&self.pool.state);
         state.reserved -= 1;
         if state.closed {
-            return;
+            state.active += 1;
+            let guard = ActiveGuard(self.pool);
+            drop(state);
+            return Some((job, guard));
         }
         state.queue.push_back(job);
         drop(state);
         self.pool.cv.notify_one();
+        None
     }
 }
 
@@ -1154,9 +1295,25 @@ impl Drop for ReaperPermit<'_> {
         if !self.submitted {
             let mut state = lock(&self.pool.state);
             state.reserved -= 1;
-            if state.reserved == 0 && state.active == 0 && state.queue.is_empty() {
+            let idle = state.reserved == 0 && state.active == 0 && state.queue.is_empty();
+            drop(state);
+            if idle {
                 self.pool.idle_cv.notify_all();
             }
+        }
+    }
+}
+
+struct ActiveGuard<'a>(&'a ReaperPool);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.active -= 1;
+        let idle = state.reserved == 0 && state.active == 0 && state.queue.is_empty();
+        drop(state);
+        if idle {
+            self.0.idle_cv.notify_all();
         }
     }
 }
@@ -1197,7 +1354,10 @@ impl ReaperPool {
                         break job;
                     }
                     if state.closed {
-                        if state.active == 0 && state.reserved == 0 {
+                        let idle =
+                            state.reserved == 0 && state.active == 0 && state.queue.is_empty();
+                        drop(state);
+                        if idle {
                             self.idle_cv.notify_all();
                         }
                         return;
@@ -1205,12 +1365,9 @@ impl ReaperPool {
                     state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            job();
-            let mut state = lock(&self.state);
-            state.active -= 1;
-            if state.active == 0 && state.queue.is_empty() && state.reserved == 0 {
-                self.idle_cv.notify_all();
-            }
+            let active = ActiveGuard(self);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            drop(active);
         }
     }
 
@@ -1417,7 +1574,8 @@ fn reap_child(child: &mut Child) {
                     };
                     // SAFETY: `pfd` points to valid `pidfd` owned for this function.
                     let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
-                    if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                    {
                         pidfd = None;
                     }
                 } else {
@@ -1442,23 +1600,54 @@ fn join_waiter(control: &Control) {
     }
 }
 
-/// Reads the first 8 KiB of a terminated manager child's stderr.
+/// Reads the first 8 KiB of a terminated manager child's stderr within one
+/// second and without leaving a reader thread behind.
 ///
 /// The worker gate holds the source until release, so this text comes from
 /// `systemd-run` alone. Source stderr and environment values never reach it.
 fn manager_diagnostic(child: &mut Child) -> String {
+    const CAP: usize = 8192;
     let Some(mut stderr) = child.stderr.take() else {
         return String::new();
     };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = (&mut stderr).take(8192).read_to_end(&mut buffer);
-        let _ = sender.send(String::from_utf8_lossy(&buffer).into_owned());
-    });
-    receiver
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap_or_default()
+    if crate::manager::set_nonblocking(&stderr).is_err() {
+        return String::new();
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while buffer.len() < CAP {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                let keep = (CAP - buffer.len()).min(count);
+                buffer.extend_from_slice(&chunk[..keep]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let milliseconds = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: stderr.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` references `stderr`, which stays open for the call.
+                let ready = unsafe { libc::poll(&mut pfd, 1, milliseconds) };
+                if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+                if ready == 0 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
 /// Keeps a few printable diagnostic lines within a fixed length.
@@ -1577,6 +1766,16 @@ fn start_fault(error: AcpError, literals: bool) -> Fault {
     }
 }
 
+/// Protocol errors, a version mismatch, and an `initialize` RPC rejection end
+/// startup without failover; timeout and other startup failures may fail over
+/// when configured.
+fn initialize_failure_fallbacks(error: &AcpError) -> bool {
+    !matches!(
+        error,
+        AcpError::Protocol { .. } | AcpError::ProtocolVersion { .. } | AcpError::Rpc { .. }
+    )
+}
+
 /// Maps a permission option kind to its allowlisted outcome class; other
 /// kinds stay unclassified.
 fn permission_outcome(kind: Option<&str>) -> PermissionOutcome {
@@ -1674,6 +1873,26 @@ fn verify_limits(cgroup_dir: &Path, limits: &Limits) -> Result<(), String> {
         }
         _ => return Err("the task controller is not enabled for the user manager".into()),
     }
+    match read_limit_value(cgroup_dir, "memory.swap.max") {
+        Ok(Some(value)) if value == limits.memory_swap_max => {}
+        Ok(Some(value)) => {
+            return Err(format!(
+                "memory.swap.max is {value}, expected {}",
+                limits.memory_swap_max
+            ));
+        }
+        Ok(None) => {
+            return Err(format!(
+                "memory.swap.max is max, expected {}",
+                limits.memory_swap_max
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Err("memory.swap.max is not a decimal limit".into());
+        }
+        Err(_) => return Err("memory.swap.max could not be read".into()),
+    }
     Ok(())
 }
 
@@ -1696,22 +1915,26 @@ fn verify_read_only(proc: &Path, cgroup_dir: &Path, workspace: &Path) -> Result<
             continue;
         };
         tables += 1;
-        let mut exact = false;
+        let mut effective: BTreeMap<&str, &str> = BTreeMap::new();
         for line in table.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            let Some(mount) = fields.get(4) else {
+            let Some(mount) = fields.get(4).copied() else {
                 continue;
             };
-            let covers = *mount == escaped || mount.starts_with(prefix.as_str());
-            if !covers {
+            let Some(options) = fields.get(5).copied() else {
+                continue;
+            };
+            effective.insert(mount, options);
+        }
+        let mut exact = false;
+        for (mount, options) in effective {
+            if mount == escaped.as_str() {
+                exact = true;
+            } else if !mount.starts_with(prefix.as_str()) {
                 continue;
             }
-            let options = fields.get(5).copied().unwrap_or_default();
             if !options.split(',').any(|flag| flag == "ro") {
                 return Err(NOT_READ_ONLY.into());
-            }
-            if *mount == escaped {
-                exact = true;
             }
         }
         if !exact {
@@ -1738,15 +1961,24 @@ fn verify_inaccessible(proc: &Path, cgroup_dir: &Path, path: &Path) -> Result<()
             continue;
         };
         tables += 1;
-        if !table
-            .lines()
-            .any(|line| line.split_whitespace().nth(4) == Some(escaped.as_str()))
-        {
+        let mut seen = false;
+        let mut hidden = false;
+        for line in table.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.get(4).copied() != Some(escaped.as_str()) {
+                continue;
+            }
+            seen = true;
+            let root = fields.get(3).copied().unwrap_or_default();
+            let options = fields.get(5).copied().unwrap_or_default();
+            hidden = root != "/" && options.split(',').any(|flag| flag == "ro");
+        }
+        if !seen || !hidden {
             return Err(VISIBLE.into());
         }
     }
     if tables == 0 {
-        return Err("no worker process exposes its mount table".to_string());
+        return Err("no worker process exposes its mount table".into());
     }
     Ok(())
 }
@@ -1844,6 +2076,11 @@ impl Supervisor {
             if !Manager::is_unit_id(name) {
                 continue;
             }
+            let unit = format!("{UNIT_PREFIX}{name}{UNIT_SUFFIX}");
+            match manager.show(&unit) {
+                Ok(info) if unit_is_reclaimable(&info) => {}
+                Ok(_) | Err(_) => continue,
+            }
             let meta = fs::symlink_metadata(entry.path()).map_err(|error| Fault::StartFailed {
                 reason: format!("cannot inspect {}: {error}", entry.path().display()),
             })?;
@@ -1855,7 +2092,7 @@ impl Supervisor {
                     reason: format!("more than {RECLAIM_LIMIT} state directories remain"),
                 });
             }
-            fs::remove_dir_all(entry.path()).map_err(|error| Fault::StartFailed {
+            remove_state_dir(&entry.path(), uid).map_err(|error| Fault::StartFailed {
                 reason: format!("cannot remove {}: {error}", entry.path().display()),
             })?;
             directories += 1;
@@ -1905,7 +2142,11 @@ impl Supervisor {
             registry,
             limits,
         });
-        *self.core.runtime.write().unwrap_or_else(PoisonError::into_inner) = next;
+        *self
+            .core
+            .runtime
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next;
     }
 
     /// The `.service` unit of this daemon when it runs under the user manager.
@@ -2120,7 +2361,8 @@ impl Supervisor {
             return Err(Fault::Cancelled);
         }
         let mut body_skips = Vec::new();
-        let mut tried_any = false;
+        let mut last_fault = None;
+        let mut pending_fallback: Option<PendingFallback> = None;
         let mut idx = 0;
         while idx < candidates.len() {
             let candidate = &candidates[idx];
@@ -2148,9 +2390,25 @@ impl Supervisor {
                     }
                 },
             };
-            tried_any = true;
-            let next_source = candidates.get(idx + 1).map(|next| next.source.as_str());
-            let defer_started = next_source.is_some() && !candidate.fallback_on.is_empty();
+            if let Some(pending) = pending_fallback.take()
+                && let Some(agent_name) = pending.agent
+            {
+                (self.core.log)(&format!(
+                    "agent {agent_name} failed over from {} to {} ({})",
+                    source_label(&pending.from_source),
+                    source_label(&candidate.source),
+                    pending.reason,
+                ));
+                self.core.observer.fact(Fact::Fallback {
+                    workspace: workspace.clone(),
+                    agent: agent_name,
+                    from_source: pending.from_source,
+                    to_source: candidate.source.clone(),
+                    reason: pending.reason,
+                });
+            }
+            let has_next = idx + 1 < candidates.len();
+            let defer_started = has_next && !candidate.fallback_on.is_empty();
             let mut wrapper = FallbackSink {
                 inner: sink,
                 defer_started,
@@ -2172,42 +2430,27 @@ impl Supervisor {
                     wrapper.flush_started();
                     return Ok(turn);
                 }
-                Err((fault, budget_stamp)) => {
-                    if let Some(next) = next_source
+                Err(failure) => {
+                    if has_next
                         && !wrapper.committed
-                        && fault_matches_triggers(&fault, &candidate.fallback_on)
+                        && spawn_failure_triggers(&failure, &candidate.fallback_on)
                     {
-                        if let Some((agent_name, stamp)) = budget_stamp {
-                            self.review_budget.rollback(
-                                &workspace,
-                                controller,
-                                &agent_name,
-                                stamp,
-                            );
-                        }
-                        if let Some(agent_name) = &candidate.agent {
-                            self.core.observer.fact(Fact::Fallback {
-                                workspace: workspace.clone(),
-                                agent: agent_name.clone(),
-                                from_source: candidate.source.clone(),
-                                to_source: next.to_owned(),
-                                reason: fault.code().to_owned(),
-                            });
-                            (self.core.log)(&format!(
-                                "agent {agent_name} failed over from {} to {} ({})",
-                                source_label(&candidate.source),
-                                source_label(next),
-                                fault.code(),
-                            ));
-                        }
+                        pending_fallback = Some(PendingFallback {
+                            from_source: candidate.source.clone(),
+                            agent: candidate.agent.clone(),
+                            reason: failure.fault.code().to_owned(),
+                        });
+                        last_fault = Some(failure.fault);
                         idx += 1;
                         continue;
                     }
-                    return Err(fault);
+                    return Err(failure.fault);
                 }
             }
         }
-        if !tried_any && !body_skips.is_empty() {
+        if let Some(fault) = last_fault {
+            Err(fault)
+        } else if !body_skips.is_empty() {
             Err(Fault::AgentBodySkipped(body_skips))
         } else {
             Err(Fault::AgentUnavailable)
@@ -2225,20 +2468,23 @@ impl Supervisor {
         prompt: &str,
         abort: &dyn Fn() -> bool,
         controller: Option<&str>,
-    ) -> Result<Turn, (Fault, Option<(String, SystemTime)>)> {
-        let no_budget = |fault: Fault| (fault, None);
+    ) -> Result<Turn, SpawnFailure> {
+        let failure = |fault: Fault| SpawnFailure {
+            fault,
+            may_fallback: true,
+        };
         if resolved.read_only
             && let Some(prerequisite) = read_only_workspace_prerequisite(workspace)
         {
-            return Err(no_budget(Fault::Isolation { prerequisite }));
+            return Err(failure(Fault::Isolation { prerequisite }));
         }
         let exe = std::env::current_exe().map_err(|_| {
-            no_budget(Fault::StartFailed {
+            failure(Fault::StartFailed {
                 reason: "cannot locate the daemon executable".into(),
             })
         })?;
         let missing_random = || {
-            no_budget(Fault::StartFailed {
+            failure(Fault::StartFailed {
                 reason: "cannot read the system random source".into(),
             })
         };
@@ -2256,11 +2502,11 @@ impl Supervisor {
             |name| (self.inherited)(name),
             literals,
         )
-        .map_err(|e| no_budget(e.into()))?;
+        .map_err(|e| failure(e.into()))?;
         let payload = match (!literals.is_empty()).then(|| serde_json::to_vec(&literals)) {
             Some(Ok(bytes)) => Some(bytes),
             Some(Err(_)) => {
-                return Err(no_budget(Fault::StartFailed {
+                return Err(failure(Fault::StartFailed {
                     reason: "cannot release the worker gate".into(),
                 }));
             }
@@ -2319,13 +2565,30 @@ impl Supervisor {
             control: Mutex::new(None),
             admitted: Mutex::new(None),
         });
+        let effective_max_rounds = resolved
+            .max_rounds
+            .unwrap_or(runtime.limits.review_max_rounds);
+        let effective_window = resolved.window.unwrap_or(runtime.limits.review_window);
+        let review_agent = resolved
+            .agent
+            .as_deref()
+            .unwrap_or(resolved.source.as_str());
+        let reset_at = (resolved.read_only && effective_max_rounds > 0)
+            .then(|| self.review_budget.reset_mark())
+            .flatten();
+        create_state_dir(&state_dir).map_err(|error| {
+            failure(Fault::StartFailed {
+                reason: format!("cannot create the state directory: {error}"),
+            })
+        })?;
+        let mut state_dir_claim = PendingStateDir::new(&state_dir);
         let launching = lock(&session.launching);
         let mut capacity = false;
-        let mut budget_stamp: Option<(String, SystemTime)> = None;
+        let mut reservation: Option<ReviewReservation<'_>> = None;
         {
             let mut sessions = lock(&self.core.sessions);
             if self.is_stopping() {
-                return Err(no_budget(Fault::Cancelled));
+                return Err(failure(Fault::Cancelled));
             }
             let starting = sessions.values().filter(|s| s.is_starting()).count();
             let in_workspace = sessions
@@ -2341,20 +2604,12 @@ impl Supervisor {
             {
                 capacity = true;
             } else {
-                let effective_max_rounds = resolved
-                    .max_rounds
-                    .unwrap_or(runtime.limits.review_max_rounds);
-                let effective_window = resolved.window.unwrap_or(runtime.limits.review_window);
                 if resolved.read_only && effective_max_rounds > 0 {
-                    let agent_name = resolved
-                        .agent
-                        .as_deref()
-                        .unwrap_or(resolved.source.as_str());
                     if runtime.limits.duplicate_open_review == DuplicateReviewPolicy::Reject
                         && let Some(existing) = sessions.values().find(|s| {
                             s.read_only
                                 && s.workspace == workspace
-                                && s.agent.as_deref().unwrap_or(s.source.as_str()) == agent_name
+                                && s.agent.as_deref().unwrap_or(s.source.as_str()) == review_agent
                                 && s.controller.as_deref() == controller
                                 && !matches!(
                                     *lock(&s.phase),
@@ -2362,55 +2617,37 @@ impl Supervisor {
                                 )
                         })
                     {
-                        return Err(no_budget(Fault::BudgetExceeded {
+                        return Err(failure(Fault::BudgetExceeded {
                             reason: format!(
-                                "review agent `{agent_name}` already has open handle `{}` in this workspace; \
+                                "review agent `{review_agent}` already has open handle `{}` in this workspace; \
                                  reuse it via acp_send with the incremental diff instead of cold-spawning a duplicate reviewer",
                                 existing.handle
                             ),
                         }));
                     }
+                    let key = review_key(workspace, controller, review_agent);
                     let now = SystemTime::now();
                     self.review_budget
                         .check_and_record(
-                            workspace,
-                            controller,
-                            agent_name,
+                            &key,
                             effective_max_rounds,
                             effective_window,
                             now,
+                            reset_at,
                         )
-                        .map_err(no_budget)?;
-                    budget_stamp = Some((agent_name.to_owned(), now));
-                }
-                let state_error = |error| {
-                    (
-                        Fault::StartFailed {
-                            reason: format!("cannot create the state directory: {error}"),
-                        },
-                        budget_stamp.clone(),
-                    )
-                };
-                fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&state_dir)
-                    .map_err(&state_error)?;
-                if let Err(error) =
-                    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))
-                {
-                    let _ = fs::remove_dir(&state_dir);
-                    return Err(state_error(error));
+                        .map_err(failure)?;
+                    reservation = Some(ReviewReservation::new(&self.review_budget, key, now));
                 }
                 sessions.insert(handle.clone(), session.clone());
+                state_dir_claim.disarm();
             }
         }
         if capacity {
             self.core.observer.fact(Fact::Capacity {
                 workspace: workspace.to_path_buf(),
             });
-            return Err(no_budget(Fault::Capacity));
+            return Err(failure(Fault::Capacity));
         }
-        let with_budget = |fault: Fault| (fault, budget_stamp.clone());
         let launched = Instant::now();
         self.core.observer.fact(Fact::Starting {
             worker,
@@ -2423,82 +2660,73 @@ impl Supervisor {
             Ok(child) => child,
             Err(error) => {
                 self.release(&session, false);
-                return Err(with_budget(Fault::StartFailed {
+                return Err(failure(Fault::StartFailed {
                     reason: format!("cannot start {unit}: {error}"),
                 }));
             }
         };
         if abort() {
-            reap_child(&mut child);
-            self.release(&session, true);
-            return Err(with_budget(Fault::Cancelled));
+            let _ = self.abandon(&session, &mut child, true);
+            return Err(failure(Fault::Cancelled));
         }
         let start_deadline = Instant::now() + runtime.limits.start_timeout;
-        let cgroup = loop {
-            match self
-                .core
-                .manager
-                .wait_active(&unit, start_deadline.min(Instant::now() + START_SLICE))
-            {
-                Ok(cgroup) => break cgroup,
-                Err(UnitEvent::Failed) => {
-                    let info = self.core.manager.show(&unit).unwrap_or_default();
-                    reap_child(&mut child);
-                    let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
-                    self.release(&session, false);
-                    let mut detail = format!(
-                        "worker {unit} start failed (unit {}/{} result {})",
-                        info.load, info.active, info.result
-                    );
-                    if !diagnostic.is_empty() {
-                        detail.push_str(": ");
-                        detail.push_str(&diagnostic);
-                    }
-                    (self.core.log)(&detail);
-                    if resolved.read_only && namespace_setup_failed(&info) {
-                        return Err(with_budget(Fault::Isolation {
-                            prerequisite: "the worker unit could not set up its namespace \
-                                          (systemd exit status 226)"
-                                .into(),
-                        }));
-                    }
-                    return Err(with_budget(Fault::StartFailed {
-                        reason: format!("unit {}", info.result),
+        let cgroup = match self
+            .core
+            .manager
+            .wait_active(&unit, start_deadline, launched, abort)
+        {
+            Ok(cgroup) => cgroup,
+            Err(UnitEvent::Failed) => {
+                let info = self.core.manager.show(&unit).unwrap_or_default();
+                let diagnostic = self.abandon(&session, &mut child, false);
+                let mut detail = format!(
+                    "worker {unit} start failed (unit {}/{} result {})",
+                    info.load, info.active, info.result
+                );
+                if !diagnostic.is_empty() {
+                    detail.push_str(": ");
+                    detail.push_str(&diagnostic);
+                }
+                (self.core.log)(&detail);
+                if resolved.read_only && namespace_setup_failed(&info) {
+                    return Err(failure(Fault::Isolation {
+                        prerequisite: "the worker unit could not set up its namespace \
+                                      (systemd exit status 226)"
+                            .into(),
                     }));
                 }
-                Err(UnitEvent::Timeout) => {
-                    if abort() {
-                        reap_child(&mut child);
-                        self.release(&session, true);
-                        return Err(with_budget(Fault::Cancelled));
-                    }
-                    if Instant::now() >= start_deadline {
-                        self.startup_deadline(worker, 0, launched);
-                        reap_child(&mut child);
-                        let diagnostic = sanitize_diagnostic(&manager_diagnostic(&mut child));
-                        self.release(&session, false);
-                        if !diagnostic.is_empty() {
-                            (self.core.log)(&format!("worker {unit} start timed out: {diagnostic}"));
-                        }
-                        return Err(with_budget(Fault::Timeout));
-                    }
+                return Err(failure(Fault::StartFailed {
+                    reason: format!("unit {}", info.result),
+                }));
+            }
+            Err(UnitEvent::Timeout) => {
+                if abort() {
+                    let _ = self.abandon(&session, &mut child, true);
+                    return Err(failure(Fault::Cancelled));
                 }
+                self.startup_deadline(worker, 0, launched);
+                let diagnostic = self.abandon(&session, &mut child, false);
+                if !diagnostic.is_empty() {
+                    (self.core.log)(&format!("worker {unit} start timed out: {diagnostic}"));
+                }
+                return Err(failure(Fault::Timeout));
             }
         };
-        let cgroup_dir = self.core.manager.cgroup_path(cgroup.to_string_lossy().as_ref());
+        let cgroup_dir = self
+            .core
+            .manager
+            .cgroup_path(cgroup.to_string_lossy().as_ref());
         if let Err(reason) = verify_limits(&cgroup_dir, &runtime.limits) {
-            self.release(&session, false);
-            reap_child(&mut child);
-            return Err(with_budget(Fault::Isolation {
+            let _ = self.abandon(&session, &mut child, false);
+            return Err(failure(Fault::Isolation {
                 prerequisite: reason,
             }));
         }
         if resolved.read_only
             && let Err(prerequisite) = verify_read_only(Path::new("/proc"), &cgroup_dir, workspace)
         {
-            self.release(&session, false);
-            reap_child(&mut child);
-            return Err(with_budget(Fault::Isolation { prerequisite }));
+            let _ = self.abandon(&session, &mut child, false);
+            return Err(failure(Fault::Isolation { prerequisite }));
         }
         if resolved.read_only
             && let Err(prerequisite) = verify_inaccessible(
@@ -2507,37 +2735,35 @@ impl Supervisor {
                 &self.core.manager.user_runtime_dir(),
             )
         {
-            self.release(&session, false);
-            reap_child(&mut child);
-            return Err(with_budget(Fault::Isolation { prerequisite }));
+            let _ = self.abandon(&session, &mut child, false);
+            return Err(failure(Fault::Isolation { prerequisite }));
         }
         let _ = session.cgroup.set(cgroup_dir.clone());
         if abort() {
-            reap_child(&mut child);
-            self.release(&session, true);
-            return Err(with_budget(Fault::Cancelled));
+            let _ = self.abandon(&session, &mut child, true);
+            return Err(failure(Fault::Cancelled));
         }
         match write_release(&mut child, payload.as_deref(), start_deadline, abort) {
             Ok(()) => {}
             Err(ReleaseFailure::Cancelled) => {
-                reap_child(&mut child);
-                self.release(&session, true);
-                return Err(with_budget(Fault::Cancelled));
+                let _ = self.abandon(&session, &mut child, true);
+                return Err(failure(Fault::Cancelled));
             }
             Err(ReleaseFailure::Pipe(error)) => {
                 (self.core.log)(&format!("cannot release the worker gate: {error}"));
-                self.release(&session, false);
-                reap_child(&mut child);
-                return Err(with_budget(Fault::StartFailed {
+                let _ = self.abandon(&session, &mut child, false);
+                return Err(failure(Fault::StartFailed {
                     reason: "cannot release the worker gate".into(),
                 }));
             }
-            Err(_) => {
-                self.release(&session, false);
-                reap_child(&mut child);
-                return Err(with_budget(Fault::StartFailed {
-                    reason: "cannot release the worker gate".into(),
-                }));
+            Err(ReleaseFailure::Expired) => {
+                if abort() {
+                    let _ = self.abandon(&session, &mut child, true);
+                    return Err(failure(Fault::Cancelled));
+                }
+                self.startup_deadline(worker, 0, launched);
+                let _ = self.abandon(&session, &mut child, false);
+                return Err(failure(Fault::Timeout));
             }
         }
         let turn = Arc::new(AtomicU64::new(0));
@@ -2562,9 +2788,8 @@ impl Supervisor {
         let agent = match Agent::from_child(&mut child, transfers) {
             Ok(agent) => agent,
             Err(error) => {
-                self.release(&session, false);
-                reap_child(&mut child);
-                return Err(with_budget(Fault::StartFailed {
+                let _ = self.abandon(&session, &mut child, false);
+                return Err(failure(Fault::StartFailed {
                     reason: format!("cannot connect to the worker: {error}"),
                 }));
             }
@@ -2593,20 +2818,25 @@ impl Supervisor {
         if let Err(error) = control.agent.initialize(remaining(), abort) {
             if abort() && matches!(error, AcpError::Closed) {
                 self.release(&session, true);
-                return Err(with_budget(Fault::Cancelled));
+                return Err(failure(Fault::Cancelled));
             }
             if matches!(error, AcpError::Timeout) {
                 self.startup_deadline(control.worker, control.turn(), launched);
             }
+            let may_fallback = initialize_failure_fallbacks(&error);
+            let fault = start_fault(error, !literals.is_empty());
             self.release(&session, false);
-            return Err(with_budget(start_fault(error, !literals.is_empty())));
+            return Err(SpawnFailure {
+                fault,
+                may_fallback,
+            });
         }
         if body_text.is_some()
             && let (Some(agent), Some(index)) = (resolved.agent.clone(), resolved.index)
             && !control.agent.session_capability("systemPrompt")
         {
             self.release(&session, false);
-            return Err(with_budget(Fault::AgentNoCapability {
+            return Err(failure(Fault::AgentNoCapability {
                 agent,
                 index,
                 r#source: resolved.source.clone(),
@@ -2642,24 +2872,34 @@ impl Supervisor {
                     let _ = session.model.set(name.to_owned());
                 }
                 let ready = launched.elapsed();
-                ready_ms = Some(ready.as_millis() as u64);
-                self.core.observer.fact(Fact::Ready {
+                let ready_fact = Fact::Ready {
                     worker,
                     elapsed: ready,
                     identity,
                     read_only: resolved.read_only,
-                });
+                };
+                if !announce_ready(
+                    &session,
+                    &control,
+                    abort,
+                    self.core.observer.as_ref(),
+                    ready_fact,
+                ) {
+                    self.release(&session, true);
+                    return Err(failure(Fault::Cancelled));
+                }
+                ready_ms = Some(ready.as_millis() as u64);
             }
             Err(error) => {
                 if abort() && matches!(error, AcpError::Closed) {
                     self.release(&session, true);
-                    return Err(with_budget(Fault::Cancelled));
+                    return Err(failure(Fault::Cancelled));
                 }
                 if matches!(error, AcpError::Timeout) {
                     self.startup_deadline(control.worker, control.turn(), launched);
                 }
                 self.release(&session, false);
-                return Err(with_budget(match error {
+                return Err(failure(match error {
                     AcpError::Protocol { reason } if resolved.agent.is_some() => {
                         Fault::Protocol { reason }
                     }
@@ -2667,23 +2907,14 @@ impl Supervisor {
                 }));
             }
         }
+        let turn_number = control.turn();
         (self.core.log)(&format!(
             "worker {unit} started as {}",
             sanitize_diagnostic(&resolved.source)
         ));
-        {
-            let mut phase = lock(&session.phase);
-            if abort() || !matches!(*phase, Phase::Starting) {
-                drop(phase);
-                self.release(&session, true);
-                return Err(with_budget(Fault::Cancelled));
-            }
-            control.begin_turn();
-            *phase = Phase::Busy;
-        }
         self.core.observer.fact(Fact::TurnBegan {
             worker,
-            turn: control.turn(),
+            turn: turn_number,
             warm: false,
             prompt_bytes: prompt.len() as u64,
         });
@@ -2694,7 +2925,13 @@ impl Supervisor {
             agent: session.agent.as_deref(),
             model: session.model.get().map(String::as_str),
         });
-        match self.run_turn(&control, prompt, sink, abort, ready_ms) {
+        let result = self.run_turn(&control, prompt, sink, abort, ready_ms);
+        if control.agent.prompt_dispatched(turn_number)
+            && let Some(reservation) = reservation.take()
+        {
+            reservation.retain();
+        }
+        match result {
             Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
@@ -2705,14 +2942,14 @@ impl Supervisor {
                 })
             }
             Err(TurnError::Fault(Fault::Cancelled)) if control.closing.load(Ordering::Acquire) => {
-                Err(with_budget(Fault::Cancelled))
+                Err(failure(Fault::Cancelled))
             }
-            Err(TurnError::Ended) => Err(with_budget(Fault::WorkerFailed {
+            Err(TurnError::Ended) => Err(failure(Fault::WorkerFailed {
                 reason: self.release(&session, false),
             })),
             Err(TurnError::Fault(error)) => {
                 self.release(&session, matches!(error, Fault::Cancelled));
-                Err(with_budget(error))
+                Err(failure(error))
             }
         }
     }
@@ -2757,6 +2994,8 @@ impl Supervisor {
         abort: &dyn Fn() -> bool,
     ) -> Result<Turn, Fault> {
         let workspace = canonical_dir(workspace)?;
+        let reset_at = self.review_budget.reset_mark();
+        let mut reservation: Option<ReviewReservation<'_>> = None;
         let (session, control, busy) = {
             let sessions = lock(&self.core.sessions);
             if self.is_stopping() {
@@ -2787,22 +3026,22 @@ impl Supervisor {
                             return Err(Fault::Cancelled);
                         }
                         if session.read_only {
-                            let agent_name = session
-                                .agent
-                                .as_deref()
-                                .unwrap_or(session.source.as_str());
+                            let agent_name =
+                                session.agent.as_deref().unwrap_or(session.source.as_str());
                             let max_rounds = session
                                 .max_rounds
                                 .unwrap_or(runtime.limits.review_max_rounds);
                             let window = session.window.unwrap_or(runtime.limits.review_window);
-                            self.review_budget.check_and_record(
+                            let key = review_key(
                                 &session.workspace,
                                 session.controller.as_deref(),
                                 agent_name,
-                                max_rounds,
-                                window,
-                                SystemTime::now(),
-                            )?;
+                            );
+                            let now = SystemTime::now();
+                            self.review_budget
+                                .check_and_record(&key, max_rounds, window, now, reset_at)?;
+                            reservation =
+                                Some(ReviewReservation::new(&self.review_budget, key, now));
                         }
                         control.begin_turn();
                         // Every admission rebinds the slot, so a turn sent
@@ -2823,13 +3062,20 @@ impl Supervisor {
             self.core.observer.fact(Fact::Busy { worker });
             return Err(Fault::Busy);
         }
+        let turn = control.turn();
         self.core.observer.fact(Fact::TurnBegan {
             worker: control.worker,
-            turn: control.turn(),
+            turn,
             warm: true,
             prompt_bytes: prompt.len() as u64,
         });
-        match self.run_turn(&control, prompt, sink, &abort, None) {
+        let result = self.run_turn(&control, prompt, sink, &abort, None);
+        if control.agent.prompt_dispatched(turn)
+            && let Some(reservation) = reservation.take()
+        {
+            reservation.retain();
+        }
+        match result {
             Ok(done) => {
                 self.set_idle(&session);
                 Ok(Turn {
@@ -2950,10 +3196,14 @@ impl Supervisor {
             return false;
         };
         let core = Arc::clone(&self.core);
-        permit.submit(Box::new(move || {
+        let job: ReaperJob = Box::new(move || {
             let outcome = core.close_unclaimed(&handle);
             done(outcome);
-        }));
+        });
+        if let Some((job, guard)) = permit.submit(job) {
+            job();
+            drop(guard);
+        }
         true
     }
 
@@ -3057,9 +3307,13 @@ impl Supervisor {
                 (session.begin_close(&mut phase), expected)
             };
             let core = Arc::clone(&self.core);
-            permit.submit(Box::new(move || {
+            let job: ReaperJob = Box::new(move || {
                 let _ = core.finish_close(&session, control.as_deref(), expected);
-            }));
+            });
+            if let Some((job, guard)) = permit.submit(job) {
+                job();
+                drop(guard);
+            }
         }
     }
 
@@ -3331,6 +3585,15 @@ impl Supervisor {
         });
     }
 
+    /// Tears down one failed startup: closes the release pipe, releases the
+    /// unit, reaps `systemd-run`, and returns its bounded stderr diagnostic.
+    fn abandon(&self, session: &Arc<Session>, child: &mut Child, expected: bool) -> String {
+        drop(child.stdin.take());
+        self.release(session, expected);
+        reap_child(child);
+        sanitize_diagnostic(&manager_diagnostic(child))
+    }
+
     /// Claims cleanup under the session phase lock and returns the outcome the
     /// one authoritative stop captured. A caller that lost the claim to a
     /// concurrent close reports the unit state without stopping it.
@@ -3361,6 +3624,21 @@ struct OwnedStarted {
     source: String,
     agent: Option<String>,
     model: Option<String>,
+}
+
+/// One failed spawn attempt: the fault the caller sees and whether
+/// `fallback_on` may continue to another binding.
+struct SpawnFailure {
+    fault: Fault,
+    may_fallback: bool,
+}
+
+/// A failure eligible for failover whose target binding has not passed its
+/// body check yet.
+struct PendingFallback {
+    from_source: String,
+    agent: Option<String>,
+    reason: String,
 }
 
 struct FallbackSink<'a> {
@@ -3420,9 +3698,7 @@ impl TurnSink for FallbackSink<'_> {
 
 fn fault_matches_triggers(fault: &Fault, triggers: &[FallbackTrigger]) -> bool {
     let needed = match fault {
-        Fault::StartFailed { .. }
-        | Fault::AgentNoCapability { .. }
-        | Fault::Protocol { .. } => FallbackTrigger::StartFailed,
+        Fault::StartFailed { .. } => FallbackTrigger::StartFailed,
         Fault::WorkerFailed { .. } | Fault::WorkerRpc { .. } => FallbackTrigger::WorkerError,
         Fault::Timeout => FallbackTrigger::Timeout,
         _ => return false,
@@ -3430,12 +3706,241 @@ fn fault_matches_triggers(fault: &Fault, triggers: &[FallbackTrigger]) -> bool {
     triggers.contains(&needed)
 }
 
+/// Whether a failed spawn attempt may continue to another binding.
+fn spawn_failure_triggers(failure: &SpawnFailure, triggers: &[FallbackTrigger]) -> bool {
+    failure.may_fallback && fault_matches_triggers(&failure.fault, triggers)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Stdio};
+
     use super::*;
 
     fn write(dir: &Path, name: &str, text: &str) {
         fs::write(dir.join(name), text).unwrap();
+    }
+
+    struct RecordingObserver {
+        facts: Mutex<Vec<Fact>>,
+    }
+
+    impl RecordingObserver {
+        fn new() -> Self {
+            Self {
+                facts: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Observer for RecordingObserver {
+        fn fact(&self, fact: Fact) {
+            lock(&self.facts).push(fact);
+        }
+    }
+
+    fn test_session(id: &str, phase: Phase, state_dir: PathBuf) -> Arc<Session> {
+        Arc::new(Session {
+            handle: format!("handle-{id}"),
+            unit: format!("{UNIT_PREFIX}{id}{UNIT_SUFFIX}"),
+            source: "peer".into(),
+            workspace: PathBuf::from("/tmp"),
+            state_dir,
+            cgroup: OnceLock::new(),
+            model: OnceLock::new(),
+            agent: None,
+            read_only: false,
+            idle_ttl: Some(Duration::ZERO),
+            max_rounds: None,
+            window: None,
+            controller: None,
+            worker: 1,
+            phase: Mutex::new(phase),
+            launching: Mutex::new(()),
+            control: Mutex::new(None),
+            admitted: Mutex::new(None),
+        })
+    }
+
+    fn test_control(worker: WorkerId) -> Control {
+        let mut command = Command::new("/bin/cat");
+        test_control_with(worker, &mut command)
+    }
+
+    fn test_control_with(worker: WorkerId, command: &mut Command) -> Control {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn control child");
+        let agent = Agent::from_child(&mut child, observe::discard_transfers()).expect("agent");
+        Control {
+            agent,
+            acp_session: Mutex::new(None),
+            waiter: Mutex::new(Some(child)),
+            closing: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
+            worker,
+            turn: Arc::new(AtomicU64::new(0)),
+            read_only: false,
+            literals: false,
+            began: Mutex::new(None),
+            first_answer: AtomicBool::new(false),
+            permission_total: Mutex::new(Duration::ZERO),
+            tool_keys: Mutex::new(HashMap::new()),
+            cgroup: PathBuf::from("/nonexistent"),
+            telemetry: Mutex::new(None),
+        }
+    }
+
+    fn install_review_session(
+        supervisor: &Supervisor,
+        root: &Path,
+        workspace: &Path,
+        control: Control,
+    ) -> Arc<Session> {
+        let id = "e".repeat(32);
+        let state_dir = root.join("state").join(&id);
+        let mut session = test_session(
+            &id,
+            Phase::Idle {
+                since: Instant::now(),
+            },
+            state_dir,
+        );
+        let unique = Arc::get_mut(&mut session).expect("unique session");
+        unique.workspace = workspace.to_path_buf();
+        unique.read_only = true;
+        unique.agent = Some("reviewer".into());
+        unique.controller = Some("agy".into());
+        unique.max_rounds = Some(1);
+        unique.window = Some(Duration::from_secs(60));
+        *lock(&unique.control) = Some(Arc::new(control));
+        lock(&supervisor.core.sessions).insert(session.handle.clone(), Arc::clone(&session));
+        session
+    }
+
+    fn test_registry(dir: &Path) -> Registry {
+        let path = dir.join("sources.toml");
+        write(
+            dir,
+            "sources.toml",
+            "[sources.peer]\ncommand = \"/bin/true\"\n",
+        );
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        Registry::load(&path, fs::metadata(dir).unwrap().uid()).unwrap()
+    }
+
+    fn fake_manager(root: &Path, systemctl_body: &str) -> Manager {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let run = bin.join("systemd-run");
+        write(&bin, "systemd-run", "#!/bin/sh\nexit 0\n");
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        let ctl = bin.join("systemctl");
+        write(&bin, "systemctl", systemctl_body);
+        fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = bin.into_os_string();
+        Manager::connect(|name| match name {
+            "PATH" => Some(path.clone()),
+            _ => std::env::var_os(name),
+        })
+        .expect("fake manager connects")
+    }
+
+    const MOUNTINFO_FIXTURE: &str = r"702 699 0:0 / @RUNTIME@ rw,nosuid,nodev,relatime - tmpfs none rw,size=3192756k,nr_inodes=798189,mode=700,uid=1000,gid=1000,inode64,huge=advise
+747 674 0:0 /home @WORKSPACE@ rw,noatime - btrfs none rw,compress=zstd:1,ssd,space_cache=v2,subvolid=257,subvol=/@home
+848 747 0:0 /home @WORKSPACE@ ro,noatime - btrfs none rw,compress=zstd:1,ssd,space_cache=v2,subvolid=257,subvol=/@home
+852 702 0:0 /inaccessible @RUNTIME@ ro,nosuid,nodev,noexec,relatime - tmpfs none rw,size=3192756k,nr_inodes=798189,mode=700,uid=1000,gid=1000,inode64,huge=advise
+";
+
+    fn mountinfo_fixture(workspace: &Path, runtime: &Path) -> String {
+        MOUNTINFO_FIXTURE
+            .replace("@WORKSPACE@", &mountinfo_path(workspace))
+            .replace("@RUNTIME@", &mountinfo_path(runtime))
+    }
+
+    #[test]
+    fn identity_approval_skips_disabled_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.toml");
+        write(
+            dir.path(),
+            "sources.toml",
+            r#"
+[sources.peer]
+command = "/bin/true"
+
+[[agent]]
+name = "hidden"
+description = "Disabled catalog row"
+disabled = true
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", name = "Disabled Model" }]
+
+[[agent]]
+name = "shown"
+description = "Enabled catalog row"
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "model", name = "Enabled Model" }, { id = "role", value = "Enabled Role" }]
+"#,
+        );
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let registry = Registry::load(&path, fs::metadata(dir.path()).unwrap().uid()).unwrap();
+        let approval = IdentityApproval::from_registry(&registry);
+
+        let disabled = ActiveOption {
+            control_id: "model".into(),
+            value: "disabled-model".into(),
+            name: Some("Disabled Model".into()),
+        };
+        assert_eq!(approval.approve_option("peer", &disabled), None);
+
+        let enabled = ActiveOption {
+            control_id: "model".into(),
+            value: "enabled-model".into(),
+            name: Some("Enabled Model".into()),
+        };
+        assert_eq!(
+            approval.approve_option("peer", &enabled),
+            Some("Enabled Model".into())
+        );
+        assert_eq!(approval.approve_option("other", &enabled), None);
+
+        let wrong_control = ActiveOption {
+            control_id: "mode".into(),
+            value: "enabled-model".into(),
+            name: Some("Enabled Model".into()),
+        };
+        assert_eq!(approval.approve_option("peer", &wrong_control), None);
+
+        let role = ActiveOption {
+            control_id: "role".into(),
+            value: "Enabled Role".into(),
+            name: None,
+        };
+        assert_eq!(
+            approval.approve_option("peer", &role),
+            Some("Enabled Role".into())
+        );
+
+        let legacy = ActiveOption {
+            control_id: "model".into(),
+            value: "anything".into(),
+            name: Some(LEGACY_APPROVED_MODEL.into()),
+        };
+        assert_eq!(
+            approval.approve_option("peer", &legacy),
+            Some(LEGACY_APPROVED_MODEL.into())
+        );
     }
 
     #[test]
@@ -3482,6 +3987,49 @@ mod tests {
         write(enforced.path(), "memory.max", "2147483648");
         write(enforced.path(), "pids.max", "512");
         assert_eq!(verify_limits(enforced.path(), &limits), Ok(()));
+    }
+
+    #[test]
+    fn verify_limits_checks_memory_swap_when_present() {
+        let limits = Limits::default();
+        let absent = tempfile::tempdir().unwrap();
+        write(absent.path(), "memory.max", "2147483648");
+        write(absent.path(), "pids.max", "512");
+        assert_eq!(verify_limits(absent.path(), &limits), Ok(()));
+        write(absent.path(), "memory.swap.max", "0");
+        assert_eq!(verify_limits(absent.path(), &limits), Ok(()));
+        let mismatch = tempfile::tempdir().unwrap();
+        write(mismatch.path(), "memory.max", "2147483648");
+        write(mismatch.path(), "pids.max", "512");
+        write(mismatch.path(), "memory.swap.max", "1073741824");
+        assert_eq!(
+            verify_limits(mismatch.path(), &limits),
+            Err("memory.swap.max is 1073741824, expected 0".into())
+        );
+        let unbounded = tempfile::tempdir().unwrap();
+        write(unbounded.path(), "memory.max", "2147483648");
+        write(unbounded.path(), "pids.max", "512");
+        write(unbounded.path(), "memory.swap.max", "max");
+        assert_eq!(
+            verify_limits(unbounded.path(), &limits),
+            Err("memory.swap.max is max, expected 0".into())
+        );
+        let malformed = tempfile::tempdir().unwrap();
+        write(malformed.path(), "memory.max", "2147483648");
+        write(malformed.path(), "pids.max", "512");
+        write(malformed.path(), "memory.swap.max", "lots");
+        assert_eq!(
+            verify_limits(malformed.path(), &limits),
+            Err("memory.swap.max is not a decimal limit".into())
+        );
+        let unreadable = tempfile::tempdir().unwrap();
+        write(unreadable.path(), "memory.max", "2147483648");
+        write(unreadable.path(), "pids.max", "512");
+        fs::create_dir(unreadable.path().join("memory.swap.max")).unwrap();
+        assert_eq!(
+            verify_limits(unreadable.path(), &limits),
+            Err("memory.swap.max could not be read".into())
+        );
     }
 
     #[test]
@@ -3586,13 +4134,64 @@ mod tests {
     }
 
     #[test]
+    fn verify_read_only_accepts_a_stacked_workspace_mount() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = mountinfo_fixture(workspace.path(), runtime.path());
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_refuses_a_writable_topmost_workspace_mount() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table =
+            mountinfo_fixture(workspace.path(), runtime.path()).replace("ro,noatime", "rw,noatime");
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Err("the workspace mount is not read-only in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_read_only_ignores_a_sibling_sharing_the_workspace_prefix() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let escaped = mountinfo_path(workspace.path());
+        let table = format!(
+            "36 35 0:43 / {escaped} ro nodev - tmpfs tmpfs rw\n36 35 0:43 /sibling {escaped}x rw nodev - tmpfs tmpfs rw\n",
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_read_only(proc.path(), cgroup.path(), workspace.path()),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn verify_inaccessible_accepts_a_mount_over_the_path() {
         let cgroup = tempfile::tempdir().unwrap();
         let proc = tempfile::tempdir().unwrap();
         let hidden = tempfile::tempdir().unwrap();
         write(cgroup.path(), "cgroup.procs", "4711\n");
         let table = format!(
-            "36 35 0:43 / {} ro,nosuid nodev shared:1 master:1 - tmpfs tmpfs rw\n",
+            "36 35 0:43 /inaccessible {} ro,nosuid nodev shared:1 master:1 - tmpfs tmpfs rw\n",
             mountinfo_path(hidden.path())
         );
         fs::create_dir(proc.path().join("4711")).unwrap();
@@ -3635,6 +4234,59 @@ mod tests {
         assert_eq!(
             verify_inaccessible(proc.path(), cgroup.path(), hidden.path()),
             Err("no worker process exposes its mount table".into())
+        );
+    }
+
+    #[test]
+    fn verify_inaccessible_refuses_a_root_mount_over_the_path() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let hidden = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = format!(
+            "36 35 0:43 / {} ro,nosuid nodev shared:1 master:1 - tmpfs tmpfs rw\n",
+            mountinfo_path(hidden.path())
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), hidden.path()),
+            Err("the user runtime directory is visible in the worker namespace".into())
+        );
+    }
+
+    #[test]
+    fn verify_inaccessible_accepts_the_runtime_mount_stack() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = mountinfo_fixture(workspace.path(), runtime.path());
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), runtime.path()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_inaccessible_refuses_a_writable_topmost_runtime_mount() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let proc = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        write(cgroup.path(), "cgroup.procs", "4711\n");
+        let table = mountinfo_fixture(workspace.path(), runtime.path()).replace(
+            "ro,nosuid,nodev,noexec,relatime",
+            "rw,nosuid,nodev,noexec,relatime",
+        );
+        fs::create_dir(proc.path().join("4711")).unwrap();
+        write(proc.path(), "4711/mountinfo", &table);
+        assert_eq!(
+            verify_inaccessible(proc.path(), cgroup.path(), runtime.path()),
+            Err("the user runtime directory is visible in the worker namespace".into())
         );
     }
 
@@ -3811,27 +4463,47 @@ mod tests {
         let ws = Path::new("/tmp/ws");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         let window = Duration::from_secs(7200);
+        let code = review_key(ws, Some("agy"), "review-code");
+        let arch = review_key(ws, Some("agy"), "review-arch");
+        let common = review_key(ws, Some("agy"), "review-common");
 
         for i in 0..3 {
             let now = t0 + Duration::from_secs(i * 60);
-            assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, now).is_ok());
-            assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 3, window, now).is_ok());
-            assert!(budget.check_and_record(ws, Some("agy"), "review-common", 3, window, now).is_ok());
+            assert!(budget.check_and_record(&code, 3, window, now, None).is_ok());
+            assert!(budget.check_and_record(&arch, 3, window, now, None).is_ok());
+            assert!(
+                budget
+                    .check_and_record(&common, 3, window, now, None)
+                    .is_ok()
+            );
         }
 
         let err = budget
-            .check_and_record(ws, Some("agy"), "review-code", 3, window, t0 + Duration::from_secs(300))
+            .check_and_record(&code, 3, window, t0 + Duration::from_secs(300), None)
             .unwrap_err();
         assert_eq!(err.code(), "budget_exceeded");
 
         // Another controller or workspace stays independent.
-        assert!(budget.check_and_record(ws, Some("droid"), "review-code", 3, window, t0 + Duration::from_secs(300)).is_ok());
+        let droid = review_key(ws, Some("droid"), "review-code");
+        assert!(
+            budget
+                .check_and_record(&droid, 3, window, t0 + Duration::from_secs(300), None)
+                .is_ok()
+        );
 
         // Sliding window expiry restores budget.
-        assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, t0 + window + Duration::from_secs(1)).is_ok());
+        assert!(
+            budget
+                .check_and_record(&code, 3, window, t0 + window + Duration::from_secs(1), None)
+                .is_ok()
+        );
 
         // Cap 0 disables enforcement.
-        assert!(budget.check_and_record(ws, Some("agy"), "review-code", 0, window, t0 + Duration::from_secs(300)).is_ok());
+        assert!(
+            budget
+                .check_and_record(&code, 0, window, t0 + Duration::from_secs(300), None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3839,19 +4511,42 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let budget = ReviewBudget::new(state.path());
         let ws = Path::new("/tmp/ws");
+        let key = review_key(ws, Some("agy"), "review-code");
         let past = SystemTime::now() - Duration::from_secs(60);
         let window = Duration::from_secs(7200);
 
         for i in 0..3 {
-            assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, past + Duration::from_secs(i)).is_ok());
+            assert!(
+                budget
+                    .check_and_record(&key, 3, window, past + Duration::from_secs(i), None)
+                    .is_ok()
+            );
         }
         assert_eq!(
-            budget.check_and_record(ws, Some("agy"), "review-code", 3, window, SystemTime::now()).unwrap_err().code(),
+            budget
+                .check_and_record(&key, 3, window, SystemTime::now(), None)
+                .unwrap_err()
+                .code(),
             "budget_exceeded"
         );
 
         write(state.path(), ".budget-reset", "");
-        assert!(budget.check_and_record(ws, Some("agy"), "review-code", 3, window, SystemTime::now() + Duration::from_secs(2)).is_ok());
+        let reset_at = budget.reset_mark();
+        assert!(
+            reset_at.is_some(),
+            "the reset file carries a modification mark"
+        );
+        assert!(
+            budget
+                .check_and_record(
+                    &key,
+                    3,
+                    window,
+                    SystemTime::now() + Duration::from_secs(2),
+                    reset_at
+                )
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3863,12 +4558,15 @@ mod tests {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         let short_window = Duration::from_secs(60);
         let long_window = Duration::from_secs(3600);
+        let short = review_key(ws_a, Some("agy"), "review-short");
+        let long = review_key(ws_a, Some("droid"), "review-long");
+        let other = review_key(ws_b, Some("agy"), "review-other");
 
         budget
-            .check_and_record(ws_a, Some("agy"), "review-short", 2, short_window, t0)
+            .check_and_record(&short, 2, short_window, t0, None)
             .unwrap();
         budget
-            .check_and_record(ws_a, Some("droid"), "review-long", 1, long_window, t0)
+            .check_and_record(&long, 1, long_window, t0, None)
             .unwrap();
         assert_eq!(lock(&budget.rounds).len(), 2);
 
@@ -3876,34 +4574,25 @@ mod tests {
         // short-window entry without shortening droid's longer window.
         let t1 = t0 + Duration::from_secs(120);
         budget
-            .check_and_record(ws_b, Some("agy"), "review-other", 2, short_window, t1)
+            .check_and_record(&other, 2, short_window, t1, None)
             .unwrap();
         {
             let map = lock(&budget.rounds);
-            assert!(
-                !map.contains_key(&(ws_a.to_path_buf(), "agy".into(), "review-short".into()))
-            );
-            assert!(
-                map.contains_key(&(ws_a.to_path_buf(), "droid".into(), "review-long".into()))
-            );
-            assert!(
-                map.contains_key(&(ws_b.to_path_buf(), "agy".into(), "review-other".into()))
-            );
+            assert!(!map.contains_key(&short));
+            assert!(map.contains_key(&long));
+            assert!(map.contains_key(&other));
         }
         // droid's 1-round long window is still enforced.
         assert_eq!(
             budget
-                .check_and_record(ws_a, Some("droid"), "review-long", 1, long_window, t1)
+                .check_and_record(&long, 1, long_window, t1, None)
                 .unwrap_err()
                 .code(),
             "budget_exceeded"
         );
         // Rollback removes the empty key entirely.
-        budget.rollback(ws_b, Some("agy"), "review-other", t1);
-        assert!(
-            !lock(&budget.rounds)
-                .contains_key(&(ws_b.to_path_buf(), "agy".into(), "review-other".into()))
-        );
+        budget.rollback(&other, t1);
+        assert!(!lock(&budget.rounds).contains_key(&other));
     }
 
     #[test]
@@ -3940,27 +4629,801 @@ mod tests {
             FallbackTrigger::Timeout,
         ];
         assert!(fault_matches_triggers(
-            &Fault::StartFailed { reason: "boom".into() },
+            &Fault::StartFailed {
+                reason: "boom".into()
+            },
             &all
         ));
         assert!(fault_matches_triggers(
-            &Fault::WorkerRpc { code: 429, message: "rate limit".into() },
+            &Fault::WorkerRpc {
+                code: 429,
+                message: "rate limit".into()
+            },
             &all
         ));
         assert!(fault_matches_triggers(&Fault::Timeout, &all));
         assert!(!fault_matches_triggers(
-            &Fault::WorkerRpc { code: 429, message: "rate limit".into() },
+            &Fault::WorkerRpc {
+                code: 429,
+                message: "rate limit".into()
+            },
             &[FallbackTrigger::StartFailed]
         ));
         assert!(!fault_matches_triggers(&Fault::Cancelled, &all));
         assert!(!fault_matches_triggers(
-            &Fault::BudgetExceeded { reason: "cap".into() },
+            &Fault::BudgetExceeded {
+                reason: "cap".into()
+            },
             &all
         ));
         assert!(!fault_matches_triggers(
-            &Fault::Isolation { prerequisite: "ro".into() },
+            &Fault::Isolation {
+                prerequisite: "ro".into()
+            },
             &all
         ));
+    }
+
+    struct NoSink;
+
+    impl TurnSink for NoSink {}
+
+    const FALLBACK_FAILING_SYSTEMCTL: &str = r#"#!/bin/sh
+case "$*" in
+  *--property=Version*) echo 255; exit 0 ;;
+  *list-units*) exit 0 ;;
+  *show*) printf 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nControlGroup=\nResult=success\nExecMainCode=exited\nExecMainStatus=0\n'; exit 0 ;;
+  *) exit 0 ;;
+esac
+"#;
+
+    fn fallback_registry(agents: &str) -> String {
+        format!(
+            r#"
+[sources.peer]
+command = "/bin/true"
+[sources.peer.read_only]
+required = [{{ id = "mode", name = "Read-only" }}]
+
+[sources.peer2]
+command = "/bin/true"
+[sources.peer2.read_only]
+required = [{{ id = "mode", name = "Read-only" }}]
+
+[sources.peer3]
+command = "/bin/true"
+[sources.peer3.read_only]
+required = [{{ id = "mode", name = "Read-only" }}]
+{agents}
+"#
+        )
+    }
+
+    fn fallback_supervisor(
+        root: &Path,
+        registry_text: &str,
+        observer: Arc<dyn Observer>,
+    ) -> (Arc<Supervisor>, Arc<Mutex<Vec<String>>>) {
+        let registry_dir = root.join("registry");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let registry_file = registry_dir.join("sources.toml");
+        write(&registry_dir, "sources.toml", registry_text);
+        fs::set_permissions(&registry_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&registry_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let registry = Registry::load(&registry_file, fs::metadata(&registry_dir).unwrap().uid())
+            .expect("registry");
+        let state_root = root.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let manager = fake_manager(root, FALLBACK_FAILING_SYSTEMCTL);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::clone(&log);
+        let supervisor = Arc::new(
+            Supervisor::start(
+                manager,
+                Config {
+                    registry,
+                    limits: Limits::default(),
+                    state_root,
+                    search_path: OsString::from("/bin"),
+                    inherited: Arc::new(|_| None),
+                    log: Arc::new(move |line| lock(&logs).push(line.to_owned())),
+                    observer,
+                },
+            )
+            .expect("supervisor"),
+        );
+        (supervisor, log)
+    }
+
+    #[test]
+    fn fallback_negative_classifications_exclude_protocol_and_missing_capability() {
+        let all = [
+            FallbackTrigger::StartFailed,
+            FallbackTrigger::WorkerError,
+            FallbackTrigger::Timeout,
+        ];
+        assert!(!fault_matches_triggers(
+            &Fault::Protocol {
+                reason: "invalid response"
+            },
+            &all
+        ));
+        assert!(!fault_matches_triggers(
+            &Fault::AgentNoCapability {
+                agent: "worker".into(),
+                index: 1,
+                r#source: "peer".into(),
+                capability: "systemPrompt",
+            },
+            &all
+        ));
+        let version_mismatch = start_fault(
+            AcpError::ProtocolVersion {
+                requested: 1,
+                returned: "2".into(),
+            },
+            false,
+        );
+        assert!(matches!(
+            &version_mismatch,
+            Fault::StartFailed { reason }
+                if reason == "ACP protocol version mismatch: requested 1, agent returned 2"
+        ));
+        assert_eq!(version_mismatch.code(), "start_failed");
+        assert!(!initialize_failure_fallbacks(&AcpError::ProtocolVersion {
+            requested: 1,
+            returned: "2".into(),
+        }));
+        let protocol_error = AcpError::Protocol {
+            reason: "malformed initialize reply",
+        };
+        assert!(!initialize_failure_fallbacks(&protocol_error));
+        let protocol = start_fault(protocol_error, false);
+        assert!(matches!(
+            &protocol,
+            Fault::StartFailed { reason }
+                if reason == "the worker sent an invalid response: malformed initialize reply"
+        ));
+        assert_eq!(protocol.code(), "start_failed");
+        let rejected = AcpError::Rpc {
+            code: -32022,
+            message: "private message".into(),
+        };
+        assert!(!initialize_failure_fallbacks(&rejected));
+        assert!(initialize_failure_fallbacks(&AcpError::Timeout));
+        let redacted = start_fault(
+            AcpError::Rpc {
+                code: -32022,
+                message: "private message".into(),
+            },
+            true,
+        );
+        assert!(matches!(
+            &redacted,
+            Fault::StartFailed { reason } if reason == "the worker rejected the request: -32022"
+        ));
+        assert_eq!(redacted.code(), "start_failed");
+        let plain = start_fault(
+            AcpError::Rpc {
+                code: -32602,
+                message: "plain message".into(),
+            },
+            false,
+        );
+        assert!(matches!(
+            &plain,
+            Fault::StartFailed { reason }
+                if reason == "the worker rejected the request: -32602 plain message"
+        ));
+        assert!(matches!(
+            start_fault(AcpError::Timeout, false),
+            Fault::Timeout
+        ));
+        let allowed = SpawnFailure {
+            fault: Fault::StartFailed {
+                reason: "boom".into(),
+            },
+            may_fallback: true,
+        };
+        let refused = SpawnFailure {
+            fault: Fault::StartFailed {
+                reason: "refused".into(),
+            },
+            may_fallback: false,
+        };
+        assert!(spawn_failure_triggers(&allowed, &all));
+        assert!(!spawn_failure_triggers(&refused, &all));
+        let protocol = SpawnFailure {
+            fault: Fault::Protocol {
+                reason: "bad reply",
+            },
+            may_fallback: true,
+        };
+        assert!(!spawn_failure_triggers(&protocol, &all));
+        let worker = SpawnFailure {
+            fault: Fault::WorkerRpc {
+                code: 429,
+                message: "rate limit".into(),
+            },
+            may_fallback: true,
+        };
+        assert!(spawn_failure_triggers(
+            &worker,
+            &[FallbackTrigger::WorkerError]
+        ));
+        assert!(!spawn_failure_triggers(
+            &worker,
+            &[FallbackTrigger::StartFailed]
+        ));
+        let timeout = SpawnFailure {
+            fault: Fault::Timeout,
+            may_fallback: true,
+        };
+        assert!(spawn_failure_triggers(
+            &timeout,
+            &[FallbackTrigger::Timeout]
+        ));
+        assert!(!spawn_failure_triggers(
+            &timeout,
+            &[FallbackTrigger::WorkerError]
+        ));
+    }
+
+    #[test]
+    fn fallback_emits_only_for_the_attempted_source_after_body_skip() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let body_dir = tempfile::tempdir().unwrap();
+        let missing = body_dir.path().join("missing.md");
+        let registry = fallback_registry(&format!(
+            r#"
+[[agent]]
+name = "flaky"
+description = "Falls over past a skipped binding"
+fallback_on = ["start_failed"]
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {missing:?}
+
+[[agent.bind]]
+source = "peer3"
+set = [{{ id = "mode", name = "Read-only" }}]
+"#
+        ));
+        let (supervisor, log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let mut sink = NoSink;
+        let error = supervisor
+            .spawn(
+                &mut sink,
+                &Spawn::Agent {
+                    name: "flaky".into(),
+                    source: None,
+                    fleet: None,
+                },
+                &workspace,
+                "prompt",
+                &|| false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, Fault::StartFailed { reason } if reason == "unit success"),
+            "got {error}"
+        );
+        let facts = lock(&observer.facts);
+        let fallbacks: Vec<_> = facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::Fallback {
+                    workspace,
+                    agent,
+                    from_source,
+                    to_source,
+                    reason,
+                } => Some((
+                    workspace.clone(),
+                    agent.clone(),
+                    from_source.clone(),
+                    to_source.clone(),
+                    reason.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fallbacks,
+            vec![(
+                workspace,
+                "flaky".to_string(),
+                "peer".to_string(),
+                "peer3".to_string(),
+                "start_failed".to_string()
+            )]
+        );
+        drop(facts);
+        let lines = lock(&log);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("agent flaky skipped binding 2 (peer2): body missing")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .contains("agent flaky failed over from peer to peer3 (start_failed)")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("failed over") && line.contains("peer2")),
+            "{lines:?}"
+        );
+        drop(lines);
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn fallback_exhaustion_returns_prior_fault_when_later_bodies_skip() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let body_dir = tempfile::tempdir().unwrap();
+        let missing = body_dir.path().join("missing.md");
+        let registry = fallback_registry(&format!(
+            r#"
+[[agent]]
+name = "flaky"
+description = "Exhausts after body skips"
+fallback_on = ["start_failed"]
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {missing:?}
+
+[[agent.bind]]
+source = "peer3"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {missing:?}
+"#
+        ));
+        let (supervisor, log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let mut sink = NoSink;
+        let error = supervisor
+            .spawn(
+                &mut sink,
+                &Spawn::Agent {
+                    name: "flaky".into(),
+                    source: None,
+                    fleet: None,
+                },
+                &workspace,
+                "prompt",
+                &|| false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, Fault::StartFailed { reason } if reason == "unit success"),
+            "got {error}"
+        );
+        let facts = lock(&observer.facts);
+        assert!(
+            !facts
+                .iter()
+                .any(|fact| matches!(fact, Fact::Fallback { .. })),
+            "{facts:?}"
+        );
+        drop(facts);
+        let lines = lock(&log);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("agent flaky skipped binding 2 (peer2): body missing")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("agent flaky skipped binding 3 (peer3): body missing")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("failed over")),
+            "{lines:?}"
+        );
+        drop(lines);
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn fallback_exhaustion_returns_collected_body_skips_without_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let body_dir = tempfile::tempdir().unwrap();
+        let missing = body_dir.path().join("missing.md");
+        let registry = fallback_registry(&format!(
+            r#"
+[[agent]]
+name = "skippy"
+description = "Skips every body"
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {missing:?}
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {missing:?}
+"#
+        ));
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let mut sink = NoSink;
+        let error = supervisor
+            .spawn(
+                &mut sink,
+                &Spawn::Agent {
+                    name: "skippy".into(),
+                    source: None,
+                    fleet: None,
+                },
+                &workspace,
+                "prompt",
+                &|| false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Fault::AgentBodySkipped(skips)
+                    if skips.len() == 2
+                        && skips[0].index == 1
+                        && skips[0].source == "peer"
+                        && skips[0].reason == body::Reason::Missing
+                        && skips[1].index == 2
+                        && skips[1].source == "peer2"
+                        && skips[1].reason == body::Reason::Missing
+            ),
+            "got {error}"
+        );
+        assert!(
+            !lock(&observer.facts)
+                .iter()
+                .any(|fact| matches!(fact, Fact::Fallback { .. }))
+        );
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn fallback_rolls_back_review_budget_before_the_attempted_source() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let body_dir = tempfile::tempdir().unwrap();
+        let missing = body_dir.path().join("missing.md");
+        let registry = fallback_registry(&format!(
+            r#"
+[[agent]]
+name = "reviewer"
+description = "Retries a read-only binding once"
+read_only = true
+max_rounds = 1
+window_secs = 60
+fallback_on = ["start_failed"]
+
+[[agent.bind]]
+source = "peer"
+set = [{{ id = "mode", name = "Read-only" }}]
+
+[[agent.bind]]
+source = "peer2"
+set = [{{ id = "mode", name = "Read-only" }}]
+body = {missing:?}
+
+[[agent.bind]]
+source = "peer3"
+set = [{{ id = "mode", name = "Read-only" }}]
+"#
+        ));
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let mut sink = NoSink;
+        let error = supervisor
+            .spawn(
+                &mut sink,
+                &Spawn::Agent {
+                    name: "reviewer".into(),
+                    source: None,
+                    fleet: None,
+                },
+                &workspace,
+                "prompt",
+                &|| false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, Fault::StartFailed { reason } if reason == "unit success"),
+            "got {error}"
+        );
+        let facts = lock(&observer.facts);
+        assert!(
+            facts.iter().any(|fact| matches!(
+                fact,
+                Fact::Fallback {
+                    agent,
+                    from_source,
+                    to_source,
+                    reason,
+                    ..
+                } if agent == "reviewer"
+                    && from_source == "peer"
+                    && to_source == "peer3"
+                    && reason == "start_failed"
+            )),
+            "{facts:?}"
+        );
+        drop(facts);
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn send_cancel_before_prompt_dispatch_releases_review_round() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &fallback_registry(""),
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let control = test_control(1);
+        *lock(&control.acp_session) = Some("session-1".into());
+        let session = install_review_session(&supervisor, root.path(), &workspace, control);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let error = supervisor
+            .send(&mut NoSink, &session.handle, &workspace, "prompt", &|| {
+                calls.fetch_add(1, Ordering::SeqCst) > 0
+            })
+            .unwrap_err();
+        assert!(matches!(error, Fault::Cancelled), "got {error}");
+        assert!(
+            lock(&supervisor.review_budget.rounds).is_empty(),
+            "a cancelled pre-dispatch send must not keep its round"
+        );
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn dispatched_review_prompt_keeps_its_round_charged() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &fallback_registry(""),
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(
+            r#"IFS= read -r line || exit 0
+id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+"#,
+        );
+        let control = test_control_with(1, &mut command);
+        *lock(&control.acp_session) = Some("session-1".into());
+        let session = install_review_session(&supervisor, root.path(), &workspace, control);
+        let turn = supervisor
+            .send(&mut NoSink, &session.handle, &workspace, "prompt", &|| {
+                false
+            })
+            .expect("dispatch the prompt");
+        assert_eq!(turn.stop_reason, "end_turn");
+        let error = supervisor
+            .send(&mut NoSink, &session.handle, &workspace, "prompt", &|| {
+                false
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "budget_exceeded");
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn failed_single_binding_review_start_releases_its_round() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let registry = fallback_registry(
+            r#"
+[[agent]]
+name = "reviewer"
+description = "Single binding reviewer"
+read_only = true
+max_rounds = 1
+window_secs = 60
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+"#,
+        );
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let spawn = Spawn::Agent {
+            name: "reviewer".into(),
+            source: None,
+            fleet: None,
+        };
+        for attempt in 0..2 {
+            let mut sink = NoSink;
+            let error = supervisor
+                .spawn(&mut sink, &spawn, &workspace, "prompt", &|| false, None)
+                .unwrap_err();
+            assert!(
+                matches!(&error, Fault::StartFailed { reason } if reason == "unit success"),
+                "attempt {attempt} got {error}"
+            );
+        }
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn failed_pinned_review_start_releases_its_round() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let registry = fallback_registry(
+            r#"
+[[agent]]
+name = "reviewer"
+description = "Pinned reviewer"
+read_only = true
+max_rounds = 1
+window_secs = 60
+fallback_on = ["start_failed"]
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent.bind]]
+source = "peer2"
+set = [{ id = "mode", name = "Read-only" }]
+"#,
+        );
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let spawn = Spawn::Agent {
+            name: "reviewer".into(),
+            source: Some("peer".into()),
+            fleet: None,
+        };
+        for attempt in 0..2 {
+            let mut sink = NoSink;
+            let error = supervisor
+                .spawn(&mut sink, &spawn, &workspace, "prompt", &|| false, None)
+                .unwrap_err();
+            assert!(
+                matches!(&error, Fault::StartFailed { reason } if reason == "unit success"),
+                "attempt {attempt} got {error}"
+            );
+        }
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
+    }
+
+    #[test]
+    fn fallback_exhaustion_releases_every_review_round() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = Arc::new(RecordingObserver::new());
+        let registry = fallback_registry(
+            r#"
+[[agent]]
+name = "reviewer"
+description = "Exhausting reviewer"
+read_only = true
+max_rounds = 1
+window_secs = 60
+fallback_on = ["start_failed"]
+
+[[agent.bind]]
+source = "peer"
+set = [{ id = "mode", name = "Read-only" }]
+
+[[agent.bind]]
+source = "peer2"
+set = [{ id = "mode", name = "Read-only" }]
+"#,
+        );
+        let (supervisor, _log) = fallback_supervisor(
+            root.path(),
+            &registry,
+            Arc::clone(&observer) as Arc<dyn Observer>,
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let workspace = fs::canonicalize(ws.path()).unwrap();
+        let spawn = Spawn::Agent {
+            name: "reviewer".into(),
+            source: None,
+            fleet: None,
+        };
+        for attempt in 0..2 {
+            let mut sink = NoSink;
+            let error = supervisor
+                .spawn(&mut sink, &spawn, &workspace, "prompt", &|| false, None)
+                .unwrap_err();
+            assert!(
+                matches!(&error, Fault::StartFailed { reason } if reason == "unit success"),
+                "attempt {attempt} got {error}"
+            );
+        }
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("stop");
     }
 
     #[test]
@@ -3970,9 +5433,14 @@ mod tests {
         let ws = Path::new("/tmp/ws");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         let window = Duration::from_secs(7200);
-        assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 1, window, t0).is_ok());
-        budget.rollback(ws, Some("agy"), "review-arch", t0);
-        assert!(budget.check_and_record(ws, Some("agy"), "review-arch", 1, window, t0 + Duration::from_secs(1)).is_ok());
+        let key = review_key(ws, Some("agy"), "review-arch");
+        assert!(budget.check_and_record(&key, 1, window, t0, None).is_ok());
+        budget.rollback(&key, t0);
+        assert!(
+            budget
+                .check_and_record(&key, 1, window, t0 + Duration::from_secs(1), None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -4012,13 +5480,17 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let first = pool.try_reserve_cap(1).expect("first slot");
-        first.submit(Box::new(move || {
-            let _ = tx.send(());
-            let _ = release_rx.recv();
-        }));
+        assert!(
+            first
+                .submit(Box::new(move || {
+                    let _ = tx.send(());
+                    let _ = release_rx.recv();
+                }))
+                .is_none()
+        );
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let second = pool.try_reserve_cap(1).expect("queued slot");
-        second.submit(Box::new(|| {}));
+        assert!(second.submit(Box::new(|| {})).is_none());
         assert!(
             pool.try_reserve_cap(1).is_none(),
             "queue full must fail nonblocking"
@@ -4045,5 +5517,357 @@ mod tests {
         fenced.fence();
         fenced.fact(Fact::Activity { worker: 1 });
         assert_eq!(inner.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ready_is_emitted_only_while_starting_and_not_aborted() {
+        let observer = RecordingObserver::new();
+        let control = test_control(1);
+        let ready = Fact::Ready {
+            worker: 1,
+            elapsed: Duration::from_millis(1),
+            identity: WorkerIdentity::default(),
+            read_only: false,
+        };
+        let starting = test_session("a", Phase::Starting, PathBuf::from("/tmp/unused-a"));
+        assert!(announce_ready(
+            &starting,
+            &control,
+            &|| false,
+            &observer,
+            ready.clone(),
+        ));
+        assert!(matches!(*lock(&starting.phase), Phase::Busy));
+        assert_eq!(control.turn(), 1);
+        assert_eq!(lock(&observer.facts).len(), 1);
+
+        let closing = test_session("b", Phase::Closing, PathBuf::from("/tmp/unused-b"));
+        assert!(!announce_ready(
+            &closing,
+            &control,
+            &|| false,
+            &observer,
+            ready.clone(),
+        ));
+        assert!(matches!(*lock(&closing.phase), Phase::Closing));
+        assert_eq!(control.turn(), 1, "refused emission must not admit a turn");
+
+        let aborted = test_session("c", Phase::Starting, PathBuf::from("/tmp/unused-c"));
+        assert!(!announce_ready(
+            &aborted,
+            &control,
+            &|| true,
+            &observer,
+            ready.clone(),
+        ));
+        assert!(matches!(*lock(&aborted.phase), Phase::Starting));
+        assert_eq!(control.turn(), 1, "abort must not admit a turn");
+        assert_eq!(lock(&observer.facts).len(), 1);
+
+        let mut child = lock(&control.waiter).take().expect("waiter");
+        drop(control);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn remove_state_dir_relaxes_owned_read_only_dirs_after_permission_denied() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(root.path()).unwrap().uid();
+        let state = root.path().join("state");
+        let nested = state.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("data"), "x").unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, state.join("link")).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        remove_state_dir(&state, uid).expect("state removed");
+        assert!(!state.exists());
+        assert!(outside.join("keep").exists());
+        assert_eq!(
+            fs::metadata(&outside).unwrap().mode() & 0o777,
+            0o500,
+            "a symlink target keeps its mode"
+        );
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn manager_diagnostic_bounds_silent_and_flooding_children() {
+        let mut silent = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        assert_eq!(manager_diagnostic(&mut silent), "");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = silent.kill();
+        let _ = silent.wait();
+
+        let mut flood = Command::new("/bin/sh")
+            .args(["-c", "head -c 65536 /dev/zero | tr '\\0' x >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let text = manager_diagnostic(&mut flood);
+        assert_eq!(text.len(), 8192);
+        let _ = flood.kill();
+        let _ = flood.wait();
+    }
+
+    #[test]
+    fn reaper_submit_returns_work_after_close_and_wakes_idle_waiters() {
+        let pool = ReaperPool::new(0);
+        let permit = pool.try_reserve().expect("reserved slot");
+        let waiting = Arc::clone(&pool);
+        let waiter =
+            thread::spawn(move || waiting.wait_idle(Instant::now() + Duration::from_secs(2)));
+        thread::sleep(Duration::from_millis(50));
+        pool.close();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let callback_idle = Arc::new(AtomicBool::new(false));
+        let idle_probe = Arc::clone(&callback_idle);
+        let probe_pool = Arc::clone(&pool);
+        let job: ReaperJob = Box::new(move || {
+            flag.store(true, Ordering::Release);
+            idle_probe.store(probe_pool.wait_idle(Instant::now()), Ordering::Release);
+        });
+        let (rejected, guard) = permit.submit(job).expect("closed pool returns the job");
+        assert!(
+            !pool.wait_idle(Instant::now()),
+            "the rejected reservation stays active before the callback runs"
+        );
+        rejected();
+        assert!(ran.load(Ordering::Acquire));
+        assert!(
+            !callback_idle.load(Ordering::Acquire),
+            "the callback observes the guarded active slot"
+        );
+        assert!(
+            !waiter.is_finished(),
+            "an idle waiter stays blocked while the inline callback runs"
+        );
+        drop(guard);
+        assert!(
+            waiter.join().expect("waiter joined"),
+            "guard drop must wake idle waiters"
+        );
+        let state = lock(&pool.state);
+        assert_eq!((state.reserved, state.active, state.queue.len()), (0, 0, 0));
+        drop(state);
+        assert!(pool.wait_idle(Instant::now() + Duration::from_secs(1)));
+        pool.join_all();
+    }
+
+    #[test]
+    fn reaper_worker_recovers_from_a_panicking_job() {
+        let pool = ReaperPool::new(1);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        assert!(
+            pool.try_reserve()
+                .expect("first slot")
+                .submit(Box::new(|| panic!("reaper job panicked")))
+                .is_none()
+        );
+        assert!(
+            pool.try_reserve()
+                .expect("second slot")
+                .submit(Box::new(move || flag.store(true, Ordering::Release)))
+                .is_none()
+        );
+        pool.close();
+        assert!(pool.wait_idle(Instant::now() + Duration::from_secs(2)));
+        assert!(
+            ran.load(Ordering::Acquire),
+            "worker continues after a panic"
+        );
+        assert_eq!(lock(&pool.state).active, 0);
+        pool.join_all();
+    }
+
+    #[test]
+    fn reap_finishes_closing_inline_when_the_pool_closed_before_submit() {
+        let root = tempfile::tempdir().unwrap();
+        let state_root = root.path().join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry_dir = root.path().join("registry");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let script = r#"#!/bin/sh
+case "$*" in
+  *--property=Version*) echo 255; exit 0 ;;
+  *list-units*) exit 0 ;;
+  *" stop "*) exit 0 ;;
+  *show*)
+    printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\nControlGroup=\nResult=success\nExecMainCode=exited\nExecMainStatus=0\n'
+    exit 0 ;;
+esac
+exit 0
+"#;
+        let manager = fake_manager(root.path(), script);
+        let observer = Arc::new(RecordingObserver::new());
+        let supervisor = Arc::new(
+            Supervisor::start(
+                manager,
+                Config {
+                    registry: test_registry(&registry_dir),
+                    limits: Limits::default(),
+                    state_root: state_root.clone(),
+                    search_path: OsString::from("/bin"),
+                    inherited: Arc::new(|_| None),
+                    log: Arc::new(|_| {}),
+                    observer: Arc::clone(&observer) as Arc<dyn Observer>,
+                },
+            )
+            .expect("supervisor"),
+        );
+        let id = "a".repeat(32);
+        let state_dir = state_root.join(&id);
+        fs::create_dir(&state_dir).unwrap();
+        fs::write(state_dir.join("marker"), "x").unwrap();
+        let session = test_session(
+            &id,
+            Phase::Idle {
+                since: Instant::now(),
+            },
+            state_dir.clone(),
+        );
+        lock(&supervisor.core.sessions).insert(session.handle.clone(), session.clone());
+
+        let parked = lock(&session.phase);
+        let reaper_supervisor = Arc::clone(&supervisor);
+        let reaper_thread = thread::spawn(move || reaper_supervisor.reap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&supervisor.reaper.state).reserved == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "reap never reserved a slot");
+            thread::yield_now();
+        }
+        supervisor.reaper.close();
+        drop(parked);
+        reaper_thread.join().expect("reap thread");
+
+        assert!(lock(&supervisor.core.sessions).is_empty());
+        assert!(!state_dir.exists());
+        {
+            let facts = lock(&observer.facts);
+            assert_eq!(facts.len(), 1, "{facts:?}");
+            assert!(matches!(
+                facts.first(),
+                Some(Fact::Closed {
+                    worker: 1,
+                    expected: true,
+                    ..
+                })
+            ));
+        }
+        let state = lock(&supervisor.reaper.state);
+        assert_eq!((state.reserved, state.active, state.queue.len()), (0, 0, 0));
+        drop(state);
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("clean stop");
+    }
+
+    #[test]
+    fn startup_reclaims_owned_state_dirs_and_keeps_live_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let state_root = root.path().join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry_dir = root.path().join("registry");
+        fs::create_dir_all(&registry_dir).unwrap();
+        let owned = "c".repeat(32);
+        let live = "d".repeat(32);
+        let empty = "e".repeat(32);
+        let unknown = "f".repeat(32);
+        let script = r#"#!/bin/sh
+for last; do :; done
+case "$*" in
+  *--property=Version*) echo 255; exit 0 ;;
+  *list-units*)
+    printf 'acporter-w-@OWNED@.service loaded active running A\n'
+    exit 0 ;;
+  *" stop "*) exit 0 ;;
+  *show*)
+    case "$last" in
+      acporter-w-@OWNED@.service)
+        printf 'Description=acporter worker\nExecStart={ path=/old/acporter ; argv[]=/old/acporter gate -- /bin/true ; ignore_errors=no }\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nControlGroup=\nResult=success\nExecMainCode=exited\nExecMainStatus=0\n' ;;
+      acporter-w-@LIVE@.service)
+        printf 'LoadState=loaded\nActiveState=active\nSubState=running\nControlGroup=/x\nResult=success\nExecMainCode=exited\nExecMainStatus=0\n' ;;
+      acporter-w-@EMPTY@.service)
+        printf '\n' ;;
+      acporter-w-@UNKNOWN@.service)
+        printf 'LoadState=loaded\nActiveState=unrecognized\nSubState=running\nControlGroup=/x\nResult=success\nExecMainCode=exited\nExecMainStatus=0\n' ;;
+      *) printf '\n' ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+"#
+        .replace("@OWNED@", &owned)
+        .replace("@LIVE@", &live)
+        .replace("@EMPTY@", &empty)
+        .replace("@UNKNOWN@", &unknown);
+        let manager = fake_manager(root.path(), &script);
+        let owned_dir = state_root.join(&owned);
+        let live_dir = state_root.join(&live);
+        let empty_dir = state_root.join(&empty);
+        let unknown_dir = state_root.join(&unknown);
+        fs::create_dir(&owned_dir).unwrap();
+        fs::create_dir(&live_dir).unwrap();
+        fs::create_dir(&empty_dir).unwrap();
+        fs::create_dir(&unknown_dir).unwrap();
+        fs::write(live_dir.join("marker"), "x").unwrap();
+        fs::write(empty_dir.join("marker"), "x").unwrap();
+        fs::write(unknown_dir.join("marker"), "x").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::clone(&log);
+        let supervisor = Arc::new(
+            Supervisor::start(
+                manager,
+                Config {
+                    registry: test_registry(&registry_dir),
+                    limits: Limits::default(),
+                    state_root: state_root.clone(),
+                    search_path: OsString::from("/bin"),
+                    inherited: Arc::new(|_| None),
+                    log: Arc::new(move |line| lock(&logs).push(line.to_owned())),
+                    observer: Arc::new(RecordingObserver::new()),
+                },
+            )
+            .expect("supervisor"),
+        );
+        assert!(!owned_dir.exists());
+        assert!(live_dir.exists(), "a live unit's state directory stays");
+        assert!(
+            empty_dir.exists(),
+            "an empty unit state keeps its state directory"
+        );
+        assert!(
+            unknown_dir.exists(),
+            "an unrecognized unit state keeps its state directory"
+        );
+        assert!(
+            lock(&log)
+                .iter()
+                .any(|line| line.contains("reclaimed 1 worker unit(s) and 1 state directory(s)")),
+            "{:?}",
+            lock(&log)
+        );
+        supervisor
+            .stop(Instant::now() + Duration::from_secs(2))
+            .expect("clean stop");
     }
 }

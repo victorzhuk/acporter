@@ -1,8 +1,8 @@
 use std::{
     collections::BTreeMap,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -31,7 +31,14 @@ pub fn command(
     state_dir: &Path,
     inherited: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Command, LaunchError> {
-    command_with(registry, name, search_path, state_dir, inherited, &BTreeMap::new())
+    command_with(
+        registry,
+        name,
+        search_path,
+        state_dir,
+        inherited,
+        &BTreeMap::new(),
+    )
 }
 
 /// `literals` are the selected binding's environment. They land after the
@@ -79,11 +86,7 @@ pub fn command_with(
 }
 
 /// Resolves the executable of source `name` without building a command.
-pub fn resolvable(
-    registry: &Registry,
-    name: &str,
-    search_path: &OsStr,
-) -> Result<(), LaunchError> {
+pub fn resolvable(registry: &Registry, name: &str, search_path: &OsStr) -> Result<(), LaunchError> {
     resolve(&registry.source(name)?.command, search_path).map(|_| ())
 }
 
@@ -131,8 +134,14 @@ fn resolve(command: &str, search_path: &OsStr) -> Result<PathBuf, LaunchError> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is NUL-terminated and valid for the duration of the call.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
 #[cfg(test)]
@@ -143,9 +152,10 @@ mod tests {
         path::Path,
     };
 
-    use super::{LaunchError, Registry, resolvable};
+    use super::{LaunchError, Registry, is_executable, resolvable};
 
     fn registry(dir: &Path, command: &str) -> Registry {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("config.toml");
         fs::write(&path, format!("[sources.x]\ncommand = {command:?}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -174,5 +184,23 @@ mod tests {
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
         let registry = registry(dir.path(), "acp-fixture");
         resolvable(&registry, "x", dir.path().as_os_str()).unwrap();
+    }
+
+    #[test]
+    fn executable_check_requires_a_regular_file_passable_by_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("acp-fixture");
+        fs::write(&candidate, "x").unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&candidate));
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o100)).unwrap();
+        assert!(is_executable(&candidate));
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_executable(&sub));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&candidate, &link).unwrap();
+        assert!(is_executable(&link));
     }
 }

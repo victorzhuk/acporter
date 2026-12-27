@@ -1,10 +1,9 @@
 //! systemd user manager control through `systemd-run` and `systemctl`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -23,6 +22,7 @@ const CGROUP_FS: &str = "/sys/fs/cgroup";
 pub(crate) const CONTROL_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 const WAIT_ACTIVE_BACKOFF_MS: [u64; 4] = [2, 5, 10, 20];
 const PIDFD_FALLBACK_SLICE_MS: i32 = 10;
+const ABORT_POLL_SLICE_MS: i32 = 10;
 const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 const SHOW_DEADLINE: Duration = Duration::from_secs(10);
 const LIST_DEADLINE: Duration = Duration::from_secs(30);
@@ -118,6 +118,14 @@ pub(crate) fn unit_outcome(info: &UnitInfo) -> String {
     }
 }
 
+/// Whether `ExecMainCode` records that the main process ended.
+fn main_process_exited(code: &str) -> bool {
+    matches!(
+        code.trim(),
+        "1" | "exited" | "2" | "killed" | "3" | "dumped" | "core-dumped"
+    )
+}
+
 /// The exit record of one ended unit, for `Fact::Closed`.
 pub(crate) fn unit_exit(info: &UnitInfo) -> Exit {
     let code = match info.exec_main_code.trim() {
@@ -134,9 +142,33 @@ pub(crate) fn unit_exit(info: &UnitInfo) -> Exit {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
-        .unwrap_or(false)
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is NUL-terminated and valid for the duration of the call.
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+fn resolve_tools(search: &OsStr) -> Result<(PathBuf, PathBuf), ManagerError> {
+    let find = |tool: &str| {
+        search
+            .as_bytes()
+            .split(|byte| *byte == b':')
+            .find_map(|entry| {
+                let dir = Path::new(OsStr::from_bytes(entry));
+                if dir.is_relative() {
+                    return None;
+                }
+                let candidate = dir.join(tool);
+                is_executable_file(&candidate).then_some(candidate)
+            })
+    };
+    let systemd_run = find("systemd-run").ok_or(ManagerError::Tools)?;
+    let systemctl = find("systemctl").ok_or(ManagerError::Tools)?;
+    Ok((systemd_run, systemctl))
 }
 
 fn self_daemon_unit() -> Option<String> {
@@ -149,7 +181,7 @@ fn self_daemon_unit() -> Option<String> {
 
 // The pipe end is owned by this reader alone, so the flag changes only
 // these reads; the child's write end keeps its own description.
-fn set_nonblocking(pipe: &(impl Read + AsRawFd)) -> io::Result<()> {
+pub(crate) fn set_nonblocking(pipe: &(impl Read + AsRawFd)) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
     // SAFETY: `fcntl` runs on a pipe fd this function owns; each call
     // returns the flags or -1.
@@ -221,6 +253,11 @@ fn drain_nonblocking(
     }
 }
 
+enum Polled {
+    Done(String, String, ExitStatus),
+    Cancelled,
+}
+
 fn run_command_polled(
     command: &mut Command,
     tool: &'static str,
@@ -228,6 +265,22 @@ fn run_command_polled(
     deadline: Instant,
     allow_pidfd: bool,
 ) -> Result<(String, String, ExitStatus), ManagerError> {
+    match run_command_polled_with_abort(command, tool, args_text, deadline, allow_pidfd, None)? {
+        Polled::Done(out, err, status) => Ok((out, err, status)),
+        Polled::Cancelled => Err(ManagerError::Io {
+            source: io::Error::other("status probe cancelled without an abort check"),
+        }),
+    }
+}
+
+fn run_command_polled_with_abort(
+    command: &mut Command,
+    tool: &'static str,
+    args_text: String,
+    deadline: Instant,
+    allow_pidfd: bool,
+    abort: Option<&dyn Fn() -> bool>,
+) -> Result<Polled, ManagerError> {
     let mut child = command
         .spawn()
         .map_err(|source| ManagerError::Io { source })?;
@@ -266,6 +319,13 @@ fn run_command_polled(
     let mut err_buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        if abort.is_some_and(|abort| abort()) {
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Ok(Polled::Cancelled);
+        }
         if let Err(source) = drain_nonblocking(&mut stdout, &mut out_buf, &mut chunk, deadline) {
             if status.is_none() {
                 let _ = child.kill();
@@ -319,7 +379,7 @@ fn run_command_polled(
                     status: exited,
                 });
             }
-            return Ok((
+            return Ok(Polled::Done(
                 String::from_utf8_lossy(&out_buf).into_owned(),
                 String::from_utf8_lossy(&err_buf).into_owned(),
                 exited,
@@ -357,7 +417,9 @@ fn run_command_polled(
             .saturating_duration_since(now)
             .as_millis()
             .min(i32::MAX as u128) as i32;
-        let timeout_ms = if status.is_some() || pidfd.is_some() {
+        let timeout_ms = if abort.is_some() {
+            remaining_ms.clamp(1, ABORT_POLL_SLICE_MS)
+        } else if status.is_some() || pidfd.is_some() {
             remaining_ms.max(1)
         } else {
             remaining_ms.clamp(1, PIDFD_FALLBACK_SLICE_MS)
@@ -381,23 +443,7 @@ fn run_command_polled(
 impl Manager {
     pub fn connect(get: impl Fn(&str) -> Option<OsString>) -> Result<Manager, ManagerError> {
         let search = get("PATH").ok_or(ManagerError::Tools)?;
-        let mut tools = None;
-        for entry in search.as_os_str().as_bytes().split(|byte| *byte == b':') {
-            let entry = OsStr::from_bytes(entry);
-            let dir = Path::new(entry);
-            if dir.is_relative() {
-                continue;
-            }
-            let run = dir.join("systemd-run");
-            let ctl = dir.join("systemctl");
-            if is_executable_file(&run) && is_executable_file(&ctl) {
-                tools = Some((run, ctl));
-                break;
-            }
-        }
-        let Some((systemd_run, systemctl)) = tools else {
-            return Err(ManagerError::Tools);
-        };
+        let (systemd_run, systemctl) = resolve_tools(&search)?;
         let (left, _) = UnixStream::pair().map_err(|source| ManagerError::Io { source })?;
         let uid = peer::credentials(&left)
             .map_err(|source| ManagerError::Io { source })?
@@ -483,7 +529,7 @@ impl Manager {
             format!("TasksMax={}", plan.tasks_max),
             String::from("KillMode=control-group"),
             String::from("OOMPolicy=kill"),
-            format!("TimeoutStopSec={}s", plan.stop_timeout.as_secs()),
+            format!("TimeoutStopSec={}", timeout_stop_value(plan.stop_timeout)),
             String::from("Description=acporter worker"),
         ] {
             args.push("-p".into());
@@ -529,25 +575,53 @@ impl Manager {
         command.spawn()
     }
 
-    pub fn wait_active(&self, unit: &str, deadline: Instant) -> Result<PathBuf, UnitEvent> {
-        let began = Instant::now();
+    pub fn wait_active(
+        &self,
+        unit: &str,
+        deadline: Instant,
+        launched: Instant,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<PathBuf, UnitEvent> {
         let mut step = 0usize;
         loop {
-            if Instant::now() >= deadline {
+            if abort() || Instant::now() >= deadline {
                 return Err(UnitEvent::Timeout);
             }
             let poll = deadline.min(Instant::now() + SHOW_DEADLINE);
-            let info = self.show_at(unit, poll).map_err(|_| UnitEvent::Failed)?;
+            let info = match self.show_at_cancellable(unit, poll, abort) {
+                Ok(Some(info)) => info,
+                Ok(None) => return Err(UnitEvent::Timeout),
+                Err(ManagerError::Deadline { .. }) => {
+                    if abort() || Instant::now() >= deadline {
+                        return Err(UnitEvent::Timeout);
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if abort() {
+                        return Err(UnitEvent::Timeout);
+                    }
+                    return Err(UnitEvent::Failed);
+                }
+            };
+            if abort() {
+                return Err(UnitEvent::Timeout);
+            }
             if info.load == "loaded" && info.active == "active" && !info.control_group.is_empty() {
                 return Ok(PathBuf::from(info.control_group));
             }
-            if info.active == "failed" {
+            let loaded_inactive = info.load == "loaded" && info.active == "inactive";
+            if info.active == "failed"
+                || (loaded_inactive && main_process_exited(&info.exec_main_code))
+            {
                 return Err(UnitEvent::Failed);
             }
             // A detached unit is invisible to `show` until systemd-run has
-            // handed it to the manager, so not-found only fails after a grace
-            // period.
-            if info.load == "not-found" && began.elapsed() >= REGISTRATION_GRACE {
+            // handed it to the manager, and an inactive sample may predate
+            // main-process startup, so both only fail after a grace period.
+            let unregistered = info.load == "not-found"
+                || (loaded_inactive && !main_process_exited(&info.exec_main_code));
+            if unregistered && launched.elapsed() >= REGISTRATION_GRACE {
                 return Err(UnitEvent::Failed);
             }
             let delay = Duration::from_millis(WAIT_ACTIVE_BACKOFF_MS[step]);
@@ -561,44 +635,22 @@ impl Manager {
     }
 
     fn show_at(&self, unit: &str, deadline: Instant) -> Result<UnitInfo, ManagerError> {
-        let args = [
-            "--user",
-            "show",
-            "--no-pager",
-            "-p",
-            "LoadState",
-            "-p",
-            "ActiveState",
-            "-p",
-            "SubState",
-            "-p",
-            "ControlGroup",
-            "-p",
-            "Result",
-            "-p",
-            "ExecMainCode",
-            "-p",
-            "ExecMainStatus",
-            unit,
-        ];
+        let args = show_args(unit);
         let (out, _, _) = self.run_systemctl(&args, deadline)?;
-        let mut info = UnitInfo::default();
-        for line in out.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            match key {
-                "LoadState" => info.load = value.to_string(),
-                "ActiveState" => info.active = value.to_string(),
-                "SubState" => info.sub = value.to_string(),
-                "ControlGroup" => info.control_group = value.to_string(),
-                "Result" => info.result = value.to_string(),
-                "ExecMainCode" => info.exec_main_code = value.to_string(),
-                "ExecMainStatus" => info.exec_main_status = value.to_string(),
-                _ => {}
-            }
-        }
-        Ok(info)
+        Ok(parse_unit_info(&out))
+    }
+
+    fn show_at_cancellable(
+        &self,
+        unit: &str,
+        deadline: Instant,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<UnitInfo>, ManagerError> {
+        let args = show_args(unit);
+        let Some((out, _, _)) = self.run_systemctl_cancellable(&args, deadline, abort)? else {
+            return Ok(None);
+        };
+        Ok(Some(parse_unit_info(&out)))
     }
 
     pub fn stop(&self, unit: &str) -> Result<(), ManagerError> {
@@ -636,9 +688,6 @@ impl Manager {
             "acporter-w-*.service",
         ];
         let (out, _, _) = self.run_systemctl(&args, Instant::now() + LIST_DEADLINE)?;
-        let exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .map_err(|source| ManagerError::Io { source })?;
         let mut units = Vec::new();
         for line in out.lines() {
             let Some(name) = line.split_whitespace().next() else {
@@ -647,7 +696,7 @@ impl Manager {
             if !Self::is_unit_name(name) {
                 continue;
             }
-            if self.exec_start_is(name, &exe)? {
+            if self.exec_start_is(name)? {
                 units.push(name.to_string());
                 if units.len() > RECLAIM_LIMIT {
                     return Err(ManagerError::ReclaimLimit {
@@ -667,29 +716,28 @@ impl Manager {
         read_limit_value(cgroup_dir, file)
     }
 
-    fn exec_start_is(&self, unit: &str, exe: &Path) -> Result<bool, ManagerError> {
-        let args = ["--user", "show", "--no-pager", "-p", "ExecStart", unit];
+    fn exec_start_is(&self, unit: &str) -> Result<bool, ManagerError> {
+        let args = [
+            "--user",
+            "show",
+            "--no-pager",
+            "-p",
+            "Description",
+            "-p",
+            "ExecStart",
+            unit,
+        ];
         let (out, _, _) = self.run_systemctl(&args, Instant::now() + SHOW_DEADLINE)?;
+        let described = out
+            .lines()
+            .any(|line| line.strip_prefix("Description=") == Some("acporter worker"));
         let Some(line) = out.lines().find(|line| line.starts_with("ExecStart=")) else {
             return Ok(false);
         };
-        let Some(rest) = line.strip_prefix("ExecStart={ path=") else {
-            return Ok(false);
-        };
-        let Some(end) = rest.find(" ;") else {
-            return Ok(false);
-        };
-        let Ok(real) = fs::canonicalize(rest[..end].trim()) else {
-            return Ok(false);
-        };
-        Ok(real == exe)
+        Ok(exec_start_runs_gate(line, described))
     }
 
-    fn run_systemctl(
-        &self,
-        args: &[&str],
-        deadline: Instant,
-    ) -> Result<(String, String, ExitStatus), ManagerError> {
+    fn systemctl_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.systemctl);
         command.args(args);
         command
@@ -701,8 +749,136 @@ impl Manager {
         for (name, value) in &self.control_env {
             command.env(name, value);
         }
+        command
+    }
+
+    fn run_systemctl(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Result<(String, String, ExitStatus), ManagerError> {
+        let mut command = self.systemctl_command(args);
         run_command_polled(&mut command, "systemctl", args.join(" "), deadline, true)
     }
+
+    fn run_systemctl_cancellable(
+        &self,
+        args: &[&str],
+        deadline: Instant,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<(String, String, ExitStatus)>, ManagerError> {
+        let mut command = self.systemctl_command(args);
+        match run_command_polled_with_abort(
+            &mut command,
+            "systemctl",
+            args.join(" "),
+            deadline,
+            true,
+            Some(abort),
+        )? {
+            Polled::Done(out, err, status) => Ok(Some((out, err, status))),
+            Polled::Cancelled => Ok(None),
+        }
+    }
+}
+
+fn show_args(unit: &str) -> Vec<&str> {
+    vec![
+        "--user",
+        "show",
+        "--no-pager",
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+        "-p",
+        "SubState",
+        "-p",
+        "ControlGroup",
+        "-p",
+        "Result",
+        "-p",
+        "ExecMainCode",
+        "-p",
+        "ExecMainStatus",
+        unit,
+    ]
+}
+
+fn parse_unit_info(out: &str) -> UnitInfo {
+    let mut info = UnitInfo::default();
+    for line in out.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key {
+            "LoadState" => info.load = value.to_string(),
+            "ActiveState" => info.active = value.to_string(),
+            "SubState" => info.sub = value.to_string(),
+            "ControlGroup" => info.control_group = value.to_string(),
+            "Result" => info.result = value.to_string(),
+            "ExecMainCode" => info.exec_main_code = value.to_string(),
+            "ExecMainStatus" => info.exec_main_status = value.to_string(),
+            _ => {}
+        }
+    }
+    info
+}
+
+fn timeout_stop_value(duration: Duration) -> String {
+    if duration.is_zero() {
+        return "0s".to_string();
+    }
+    let millis = duration.as_millis().max(1);
+    if millis.is_multiple_of(1000) {
+        format!("{}s", millis / 1000)
+    } else {
+        format!("{millis}ms")
+    }
+}
+
+fn exec_start_runs_gate(line: &str, described: bool) -> bool {
+    let Some(rest) = line.strip_prefix("ExecStart=") else {
+        return false;
+    };
+    let Some((_, path_rest)) = rest.split_once("path=") else {
+        return false;
+    };
+    let Some((path, _)) = path_rest.split_once(" ;") else {
+        return false;
+    };
+    let Some((_, argv_rest)) = rest.split_once("argv[]=") else {
+        return false;
+    };
+    let Some((argv_text, _)) = argv_rest.split_once(" ;") else {
+        return false;
+    };
+    let Some(arguments) = argv_text.strip_prefix(path) else {
+        return false;
+    };
+    let mut args = arguments.split_whitespace();
+    if args.next() != Some("gate") {
+        return false;
+    }
+    let gate_form = loop {
+        match args.next() {
+            Some("--env") => {
+                if args.next().is_none() {
+                    break false;
+                }
+            }
+            Some("--") => break args.next().is_some(),
+            _ => break false,
+        }
+    };
+    if !gate_form {
+        return false;
+    }
+    let executable = Path::new(path);
+    if std::env::current_exe().is_ok_and(|current| current.as_path() == executable) {
+        return true;
+    }
+    described && executable.file_name() == Some(OsStr::new("acporter"))
 }
 
 /// Encodes one `ReadOnlyPaths` or `InaccessiblePaths` value in systemd's
@@ -738,10 +914,7 @@ mod tests {
     fn output_is_bounded_even_while_reads_keep_succeeding() {
         let mut command = Command::new("/bin/sh");
         command
-            .args([
-                "-c",
-                "head -c 4194305 /dev/zero",
-            ])
+            .args(["-c", "head -c 4194305 /dev/zero"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -753,7 +926,9 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert!(matches!(err, ManagerError::Io { source } if source.kind() == ErrorKind::InvalidData));
+        assert!(
+            matches!(err, ManagerError::Io { source } if source.kind() == ErrorKind::InvalidData)
+        );
     }
 
     #[test]
@@ -855,5 +1030,356 @@ mod tests {
                 "LC_ALL=C".to_string(),
             ]
         );
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_manager(systemctl: PathBuf) -> Manager {
+        Manager {
+            systemd_run: systemctl.clone(),
+            systemctl,
+            uid: 0,
+            control_env: Vec::new(),
+            daemon_unit: None,
+        }
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn wait_active_keeps_polling_past_a_slow_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let body = format!(
+            "#!/bin/sh\ncount='{}'\nn=0\n[ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1))\nprintf '%s' \"$n\" > \"$count\"\nif [ \"$n\" -lt 7 ]; then\n  sleep 0.06\n  printf 'LoadState=loaded\\nActiveState=activating\\nSubState=start\\nControlGroup=\\n'\nelse\n  printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nControlGroup=/user.slice/x\\n'\nfi\n",
+            count.display()
+        );
+        let manager = fake_manager(script(dir.path(), "systemctl", &body));
+        let launched = Instant::now();
+        let cgroup = manager
+            .wait_active(
+                "acporter-w-x.service",
+                launched + Duration::from_secs(5),
+                launched,
+                &|| false,
+            )
+            .expect("slow start becomes active");
+        assert_eq!(cgroup, PathBuf::from("/user.slice/x"));
+        assert!(launched.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn wait_active_maps_a_poll_deadline_to_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = fake_manager(script(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nsleep 1\nprintf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nControlGroup=/x\\n'\n",
+        ));
+        let launched = Instant::now();
+        let result = manager.wait_active(
+            "acporter-w-x.service",
+            launched + Duration::from_millis(80),
+            launched,
+            &|| false,
+        );
+        assert_eq!(result, Err(UnitEvent::Timeout));
+        assert!(launched.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wait_active_polls_an_initial_loaded_inactive_unit_to_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let body = format!(
+            "#!/bin/sh\ncount='{}'\nn=0\n[ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1))\nprintf '%s' \"$n\" > \"$count\"\nif [ \"$n\" -lt 3 ]; then\n  printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nControlGroup=\\nResult=success\\nExecMainCode=0\\nExecMainStatus=0\\n'\nelse\n  printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nControlGroup=/user.slice/x\\n'\nfi\n",
+            count.display()
+        );
+        let manager = fake_manager(script(dir.path(), "systemctl", &body));
+        let launched = Instant::now();
+        let cgroup = manager
+            .wait_active(
+                "acporter-w-x.service",
+                launched + Duration::from_secs(5),
+                launched,
+                &|| false,
+            )
+            .expect("initial inactive becomes active");
+        assert_eq!(cgroup, PathBuf::from("/user.slice/x"));
+        assert!(launched.elapsed() < REGISTRATION_GRACE);
+    }
+
+    #[test]
+    fn wait_active_fails_a_loaded_inactive_unit_with_exit_evidence_promptly() {
+        for code in ["1", "exited", "2", "killed", "3", "dumped", "core-dumped"] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = fake_manager(script(
+                dir.path(),
+                "systemctl",
+                &format!(
+                    "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nControlGroup=\\nResult=success\\nExecMainCode={code}\\nExecMainStatus=0\\n'\n"
+                ),
+            ));
+            let launched = Instant::now();
+            let result = manager.wait_active(
+                "acporter-w-x.service",
+                launched + Duration::from_secs(5),
+                launched,
+                &|| false,
+            );
+            assert_eq!(result, Err(UnitEvent::Failed), "ExecMainCode={code}");
+            assert!(
+                launched.elapsed() < Duration::from_millis(500),
+                "ExecMainCode={code}"
+            );
+        }
+    }
+
+    #[test]
+    fn wait_active_fails_an_unevidenced_loaded_inactive_unit_after_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = fake_manager(script(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nControlGroup=\\n'\n",
+        ));
+        let launched = Instant::now();
+        let result = manager.wait_active(
+            "acporter-w-x.service",
+            launched + Duration::from_secs(5),
+            launched,
+            &|| false,
+        );
+        assert_eq!(result, Err(UnitEvent::Failed));
+        assert!(launched.elapsed() >= REGISTRATION_GRACE);
+        assert!(launched.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn wait_active_fails_a_missing_unit_after_the_registration_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = fake_manager(script(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nControlGroup=\\n'\n",
+        ));
+        let launched = Instant::now();
+        let result = manager.wait_active(
+            "acporter-w-x.service",
+            launched + Duration::from_secs(5),
+            launched,
+            &|| false,
+        );
+        assert_eq!(result, Err(UnitEvent::Failed));
+        assert!(launched.elapsed() >= REGISTRATION_GRACE);
+        assert!(launched.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn wait_active_fails_a_missing_unit_once_the_grace_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = fake_manager(script(
+            dir.path(),
+            "systemctl",
+            "#!/bin/sh\nprintf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nControlGroup=\\n'\n",
+        ));
+        let launched = Instant::now() - REGISTRATION_GRACE - Duration::from_millis(50);
+        let result = manager.wait_active(
+            "acporter-w-x.service",
+            Instant::now() + Duration::from_secs(5),
+            launched,
+            &|| false,
+        );
+        assert_eq!(result, Err(UnitEvent::Failed));
+        assert!(launched.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn wait_active_honors_abort_before_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("called");
+        let body = format!(
+            "#!/bin/sh\ntouch '{}'\nprintf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nControlGroup=/x\\n'\n",
+            marker.display()
+        );
+        let manager = fake_manager(script(dir.path(), "systemctl", &body));
+        let launched = Instant::now();
+        let result = manager.wait_active(
+            "acporter-w-x.service",
+            launched + Duration::from_secs(5),
+            launched,
+            &|| true,
+        );
+        assert_eq!(result, Err(UnitEvent::Timeout));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn wait_active_aborts_a_blocked_status_probe_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let entered = dir.path().join("entered");
+        let body = format!(
+            "#!/bin/sh\nprintf x > '{}'\nexec sleep 30\n",
+            entered.display()
+        );
+        let manager = fake_manager(script(dir.path(), "systemctl", &body));
+        let launched = Instant::now();
+        let started = Instant::now();
+        let result = manager.wait_active(
+            "acporter-w-x.service",
+            launched + Duration::from_secs(5),
+            launched,
+            &|| entered.exists(),
+        );
+        assert_eq!(result, Err(UnitEvent::Timeout));
+        assert!(entered.exists());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn tools_resolve_independently_across_path_entries() {
+        let run_dir = tempfile::tempdir().unwrap();
+        let ctl_dir = tempfile::tempdir().unwrap();
+        let run = script(run_dir.path(), "systemd-run", "#!/bin/sh\nexit 0\n");
+        let ctl = script(ctl_dir.path(), "systemctl", "#!/bin/sh\nexit 0\n");
+        let search = OsString::from(format!(
+            "{}:{}",
+            run_dir.path().display(),
+            ctl_dir.path().display()
+        ));
+        let (found_run, found_ctl) = resolve_tools(&search).expect("resolved");
+        assert_eq!(found_run, run);
+        assert_eq!(found_ctl, ctl);
+        assert!(matches!(
+            resolve_tools(run_dir.path().as_os_str()),
+            Err(ManagerError::Tools)
+        ));
+        let relative = OsString::from("relative:./also-relative");
+        assert!(matches!(resolve_tools(&relative), Err(ManagerError::Tools)));
+    }
+
+    #[test]
+    fn timeout_stop_uses_milliseconds_for_sub_second_values() {
+        assert_eq!(timeout_stop_value(Duration::ZERO), "0s");
+        assert_eq!(timeout_stop_value(Duration::from_nanos(1)), "1ms");
+        assert_eq!(timeout_stop_value(Duration::from_micros(999)), "1ms");
+        assert_eq!(timeout_stop_value(Duration::from_millis(250)), "250ms");
+        assert_eq!(timeout_stop_value(Duration::from_millis(1500)), "1500ms");
+        assert_eq!(timeout_stop_value(Duration::from_secs(2)), "2s");
+    }
+
+    #[test]
+    fn start_emits_a_millisecond_timeout_for_sub_second_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args");
+        let run = script(
+            dir.path(),
+            "systemd-run",
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
+        );
+        let manager = Manager {
+            systemd_run: run,
+            systemctl: dir.path().join("systemctl"),
+            uid: 0,
+            control_env: Vec::new(),
+            daemon_unit: None,
+        };
+        let plan = UnitPlan {
+            memory_max: 1,
+            memory_swap_max: 0,
+            tasks_max: 1,
+            stop_timeout: Duration::from_millis(250),
+            bind_to: None,
+            workspace: dir.path().to_path_buf(),
+            read_only: None,
+            inaccessible: Vec::new(),
+        };
+        let mut child = manager
+            .start(
+                "acporter-w-x.service",
+                &[OsString::from("/bin/true")],
+                &[],
+                &plan,
+            )
+            .expect("start");
+        let _ = child.wait();
+        let args = fs::read_to_string(&log).unwrap();
+        assert!(
+            args.lines().any(|line| line == "TimeoutStopSec=250ms"),
+            "{args}"
+        );
+    }
+
+    #[test]
+    fn owned_units_reclaims_worker_units_after_a_binary_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let described = "a".repeat(32);
+        let undescribed = "b".repeat(32);
+        let foreign = "c".repeat(32);
+        let other = "d".repeat(32);
+        let described_sleep = "e".repeat(32);
+        let late_gate = "f".repeat(32);
+        let no_separator = "1".repeat(32);
+        let body = r#"#!/bin/sh
+for last; do :; done
+case "$*" in
+  *list-units*)
+    printf '%s\n' \
+      "acporter-w-@DESCRIBED@.service loaded active running A" \
+      "acporter-w-@UNDESCRIBED@.service loaded active running B" \
+      "acporter-w-@FOREIGN@.service loaded active running C" \
+      "other-@OTHER@.service loaded active running D" \
+      "acporter-w-@DESCRIBED_SLEEP@.service loaded active running E" \
+      "acporter-w-@LATE_GATE@.service loaded active running F" \
+      "acporter-w-@NO_SEPARATOR@.service loaded active running G"
+    exit 0 ;;
+esac
+case "$last" in
+  acporter-w-@DESCRIBED@.service)
+    printf 'Description=acporter worker\nExecStart={ path=/old/acporter ; argv[]=/old/acporter gate --env X -- /bin/true ; ignore_errors=no }\n' ;;
+  acporter-w-@UNDESCRIBED@.service)
+    printf 'Description=\nExecStart={ path=/old/acporter ; argv[]=/old/acporter gate -- /bin/true ; ignore_errors=no }\n' ;;
+  acporter-w-@FOREIGN@.service)
+    printf 'Description=some other unit\nExecStart={ path=/bin/sleep ; argv[]=/bin/sleep 30 ; ignore_errors=no }\n' ;;
+  acporter-w-@DESCRIBED_SLEEP@.service)
+    printf 'Description=acporter worker\nExecStart={ path=/bin/sleep ; argv[]=/bin/sleep 30 ; ignore_errors=no }\n' ;;
+  acporter-w-@LATE_GATE@.service)
+    printf 'Description=acporter worker\nExecStart={ path=/old/acporter ; argv[]=/old/acporter run gate -- /bin/true ; ignore_errors=no }\n' ;;
+  acporter-w-@NO_SEPARATOR@.service)
+    printf 'Description=acporter worker\nExecStart={ path=/old/acporter ; argv[]=/old/acporter gate /bin/true ; ignore_errors=no }\n' ;;
+  *)
+    printf '\n' ;;
+esac
+"#
+        .replace("@DESCRIBED@", &described)
+        .replace("@UNDESCRIBED@", &undescribed)
+        .replace("@FOREIGN@", &foreign)
+        .replace("@OTHER@", &other)
+        .replace("@DESCRIBED_SLEEP@", &described_sleep)
+        .replace("@LATE_GATE@", &late_gate)
+        .replace("@NO_SEPARATOR@", &no_separator);
+        let manager = fake_manager(script(dir.path(), "systemctl", &body));
+        let units = manager.owned_units().expect("owned units");
+        assert_eq!(units, vec![format!("acporter-w-{described}.service")]);
+    }
+
+    #[test]
+    fn executable_check_requires_a_regular_executable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tool");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&file));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o100)).unwrap();
+        assert!(is_executable_file(&file));
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_executable_file(&sub));
     }
 }

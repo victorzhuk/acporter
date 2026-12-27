@@ -14,6 +14,7 @@ use std::{
 use serde_json::{Value, json};
 
 pub fn registry_path(dir: &Path, text: &str) -> PathBuf {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("config.toml");
     fs::write(&path, text).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

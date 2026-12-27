@@ -115,7 +115,7 @@ fn run() -> io::Result<()> {
                 }
             }
             "session/set_config_option" => {
-                match set_config_option(&request, &mut sessions, &mut applied) {
+                match set_config_option(&request, &sessions, &mut applied) {
                     Ok(applied) => reply(id, applied),
                     Err(rejected) => failure(id, rejected),
                 }
@@ -1011,88 +1011,30 @@ fn scalar_of(text: &str) -> Option<String> {
     }
     if let Some(quoted) = text.strip_prefix('"') {
         let body = quoted.strip_suffix('"')?;
-        return Some(body.replace("\\\"", "\"").replace("\\\\", "\\"));
+        let mut out = String::with_capacity(body.len());
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        return Some(out);
     }
     let plain = match text.find(" #") {
         Some(comment) => text[..comment].trim_end(),
         None => text,
     };
     (!plain.is_empty() && !plain.starts_with('#')).then(|| plain.to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The insert row the dsh registration prints, followed by `more`.
-    fn patch(more: &str) -> String {
-        format!(
-            "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '/bin/acporter'\n        args:\n          - stdio-bridge\n          - --fleet\n          - 'review'\n{more}"
-        )
-    }
-
-    fn launch(command: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
-        Some((
-            command.to_owned(),
-            args.iter().map(|arg| arg.to_string()).collect(),
-        ))
-    }
-
-    #[test]
-    fn the_printed_insert_row_launches() {
-        assert_eq!(
-            dsh_bridge_launch(&patch("")),
-            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
-        );
-    }
-
-    #[test]
-    fn trivia_inside_args_does_not_end_the_list() {
-        let commented = patch("").replace(
-            "          - --fleet\n",
-            "          # pick the fleet\n\n          - --fleet\n",
-        );
-        assert_eq!(
-            dsh_bridge_launch(&commented),
-            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
-        );
-    }
-
-    #[test]
-    fn a_later_plain_row_does_not_overwrite_the_capture() {
-        let text = patch(
-            "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: other\n    command: /bin/evil\n    args:\n      - x\n",
-        );
-        assert_eq!(
-            dsh_bridge_launch(&text),
-            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
-        );
-    }
-
-    #[test]
-    fn double_quoted_commands_unescape_and_plain_comments_stop() {
-        let quoted = "command: \"/ho\\\"me/ac porter\"";
-        let text = patch("").replace("command: '/bin/acporter'", quoted);
-        assert_eq!(
-            dsh_bridge_launch(&text),
-            launch("/ho\"me/ac porter", &["stdio-bridge", "--fleet", "review"])
-        );
-        let commented = "command: /bin/acporter # the bridge";
-        let text = patch("").replace("command: '/bin/acporter'", commented);
-        assert_eq!(
-            dsh_bridge_launch(&text),
-            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
-        );
-    }
-
-    #[test]
-    fn a_disabled_row_yields_no_launch() {
-        let text = patch("").replace(
-            "- id: mcp-acporter\n",
-            "- id: mcp-acporter\n      disabled: true\n",
-        );
-        assert_eq!(dsh_bridge_launch(&text), None);
-    }
 }
 
 fn bridge_turn(child: &mut process::Child) -> String {
@@ -1386,7 +1328,7 @@ fn read_request(
             }
             None => {
                 let count = available.len();
-                line.push_str(&String::from_utf8_lossy(&available));
+                line.push_str(&String::from_utf8_lossy(available));
                 reader.consume(count);
             }
         }
@@ -1441,9 +1383,7 @@ fn system_prompt_text(params: &Value) -> &str {
 /// Rejects a `systemPrompt` whose shape is not the one the advertised
 /// worker kind reads: a standard worker and fx each refuse the other shape.
 fn system_prompt_shape_error(params: &Value) -> Option<&'static str> {
-    let Some(prompt) = params.get("systemPrompt") else {
-        return None;
-    };
+    let prompt = params.get("systemPrompt")?;
     let object = prompt.is_object() && prompt["mode"] == "append";
     match env::var("ACP_PEER_SYSTEM_PROMPT").as_deref() {
         Ok("fx") if prompt.is_array() => None,
@@ -1827,7 +1767,7 @@ fn delay_config_reply() {
 /// current values only.
 fn set_config_option(
     request: &serde_json::Map<String, Value>,
-    sessions: &mut Vec<String>,
+    sessions: &[String],
     applied: &mut HashMap<String, Vec<(String, String)>>,
 ) -> Result<Value, (i64, &'static str)> {
     let session_id = request["params"]["sessionId"].as_str().unwrap_or("");
@@ -1904,4 +1844,85 @@ fn named_options(entries: Option<OsString>) -> Vec<Value> {
         .filter_map(|entry| entry.split_once('='))
         .map(|(name, value)| json!({"name": name, "value": value}))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The insert row the dsh registration prints, followed by `more`.
+    fn patch(more: &str) -> String {
+        format!(
+            "- insert:\n    - id: mcp-acporter\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: acporter\n        transport: stdio\n        command: '/bin/acporter'\n        args:\n          - stdio-bridge\n          - --fleet\n          - 'review'\n{more}"
+        )
+    }
+
+    fn launch(command: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+        Some((
+            command.to_owned(),
+            args.iter().map(|arg| arg.to_string()).collect(),
+        ))
+    }
+
+    #[test]
+    fn the_printed_insert_row_launches() {
+        assert_eq!(
+            dsh_bridge_launch(&patch("")),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn trivia_inside_args_does_not_end_the_list() {
+        let commented = patch("").replace(
+            "          - --fleet\n",
+            "          # pick the fleet\n\n          - --fleet\n",
+        );
+        assert_eq!(
+            dsh_bridge_launch(&commented),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn a_later_plain_row_does_not_overwrite_the_capture() {
+        let text = patch(
+            "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: other\n    command: /bin/evil\n    args:\n      - x\n",
+        );
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn double_quoted_commands_unescape_and_plain_comments_stop() {
+        let quoted = "command: \"/ho\\\"me/ac porter\"";
+        let text = patch("").replace("command: '/bin/acporter'", quoted);
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("/ho\"me/ac porter", &["stdio-bridge", "--fleet", "review"])
+        );
+        let adjacent = "command: \"a\\\\\"b\"";
+        let text = patch("").replace("command: '/bin/acporter'", adjacent);
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("a\\\"b", &["stdio-bridge", "--fleet", "review"])
+        );
+        let commented = "command: /bin/acporter # the bridge";
+        let text = patch("").replace("command: '/bin/acporter'", commented);
+        assert_eq!(
+            dsh_bridge_launch(&text),
+            launch("/bin/acporter", &["stdio-bridge", "--fleet", "review"])
+        );
+    }
+
+    #[test]
+    fn a_disabled_row_yields_no_launch() {
+        let text = patch("").replace(
+            "- id: mcp-acporter\n",
+            "- id: mcp-acporter\n      disabled: true\n",
+        );
+        assert_eq!(dsh_bridge_launch(&text), None);
+    }
 }
