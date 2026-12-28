@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     text::{Line, Span},
@@ -17,38 +19,88 @@ pub(in crate::board) fn min_width(all: bool) -> u16 {
     if all { MIN_WIDTH_ALL } else { MIN_WIDTH }
 }
 
+fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
+    let mut wrapped = 0usize;
+    let mut pending_line = false;
+    let mut line_width = 0usize;
+    let mut word = false;
+    let mut word_width = 0usize;
+    let mut pending_whitespace = VecDeque::new();
+    let mut whitespace_width = 0usize;
+    let mut non_whitespace_previous = false;
+    for span in &line.spans {
+        for symbol in span.content.graphemes(true) {
+            let is_whitespace = symbol == "\u{200b}"
+                || (symbol != "\u{00a0}" && symbol.chars().all(char::is_whitespace));
+            let symbol_width = Span::raw(symbol).width();
+            if symbol_width > width {
+                continue;
+            }
+            let word_found = non_whitespace_previous && is_whitespace;
+            let untrimmed_overflow = !pending_line
+                && word_width
+                    .saturating_add(whitespace_width)
+                    .saturating_add(symbol_width)
+                    > width;
+            if word_found || untrimmed_overflow {
+                pending_line |= !pending_whitespace.is_empty() || word;
+                line_width = line_width.saturating_add(whitespace_width);
+                pending_whitespace.clear();
+                whitespace_width = 0;
+                line_width = line_width.saturating_add(word_width);
+                word = false;
+                word_width = 0;
+            }
+            let line_full = line_width >= width;
+            let pending_word_overflow = symbol_width > 0
+                && line_width
+                    .saturating_add(whitespace_width)
+                    .saturating_add(word_width)
+                    >= width;
+            if line_full || pending_word_overflow {
+                let mut remaining_width = width.saturating_sub(line_width);
+                wrapped += 1;
+                pending_line = false;
+                line_width = 0;
+                while let Some(front) = pending_whitespace.front().copied() {
+                    if front > remaining_width {
+                        break;
+                    }
+                    whitespace_width = whitespace_width.saturating_sub(front);
+                    remaining_width = remaining_width.saturating_sub(front);
+                    pending_whitespace.pop_front();
+                }
+                if is_whitespace && pending_whitespace.is_empty() {
+                    continue;
+                }
+            }
+            if is_whitespace {
+                whitespace_width = whitespace_width.saturating_add(symbol_width);
+                pending_whitespace.push_back(symbol_width);
+            } else {
+                word_width = word_width.saturating_add(symbol_width);
+                word = true;
+            }
+            non_whitespace_previous = !is_whitespace;
+        }
+    }
+    pending_line |= !pending_whitespace.is_empty() || word;
+    if pending_line {
+        wrapped += 1;
+    } else if wrapped == 0 {
+        wrapped = 1;
+    }
+    wrapped
+}
+
 pub(in crate::board) fn wrapped_line_count(lines: &[Line<'_>], width: usize) -> usize {
     if width == 0 {
         return 0;
     }
-    let mut total = 0usize;
-    for line in lines {
-        let mut col = 0usize;
-        let mut rows = 1usize;
-        for span in &line.spans {
-            for word in span.content.split_inclusive(' ') {
-                let word_w = Span::raw(word).width();
-                if col > 0 && col + word_w > width {
-                    rows += 1;
-                    col = 0;
-                }
-                if word_w > width {
-                    for g in word.graphemes(true) {
-                        let gw = Span::raw(g).width();
-                        if col > 0 && col + gw > width {
-                            rows += 1;
-                            col = 0;
-                        }
-                        col += gw;
-                    }
-                } else {
-                    col += word_w;
-                }
-            }
-        }
-        total += rows;
-    }
-    total
+    lines
+        .iter()
+        .map(|line| wrapped_line_rows(line, width))
+        .sum()
 }
 
 pub(in crate::board) struct MainLayout {
@@ -200,7 +252,7 @@ pub(in crate::board) fn main_layout(model: &Model, area: Rect) -> Option<MainLay
         None => (body, None),
     };
     let findings_rows = if model.live.main_findings.is_empty() {
-        1
+        u16::from(underlying_workers.height > 4)
     } else if underlying_workers.height >= 9 {
         5
     } else if underlying_workers.height >= 5 {
@@ -254,16 +306,17 @@ pub(in crate::board) struct PeersLayout {
 }
 
 pub(in crate::board) fn peer_status_lines(model: &Model) -> Vec<String> {
+    let mut lines = Vec::new();
     if let Some(warning) = &model.peers.disconnect_warning {
-        return vec![format!("{} — {}", warning.label, warning.warning)];
+        lines.push(format!("{} — {}", warning.label, warning.warning));
     }
     if let Some(error) = &model.peers.error {
-        return vec![error.clone()];
+        lines.push(error.clone());
     }
     if let Some(error) = &model.connection.connect_error {
-        return vec![error.clone()];
+        lines.push(error.clone());
     }
-    Vec::new()
+    lines
 }
 
 pub(in crate::board) fn peers_layout(model: &Model, area: Rect) -> Option<PeersLayout> {
@@ -335,8 +388,20 @@ pub(in crate::board) fn peers_layout(model: &Model, area: Rect) -> Option<PeersL
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
-    use crate::board::tests::{model_with_f8, page_value};
+    use crate::board::tests::{f8, model_with_f8, page_value};
+
+    #[test]
+    fn wrapped_line_count_matches_paragraph_styles_unicode_and_trim() {
+        let styled = Line::from(vec![Span::raw("abc"), Span::raw("d ")]);
+        assert_eq!(wrapped_line_count(&[styled], 4), 1);
+        assert_eq!(wrapped_line_count(&[Line::raw("   ab")], 3), 2);
+        assert_eq!(wrapped_line_count(&[Line::raw("界界")], 1), 1);
+        assert_eq!(wrapped_line_count(&[Line::raw("éé")], 1), 2);
+        assert_eq!(wrapped_line_count(&[Line::raw("anything")], 0), 0);
+    }
 
     #[test]
     fn pure_layout_handles_minimum_bounds_splits_and_overlay_findings_visibility() {
@@ -384,5 +449,59 @@ mod tests {
         assert_eq!(min_all.effective_split, None);
         all.main.inspector.overlay = false;
         assert_eq!(min_all.inspector, None);
+    }
+
+    #[test]
+    fn two_status_lines_keep_workers_when_empty_findings_have_no_row() {
+        let (mut ws, _) = model_with_f8();
+        ws.connection.connect_error = Some("status one".to_owned());
+        ws.connection.snapshot_error = Some("status two".to_owned());
+        assert_eq!(status_lines(&ws).len(), 2);
+        let wide = main_layout(&ws, Rect::new(0, 0, 46, 10)).expect("46x10 fits");
+        assert_eq!(wide.workers, Some(Rect::new(0, 5, 46, 4)));
+        assert_eq!(wide.findings, None);
+        assert_eq!(wide.footer, Rect::new(0, 9, 46, 1));
+        let room = main_layout(&ws, Rect::new(0, 0, 46, 11)).expect("46x11 fits");
+        assert_eq!(room.workers, Some(Rect::new(0, 5, 46, 4)));
+        assert_eq!(room.findings, Some(Rect::new(0, 9, 46, 1)));
+
+        let mut all = Model::new(true);
+        let now = Instant::now();
+        all.connected(now);
+        all.apply_snapshot(&f8(), now);
+        all.connection.connect_error = Some("status one".to_owned());
+        all.connection.snapshot_error = Some("status two".to_owned());
+        let min_all = main_layout(&all, Rect::new(0, 0, 52, 10)).expect("52x10 fits");
+        assert_eq!(min_all.workers, Some(Rect::new(0, 5, 52, 4)));
+        assert_eq!(min_all.findings, None);
+        assert_eq!(min_all.footer, Rect::new(0, 9, 52, 1));
+    }
+
+    #[test]
+    fn peer_status_lines_keep_disconnect_peer_and_connect_errors_with_sized_rows() {
+        use crate::board::model::PeerDisconnectWarning;
+
+        let mut model = Model::new(false);
+        model.peers.disconnect_warning = Some(PeerDisconnectWarning {
+            peer_ref: "p-live".to_owned(),
+            label: "live-peer".to_owned(),
+            warning: crate::daemon::omp_mesh::UNCONFIRMED_WARNING.to_owned(),
+        });
+        model.peers.error = Some("mesh: peer list failed".to_owned());
+        model.connection.connect_error = Some("daemon: offline".to_owned());
+        let lines = peer_status_lines(&model);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("live-peer") && lines[0].contains("unconfirmed"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "mesh: peer list failed");
+        assert_eq!(lines[2], "daemon: offline");
+        let layout = peers_layout(&model, Rect::new(0, 0, 46, 12)).expect("46x12 peers fits");
+        assert_eq!(layout.footer, Rect::new(0, 11, 46, 1));
+        let list = layout.list.expect("narrow peers list");
+        assert_eq!(list.y, 4, "header plus three status rows precede the body");
+        assert_eq!(list.height, 7, "12 rows minus 4 header rows and 1 footer");
+        assert_eq!(layout.detail, None);
     }
 }

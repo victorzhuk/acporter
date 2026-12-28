@@ -149,13 +149,18 @@ pub(crate) fn clean(text: &str) -> String {
 }
 
 pub(super) fn clean_bounded(text: &str, max_chars: usize) -> String {
-    let cleaned = clean(text);
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for _ in 0..max_chars {
+        let Some(c) = chars.next() else {
+            return out;
+        };
+        out.push(if hostile(c) { '\u{FFFD}' } else { c });
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = cleaned.chars().take(keep).collect();
-    out.push('…');
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
     out
 }
 
@@ -206,7 +211,7 @@ fn field_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
 }
 
 pub(super) fn parse_snapshot(value: &serde_json::Value) -> Option<Snapshot> {
-    let instance = field_str(value, "instance")?;
+    let instance = field_str(value, "instance").filter(|text| !text.is_empty())?;
     let mut rows: Vec<WorkerRow> = value
         .get("workers")?
         .as_array()?
@@ -247,7 +252,7 @@ pub(super) fn parse_snapshot(value: &serde_json::Value) -> Option<Snapshot> {
         history_error: history
             .and_then(|history| history.get("lastError"))
             .and_then(serde_json::Value::as_str)
-            .map(clean),
+            .map(|text| clean_bounded(text, PEER_ERROR_MAX_CHARS)),
         exporter: value.get("exporter").map(parse_exporter),
         engines: value
             .get("engines")
@@ -388,7 +393,10 @@ fn parse_exporter(value: &serde_json::Value) -> Exporter {
         failed: field_u64(value, "failed").unwrap_or(0),
         rejected: field_u64(value, "rejected").unwrap_or(0),
         partial: field_u64(value, "partial").unwrap_or(0),
-        last_error: field_str(value, "lastError"),
+        last_error: value
+            .get("lastError")
+            .and_then(serde_json::Value::as_str)
+            .map(|text| clean_bounded(text, PEER_ERROR_MAX_CHARS)),
     }
 }
 
@@ -597,6 +605,52 @@ mod tests {
         let cleaned = clean(text);
         assert_eq!(cleaned, "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e");
         assert!(!cleaned.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn clean_bounded_stops_at_the_character_limit_and_preserves_markers() {
+        assert_eq!(clean_bounded("abcdef", 6), "abcdef");
+        assert_eq!(clean_bounded("abcdef", 4), "abc…");
+        assert_eq!(clean_bounded("é界ab", 3), "é界…");
+        assert_eq!(clean_bounded("a\u{1b}b", 3), "a\u{fffd}b");
+        assert_eq!(clean_bounded("a\u{1b}bc", 3), "a\u{fffd}…");
+        assert_eq!(clean_bounded("\u{1b}abcd", 2), "\u{fffd}…");
+        assert_eq!(clean_bounded("abcd\u{1b}efgh", 3), "ab…");
+        assert_eq!(clean_bounded("abc", 0), "…");
+        assert_eq!(clean_bounded("", 0), "");
+        assert_eq!(clean_bounded("a", 1), "a");
+        assert_eq!(clean_bounded("ab", 1), "…");
+    }
+
+    #[test]
+    fn parse_snapshot_rejects_empty_instance_and_bounds_last_errors() {
+        assert!(
+            parse_snapshot(&json!({"instance": "", "workers": []})).is_none(),
+            "an empty instance is malformed"
+        );
+        let long = format!("bad\u{1b}\u{202e}{}", "x".repeat(PEER_ERROR_MAX_CHARS * 2));
+        let parsed = parse_snapshot(&json!({
+            "instance": "a1",
+            "workers": [],
+            "history": {"state": "degraded", "lastError": long.clone()},
+            "exporter": {"mode": "otlp", "lastError": long},
+        }))
+        .expect("snapshot parses");
+        assert_eq!(parsed.history_state.as_deref(), Some("degraded"));
+        let errors = [
+            parsed.history_error.as_deref().expect("history last error"),
+            parsed
+                .exporter
+                .as_ref()
+                .and_then(|exporter| exporter.last_error.as_deref())
+                .expect("exporter last error"),
+        ];
+        for error in errors {
+            assert!(error.ends_with('…'), "{error:?}");
+            assert!(error.contains('\u{fffd}'), "{error:?}");
+            assert!(!error.chars().any(hostile), "{error:?}");
+            assert!(error.chars().count() <= PEER_ERROR_MAX_CHARS, "{error:?}");
+        }
     }
 
     #[test]

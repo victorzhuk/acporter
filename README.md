@@ -47,7 +47,7 @@ acporter board
 
 Use the full handle from the selected spawn result. Run `send` and `close` from the same directory as `spawn`. After the last session closes, terminal `status` shows `No sessions in this workspace.`
 
-`acporter board` follows the launch workspace. Use `acporter board --all` for every workspace on the daemon. The board shows live workers, findings, and broker traffic without session handles. Its inspector shows approved startup identity and per-worker measurements. Filter or sort the Workers table on Main, or select a worker to interrupt, close, or message it when controls are available. Press `q` to quit outside the message editor. See the [board guide](docs/live-board.md) for keys and terminal sizes.
+`acporter board` follows the launch workspace. Use `acporter board --all` for every workspace on the daemon. The board shows live workers, findings, and broker traffic without session handles. Its inspector shows approved startup identity and per-worker measurements. Filter or sort the Workers table on Main, or select a worker to interrupt, close, or message it when controls are available. Press `q` to quit outside editors (including help and kill confirmation); Ctrl-C quits from anywhere. Bracketed paste during kill confirmation is ignored. See the [board guide](docs/live-board.md) for keys and terminal sizes.
 
 To select a role or model for a new session, pass the advertised role value or the exact model name. The source must confirm the selection before the first prompt:
 

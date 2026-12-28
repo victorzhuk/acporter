@@ -7,11 +7,11 @@ use ratatui::{
 
 use crate::board::{
     data::{TrendRow, TrendSeries, TrendState},
-    keys::{col_width, footer_hints, pack_footer},
+    keys::{col_width, footer_hints, pack_footer, truncate_ellipsis},
     model::{Model, PageKind, SourceFilter, WorkspaceFilter},
 };
 
-use super::format::{BLOCKS, TREND_LABEL_WIDTH, block_index, bytes, hhmm};
+use super::format::{BLOCKS, TREND_LABEL_WIDTH, age_dur, block_index, bytes, hhmm};
 
 pub(super) fn render_history(model: &Model, frame: &mut Frame, area: Rect) {
     let labels = model.workspace_labels();
@@ -27,19 +27,70 @@ pub(super) fn render_history(model: &Model, frame: &mut Frame, area: Rect) {
         SourceFilter::All => "all sources".to_owned(),
         SourceFilter::Name(name) => name.clone(),
     };
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(note) = &model.history.page_note {
+    let inner_width = usize::from(area.width.saturating_sub(2));
+    let series: TrendSeries = [
+        ("turns", |row| row.turns),
+        ("ipc in", |row| row.bytes[0]),
+        ("ipc out", |row| row.bytes[1]),
+        ("acp in", |row| row.bytes[2]),
+        ("acp out", |row| row.bytes[3]),
+    ];
+    let inner_height = usize::from(area.height.saturating_sub(3));
+    let offline_rows = if model.connection.connected {
+        0
+    } else {
+        match (model.connection.stale_for, &model.connection.connect_error) {
+            (Some(_), Some(_)) => 2,
+            _ => 1,
+        }
+    };
+    let chart_rows = if model.history.page.is_some() {
+        series.len()
+    } else {
+        0
+    };
+    let mut slots = inner_height.saturating_sub(chart_rows + offline_rows);
+    let loading = model.connection.connected
+        && (model.connection.pending_page || model.history.want_page.is_some());
+    let mut retain = |present: bool| {
+        let keep = present && slots > 0;
+        slots = slots.saturating_sub(usize::from(keep));
+        keep
+    };
+    let keep_error = retain(model.history.page_error.is_some());
+    let keep_loading = retain(loading);
+    let keep_note = retain(model.history.page_note.is_some());
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if keep_note && let Some(note) = &model.history.page_note {
         lines.push(Line::from(note.clone()));
+    }
+    if keep_error && let Some(error) = &model.history.page_error {
+        lines.push(bounded_error(error, inner_width));
+    }
+    if keep_loading {
+        lines.push(Line::from("history loading"));
+    }
+    if !model.connection.connected {
+        match (model.connection.stale_for, &model.connection.connect_error) {
+            (Some(stale), error) => {
+                lines.push(Line::from(format!(
+                    "history offline: stale {}",
+                    age_dur(stale)
+                )));
+                if let Some(error) = error {
+                    lines.push(bounded_error(error, inner_width));
+                }
+            }
+            (None, Some(error)) => {
+                let line = format!("history offline: {error}");
+                lines.push(bounded_error(&line, inner_width));
+            }
+            (None, None) => lines.push(Line::from("history offline")),
+        }
     }
     if let Some(page) = model.history.page.as_ref() {
         let avail = usize::from(area.width.saturating_sub(2)).saturating_sub(TREND_LABEL_WIDTH);
-        let series: TrendSeries = [
-            ("turns", |row| row.turns),
-            ("ipc in", |row| row.bytes[0]),
-            ("ipc out", |row| row.bytes[1]),
-            ("acp in", |row| row.bytes[2]),
-            ("acp out", |row| row.bytes[3]),
-        ];
         let format_stat = |idx: usize, value: Option<u64>| match value {
             None => "n/a".to_owned(),
             Some(v) if idx == 0 => format!("{v}/m"),
@@ -177,4 +228,8 @@ pub(super) fn render_history(model: &Model, frame: &mut Frame, area: Rect) {
     );
     frame.render_widget(paragraph, chunks[0]);
     frame.render_widget(Paragraph::new(footer), chunks[1]);
+}
+
+fn bounded_error(text: &str, width: usize) -> Line<'static> {
+    Line::from(truncate_ellipsis(text, width))
 }

@@ -1,7 +1,7 @@
 use ratatui::text::Span;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::data::hostile;
+use super::data::{PEER_REPLY_MAX_BYTES, hostile};
 
 /// Visible slice of an editor buffer scrolled so the cursor remains inside
 /// the available column budget without splitting wide graphemes.
@@ -97,40 +97,67 @@ impl TextEditor {
         }
     }
 
+    fn has_room(&self, bytes: usize) -> bool {
+        self.text.len().saturating_add(bytes) <= PEER_REPLY_MAX_BYTES
+    }
+
     pub(super) fn insert_char(&mut self, c: char) {
         if c == '\r' || c == '\n' {
             return;
         }
-        if c == '\t' {
-            let ch = if self.multiline { '\t' } else { ' ' };
-            self.text.insert(self.cursor, ch);
-            self.cursor += ch.len_utf8();
-            self.snap_cursor();
+        let ch = if c == '\t' {
+            if self.multiline { '\t' } else { ' ' }
+        } else if hostile(c) {
+            return;
+        } else {
+            c
+        };
+        if !self.has_room(ch.len_utf8()) {
             return;
         }
-        if hostile(c) {
-            return;
-        }
-        self.text.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
+        self.text.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
         self.snap_cursor();
     }
 
     pub(super) fn insert_paste(&mut self, raw: &str) {
-        let mut filtered = String::with_capacity(raw.len());
+        let budget = PEER_REPLY_MAX_BYTES.saturating_sub(self.text.len());
+        if budget == 0 || raw.is_empty() {
+            return;
+        }
+        let mut filtered = String::with_capacity(raw.len().min(budget));
         let mut chars = raw.chars().peekable();
         while let Some(c) = chars.next() {
-            match c {
+            let ch = match c {
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    filtered.push(if self.multiline { '\n' } else { ' ' });
+                    if self.multiline { '\n' } else { ' ' }
                 }
-                '\n' => filtered.push(if self.multiline { '\n' } else { ' ' }),
-                '\t' => filtered.push(if self.multiline { '\t' } else { ' ' }),
-                c if hostile(c) => {}
-                c => filtered.push(c),
+                '\n' => {
+                    if self.multiline {
+                        '\n'
+                    } else {
+                        ' '
+                    }
+                }
+                '\t' => {
+                    if self.multiline {
+                        '\t'
+                    } else {
+                        ' '
+                    }
+                }
+                c if hostile(c) => continue,
+                c => c,
+            };
+            if ch.len_utf8() > budget - filtered.len() {
+                break;
+            }
+            filtered.push(ch);
+            if filtered.len() == budget {
+                break;
             }
         }
         if filtered.is_empty() {
@@ -320,6 +347,28 @@ mod tests {
         assert_eq!(mid.at_cursor.as_deref(), Some("中"));
         assert_eq!(mid.after, "b");
         assert_eq!(mid.cursor_col, 1);
+    }
+
+    #[test]
+    fn paste_and_typing_stay_within_the_buffer_cap_without_splitting_utf8() {
+        let mut ascii = TextEditor::single_line(&"x".repeat(PEER_REPLY_MAX_BYTES + 256));
+        assert_eq!(ascii.byte_len(), PEER_REPLY_MAX_BYTES);
+        ascii.insert_char('y');
+        assert_eq!(ascii.byte_len(), PEER_REPLY_MAX_BYTES);
+
+        let mut wide = TextEditor::single_line(&"中".repeat(PEER_REPLY_MAX_BYTES));
+        let expected = PEER_REPLY_MAX_BYTES / "中".len() * "中".len();
+        assert_eq!(wide.byte_len(), expected);
+        assert!(wide.text().chars().all(|c| c == '中'));
+        wide.insert_char('界');
+        assert_eq!(wide.byte_len(), expected);
+
+        let mut short = TextEditor::single_line("abcd");
+        short.move_home();
+        short.move_right();
+        short.insert_paste("é中");
+        assert_eq!(short.text(), "aé中bcd");
+        assert_eq!(short.cursor(), "aé中".len());
     }
 
     #[test]

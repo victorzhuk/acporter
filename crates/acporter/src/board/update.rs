@@ -7,8 +7,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{
     data::{
-        PEER_ERROR_MAX_CHARS, Page, PeerMessageResult, clean, clean_bounded, parse_page,
-        parse_peers, parse_snapshot,
+        PEER_ERROR_MAX_CHARS, Page, PeerMessageResult, clean_bounded, parse_page, parse_peers,
+        parse_snapshot,
     },
     editor::TextEditor,
     model::{
@@ -40,6 +40,7 @@ impl Model {
         self.connection.generation += 1;
         self.connection.control_generation += 1;
         self.connection.snapshot_fresh = false;
+        self.connection.instance_confirmed = false;
         self.discard_controls();
         self.connection.pending_connect = false;
         self.connection.pending_snapshot = false;
@@ -47,6 +48,7 @@ impl Model {
         self.connection.pending_feed = false;
         self.live.feed_cursor = None;
         self.live.feed_pages = 0;
+        self.live.feed_staged.clear();
         self.history.want_page = Some(PageDemand::Newest);
         self.connection.connect_error = None;
         self.connection.snapshot_error = None;
@@ -85,7 +87,10 @@ impl Model {
     pub(super) fn connect_failed(&mut self, message: String, now: Instant) {
         self.connection.connected = false;
         self.connection.pending_connect = false;
-        self.connection.connect_error = Some(format!("daemon: {message}"));
+        self.connection.connect_error = Some(format!(
+            "daemon: {}",
+            clean_bounded(&message, PEER_ERROR_MAX_CHARS)
+        ));
         self.schedule_reconnect(now);
     }
 
@@ -97,6 +102,7 @@ impl Model {
         self.connection.connect_error = None;
         self.connection.snapshot_error = None;
         self.connection.pending_feed = false;
+        self.live.feed_staged.clear();
         if !self.live.main_findings.is_empty() {
             self.live.main_findings_stale = true;
         }
@@ -180,6 +186,54 @@ impl Model {
         }
     }
 
+    /// Adopts the first confirmed instance for peer bindings created on this
+    /// connection. Matching generations may still carry the instance cached
+    /// before reconnect; stale generations die.
+    fn adopt_peer_bindings(&mut self, instance: &str) {
+        let generation = self.connection.control_generation;
+        if self
+            .peers
+            .input_binding
+            .as_ref()
+            .is_some_and(|binding| binding.generation != generation)
+        {
+            self.peers.input_binding = None;
+            self.peers.input = None;
+        } else if let Some(binding) = self.peers.input_binding.as_mut() {
+            binding.instance = instance.to_owned();
+        }
+        if self
+            .peers
+            .due_send
+            .as_ref()
+            .is_some_and(|(binding, _)| binding.generation != generation)
+        {
+            self.peers.due_send = None;
+        } else if let Some((binding, _)) = self.peers.due_send.as_mut() {
+            binding.instance = instance.to_owned();
+        }
+        if self
+            .peers
+            .pending_send
+            .as_ref()
+            .is_some_and(|binding| binding.generation != generation)
+        {
+            self.peers.pending_send = None;
+        } else if let Some(binding) = self.peers.pending_send.as_mut() {
+            binding.instance = instance.to_owned();
+        }
+        if self
+            .peers
+            .last_result
+            .as_ref()
+            .is_some_and(|record| record.binding.generation != generation)
+        {
+            self.peers.last_result = None;
+        } else if let Some(record) = self.peers.last_result.as_mut() {
+            record.binding.instance = instance.to_owned();
+        }
+    }
+
     /// With an invalid or missing snapshot reply, the cached rows stay for
     /// display, but freshness is revoked and the unsent controls die,
     /// because they may no longer address a live worker. An operation
@@ -215,10 +269,13 @@ impl Model {
             consider(self.peers.next_refresh);
         }
         if !self.connection.pending_feed {
-            if self.live.feed_cursor.is_some() && self.live.feed_pages < FEED_MAX_PAGES {
-                return Some(now);
+            if self.live.feed_cursor.is_some() {
+                if self.live.feed_pages < FEED_MAX_PAGES {
+                    return Some(now);
+                }
+            } else {
+                consider(self.connection.next_feed);
             }
-            consider(self.connection.next_feed);
         }
         if !self.connection.pending_page {
             if self.history.want_page.is_some() {
@@ -269,6 +326,7 @@ impl Model {
         };
         let had_instance = !self.live.instance.is_empty();
         let replaced = parsed.instance != self.live.instance;
+        let first_snapshot = !self.connection.instance_confirmed;
         if replaced {
             self.live.series.clear();
             self.main.selection = None;
@@ -276,30 +334,15 @@ impl Model {
             self.control.note = None;
             self.control.activity = None;
             self.discard_controls();
-            if had_instance {
+            if first_snapshot {
+                self.adopt_peer_bindings(&parsed.instance);
+            } else if had_instance {
                 self.peers_instance_replaced();
             } else {
-                if let Some(binding) = self.peers.input_binding.as_mut()
-                    && binding.instance.is_empty()
-                {
-                    binding.instance = parsed.instance.clone();
-                }
-                if let Some((binding, _)) = self.peers.due_send.as_mut()
-                    && binding.instance.is_empty()
-                {
-                    binding.instance = parsed.instance.clone();
-                }
-                if let Some(binding) = self.peers.pending_send.as_mut()
-                    && binding.instance.is_empty()
-                {
-                    binding.instance = parsed.instance.clone();
-                }
-                if let Some(record) = self.peers.last_result.as_mut()
-                    && record.binding.instance.is_empty()
-                {
-                    record.binding.instance = parsed.instance.clone();
-                }
+                self.adopt_peer_bindings(&parsed.instance);
             }
+        } else if first_snapshot {
+            self.adopt_peer_bindings(&parsed.instance);
         } else if parsed.turns_completed < self.live.turns_completed {
             self.live.series.clear();
         }
@@ -323,8 +366,12 @@ impl Model {
         }
         self.trim_series(now);
         self.connection.snapshot_fresh = true;
+        self.connection.instance_confirmed = true;
         if !replaced {
             self.revalidate_unsent_bindings();
+        }
+        if first_snapshot {
+            self.revalidate_unsent_peer_binding();
         }
         self.resolve_selection();
         self.sync_inspector_scroll();
@@ -473,6 +520,7 @@ impl Model {
             return false;
         }
         let Some(parsed) = parse_page(value) else {
+            self.history.page_error = Some("history: malformed page reply".to_owned());
             return true;
         };
         self.history.page = Some(Page {
@@ -502,32 +550,34 @@ impl Model {
             return;
         };
         match continuation {
-            Some(_) => self.live.main_findings.extend(parsed.findings),
+            Some(_) => self.live.feed_staged.extend(parsed.findings),
             None => {
-                self.live.main_findings = parsed.findings;
+                self.live.feed_staged = parsed.findings;
                 self.live.feed_pages = 0;
             }
         }
         self.live.feed_pages += 1;
-        self.live.main_findings_error = None;
-        self.live.main_findings_stale = false;
         let had_cursor = parsed.cursor.is_some();
         let more = parsed
             .cursor
             .filter(|_| self.live.feed_pages < FEED_MAX_PAGES);
-        if had_cursor && more.is_none() {
-            self.live.main_findings_stale = true;
-            self.live.main_findings_error = Some(format!(
-                "findings feed truncated after {} pages",
-                self.live.feed_pages
-            ));
-        }
-        self.live.feed_cursor = more;
-        if self.live.feed_cursor.is_some() {
+        if more.is_some() {
             if self.live.main_findings_state != FindingsState::Ready {
                 self.live.main_findings_state = FindingsState::Loading;
             }
+            self.live.feed_cursor = more;
         } else {
+            self.live.main_findings = std::mem::take(&mut self.live.feed_staged);
+            self.live.feed_cursor = None;
+            self.live.main_findings_stale = false;
+            self.live.main_findings_error = None;
+            if had_cursor {
+                self.live.main_findings_stale = true;
+                self.live.main_findings_error = Some(format!(
+                    "findings feed truncated after {} pages",
+                    self.live.feed_pages
+                ));
+            }
             self.live.main_findings_state = FindingsState::Ready;
         }
         self.main.finding_cursor = self
@@ -543,9 +593,13 @@ impl Model {
 
     pub(super) fn feed_fault(&mut self, message: &str) {
         self.live.main_findings_state = FindingsState::Failed;
-        self.live.main_findings_error = Some(format!("findings feed: {message}"));
+        self.live.main_findings_error = Some(format!(
+            "findings feed: {}",
+            clean_bounded(message, PEER_ERROR_MAX_CHARS)
+        ));
         self.live.feed_cursor = None;
         self.live.feed_pages = 0;
+        self.live.feed_staged.clear();
         if !self.findings_focusable() {
             self.main.focus = Focus::Workers;
         }
@@ -565,19 +619,27 @@ impl Model {
             let span = to.saturating_sub(from);
             let before = from.saturating_sub(span);
             self.history.page_note = Some(format!(
-                "History page {}..{} UTC unavailable ({code}); showing the newest page",
+                "History page {}..{} UTC unavailable ({}); showing the newest page",
                 hhmm(before),
                 hhmm(from),
+                clean_bounded(code, PEER_ERROR_MAX_CHARS),
             ));
             self.history.want_page = Some(PageDemand::Newest);
         } else {
             let name = code.strip_prefix("history_").unwrap_or(code);
-            self.history.page_error = Some(format!("history {name}: {message}"));
+            self.history.page_error = Some(format!(
+                "history {}: {}",
+                clean_bounded(name, PEER_ERROR_MAX_CHARS),
+                clean_bounded(message, PEER_ERROR_MAX_CHARS),
+            ));
         }
     }
 
     pub(super) fn snapshot_refused(&mut self, message: &str) {
-        self.connection.snapshot_error = Some(format!("snapshot refused: {message}"));
+        self.connection.snapshot_error = Some(format!(
+            "snapshot refused: {}",
+            clean_bounded(message, PEER_ERROR_MAX_CHARS)
+        ));
         self.snapshot_invalid();
     }
 
@@ -621,18 +683,20 @@ impl Model {
         {
             due.push(Demand::PeerSend(binding, prompt));
         }
-        if !self.connection.pending_feed && self.connection.next_feed.is_some_and(|at| now >= at) {
-            self.connection.next_feed = Some(now + PAGE_EVERY);
-            self.connection.pending_feed = true;
-            self.live.feed_cursor = None;
-            self.live.feed_pages = 0;
-            due.push(Demand::Feed);
-        }
         if !self.connection.pending_feed
             && self.live.feed_cursor.is_some()
             && self.live.feed_pages < FEED_MAX_PAGES
         {
             self.connection.pending_feed = true;
+            due.push(Demand::Feed);
+        } else if !self.connection.pending_feed
+            && self.live.feed_cursor.is_none()
+            && self.connection.next_feed.is_some_and(|at| now >= at)
+        {
+            self.connection.next_feed = Some(now + PAGE_EVERY);
+            self.connection.pending_feed = true;
+            self.live.feed_pages = 0;
+            self.live.feed_staged.clear();
             due.push(Demand::Feed);
         }
         if !self.connection.pending_page
@@ -850,6 +914,9 @@ impl Model {
                     self.main.header = session.previous_header;
                     self.main.focus = session.previous_focus;
                     self.resolve_selection();
+                    if !self.findings_focusable() {
+                        self.main.focus = Focus::Workers;
+                    }
                     self.sync_inspector_scroll();
                 }
             }
@@ -988,6 +1055,7 @@ impl Model {
                     None => StateFilter::All,
                 };
                 self.resolve_selection();
+                self.sync_inspector_scroll();
             }
             KeyCode::Char('s') => self.cycle_main_source(),
             KeyCode::Char('w') if self.all => self.cycle_main_workspace(),
@@ -997,6 +1065,7 @@ impl Model {
                     MainSort::Priority => MainSort::IdAsc,
                 };
                 self.resolve_selection();
+                self.sync_inspector_scroll();
             }
             KeyCode::Char('p') => {
                 let visible = !self.main.inspector.visible;
@@ -1084,6 +1153,7 @@ impl Model {
             }
             self.resolve_selection();
         }
+        self.sync_inspector_scroll();
     }
 
     /// Folds every controller while any is unfolded, else unfolds all; a
@@ -1099,6 +1169,7 @@ impl Model {
             self.main.folded.clear();
         }
         self.resolve_selection();
+        self.sync_inspector_scroll();
     }
 
     /// Cycles the Main source selector without any new request.
@@ -1120,6 +1191,7 @@ impl Model {
             None => SourceFilter::All,
         };
         self.resolve_selection();
+        self.sync_inspector_scroll();
     }
 
     /// Cycles the Main workspace selector over the known workspace keys
@@ -1141,6 +1213,7 @@ impl Model {
             None => WorkspaceFilter::All,
         };
         self.resolve_selection();
+        self.sync_inspector_scroll();
     }
 
     /// Resets the inspector scroll on a target change and clamps it to
@@ -1172,6 +1245,9 @@ impl Model {
             KeyCode::Char('h') => self.open_history(),
             KeyCode::PageDown | KeyCode::Right => self.request_newest(),
             KeyCode::PageUp | KeyCode::Left => {
+                if self.connection.pending_page || self.history.want_page.is_some() {
+                    return;
+                }
                 if let Some(token) = self
                     .history
                     .page
@@ -1250,7 +1326,7 @@ impl Model {
         self.peers.stale = !self.peers.rows.is_empty();
         self.peers.error = Some(format!(
             "{}: {}",
-            clean(code),
+            clean_bounded(code, PEER_ERROR_MAX_CHARS),
             clean_bounded(message, PEER_ERROR_MAX_CHARS)
         ));
         self.discard_unsent_peer_message();
@@ -1391,7 +1467,8 @@ impl Model {
                 self.peers.detail_scroll = self.peers.detail_scroll.saturating_sub(8);
             }
             KeyCode::Enter
-                if !self.peers.rows.is_empty()
+                if !self.peers.detail_overlay
+                    && !self.peers.rows.is_empty()
                     && self
                         .peers_layout()
                         .is_some_and(|layout| layout.effective_split.is_none()) =>
@@ -1783,6 +1860,113 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_error_fields_are_sanitized_and_bounded() {
+        let mut model = Model::new(false);
+        let now = Instant::now();
+        let hostile = "bad\x1b[31mred\x1b]0;title\x07 \u{202e}evil\u{200f} \u{2066}bidi\u{2069} ";
+        let long = hostile.repeat(40);
+
+        model.connect_failed(long.clone(), now);
+        let error = model
+            .connection
+            .connect_error
+            .as_deref()
+            .expect("connect error");
+        assert!(
+            error.starts_with("daemon: ") && error.ends_with('…'),
+            "{error:?}"
+        );
+        assert!(!error.chars().any(crate::board::data::hostile), "{error:?}");
+        assert!(error.contains('\u{FFFD}'), "{error:?}");
+        assert!(
+            error.chars().count() <= "daemon: ".chars().count() + PEER_ERROR_MAX_CHARS,
+            "{error:?}"
+        );
+
+        model.feed_fault(&long);
+        let error = model
+            .live
+            .main_findings_error
+            .as_deref()
+            .expect("feed error");
+        assert!(
+            error.starts_with("findings feed: ") && error.ends_with('…'),
+            "{error:?}"
+        );
+        assert!(!error.chars().any(crate::board::data::hostile), "{error:?}");
+        assert!(error.contains('\u{FFFD}'), "{error:?}");
+        assert!(
+            error.chars().count() <= "findings feed: ".chars().count() + PEER_ERROR_MAX_CHARS,
+            "{error:?}"
+        );
+
+        model.snapshot_refused(&long);
+        let error = model
+            .connection
+            .snapshot_error
+            .as_deref()
+            .expect("snapshot error");
+        assert!(
+            error.starts_with("snapshot refused: ") && error.ends_with('…'),
+            "{error:?}"
+        );
+        assert!(!error.chars().any(crate::board::data::hostile), "{error:?}");
+        assert!(error.contains('\u{FFFD}'), "{error:?}");
+        assert!(
+            error.chars().count() <= "snapshot refused: ".chars().count() + PEER_ERROR_MAX_CHARS,
+            "{error:?}"
+        );
+
+        model.peers_fault(&long, &long);
+        let error = model.peers.error.as_deref().expect("peers error");
+        let (code, message) = error.split_once(": ").expect("code and message");
+        assert!(code.ends_with('…'), "{code:?}");
+        assert!(message.ends_with('…'), "{message:?}");
+        assert!(code.contains('\u{FFFD}'), "{code:?}");
+        assert!(message.contains('\u{FFFD}'), "{message:?}");
+        assert!(!error.chars().any(crate::board::data::hostile), "{error:?}");
+        assert!(code.chars().count() <= PEER_ERROR_MAX_CHARS, "{code:?}");
+        assert!(
+            message.chars().count() <= PEER_ERROR_MAX_CHARS,
+            "{message:?}"
+        );
+
+        model.page_fault("history_bad", &long);
+        let error = model.history.page_error.as_deref().expect("page error");
+        assert!(error.starts_with("history bad: "), "{error:?}");
+        assert!(error.ends_with('…'), "{error:?}");
+        assert!(!error.chars().any(crate::board::data::hostile), "{error:?}");
+        assert!(error.contains('\u{FFFD}'), "{error:?}");
+        assert!(
+            error.chars().count() <= "history bad: ".chars().count() + PEER_ERROR_MAX_CHARS,
+            "{error:?}"
+        );
+
+        let mut raw = Model::new(false);
+        raw.page_fault("expired_cursor\x1b[31m", "retention removed the page");
+        assert!(raw.history.page_note.is_none(), "raw code does not match");
+        assert!(raw.history.want_page.is_none(), "no newest-page reload");
+        let error = raw
+            .history
+            .page_error
+            .as_deref()
+            .expect("sanitized page error");
+        assert!(
+            error.starts_with("history expired_cursor\u{FFFD}[31m: "),
+            "{error:?}"
+        );
+
+        raw.page_fault("foreign_cursor", "retention removed the page");
+        assert_eq!(
+            raw.history.page_note.as_deref(),
+            Some(
+                "History page 00:00..00:00 UTC unavailable (foreign_cursor); showing the newest page"
+            )
+        );
+        assert_eq!(raw.history.want_page, Some(PageDemand::Newest));
+    }
+
+    #[test]
     fn fold_all_and_enter_on_a_header_toggle_folds() {
         let mut model = grouped_model();
         model.handle(key(KeyCode::Char('Z')));
@@ -2038,6 +2222,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_snapshot_instance_is_rejected_without_clearing_cached_state() {
+        let (mut model, now) = model_with_f8();
+        model.control.available = true;
+        model.handle(key(KeyCode::Down));
+        model.handle(key(KeyCode::Char('i')));
+        model.handle(key(KeyCode::Char('k')));
+        assert!(model.control.due.is_some(), "the interrupt queues");
+        assert!(model.control.confirm_kill.is_some(), "the kill arms");
+        let instance = model.live.instance.clone();
+        let rows = model.live.rows.len();
+        let mut empty = f8();
+        empty["instance"] = json!("");
+        assert!(!model.apply_snapshot(&empty, now));
+        assert_eq!(model.live.instance, instance, "cached instance stays");
+        assert_eq!(model.live.rows.len(), rows, "cached rows stay");
+        assert!(!model.connection.snapshot_fresh, "freshness revokes");
+        assert!(model.control.due.is_none(), "the unsent control dies");
+        assert!(model.control.confirm_kill.is_none());
+    }
+
+    #[test]
     fn a_same_instance_snapshot_drops_unsent_controls_of_lost_workers() {
         let (mut model, now) = model_with_f8();
         model.control.available = true;
@@ -2213,7 +2418,11 @@ mod tests {
             FindingsState::Loading,
             "a partial window is not complete"
         );
-        assert_eq!(model.live.main_findings.len(), 1);
+        assert!(
+            model.live.main_findings.is_empty(),
+            "a partial window does not publish staged rows"
+        );
+        assert_eq!(model.live.feed_staged.len(), 1);
         let due = model.due_requests(now);
         assert_eq!(
             due,
@@ -2235,6 +2444,7 @@ mod tests {
             2,
             "the continuation keeps both pages"
         );
+        assert!(model.live.feed_staged.is_empty());
         assert_eq!(model.live.feed_cursor, None);
         assert!(
             model.due_requests(now).is_empty(),
@@ -2261,6 +2471,139 @@ mod tests {
             model.live.main_findings_error.as_deref(),
             Some("findings feed truncated after 16 pages")
         );
+    }
+
+    #[test]
+    fn staged_feed_rows_are_discarded_on_failure_disconnect_and_new_chain() {
+        let (mut model, now) = model_with_f8();
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(600, 660, None, "old_complete"),
+        );
+        assert_eq!(model.live.main_findings.len(), 1);
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(660, 720, Some("tok-1"), "staged_one"),
+        );
+        assert_eq!(model.live.main_findings.len(), 1);
+        assert_eq!(
+            model.live.main_findings[0].rule, "old_complete",
+            "staged rows stay hidden until completion"
+        );
+        assert_eq!(model.live.feed_staged.len(), 1);
+
+        model.apply_feed(model.connection.control_generation, &json!({"bogus": true}));
+        assert_eq!(model.live.main_findings.len(), 1);
+        assert_eq!(model.live.main_findings[0].rule, "old_complete");
+        assert!(model.live.feed_staged.is_empty());
+        assert_eq!(model.live.main_findings_state, FindingsState::Failed);
+        assert!(model.live.main_findings_stale);
+        assert!(
+            model
+                .live
+                .main_findings_error
+                .as_deref()
+                .is_some_and(|error| error.contains("malformed reply"))
+        );
+
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(660, 720, Some("tok-2"), "staged_two"),
+        );
+        assert_eq!(model.live.feed_staged.len(), 1);
+        assert_eq!(model.live.main_findings[0].rule, "old_complete");
+        model.live.feed_cursor = None;
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(540, 600, None, "newer_complete"),
+        );
+        assert_eq!(model.live.feed_staged.len(), 0);
+        assert_eq!(model.live.main_findings.len(), 1);
+        assert_eq!(
+            model.live.main_findings[0].rule, "newer_complete",
+            "a new chain replaces the staging buffer instead of extending it"
+        );
+
+        model.apply_feed(
+            model.connection.control_generation,
+            &page_value(660, 720, Some("tok-3"), "disconnect_stage"),
+        );
+        assert_eq!(model.live.feed_staged.len(), 1);
+        model.connection_lost(now + Duration::from_secs(1));
+        assert!(model.live.feed_staged.is_empty());
+        assert_eq!(model.live.main_findings.len(), 1);
+        assert_eq!(model.live.main_findings[0].rule, "newer_complete");
+        assert!(model.live.main_findings_stale);
+    }
+
+    #[test]
+    fn active_feed_cursor_takes_priority_over_a_due_fresh_refresh() {
+        let (mut model, now) = model_with_f8();
+        model.connection.next_snapshot = Some(now + SNAPSHOT_EVERY);
+        model.connection.next_feed = Some(now);
+        model.connection.next_page = Some(now + PAGE_EVERY);
+        model.connection.pending_snapshot = false;
+        model.connection.pending_feed = false;
+        model.connection.pending_page = false;
+        model.history.want_page = None;
+        model.live.feed_cursor = Some("tok-active".to_owned());
+        model.live.feed_pages = 1;
+        model.live.feed_staged.clear();
+        assert_eq!(model.next_due(now), Some(now));
+        let due = model.due_requests(now);
+        assert_eq!(
+            due.iter().filter(|demand| **demand == Demand::Feed).count(),
+            1,
+            "{due:?}"
+        );
+        assert_eq!(model.live.feed_cursor.as_deref(), Some("tok-active"));
+        assert_eq!(model.live.feed_pages, 1);
+        assert_eq!(model.connection.next_feed, Some(now));
+    }
+
+    #[test]
+    fn malformed_page_reply_keeps_cache_and_sets_error() {
+        let mut model = Model::new(false);
+        model.connection.generation = 3;
+        model.history.page = Some(Page {
+            from: 600,
+            to: 660,
+            cursor: Some("tok".to_owned()),
+            rows: Vec::new(),
+        });
+        assert!(model.apply_page(3, &json!({"not": "a page"})));
+        assert!(model.history.page.is_some());
+        assert_eq!(
+            model.history.page_error.as_deref(),
+            Some("history: malformed page reply")
+        );
+    }
+
+    #[test]
+    fn duplicate_older_history_navigation_is_ignored_while_pending() {
+        let (mut model, _) = model_with_f8();
+        model.view = View::History;
+        model.history.page = Some(Page {
+            from: 600,
+            to: 660,
+            cursor: Some("tok".to_owned()),
+            rows: Vec::new(),
+        });
+        model.history.want_page = None;
+        model.connection.pending_page = true;
+        let generation = model.connection.generation;
+        model.handle(key(KeyCode::PageUp));
+        assert_eq!(model.connection.generation, generation);
+        assert_eq!(model.history.want_page, None);
+        model.connection.pending_page = false;
+        model.handle(key(KeyCode::Left));
+        assert_eq!(model.connection.generation, generation + 1);
+        assert_eq!(
+            model.history.want_page,
+            Some(PageDemand::Cursor("tok".to_owned()))
+        );
+        model.handle(key(KeyCode::PageUp));
+        assert_eq!(model.connection.generation, generation + 1);
     }
 
     #[test]
@@ -2837,5 +3180,163 @@ mod tests {
         early.apply_snapshot(&next, t);
         assert!(early.peers.pending_send.is_none());
         assert!(early.peers.disconnect_warning.is_some());
+    }
+
+    #[test]
+    fn reconnect_first_snapshot_adopts_matching_peer_bindings_and_drops_stale_generations() {
+        let mut model = Model::new(false);
+        let t = Instant::now();
+        model.peers.available = true;
+        model.connected(t);
+        model.live.instance = "a1".to_owned();
+        model.connection.instance_confirmed = true;
+        model.connection_lost(t);
+        model.connected(t + Duration::from_secs(1));
+        assert!(!model.connection.instance_confirmed);
+        model.open_peers();
+        let list = json!({
+            "peers": [{"peer": "p-live", "status": "working", "title": "live"}]
+        });
+        model.apply_peers(
+            model.peers.view_generation,
+            model.connection.control_generation,
+            &list,
+            1_000_000,
+        );
+        let current = model.peer_message_gate().expect("fresh peer");
+        assert_eq!(
+            current.instance, "a1",
+            "the binding starts with the cached instance"
+        );
+        model.peer_send_dispatched(current.clone());
+        let mut stale = current;
+        stale.generation = stale.generation.wrapping_sub(1);
+        stale.instance = "old".to_owned();
+        model.peers.input = Some(TextEditor::multiline());
+        model.peers.input_binding = Some(stale.clone());
+        model.peers.due_send = Some((stale.clone(), "stale".to_owned()));
+        model.peers.last_result = Some(PeerResultRecord {
+            binding: stale,
+            result: PeerMessageResult::Error {
+                code: "old".to_owned(),
+                message: "old".to_owned(),
+            },
+        });
+        let mut snap = f8();
+        snap["instance"] = json!("b2");
+        model.apply_snapshot(&snap, t + Duration::from_secs(1));
+        assert!(model.connection.instance_confirmed);
+        assert!(model.peers.input.is_none(), "stale editor is dropped");
+        assert!(model.peers.input_binding.is_none());
+        assert!(model.peers.due_send.is_none(), "stale due send is dropped");
+        assert!(model.peers.last_result.is_none());
+        assert_eq!(
+            model
+                .peers
+                .pending_send
+                .as_ref()
+                .map(|binding| (binding.generation, binding.instance.as_str())),
+            Some((model.connection.control_generation, "b2"))
+        );
+        assert!(model.peers.disconnect_warning.is_none());
+
+        let mut next = f8();
+        next["instance"] = json!("c3");
+        model.apply_snapshot(&next, t + Duration::from_secs(2));
+        assert!(model.peers.pending_send.is_none());
+        assert!(model.peers.disconnect_warning.is_some());
+    }
+
+    #[test]
+    fn first_snapshot_revalidates_unsent_peer_bindings_against_the_fresh_list() {
+        let list = json!({
+            "peers": [{"peer": "p-live", "status": "working", "title": "live"}]
+        });
+        let t = Instant::now();
+
+        // A pre-Snapshot editor from a fresh current-generation list keeps
+        // its target when the first Snapshot adopts the instance.
+        let mut fresh = Model::new(false);
+        fresh.peers.available = true;
+        fresh.connected(t);
+        fresh.open_peers();
+        fresh.apply_peers(
+            fresh.peers.view_generation,
+            fresh.connection.control_generation,
+            &list,
+            1_000_000,
+        );
+        fresh.handle(key(KeyCode::Char('m')));
+        fresh.handle_paste("hello");
+        fresh.apply_snapshot(&f8(), t);
+        assert_eq!(
+            fresh
+                .peers
+                .input_binding
+                .as_ref()
+                .map(|binding| binding.instance.as_str()),
+            Some("a1"),
+            "the fresh list admits the adopted binding"
+        );
+        assert!(fresh.peers.input.is_some());
+
+        // A pre-Snapshot submission from that fresh list stays a live send.
+        let mut live = Model::new(false);
+        live.peers.available = true;
+        live.connected(t);
+        live.open_peers();
+        live.apply_peers(
+            live.peers.view_generation,
+            live.connection.control_generation,
+            &list,
+            1_000_000,
+        );
+        let early = live.peer_message_gate().expect("fresh pre-snapshot peer");
+        assert_eq!(early.instance, "");
+        live.peer_send_dispatched(early);
+        live.apply_snapshot(&f8(), t);
+        assert_eq!(
+            live.peers
+                .pending_send
+                .as_ref()
+                .map(|binding| binding.instance.as_str()),
+            Some("a1"),
+            "the live send adopts the first instance"
+        );
+
+        // Once the fresh-list check no longer holds, adoption drops the
+        // unsent editor and queued send.
+        let mut stale = Model::new(false);
+        stale.peers.available = true;
+        stale.connected(t);
+        stale.open_peers();
+        stale.apply_peers(
+            stale.peers.view_generation,
+            stale.connection.control_generation,
+            &list,
+            1_000_000,
+        );
+        let binding = stale.peer_message_gate().expect("fresh pre-snapshot peer");
+        stale.peers.input = Some(TextEditor::multiline());
+        stale.peers.input_binding = Some(binding.clone());
+        stale.peers.due_send = Some((binding.clone(), "queued".to_owned()));
+        stale.peer_send_dispatched(binding);
+        stale.peers.fresh = false;
+        stale.apply_snapshot(&f8(), t);
+        assert!(stale.peers.input.is_none(), "unfresh editor is dropped");
+        assert!(stale.peers.input_binding.is_none());
+        assert!(
+            stale.peers.due_send.is_none(),
+            "unfresh queued send is dropped"
+        );
+        assert_eq!(
+            stale
+                .peers
+                .pending_send
+                .as_ref()
+                .map(|binding| binding.instance.as_str()),
+            Some("a1"),
+            "the live send on this connection is not dropped"
+        );
     }
 }

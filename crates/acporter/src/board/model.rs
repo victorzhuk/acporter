@@ -332,6 +332,9 @@ pub(super) struct ConnectionState {
     /// Whether the current connection has applied a snapshot: control keys
     /// wait for it, and a disconnect or instance change revokes pending ones.
     pub(super) snapshot_fresh: bool,
+    /// Whether the current connection has adopted its daemon instance from an
+    /// accepted snapshot.
+    pub(super) instance_confirmed: bool,
     pub(super) pending_connect: bool,
     pub(super) pending_snapshot: bool,
     pub(super) pending_page: bool,
@@ -372,6 +375,9 @@ pub(super) struct LiveData {
     pub(super) feed_cursor: Option<String>,
     /// The pages already applied to the current feed window.
     pub(super) feed_pages: u32,
+    /// Findings staged for the in-progress feed window; committed only on
+    /// completion or at the page cap.
+    pub(super) feed_staged: Vec<Finding>,
     pub(super) main_findings_state: FindingsState,
     pub(super) main_findings_error: Option<String>,
     /// Cached feed lines shown after the feed went stale or failed.
@@ -480,6 +486,7 @@ impl Model {
                 generation: 0,
                 control_generation: 0,
                 snapshot_fresh: false,
+                instance_confirmed: false,
                 pending_connect: false,
                 pending_snapshot: false,
                 pending_page: false,
@@ -513,6 +520,7 @@ impl Model {
                 main_findings: Vec::new(),
                 feed_cursor: None,
                 feed_pages: 0,
+                feed_staged: Vec::new(),
                 main_findings_state: FindingsState::Loading,
                 main_findings_error: None,
                 main_findings_stale: false,

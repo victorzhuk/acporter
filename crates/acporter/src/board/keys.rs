@@ -74,8 +74,20 @@ fn never_footer(_: &Model) -> bool {
     false
 }
 
+fn no_input_modal(model: &Model) -> bool {
+    !model.help.open
+        && model.control.input.is_none()
+        && model.peers.input.is_none()
+        && model.main.filter_session.is_none()
+        && model.control.confirm_kill.is_none()
+}
+
+fn no_modal(model: &Model) -> bool {
+    no_input_modal(model) && !model.peers.detail_overlay
+}
+
 fn on_main(model: &Model) -> bool {
-    model.view == View::Main && !model.help.open
+    model.view == View::Main && no_modal(model)
 }
 
 fn on_main_workers(model: &Model) -> bool {
@@ -87,11 +99,11 @@ fn on_main_findings(model: &Model) -> bool {
 }
 
 fn on_history(model: &Model) -> bool {
-    model.view == View::History && !model.help.open
+    model.view == View::History && no_modal(model)
 }
 
 fn on_peers(model: &Model) -> bool {
-    model.view == View::Peers && !model.help.open
+    model.view == View::Peers && no_modal(model)
 }
 
 fn peers_avail(model: &Model) -> KeyAvailability {
@@ -119,7 +131,9 @@ fn peer_message_avail(model: &Model) -> KeyAvailability {
 }
 
 fn peer_enter_avail(model: &Model) -> KeyAvailability {
-    if !model.peers.rows.is_empty()
+    if model.peers.detail_overlay {
+        KeyAvailability::Unavailable("peer detail open")
+    } else if !model.peers.rows.is_empty()
         && model
             .peers_layout()
             .is_some_and(|layout| layout.effective_split.is_none())
@@ -217,13 +231,10 @@ pub(super) const KEYS: &[KeySpec] = &[
         doc_tokens: &["q"],
         footer_hint: Some("q quit"),
         footer_priority: 95,
-        description: "Quit outside editors and kill confirmation",
+        description: "Quit outside editors (including help and kill confirmation)",
         available: always,
         show_in_footer: |m| {
-            m.control.confirm_kill.is_none()
-                && m.control.input.is_none()
-                && m.peers.input.is_none()
-                && m.main.filter_session.is_none()
+            m.control.input.is_none() && m.peers.input.is_none() && m.main.filter_session.is_none()
         },
     },
     KeySpec {
@@ -551,7 +562,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         footer_priority: 75,
         description: "Scroll the peer detail and reply pane",
         available: always,
-        show_in_footer: on_peers,
+        show_in_footer: |m| m.view == View::Peers && no_input_modal(m),
     },
     KeySpec {
         context: KeyContext::Peers,
@@ -561,7 +572,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         footer_priority: 30,
         description: "Close peer detail overlay or return to Main",
         available: always,
-        show_in_footer: on_peers,
+        show_in_footer: |m| m.view == View::Peers && no_input_modal(m),
     },
     // History
     KeySpec {
@@ -668,7 +679,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         doc_tokens: &["y"],
         footer_hint: Some("y confirm"),
         footer_priority: 10,
-        description: "Confirm kill for the named worker (plain y only)",
+        description: "Confirm kill for the named worker (plain y only; q and Ctrl-C quit)",
         available: always,
         show_in_footer: |m| m.control.confirm_kill.is_some(),
     },
@@ -678,7 +689,7 @@ pub(super) const KEYS: &[KeySpec] = &[
         doc_tokens: &["other"],
         footer_hint: Some("other cancels"),
         footer_priority: 11,
-        description: "Cancel confirmation (plain q and Ctrl-C quit)",
+        description: "Cancel kill confirmation (plain q and Ctrl-C quit; bracketed paste is ignored)",
         available: always,
         show_in_footer: |m| m.control.confirm_kill.is_some(),
     },
@@ -1181,6 +1192,120 @@ mod tests {
         assert!(peers_hints.contains(&"m msg"));
         assert!(!peers_hints.contains(&"k kill"));
         assert!(!peers_hints.contains(&"i interrupt"));
+
+        let assert_hints = |label: &str, hints: &[&str], absent: &[&str], present: &[&str]| {
+            for hint in absent {
+                assert!(
+                    !hints.contains(hint),
+                    "{label} leaked base hint {hint:?} in {hints:?}"
+                );
+            }
+            for hint in present {
+                assert!(
+                    hints.contains(hint),
+                    "{label} missing dedicated hint {hint:?} in {hints:?}"
+                );
+            }
+        };
+        let base_main = ["i interrupt", "m msg", "k kill", "/ filter", "↑/↓ move"];
+
+        let help_hints = footer_hints(&setup_main(false, true, false));
+        assert_hints(
+            "help",
+            &help_hints,
+            &base_main,
+            &["↑/↓ PgUp/Dn scroll", "Esc/? close"],
+        );
+
+        let kill_hints = footer_hints(&setup_main(false, false, true));
+        assert_hints(
+            "kill confirmation",
+            &kill_hints,
+            &base_main,
+            &["y confirm", "other cancels", "q quit"],
+        );
+
+        let mut worker_editor = setup_main(false, false, false);
+        worker_editor.handle(key(KeyCode::Char('m')));
+        assert!(
+            worker_editor.control.input.is_some(),
+            "worker message editor opens"
+        );
+        let worker_hints = footer_hints(&worker_editor);
+        assert_hints(
+            "worker editor",
+            &worker_hints,
+            &[
+                "i interrupt",
+                "m msg",
+                "k kill",
+                "/ filter",
+                "↑/↓ move",
+                "q quit",
+            ],
+            &["Enter send", "Esc cancel"],
+        );
+
+        let mut filter_editor = setup_main(false, false, false);
+        filter_editor.handle(key(KeyCode::Char('/')));
+        assert!(
+            filter_editor.main.filter_session.is_some(),
+            "text filter opens"
+        );
+        let filter_hints = footer_hints(&filter_editor);
+        assert_hints(
+            "text filter",
+            &filter_hints,
+            &[
+                "i interrupt",
+                "m msg",
+                "k kill",
+                "/ filter",
+                "↑/↓ move",
+                "q quit",
+            ],
+            &["Enter keep", "Esc cancel"],
+        );
+
+        let mut peer_editor = setup_peers();
+        peer_editor.handle(key(KeyCode::Char('m')));
+        assert!(
+            peer_editor.peers.input.is_some(),
+            "peer message editor opens"
+        );
+        let peer_editor_hints = footer_hints(&peer_editor);
+        assert_hints(
+            "peer editor",
+            &peer_editor_hints,
+            &["m msg", "PgUp/Dn scroll", "Esc back", "↑/↓ move", "q quit"],
+            &["Enter send", "Esc cancel"],
+        );
+
+        let mut peer_detail = setup_peers();
+        peer_detail.resize(52, 10);
+        peer_detail.handle(key(KeyCode::Enter));
+        assert!(
+            peer_detail.peers.detail_overlay,
+            "narrow peers detail overlay opens"
+        );
+        let peer_detail_hints = footer_hints(&peer_detail);
+        assert_hints(
+            "peer detail overlay",
+            &peer_detail_hints,
+            &["m msg", "↑/↓ move", "Home/End jump", "Enter detail"],
+            &["PgUp/Dn scroll", "Esc back"],
+        );
+
+        let mut history_help = setup_history();
+        history_help.handle(key(KeyCode::Char('?')));
+        assert!(history_help.help.open, "help opens from History");
+        let history_help_hints = footer_hints(&history_help);
+        assert_hints(
+            "history help",
+            &history_help_hints,
+            &["PgDn/→ newest", "s src", "h refresh", "Esc back"],
+            &["↑/↓ PgUp/Dn scroll", "Esc/? close"],
+        );
     }
 
     #[test]

@@ -6,11 +6,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs;
-use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,9 +33,11 @@ const BOARD_CLI_ENV: &str = "ACPORTER_SWARM_CLI";
 const DAEMON_SCOPE_SEED: &str = "acporter-daemon";
 const RING_CAP: usize = 500;
 const SETUP_READ_MAX: usize = 64 * 1024;
+const SETUP_LOCK_NAME: &str = ".remote_board.json.lock";
 const CONNECT: Duration = Duration::from_secs(2);
 const CALL: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const DEBOUNCE: Duration = Duration::from_millis(75);
 const IDLE_RECONCILE: Duration = Duration::from_secs(30);
 const EVENT_QUEUE_CAP: usize = 256;
@@ -84,7 +89,7 @@ fn parse_viewer(args: &[OsString]) -> Result<ViewerArgs<'_>, (i32, String)> {
     }
     if (parsed.watch_mode && parsed.roster)
         || parsed.ids.is_empty()
-        || (parsed.watch_mode && parsed.ids.len() != 1)
+        || (!parsed.roster && parsed.ids.len() != 1)
     {
         return Err(usage());
     }
@@ -133,7 +138,67 @@ enum WatchEvent {
     ObserveEnded(u64),
     Snapshot { conn: u64, seq: u64, value: Value },
     SnapshotEnded { conn: u64, seq: u64 },
-    StdinEof,
+}
+
+enum Activity {
+    Ready,
+    Timeout,
+    Writable,
+    Eof,
+    StdoutClosed,
+}
+
+enum WaitOutcome {
+    Event(WatchEvent),
+    Timeout,
+    Writable,
+    Exit,
+}
+
+/// Self-pipe that wakes the watcher on queued frames and stdin EOF.
+struct Wake {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl Wake {
+    fn new() -> io::Result<Wake> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has space for the two descriptors `pipe2` writes.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe2` succeeded and returned two fresh owned descriptors.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `pipe2` succeeded and returned two fresh owned descriptors.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok(Wake { read, write })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+
+    fn notify(&self) {
+        let byte = 1u8;
+        let pointer = (&byte as *const u8).cast();
+        // SAFETY: `write` is this pipe's nonblocking write end and `pointer`
+        // stays valid for the call.
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), pointer, 1) };
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `read` is this pipe's nonblocking read end and `buf`
+            // is writable.
+            let read =
+                unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if read <= 0 {
+                break;
+            }
+        }
+    }
 }
 
 fn is_lifecycle_observation(kind: &str) -> bool {
@@ -149,49 +214,72 @@ fn is_lifecycle_observation(kind: &str) -> bool {
     )
 }
 
-fn spawn_observe_forwarder(op: Op, conn: u64, tx: mpsc::SyncSender<WatchEvent>) {
-    thread::spawn(move || {
-        loop {
-            match op.next(OBSERVE_WAIT) {
-                Ok(Some(Frame::Observation(value))) => {
-                    if tx.send(WatchEvent::Observation { conn, value }).is_err() {
+fn send_event(tx: &mpsc::SyncSender<WatchEvent>, wake: &Wake, event: WatchEvent) -> bool {
+    let sent = tx.send(event).is_ok();
+    wake.notify();
+    sent
+}
+
+fn spawn_observe_forwarder(
+    op: Op,
+    conn: u64,
+    tx: mpsc::SyncSender<WatchEvent>,
+    wake: Arc<Wake>,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("swarm-observe".to_owned())
+        .spawn(move || {
+            loop {
+                match op.next(OBSERVE_WAIT) {
+                    Ok(Some(Frame::Observation(value))) => {
+                        if !send_event(&tx, &wake, WatchEvent::Observation { conn, value }) {
+                            return;
+                        }
+                    }
+                    Ok(Some(Frame::Error { .. })) => {
+                        let _ = send_event(&tx, &wake, WatchEvent::ObserveEnded(conn));
+                        return;
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(Failure::Closed | Failure::Io(_)) => {
+                        let _ = send_event(&tx, &wake, WatchEvent::ObserveEnded(conn));
                         return;
                     }
                 }
-                Ok(Some(Frame::Error { .. })) => {
-                    let _ = tx.send(WatchEvent::ObserveEnded(conn));
-                    return;
-                }
-                Ok(Some(_)) | Ok(None) => {}
-                Err(Failure::Closed | Failure::Io(_)) => {
-                    let _ = tx.send(WatchEvent::ObserveEnded(conn));
-                    return;
-                }
             }
-        }
-    });
+        })
+        .map(|_| ())
 }
 
-fn spawn_snapshot_forwarder(op: Op, conn: u64, seq: u64, tx: mpsc::SyncSender<WatchEvent>) {
-    thread::spawn(move || {
-        loop {
-            match op.next(CALL) {
-                Ok(Some(Frame::Ok(value))) => {
-                    let _ = tx.send(WatchEvent::Snapshot { conn, seq, value });
-                    return;
-                }
-                Ok(Some(Frame::Error { .. })) | Ok(None) => {
-                    let _ = tx.send(WatchEvent::SnapshotEnded { conn, seq });
-                    return;
-                }
-                Ok(Some(_)) => {}
-                Err(Failure::Closed | Failure::Io(_)) => {
-                    let _ = tx.send(WatchEvent::SnapshotEnded { conn, seq });
-                    return;
+fn spawn_snapshot_forwarder(
+    op: Op,
+    conn: u64,
+    seq: u64,
+    tx: mpsc::SyncSender<WatchEvent>,
+    wake: Arc<Wake>,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("swarm-snapshot".to_owned())
+        .spawn(move || {
+            loop {
+                match op.next(CALL) {
+                    Ok(Some(Frame::Ok(value))) => {
+                        let _ = send_event(&tx, &wake, WatchEvent::Snapshot { conn, seq, value });
+                        return;
+                    }
+                    Ok(Some(Frame::Error { .. })) | Ok(None) => {
+                        let _ = send_event(&tx, &wake, WatchEvent::SnapshotEnded { conn, seq });
+                        return;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(Failure::Closed | Failure::Io(_)) => {
+                        let _ = send_event(&tx, &wake, WatchEvent::SnapshotEnded { conn, seq });
+                        return;
+                    }
                 }
             }
-        }
-    });
+        })
+        .map(|_| ())
 }
 
 fn request_snapshot(
@@ -199,23 +287,189 @@ fn request_snapshot(
     conn: u64,
     seq: u64,
     tx: &mpsc::SyncSender<WatchEvent>,
+    wake: &Arc<Wake>,
 ) -> Option<(u64, Instant)> {
     let op = client.request(Request::Snapshot { cwd: None }).ok()?;
-    spawn_snapshot_forwarder(op, conn, seq, tx.clone());
+    spawn_snapshot_forwarder(op, conn, seq, tx.clone(), Arc::clone(wake)).ok()?;
     Some((seq, Instant::now() + CALL))
 }
 
-fn wait_reconnect_or_eof(rx: &mpsc::Receiver<WatchEvent>, delay: Duration) -> bool {
+fn poll_activity(
+    deadline: Option<Instant>,
+    wake: &Wake,
+    eof: &AtomicBool,
+    writable: bool,
+) -> Activity {
+    loop {
+        if eof.load(Ordering::Acquire) {
+            return Activity::Eof;
+        }
+        let timeout = match deadline {
+            Some(at) => {
+                let remaining = at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    0
+                } else {
+                    remaining.as_millis().clamp(1, i32::MAX as u128) as i32
+                }
+            }
+            None => -1,
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: libc::STDOUT_FILENO,
+                events: if writable { libc::POLLOUT } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is a valid two-element pollfd array for the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Activity::StdoutClosed;
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Activity::StdoutClosed;
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            wake.drain();
+        }
+        if ready == 0 {
+            return Activity::Timeout;
+        }
+        if eof.load(Ordering::Acquire) {
+            return Activity::Eof;
+        }
+        if writable && fds[0].revents & libc::POLLOUT != 0 {
+            return Activity::Writable;
+        }
+        return Activity::Ready;
+    }
+}
+
+fn wait_next_event(
+    rx: &mpsc::Receiver<WatchEvent>,
+    wake: &Wake,
+    eof: &AtomicBool,
+    deadline: Instant,
+    writable: bool,
+) -> WaitOutcome {
+    loop {
+        if eof.load(Ordering::Acquire) {
+            return WaitOutcome::Exit;
+        }
+        match rx.try_recv() {
+            Ok(event) => return WaitOutcome::Event(event),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => return WaitOutcome::Exit,
+        }
+        match poll_activity(Some(deadline), wake, eof, writable) {
+            Activity::Ready => {}
+            Activity::Timeout => return WaitOutcome::Timeout,
+            Activity::Writable => return WaitOutcome::Writable,
+            Activity::Eof | Activity::StdoutClosed => return WaitOutcome::Exit,
+        }
+    }
+}
+
+fn wait_reconnect(
+    rx: &mpsc::Receiver<WatchEvent>,
+    wake: &Wake,
+    eof: &AtomicBool,
+    delay: Duration,
+    out: &mut WatchOut,
+) -> bool {
     let deadline = Instant::now() + delay;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
+        if eof.load(Ordering::Acquire) {
+            return true;
         }
-        match rx.recv_timeout(left) {
-            Ok(WatchEvent::StdinEof) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
-            Ok(_) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+        if out.flush().is_err() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return matches!(
+                poll_activity(Some(deadline), wake, eof, out.has_pending()),
+                Activity::Eof | Activity::StdoutClosed
+            );
+        }
+        match wait_next_event(rx, wake, eof, deadline, out.has_pending()) {
+            WaitOutcome::Event(_) | WaitOutcome::Writable => {}
+            WaitOutcome::Timeout => return false,
+            WaitOutcome::Exit => return true,
+        }
+    }
+}
+
+struct ConnectReply {
+    sender: Option<mpsc::Sender<Option<Client>>>,
+    wake: Arc<Wake>,
+}
+
+impl ConnectReply {
+    fn send(mut self, result: Option<Client>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(result);
+        }
+        self.wake.notify();
+    }
+}
+
+impl Drop for ConnectReply {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(None);
+            self.wake.notify();
+        }
+    }
+}
+
+fn start_connect(socket: &Path, wake: Arc<Wake>) -> io::Result<mpsc::Receiver<Option<Client>>> {
+    let (tx, rx) = mpsc::channel();
+    let socket = socket.to_path_buf();
+    thread::Builder::new()
+        .name("swarm-connect".to_owned())
+        .spawn(move || {
+            let reply = ConnectReply {
+                sender: Some(tx),
+                wake,
+            };
+            let result = Client::connect_bounded(&socket, Instant::now() + CONNECT).ok();
+            reply.send(result);
+        })?;
+    Ok(rx)
+}
+
+fn wait_connect(
+    connect_rx: &mpsc::Receiver<Option<Client>>,
+    stale_rx: &mpsc::Receiver<WatchEvent>,
+    wake: &Wake,
+    eof: &AtomicBool,
+    out: &mut WatchOut,
+) -> Option<Option<Client>> {
+    loop {
+        if eof.load(Ordering::Acquire) {
+            return None;
+        }
+        if out.flush().is_err() {
+            return None;
+        }
+        match connect_rx.try_recv() {
+            Ok(result) => return Some(result),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => return Some(None),
+        }
+        while stale_rx.try_recv().is_ok() {}
+        match poll_activity(None, wake, eof, out.has_pending()) {
+            Activity::Ready | Activity::Timeout | Activity::Writable => {}
+            Activity::Eof | Activity::StdoutClosed => return None,
         }
     }
 }
@@ -225,21 +479,29 @@ fn wait_reconnect_or_eof(rx: &mpsc::Receiver<WatchEvent>, delay: Duration) -> bo
 /// debounced snapshot refreshes; idle watches reconcile every 30 seconds.
 fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
     let daemon_id = daemon_swarm_id();
+    let wake = Wake::new().map_err(|error| (1, format!("poll failed: {error}")))?;
+    let wake = Arc::new(wake);
+    let eof = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<WatchEvent>(EVENT_QUEUE_CAP);
-    let stdin_tx = tx.clone();
-    thread::spawn(move || {
-        let mut stdin = io::stdin().lock();
-        let mut buf = [0_u8; 4096];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-                Ok(_) => {}
+    let stdin_eof = Arc::clone(&eof);
+    let stdin_wake = Arc::clone(&wake);
+    thread::Builder::new()
+        .name("swarm-stdin".to_owned())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0_u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                    Ok(_) => {}
+                }
             }
-        }
-        let _ = stdin_tx.send(WatchEvent::StdinEof);
-    });
+            stdin_eof.store(true, Ordering::Release);
+            stdin_wake.notify();
+        })
+        .map_err(|error| (1, format!("cannot read stdin: {error}")))?;
     let mut watcher = Watcher::new(id.to_owned(), daemon_id);
     let mut client: Option<Client> = None;
     let mut conn_id = 0u64;
@@ -247,54 +509,86 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
     let mut in_flight: Option<(u64, Instant)> = None;
     let mut debounce_due: Option<Instant> = None;
     let mut pending_refresh = false;
+    let mut reconnect_pending = false;
+    let mut backoff = RETRY;
     let mut next_reconcile = Instant::now() + IDLE_RECONCILE;
-    let mut out = io::stdout().lock();
+    let mut out = match WatchOut::new() {
+        Ok(out) => out,
+        Err(_) => return Ok(()),
+    };
     loop {
-        if !client.as_ref().is_some_and(Client::is_alive) {
+        if eof.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if out.flush().is_err() {
+            return Ok(());
+        }
+        if client.as_ref().is_some_and(|stream| !stream.is_alive()) {
             client = None;
+            reconnect_pending = true;
+        }
+        if client.is_none() {
             in_flight = None;
             debounce_due = None;
             pending_refresh = false;
-            match Client::connect(socket, CONNECT) {
-                Ok(stream) => {
-                    conn_id += 1;
-                    watcher.require_snapshot();
-                    let Ok(observe_op) = stream.request(Request::Observe { cwd: None }) else {
-                        if wait_reconnect_or_eof(&rx, RETRY) {
-                            return Ok(());
-                        }
-                        continue;
-                    };
-                    spawn_observe_forwarder(observe_op, conn_id, tx.clone());
-                    min_gen += 1;
-                    in_flight = request_snapshot(&stream, conn_id, min_gen, &tx);
-                    if in_flight.is_none() {
-                        if wait_reconnect_or_eof(&rx, RETRY) {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    next_reconcile = Instant::now() + IDLE_RECONCILE;
-                    client = Some(stream);
-                }
-                Err(_) => {
-                    if wait_reconnect_or_eof(&rx, RETRY) {
-                        return Ok(());
-                    }
-                    continue;
+            if reconnect_pending {
+                reconnect_pending = false;
+                let delay = backoff;
+                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                if wait_reconnect(&rx, &wake, &eof, delay, &mut out) {
+                    return Ok(());
                 }
             }
+            while rx.try_recv().is_ok() {}
+            let connect_rx = match start_connect(socket, Arc::clone(&wake)) {
+                Ok(connect_rx) => connect_rx,
+                Err(_) => {
+                    reconnect_pending = true;
+                    continue;
+                }
+            };
+            let Some(result) = wait_connect(&connect_rx, &rx, &wake, &eof, &mut out) else {
+                return Ok(());
+            };
+            let Some(stream) = result else {
+                reconnect_pending = true;
+                continue;
+            };
+            conn_id += 1;
+            watcher.require_snapshot();
+            let Ok(observe_op) = stream.request(Request::Observe { cwd: None }) else {
+                reconnect_pending = true;
+                continue;
+            };
+            let spawned =
+                spawn_observe_forwarder(observe_op, conn_id, tx.clone(), Arc::clone(&wake));
+            if spawned.is_err() {
+                reconnect_pending = true;
+                continue;
+            }
+            min_gen += 1;
+            let Some(flight) = request_snapshot(&stream, conn_id, min_gen, &tx, &wake) else {
+                reconnect_pending = true;
+                continue;
+            };
+            in_flight = Some(flight);
+            next_reconcile = Instant::now() + IDLE_RECONCILE;
+            client = Some(stream);
         }
-        if let Some(doc) = watcher.take_emit()
-            && write_line(&mut out, &doc).is_err()
+        if !out.has_pending()
+            && let Some(doc) = watcher.take_emit()
         {
-            return Ok(());
+            out.queue(&doc);
+            if out.flush().is_err() {
+                return Ok(());
+            }
         }
         let now = Instant::now();
         if let Some((_, deadline)) = in_flight
             && now >= deadline
         {
             client = None;
+            reconnect_pending = true;
             continue;
         }
         if in_flight.is_none()
@@ -304,9 +598,10 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
             pending_refresh = false;
             min_gen += 1;
             if let Some(stream) = client.as_ref() {
-                in_flight = request_snapshot(stream, conn_id, min_gen, &tx);
+                in_flight = request_snapshot(stream, conn_id, min_gen, &tx, &wake);
                 if in_flight.is_none() {
                     client = None;
+                    reconnect_pending = true;
                     continue;
                 }
             }
@@ -320,51 +615,65 @@ fn watch(socket: &Path, id: &str) -> Result<(), (i32, String)> {
         if let Some((_, deadline)) = in_flight {
             wake_at = wake_at.min(deadline);
         }
-        let wait = wake_at.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait) {
-            Ok(WatchEvent::StdinEof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Ok(());
-            }
-            Ok(WatchEvent::Observation { conn, value }) if conn == conn_id => {
-                let kind = value["kind"].as_str().unwrap_or_default();
-                let heard = watcher.hears(kind, &value);
-                if watcher.observation(&value) {
-                    min_gen += 1;
-                    debounce_due = None;
-                    pending_refresh = false;
-                    if let Some(stream) = client.as_ref() {
-                        in_flight = request_snapshot(stream, conn_id, min_gen, &tx);
-                        if in_flight.is_none() {
-                            client = None;
+        match wait_next_event(&rx, &wake, &eof, wake_at, out.has_pending()) {
+            WaitOutcome::Exit => return Ok(()),
+            WaitOutcome::Timeout | WaitOutcome::Writable => {}
+            WaitOutcome::Event(WatchEvent::Observation { conn, value }) => {
+                if conn == conn_id {
+                    let kind = value["kind"].as_str().unwrap_or_default();
+                    let heard = watcher.hears(kind, &value);
+                    if watcher.observation(&value) {
+                        min_gen += 1;
+                        debounce_due = None;
+                        pending_refresh = false;
+                        if let Some(stream) = client.as_ref() {
+                            in_flight = request_snapshot(stream, conn_id, min_gen, &tx, &wake);
+                            if in_flight.is_none() {
+                                client = None;
+                                reconnect_pending = true;
+                            }
+                        }
+                        next_reconcile = Instant::now() + IDLE_RECONCILE;
+                    } else if heard && is_lifecycle_observation(kind) {
+                        if in_flight.is_some() {
+                            pending_refresh = true;
+                        } else if debounce_due.is_none() {
+                            debounce_due = Some(Instant::now() + DEBOUNCE);
                         }
                     }
-                    next_reconcile = Instant::now() + IDLE_RECONCILE;
-                } else if heard && is_lifecycle_observation(kind) {
-                    if in_flight.is_some() {
-                        pending_refresh = true;
-                    } else if debounce_due.is_none() {
-                        debounce_due = Some(Instant::now() + DEBOUNCE);
+                }
+            }
+            WaitOutcome::Event(WatchEvent::ObserveEnded(conn)) => {
+                if conn == conn_id {
+                    client = None;
+                    reconnect_pending = true;
+                }
+            }
+            WaitOutcome::Event(WatchEvent::Snapshot { conn, seq, value }) => {
+                if conn == conn_id && seq >= min_gen {
+                    if watcher.apply(&value) {
+                        backoff = RETRY;
+                        in_flight = None;
+                        next_reconcile = Instant::now() + IDLE_RECONCILE;
+                        if pending_refresh {
+                            pending_refresh = false;
+                            if debounce_due.is_none() {
+                                debounce_due = Some(Instant::now() + DEBOUNCE);
+                            }
+                        }
+                    } else {
+                        in_flight = None;
+                        client = None;
+                        reconnect_pending = true;
                     }
                 }
             }
-            Ok(WatchEvent::ObserveEnded(conn)) if conn == conn_id => {
-                client = None;
-            }
-            Ok(WatchEvent::Snapshot { conn, seq, value }) if conn == conn_id && seq >= min_gen => {
-                watcher.apply(&value);
-                in_flight = None;
-                next_reconcile = Instant::now() + IDLE_RECONCILE;
-                if pending_refresh {
-                    pending_refresh = false;
-                    if debounce_due.is_none() {
-                        debounce_due = Some(Instant::now() + DEBOUNCE);
-                    }
+            WaitOutcome::Event(WatchEvent::SnapshotEnded { conn, seq }) => {
+                if conn == conn_id && seq >= min_gen {
+                    client = None;
+                    reconnect_pending = true;
                 }
             }
-            Ok(WatchEvent::SnapshotEnded { conn, seq }) if conn == conn_id && seq >= min_gen => {
-                client = None;
-            }
-            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -411,6 +720,108 @@ fn write_line(out: &mut impl Write, doc: &Value) -> io::Result<()> {
     line.push('\n');
     out.write_all(line.as_bytes())?;
     out.flush()
+}
+
+/// The watch output: one serialized document at a time, written through a
+/// temporarily nonblocking stdout whose inherited flags return before
+/// every wait.
+struct WatchOut {
+    flags: libc::c_int,
+    pending: Option<(Vec<u8>, usize)>,
+}
+
+impl WatchOut {
+    fn new() -> io::Result<WatchOut> {
+        // SAFETY: F_GETFL reads the flags of the valid stdout descriptor.
+        let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(WatchOut {
+            flags,
+            pending: None,
+        })
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn queue(&mut self, doc: &Value) {
+        let mut line = serde_json::to_string(doc).expect("a document serializes");
+        line.push('\n');
+        self.pending = Some((line.into_bytes(), 0));
+    }
+
+    /// Writes what stdout accepts without blocking. Returns whether the
+    /// pending document still has unwritten bytes.
+    fn flush(&mut self) -> io::Result<bool> {
+        let flags = self.flags;
+        let Some((bytes, pos)) = self.pending.as_mut() else {
+            return Ok(false);
+        };
+        if flags & libc::O_NONBLOCK == 0 {
+            // SAFETY: STDOUT_FILENO is valid and the flags are the
+            // inherited ones just read.
+            if unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                < 0
+            {
+                let error = io::Error::last_os_error();
+                restore_stdout_flags(flags);
+                return Err(error);
+            }
+        }
+        let mut error = None;
+        while *pos < bytes.len() {
+            let rest = &bytes[*pos..];
+            // SAFETY: `rest` is readable memory and STDOUT_FILENO is a
+            // valid descriptor.
+            let written =
+                unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
+            if written > 0 {
+                *pos += written as usize;
+                continue;
+            }
+            if written == 0 {
+                error = Some(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "stdout write returned zero",
+                ));
+                break;
+            }
+            let failure = io::Error::last_os_error();
+            match failure.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => break,
+                _ => {
+                    error = Some(failure);
+                    break;
+                }
+            }
+        }
+        let complete = *pos >= bytes.len();
+        restore_stdout_flags(flags);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if complete {
+            self.pending = None;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+}
+
+impl Drop for WatchOut {
+    fn drop(&mut self) {
+        restore_stdout_flags(self.flags);
+    }
+}
+
+fn restore_stdout_flags(flags: libc::c_int) {
+    // SAFETY: STDOUT_FILENO is valid and `flags` came from F_GETFL.
+    let _ = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, flags) };
 }
 
 /// One member of the roster: the fields the board renders. `updated_at`
@@ -692,12 +1103,17 @@ impl Watcher {
 
     /// Folds one snapshot into the roster. Member changes move only the
     /// members that changed, so an unchanged snapshot marks nothing dirty.
-    fn apply(&mut self, snapshot: &Value) {
+    /// Returns false without touching state when `workers` is not an array.
+    fn apply(&mut self, snapshot: &Value) -> bool {
+        if !snapshot["workers"].is_array() {
+            return false;
+        }
         self.snapshot_ready = true;
         let instance = snapshot["instance"].as_str().map(str::to_owned);
         if self.instance.as_ref() != instance.as_ref() {
             self.instance = instance;
             self.members.clear();
+            self.labels.clear();
             self.ring.clear();
             self.next_seq = 1;
             self.head = 0;
@@ -758,6 +1174,7 @@ impl Watcher {
             self.members = members;
             self.dirty = true;
         }
+        true
     }
 
     /// The next document to print, if the mirror moved: a full document on
@@ -904,9 +1321,6 @@ fn setup(name: &str, args: &[OsString]) -> Result<(), (i32, String)> {
         }
     };
     let brain = app.join("brain").join(id);
-    if !brain.is_dir() {
-        return Err((1, format!("conversation not found: {}", brain.display())));
-    }
     let swarm_dir = brain.join(".system_generated").join("swarm");
     let swarm_id = daemon_swarm_id();
     let anchor = swarm_dir.join("swarm.json");
@@ -919,30 +1333,40 @@ fn setup(name: &str, args: &[OsString]) -> Result<(), (i32, String)> {
     let board = board_dir.join("remote_board.json");
     let exe = env::current_exe()
         .map_err(|error| (1, format!("cannot resolve the binary path: {error}")))?;
-    let exe = exe.to_string_lossy().into_owned();
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| {
+            (
+                1,
+                format!(
+                    "cannot resolve the binary path: {} is not valid UTF-8",
+                    exe.display()
+                ),
+            )
+        })?
+        .to_owned();
 
-    let members = swarm_dir.join("members.json");
-    if fs::symlink_metadata(&members).is_ok() {
-        return Err((
-            1,
-            format!(
-                "refusing: {} holds a local swarm (members.json)",
-                swarm_dir.display()
-            ),
-        ));
-    }
-    let anchor_value = read_json(&anchor)?;
-    if anchor_value.is_some() && !matches_anchor(anchor_value.as_ref().unwrap(), &swarm_id) {
-        return Err((
-            1,
-            format!(
-                "refusing: {} holds a foreign swarm anchor",
-                anchor.display()
-            ),
-        ));
-    }
-    let board_value = read_json(&board)?;
-    if board_value.is_some() && !owned_board(board_value.as_ref().unwrap()) {
+    let Some(app_fd) = open_root_dir(&app)? else {
+        return Err((1, format!("conversation not found: {}", brain.display())));
+    };
+    let Some((brain_fd, _)) = open_dirs(&app_fd, &app, &["brain", id])? else {
+        return Err((1, format!("conversation not found: {}", brain.display())));
+    };
+    verify_anchor(&brain_fd, &brain, &swarm_dir, &anchor, &swarm_id)?;
+    let (board_dir_fd, _) = ensure_dirs(
+        &app_fd,
+        &app,
+        &["builtin", "plugins", "swarm", "sidecars", "swarm_board"],
+    )?;
+    let _lock = lock_setup(&board_dir_fd, &board_dir)?;
+
+    let (anchor_dir, anchor_exists) =
+        verify_anchor(&brain_fd, &brain, &swarm_dir, &anchor, &swarm_id)?;
+    let board_value = read_json_at(&board_dir_fd, "remote_board.json", &board)?;
+    if board_value
+        .as_ref()
+        .is_some_and(|value| !owned_board(value))
+    {
         return Err((
             1,
             format!(
@@ -952,10 +1376,14 @@ fn setup(name: &str, args: &[OsString]) -> Result<(), (i32, String)> {
         ));
     }
     let mut anchor_written = false;
-    if anchor_value.is_none() {
-        fs::create_dir_all(&swarm_dir)
-            .map_err(|error| (1, format!("cannot create {}: {error}", swarm_dir.display())))?;
-        create_new_file(
+    if !anchor_exists {
+        let swarm_fd = match anchor_dir {
+            Some(dir) => dir,
+            None => ensure_dirs(&brain_fd, &brain, &[".system_generated", "swarm"])?.0,
+        };
+        create_owned_at(
+            &swarm_fd,
+            "swarm.json",
             &anchor,
             &format!(
                 "{}\n",
@@ -971,41 +1399,45 @@ fn setup(name: &str, args: &[OsString]) -> Result<(), (i32, String)> {
     }
     let mut board_written = false;
     let mut board_updated = false;
-    if board_value.is_none() {
-        fs::create_dir_all(&board_dir)
-            .map_err(|error| (1, format!("cannot create {}: {error}", board_dir.display())))?;
-        create_new_file(
-            &board,
-            &format!(
-                "{}\n",
-                serde_json::to_string_pretty(&json!({
-                    "backend": BACKEND,
-                    "label": BOARD_LABEL,
-                    "cli": [exe],
-                    "cli_env": BOARD_CLI_ENV,
-                }))
-                .expect("the board definition serializes")
-            ),
-        )?;
-        board_written = true;
-    } else {
-        let current = board_value.as_ref().expect("the board was read");
-        let lists_this_exe = current["cli"]
-            .as_array()
-            .is_some_and(|cli| cli.len() == 1 && cli[0].as_str() == Some(exe.as_str()));
-        if !lists_this_exe {
-            let mut updated = current.clone();
-            updated["cli"] = json!([exe]);
-            rewrite_owned(
+    match &board_value {
+        None => {
+            create_owned_at(
+                &board_dir_fd,
+                "remote_board.json",
                 &board,
                 &format!(
                     "{}\n",
-                    serde_json::to_string_pretty(&updated)
-                        .expect("the board definition serializes")
+                    serde_json::to_string_pretty(&json!({
+                        "backend": BACKEND,
+                        "label": BOARD_LABEL,
+                        "cli": [exe],
+                        "cli_env": BOARD_CLI_ENV,
+                    }))
+                    .expect("the board definition serializes")
                 ),
-                current,
             )?;
-            board_updated = true;
+            board_written = true;
+        }
+        Some(current) => {
+            let lists_this_exe = current["cli"]
+                .as_array()
+                .is_some_and(|cli| cli.len() == 1 && cli[0].as_str() == Some(exe.as_str()));
+            if !lists_this_exe {
+                let mut updated = current.clone();
+                updated["cli"] = json!([exe]);
+                rewrite_owned_at(
+                    &board_dir_fd,
+                    "remote_board.json",
+                    &board,
+                    &format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&updated)
+                            .expect("the board definition serializes")
+                    ),
+                    current,
+                )?;
+                board_updated = true;
+            }
         }
     }
     cli::print_result(&setup_report(
@@ -1048,38 +1480,279 @@ fn setup_report(
     )
 }
 
-fn read_json(path: &Path) -> Result<Option<Value>, (i32, String)> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err((1, format!("cannot read {}: {error}", path.display()))),
+fn c_name(name: &str, path: &Path) -> Result<CString, (i32, String)> {
+    CString::new(name).map_err(|_| {
+        (
+            1,
+            format!("cannot access {}: the path contains NUL", path.display()),
+        )
+    })
+}
+
+fn open_root_dir(path: &Path) -> Result<Option<fs::File>, (i32, String)> {
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+        (
+            1,
+            format!("cannot access {}: the path contains NUL", path.display()),
+        )
+    })?;
+    let fd = unsafe {
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
     };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            _ => Err((1, format!("cannot read {}: {error}", path.display()))),
+        };
+    }
+    // SAFETY: `fd` is a fresh descriptor owned by this function.
+    Ok(Some(unsafe { fs::File::from_raw_fd(fd) }))
+}
+
+/// Opens one descendant directory below a pinned parent without ever
+/// following a symlink. A missing component is `Ok(None)`.
+fn open_child(
+    parent: &fs::File,
+    component: &str,
+    path: &Path,
+) -> Result<Option<fs::File>, (i32, String)> {
+    let name = c_name(component, path)?;
+    let fd = unsafe {
+        // SAFETY: `parent` is an open directory descriptor and `name` is
+        // NUL-terminated.
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => Err((
+                1,
+                format!("refusing: {} is not a directory", path.display()),
+            )),
+            _ => Err((1, format!("cannot read {}: {error}", path.display()))),
+        };
+    }
+    // SAFETY: `fd` is a fresh descriptor owned by this function.
+    Ok(Some(unsafe { fs::File::from_raw_fd(fd) }))
+}
+
+fn open_dirs(
+    parent: &fs::File,
+    base: &Path,
+    names: &[&str],
+) -> Result<Option<(fs::File, PathBuf)>, (i32, String)> {
+    let mut parent = parent
+        .try_clone()
+        .map_err(|error| (1, format!("cannot access {}: {error}", base.display())))?;
+    let mut current = base.to_path_buf();
+    for name in names {
+        current = current.join(name);
+        match open_child(&parent, name, &current)? {
+            Some(child) => parent = child,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some((parent, current)))
+}
+
+fn ensure_dirs(
+    parent: &fs::File,
+    base: &Path,
+    names: &[&str],
+) -> Result<(fs::File, PathBuf), (i32, String)> {
+    let mut parent = parent
+        .try_clone()
+        .map_err(|error| (1, format!("cannot access {}: {error}", base.display())))?;
+    let mut current = base.to_path_buf();
+    for name in names {
+        current = current.join(name);
+        parent = match open_child(&parent, name, &current)? {
+            Some(child) => child,
+            None => {
+                let cname = c_name(name, &current)?;
+                let made = unsafe {
+                    // SAFETY: `parent` is an open directory descriptor and
+                    // `cname` is a NUL-terminated single component.
+                    libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o700)
+                };
+                if made != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EEXIST) {
+                        return Err((1, format!("cannot create {}: {error}", current.display())));
+                    }
+                }
+                open_child(&parent, name, &current)?.ok_or_else(|| {
+                    (
+                        1,
+                        format!("cannot create {}: it disappeared", current.display()),
+                    )
+                })?
+            }
+        };
+    }
+    Ok((parent, current))
+}
+
+struct SetupLock {
+    _file: fs::File,
+}
+
+/// Holds the exclusive setup lock beside the board definition for the
+/// rest of the run. The lock file is opened relative to the pinned board
+/// directory without following symlinks.
+fn lock_setup(board_dir: &fs::File, board_dir_path: &Path) -> Result<SetupLock, (i32, String)> {
+    let lock_path = board_dir_path.join(SETUP_LOCK_NAME);
+    let name = c_name(SETUP_LOCK_NAME, &lock_path)?;
+    let fd = unsafe {
+        // SAFETY: `board_dir` is an open directory descriptor and `name`
+        // is NUL-terminated.
+        libc::openat(
+            board_dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err((1, format!("cannot lock {}: {error}", lock_path.display())));
+    }
+    // SAFETY: `fd` is a fresh descriptor owned by this function.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let metadata = file
+        .metadata()
+        .map_err(|error| (1, format!("cannot lock {}: {error}", lock_path.display())))?;
     if !metadata.is_file() {
         return Err((
             1,
-            format!("refusing: {} is not a regular file", path.display()),
+            format!("refusing: {} is not a regular file", lock_path.display()),
         ));
     }
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
+    let uid = endpoint::current_uid()
+        .map_err(|error| (1, format!("cannot read the user identity ({error})")))?;
+    if metadata.uid() != uid {
+        return Err((
+            1,
+            format!("refusing: {} is owned by another user", lock_path.display()),
+        ));
+    }
+    file.lock()
+        .map_err(|error| (1, format!("cannot lock {}: {error}", lock_path.display())))?;
+    Ok(SetupLock { _file: file })
+}
+
+/// Checks the conversation's swarm side for a local swarm or a foreign
+/// anchor through pinned descriptors. Setup runs this before creating the
+/// sidecar directory and again under the setup lock.
+fn verify_anchor(
+    brain_fd: &fs::File,
+    brain: &Path,
+    swarm_dir: &Path,
+    anchor: &Path,
+    swarm_id: &str,
+) -> Result<(Option<fs::File>, bool), (i32, String)> {
+    let anchor_dir =
+        open_dirs(brain_fd, brain, &[".system_generated", "swarm"])?.map(|(dir, _)| dir);
+    let members = swarm_dir.join("members.json");
+    if let Some(swarm_fd) = &anchor_dir
+        && members_present(swarm_fd.as_raw_fd(), &members)?
     {
-        Ok(file) => file,
-        // The entry vanished or was swapped for a symlink between the
-        // metadata check and the open.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            return Err((
+        return Err((
+            1,
+            format!(
+                "refusing: {} holds a local swarm (members.json)",
+                swarm_dir.display()
+            ),
+        ));
+    }
+    let anchor_value = match &anchor_dir {
+        Some(swarm_fd) => read_json_at(swarm_fd, "swarm.json", anchor)?,
+        None => None,
+    };
+    if anchor_value
+        .as_ref()
+        .is_some_and(|value| !matches_anchor(value, swarm_id))
+    {
+        return Err((
+            1,
+            format!(
+                "refusing: {} holds a foreign swarm anchor",
+                anchor.display()
+            ),
+        ));
+    }
+    Ok((anchor_dir, anchor_value.is_some()))
+}
+
+fn members_present(parent: RawFd, path: &Path) -> Result<bool, (i32, String)> {
+    let name = c_name("members.json", path)?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let found = unsafe {
+        // SAFETY: `parent` is a directory descriptor and `stat` points to
+        // writable storage for the call.
+        libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
+    };
+    if found == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        _ => Err((1, format!("cannot read {}: {error}", path.display()))),
+    }
+}
+
+fn matches_anchor(value: &Value, swarm_id: &str) -> bool {
+    value["backend"].as_str() == Some(BACKEND) && value["swarm_id"].as_str() == Some(swarm_id)
+}
+
+/// A board definition acporter may maintain: this backend and CLI env,
+/// whoever built the binary that wrote it.
+fn owned_board(value: &Value) -> bool {
+    value["backend"].as_str() == Some(BACKEND) && value["cli_env"].as_str() == Some(BOARD_CLI_ENV)
+}
+
+fn read_json_at(
+    parent: &fs::File,
+    name: &str,
+    path: &Path,
+) -> Result<Option<Value>, (i32, String)> {
+    let cname = c_name(name, path)?;
+    let fd = unsafe {
+        // SAFETY: `parent` is an open directory descriptor and `cname` is
+        // NUL-terminated.
+        libc::openat(
+            parent.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err((
                 1,
                 format!("refusing: {} is not a regular file", path.display()),
-            ));
-        }
-        Err(error) => return Err((1, format!("cannot read {}: {error}", path.display()))),
-    };
+            )),
+            _ => Err((1, format!("cannot read {}: {error}", path.display()))),
+        };
+    }
+    // SAFETY: `fd` is a fresh descriptor owned by this function.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
     // The descriptor, not the path, decides what was opened: a swap for a
-    // FIFO or directory after the check is still refused, and O_NONBLOCK
-    // keeps the open itself from waiting on a FIFO.
+    // FIFO or directory is still refused, and O_NONBLOCK keeps the open
+    // itself from waiting on a FIFO.
     if !file
         .metadata()
         .map_err(|error| (1, format!("cannot read {}: {error}", path.display())))?
@@ -1107,72 +1780,162 @@ fn read_json(path: &Path) -> Result<Option<Value>, (i32, String)> {
     Ok(Some(value))
 }
 
-fn matches_anchor(value: &Value, swarm_id: &str) -> bool {
-    value["backend"].as_str() == Some(BACKEND) && value["swarm_id"].as_str() == Some(swarm_id)
-}
-
-/// A board definition acporter may maintain: this backend and CLI env,
-/// whoever built the binary that wrote it.
-fn owned_board(value: &Value) -> bool {
-    value["backend"].as_str() == Some(BACKEND) && value["cli_env"].as_str() == Some(BOARD_CLI_ENV)
-}
-
-/// Creates a file that must not exist yet, readable and writable only by
-/// the user. A competing file wins and stays untouched.
-fn create_new_file(path: &Path, text: &str) -> Result<(), (i32, String)> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| (1, format!("cannot create {}: {error}", path.display())))?;
-    file.write_all(text.as_bytes())
-        .map_err(|error| (1, format!("cannot create {}: {error}", path.display())))
-}
-
-/// Rewrites an owned definition in place: the open never follows a
-/// symlink planted at the path, the descriptor must still be a regular
-/// file, and its current content must still be the value setup validated
-/// before any byte is touched.
-fn rewrite_owned(path: &Path, text: &str, validated: &Value) -> Result<(), (i32, String)> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|error| (1, format!("cannot update {}: {error}", path.display())))?;
-    if !file
-        .metadata()
-        .map_err(|error| (1, format!("cannot update {}: {error}", path.display())))?
-        .is_file()
-    {
+fn create_temp_at(parent: &fs::File, path: &Path) -> Result<(fs::File, String), (i32, String)> {
+    let token = session::random_hex(8).ok_or_else(|| {
+        (
+            1,
+            format!(
+                "cannot create a temporary file beside {}: no random bytes are available",
+                path.display()
+            ),
+        )
+    })?;
+    let name = format!(".remote_board.json.{token}.tmp");
+    let cname = c_name(&name, path)?;
+    let fd = unsafe {
+        // SAFETY: `parent` is an open directory descriptor and `cname` is
+        // NUL-terminated.
+        libc::openat(
+            parent.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
         return Err((
             1,
-            format!("refusing: {} is not a regular file", path.display()),
+            format!(
+                "cannot create a temporary file beside {}: {error}",
+                path.display()
+            ),
         ));
     }
-    let mut bytes = Vec::new();
-    (&file)
-        .take((SETUP_READ_MAX + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| (1, format!("cannot update {}: {error}", path.display())))?;
-    let unchanged = bytes.len() <= SETUP_READ_MAX
-        && String::from_utf8(bytes)
-            .ok()
-            .and_then(|current| serde_json::from_str::<Value>(&current).ok())
-            .is_some_and(|current| &current == validated);
-    if !unchanged {
+    // SAFETY: `fd` is a fresh descriptor owned by this function.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        let error = io::Error::last_os_error();
+        unlink_temp(parent, &cname);
+        return Err((
+            1,
+            format!(
+                "cannot create a temporary file beside {}: {error}",
+                path.display()
+            ),
+        ));
+    }
+    Ok((file, name))
+}
+
+fn unlink_temp(parent: &fs::File, name: &CString) {
+    let _ = unsafe {
+        // SAFETY: `parent` is an open directory descriptor and `name` is
+        // NUL-terminated.
+        libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0)
+    };
+}
+
+fn write_temp_at(
+    parent: &fs::File,
+    path: &Path,
+    text: &str,
+    verb: &str,
+) -> Result<CString, (i32, String)> {
+    let (mut temp, temp_name) = create_temp_at(parent, path)?;
+    let temp_name = c_name(&temp_name, path)?;
+    let written = temp
+        .write_all(text.as_bytes())
+        .and_then(|()| temp.sync_all());
+    drop(temp);
+    if let Err(error) = written {
+        unlink_temp(parent, &temp_name);
+        return Err((1, format!("cannot {verb} {}: {error}", path.display())));
+    }
+    Ok(temp_name)
+}
+
+/// Publishes an initial definition from a synced private temp file without
+/// clobbering a destination another writer created.
+fn create_owned_at(
+    parent: &fs::File,
+    name: &str,
+    path: &Path,
+    text: &str,
+) -> Result<(), (i32, String)> {
+    let target = c_name(name, path)?;
+    let temp_name = write_temp_at(parent, path, text, "create")?;
+    let published = unsafe {
+        // SAFETY: both names are NUL-terminated single components and both
+        // descriptors refer to the same pinned directory.
+        // The bundled musl libc does not export the renameat2 wrapper.
+        libc::syscall(
+            libc::SYS_renameat2,
+            parent.as_raw_fd(),
+            temp_name.as_ptr(),
+            parent.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if published != 0 {
+        let error = io::Error::last_os_error();
+        unlink_temp(parent, &temp_name);
+        return Err((1, format!("cannot create {}: {error}", path.display())));
+    }
+    Ok(())
+}
+
+/// Replaces an owned definition with a sibling atomic rename: the temp
+/// file is exclusive and private, the pinned parent never traverses a
+/// symlink, and the current content must still be the value setup
+/// validated before the rename.
+fn rewrite_owned_at(
+    parent: &fs::File,
+    name: &str,
+    path: &Path,
+    text: &str,
+    validated: &Value,
+) -> Result<(), (i32, String)> {
+    let target = c_name(name, path)?;
+    let temp_name = write_temp_at(parent, path, text, "update")?;
+    let current = match read_json_at(parent, name, path) {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            unlink_temp(parent, &temp_name);
+            return Err((
+                1,
+                format!("refusing: {} changed under setup", path.display()),
+            ));
+        }
+        Err(error) => {
+            unlink_temp(parent, &temp_name);
+            return Err(error);
+        }
+    };
+    if &current != validated {
+        unlink_temp(parent, &temp_name);
         return Err((
             1,
             format!("refusing: {} changed under setup", path.display()),
         ));
     }
-    file.rewind()
-        .map_err(|error| (1, format!("cannot update {}: {error}", path.display())))?;
-    file.write_all(text.as_bytes())
-        .map_err(|error| (1, format!("cannot update {}: {error}", path.display())))?;
-    file.set_len(text.len() as u64)
-        .map_err(|error| (1, format!("cannot update {}: {error}", path.display())))
+    let renamed = unsafe {
+        // SAFETY: both names are NUL-terminated single components and both
+        // descriptors refer to the same pinned directory.
+        libc::renameat(
+            parent.as_raw_fd(),
+            temp_name.as_ptr(),
+            parent.as_raw_fd(),
+            target.as_ptr(),
+        )
+    };
+    if renamed != 0 {
+        let error = io::Error::last_os_error();
+        unlink_temp(parent, &temp_name);
+        return Err((1, format!("cannot update {}: {error}", path.display())));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1181,6 +1944,31 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    fn dir_handle(path: &Path) -> fs::File {
+        open_root_dir(path)
+            .expect("the directory opens")
+            .expect("the directory exists")
+    }
+
+    fn raw_members_errno(parent: RawFd) -> Option<i32> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let found = unsafe {
+            // SAFETY: `parent` is an open directory descriptor and `stat`
+            // points to writable storage for the call.
+            libc::fstatat(
+                parent,
+                c"members.json".as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if found == 0 {
+            None
+        } else {
+            io::Error::last_os_error().raw_os_error()
+        }
+    }
 
     fn workspace_entry() -> Value {
         json!({ "key": "aaaa1111", "label": "proj/main" })
@@ -1656,40 +2444,88 @@ mod tests {
     #[test]
     fn first_creates_are_exclusive_and_private() {
         let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
         let path = dir.path().join("swarm.json");
-        create_new_file(&path, "first\n").expect("the first create succeeds");
+        create_owned_at(&dir_fd, "swarm.json", &path, "first\n")
+            .expect("the first create succeeds");
         let mode = fs::metadata(&path)
             .expect("the file exists")
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "a first create is user-private");
-        let (_, race_message) =
-            create_new_file(&path, "second\n").expect_err("a competing create fails");
+        let (code, race_message) = create_owned_at(&dir_fd, "swarm.json", &path, "second\n")
+            .expect_err("a competing create fails");
+        assert_eq!(code, 1);
         assert!(race_message.contains("cannot create"), "{race_message}");
         assert_eq!(
             fs::read_to_string(&path).expect("the file reads"),
             "first\n",
             "the competing create leaves the file untouched"
         );
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the scratch dir reads")
+                .count(),
+            1,
+            "a refused create leaves no staged file"
+        );
         let link = dir.path().join("link.json");
         std::os::unix::fs::symlink(dir.path().join("missing"), &link).expect("the symlink is made");
-        assert!(
-            create_new_file(&link, "x\n").is_err(),
-            "a create never writes through a symlink"
-        );
+        let (code, link_message) = create_owned_at(&dir_fd, "link.json", &link, "x\n")
+            .expect_err("a create never writes through a symlink");
+        assert_eq!(code, 1);
+        assert!(link_message.contains("cannot create"), "{link_message}");
         assert!(
             !dir.path().join("missing").exists(),
             "the symlink target stays absent"
         );
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the scratch dir reads")
+                .count(),
+            2,
+            "a refused symlink create leaves no staged file"
+        );
+    }
+
+    #[test]
+    fn setup_creates_new_directories_private_and_keeps_existing_modes() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).expect("the existing dir is made");
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755))
+            .expect("the existing dir mode is set");
+        let (_, made) = ensure_dirs(&dir_fd, dir.path(), &["existing", "fresh", "leaf"])
+            .expect("the new directories are created");
+        assert_eq!(made, existing.join("fresh").join("leaf"));
+        let existing_mode = fs::metadata(&existing)
+            .expect("the existing dir metadata reads")
+            .permissions()
+            .mode();
+        assert_eq!(
+            existing_mode & 0o777,
+            0o755,
+            "an existing directory keeps its mode"
+        );
+        for path in [existing.join("fresh"), existing.join("fresh").join("leaf")] {
+            let mode = fs::metadata(&path)
+                .expect("the new dir metadata reads")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "a new setup directory is private");
+        }
     }
 
     #[test]
     fn setup_reads_refuse_unsafe_and_oversized_files() {
         let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
 
         let link = dir.path().join("dangling.json");
         std::os::unix::fs::symlink(dir.path().join("missing"), &link).expect("the symlink is made");
-        let (code, message) = read_json(&link).expect_err("a dangling symlink is refused");
+        let (code, message) = read_json_at(&dir_fd, "dangling.json", &link)
+            .expect_err("a dangling symlink is refused");
         assert_eq!(code, 1);
         assert!(message.contains("is not a regular file"), "{message}");
         assert!(
@@ -1701,13 +2537,15 @@ mod tests {
         let path = CString::new(fifo.as_os_str().as_encoded_bytes()).expect("the path has no NUL");
         // SAFETY: `path` is a NUL-terminated string that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let (code, message) = read_json(&fifo).expect_err("a FIFO is refused");
+        let (code, message) =
+            read_json_at(&dir_fd, "pipe.json", &fifo).expect_err("a FIFO is refused");
         assert_eq!(code, 1);
         assert!(message.contains("is not a regular file"), "{message}");
 
         let folder = dir.path().join("folder.json");
         fs::create_dir(&folder).expect("the directory is made");
-        let (code, message) = read_json(&folder).expect_err("a directory is refused");
+        let (code, message) =
+            read_json_at(&dir_fd, "folder.json", &folder).expect_err("a directory is refused");
         assert_eq!(code, 1);
         assert!(message.contains("is not a regular file"), "{message}");
 
@@ -1715,13 +2553,14 @@ mod tests {
         let max = dir.path().join("max.json");
         fs::write(&max, &exact).expect("the file is written");
         assert_eq!(
-            read_json(&max).expect("the largest accepted file parses"),
+            read_json_at(&dir_fd, "max.json", &max).expect("the largest accepted file parses"),
             Some(json!({})),
             "a file of exactly 64 KiB parses"
         );
         let big = dir.path().join("big.json");
         fs::write(&big, format!("{exact} ")).expect("the file is written");
-        let (_, message) = read_json(&big).expect_err("an oversized file is refused");
+        let (_, message) =
+            read_json_at(&dir_fd, "big.json", &big).expect_err("an oversized file is refused");
         assert!(message.contains("file exceeds 64 KiB"), "{message}");
 
         // The byte count precedes the decode, so oversized invalid
@@ -1730,11 +2569,13 @@ mod tests {
         let mut bytes = vec![b' '; SETUP_READ_MAX + 1];
         bytes.push(0xFF);
         fs::write(&big_invalid, &bytes).expect("the file is written");
-        let (_, message) = read_json(&big_invalid).expect_err("oversized invalid UTF-8 is refused");
+        let (_, message) = read_json_at(&dir_fd, "big-invalid.json", &big_invalid)
+            .expect_err("oversized invalid UTF-8 is refused");
         assert!(message.contains("file exceeds 64 KiB"), "{message}");
 
         assert_eq!(
-            read_json(&dir.path().join("absent.json")).expect("a missing path is absent"),
+            read_json_at(&dir_fd, "absent.json", &dir.path().join("absent.json"))
+                .expect("a missing path is absent"),
             None
         );
     }
@@ -1742,6 +2583,7 @@ mod tests {
     #[test]
     fn a_rewritten_board_must_still_be_the_validated_one() {
         let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
         let path = dir.path().join("remote_board.json");
         let validated = json!({
             "backend": "acporter",
@@ -1757,7 +2599,8 @@ mod tests {
             ),
         )
         .expect("the board is written");
-        let value = read_json(&path).expect("the validated board parses");
+        let value =
+            read_json_at(&dir_fd, "remote_board.json", &path).expect("the validated board parses");
         let validated = value.as_ref().expect("the board is present");
 
         // An ordinary regular file swaps in before the rewrite.
@@ -1778,7 +2621,9 @@ mod tests {
             "cli": ["/usr/local/bin/acporter"],
             "cli_env": "ACPORTER_SWARM_CLI",
         });
-        let (code, message) = rewrite_owned(
+        let (code, message) = rewrite_owned_at(
+            &dir_fd,
+            "remote_board.json",
             &path,
             &format!(
                 "{}\n",
@@ -1794,6 +2639,13 @@ mod tests {
             replacement_text,
             "the replacement bytes stay untouched"
         );
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the scratch dir reads")
+                .count(),
+            1,
+            "a failed rewrite leaves no temporary file"
+        );
 
         // The validated content itself rewrites cleanly.
         let on_disk: Value =
@@ -1802,11 +2654,244 @@ mod tests {
             "{}\n",
             serde_json::to_string_pretty(&next).expect("the board serializes")
         );
-        rewrite_owned(&path, &next_text, &on_disk).expect("the validated board rewrites");
+        rewrite_owned_at(&dir_fd, "remote_board.json", &path, &next_text, &on_disk)
+            .expect("the validated board rewrites");
         assert_eq!(
             fs::read_to_string(&path).expect("the board reads"),
             next_text
         );
+    }
+
+    #[test]
+    fn setup_shortened_board_rewrites_for_old_and_fresh_readers() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
+        let path = dir.path().join("remote_board.json");
+        let long = json!({
+            "backend": "acporter",
+            "label": "acporter",
+            "cli": ["/usr/local/bin/acporter-with-a-very-long-installed-name"],
+            "cli_env": "ACPORTER_SWARM_CLI",
+        });
+        let long_text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&long).expect("the board serializes")
+        );
+        fs::write(&path, &long_text).expect("the board is written");
+        let mut old_reader = fs::File::open(&path).expect("the old reader opens");
+        let short = json!({
+            "backend": "acporter",
+            "label": "acporter",
+            "cli": ["/x"],
+            "cli_env": "ACPORTER_SWARM_CLI",
+        });
+        let short_text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&short).expect("the board serializes")
+        );
+        assert!(short_text.len() < long_text.len());
+
+        rewrite_owned_at(&dir_fd, "remote_board.json", &path, &short_text, &long)
+            .expect("the board rewrites");
+
+        let mut old_text = String::new();
+        old_reader
+            .read_to_string(&mut old_text)
+            .expect("the old reader reads");
+        assert_eq!(
+            old_text, long_text,
+            "the old open reader sees the old complete JSON"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&old_text).expect("the old JSON parses"),
+            long
+        );
+        let fresh_text = fs::read_to_string(&path).expect("the fresh reader reads");
+        assert_eq!(
+            fresh_text, short_text,
+            "a fresh reader sees the new complete JSON"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&fresh_text).expect("the new JSON parses"),
+            short
+        );
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the scratch dir reads")
+                .count(),
+            1,
+            "the rewrite leaves no temporary file"
+        );
+    }
+
+    #[test]
+    fn setup_initial_board_publication_is_no_clobber() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
+        let path = dir.path().join("remote_board.json");
+        create_owned_at(&dir_fd, "remote_board.json", &path, "first\n")
+            .expect("an absent board publishes");
+        assert_eq!(
+            fs::read_to_string(&path).expect("the board reads"),
+            "first\n"
+        );
+        let mode = fs::metadata(&path)
+            .expect("the board exists")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the published board is user-private");
+
+        let (code, message) = create_owned_at(&dir_fd, "remote_board.json", &path, "second\n")
+            .expect_err("a competing destination is not clobbered");
+        assert_eq!(code, 1);
+        assert!(message.contains("cannot create"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&path).expect("the board reads"),
+            "first\n",
+            "the competing destination stays untouched"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the scratch dir reads")
+                .count(),
+            1,
+            "a refused publication leaves no temporary file"
+        );
+    }
+
+    #[test]
+    fn setup_rejects_symlinked_ancestors() {
+        let chains: [&[&str]; 9] = [
+            &["brain"],
+            &["brain", "abcd1234"],
+            &["brain", "abcd1234", ".system_generated"],
+            &["brain", "abcd1234", ".system_generated", "swarm"],
+            &["builtin"],
+            &["builtin", "plugins"],
+            &["builtin", "plugins", "swarm"],
+            &["builtin", "plugins", "swarm", "sidecars"],
+            &["builtin", "plugins", "swarm", "sidecars", "swarm_board"],
+        ];
+        for chain in chains {
+            let app = tempfile::tempdir().expect("a scratch dir");
+            let app_fd = dir_handle(app.path());
+            let target = app.path().join("target");
+            fs::create_dir(&target).expect("the symlink target is made");
+            let mut path = app.path().to_path_buf();
+            for component in &chain[..chain.len() - 1] {
+                path = path.join(component);
+                fs::create_dir(&path).expect("the ancestor is made");
+            }
+            let link = path.join(chain[chain.len() - 1]);
+            std::os::unix::fs::symlink(&target, &link).expect("the symlink is made");
+            let (code, message) = open_dirs(&app_fd, app.path(), chain)
+                .expect_err("a symlinked ancestor is refused while reading");
+            assert_eq!(code, 1);
+            assert!(message.contains("is not a directory"), "{message}");
+            let (code, message) = ensure_dirs(&app_fd, app.path(), chain)
+                .expect_err("a symlinked ancestor is refused while creating");
+            assert_eq!(code, 1);
+            assert!(message.contains("is not a directory"), "{message}");
+            assert_eq!(
+                fs::read_dir(&target).expect("the target reads").count(),
+                0,
+                "nothing traverses the symlink: {chain:?}"
+            );
+        }
+
+        // The full setup path refuses both anchor and board symlinks
+        // before writing either JSON file.
+        for board_side in [false, true] {
+            let app = tempfile::tempdir().expect("a scratch dir");
+            let target = app.path().join("target");
+            fs::create_dir(&target).expect("the symlink target is made");
+            let brain = app.path().join("brain").join("abcd1234");
+            fs::create_dir_all(&brain).expect("the conversation dir is made");
+            if board_side {
+                std::os::unix::fs::symlink(&target, app.path().join("builtin"))
+                    .expect("the symlink is made");
+            } else {
+                std::os::unix::fs::symlink(&target, brain.join(".system_generated"))
+                    .expect("the symlink is made");
+            }
+            let args = [
+                OsString::from("--app-data-dir"),
+                app.path().as_os_str().to_owned(),
+                OsString::from("--conversation"),
+                OsString::from("abcd1234"),
+            ];
+            let (code, message) =
+                setup("swarm-setup", &args).expect_err("setup refuses the symlinked ancestor");
+            assert_eq!(code, 1);
+            assert!(message.contains("is not a directory"), "{message}");
+            let board = app
+                .path()
+                .join("builtin/plugins/swarm/sidecars/swarm_board/remote_board.json");
+            assert!(!board.exists(), "a refused setup writes no board");
+            if !board_side {
+                assert!(
+                    !app.path().join("builtin").exists(),
+                    "an anchor-only unsafe case creates no sidecar directories"
+                );
+            }
+            assert_eq!(
+                fs::read_dir(&target).expect("the target reads").count(),
+                0,
+                "nothing traverses the symlink"
+            );
+        }
+    }
+
+    #[test]
+    fn members_lookup_failures_refuse_setup() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let dir_fd = dir_handle(dir.path());
+        let members = dir.path().join("members.json");
+        assert!(
+            !members_present(dir_fd.as_raw_fd(), &members)
+                .expect("a missing members.json is absent")
+        );
+        fs::write(&members, "[]").expect("members.json is written");
+        assert!(members_present(dir_fd.as_raw_fd(), &members).expect("members.json is present"));
+        fs::remove_file(&members).expect("members.json is removed");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &members)
+            .expect("the members symlink is made");
+        assert!(
+            members_present(dir_fd.as_raw_fd(), &members)
+                .expect("a symlinked members.json is present")
+        );
+
+        let plain = dir.path().join("plain");
+        fs::write(&plain, "").expect("the plain file is written");
+        let plain = fs::File::open(&plain).expect("the plain file opens");
+        let (code, message) = members_present(plain.as_raw_fd(), &members)
+            .expect_err("a lookup failure other than NotFound is refused");
+        assert_eq!(code, 1);
+        assert!(message.contains("cannot read"), "{message}");
+
+        // Descriptor-relative lookup through a directory without search
+        // permission returns EACCES for an unprivileged process.
+        let sealed = dir.path().join("sealed");
+        fs::create_dir(&sealed).expect("the sealed directory is made");
+        let sealed_members = sealed.join("members.json");
+        fs::write(&sealed_members, "[]").expect("the sealed members.json is written");
+        let sealed_fd = dir_handle(&sealed);
+        let sealed_mode = fs::metadata(&sealed)
+            .expect("the sealed directory metadata reads")
+            .permissions()
+            .mode();
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(sealed_mode & !0o111))
+            .expect("the directory search permission is removed");
+        let denied = members_present(sealed_fd.as_raw_fd(), &sealed_members);
+        let raw = raw_members_errno(sealed_fd.as_raw_fd());
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(sealed_mode))
+            .expect("the directory search permission is restored");
+        if let Some(errno) = raw {
+            assert_eq!(errno, libc::EACCES, "the restricted lookup is EACCES");
+            let (code, message) = denied.expect_err("an EACCES lookup is refused");
+            assert_eq!(code, 1);
+            assert!(message.contains("cannot read"), "{message}");
+        }
     }
 
     #[test]
@@ -1860,10 +2945,9 @@ mod tests {
             json!("end_turn"),
         ));
         assert!(watcher.take_emit().is_some());
-        watcher.apply(&snapshot(
-            "i2",
-            json!([worker(9, json!("dsh"), "busy", Value::Null)]),
-        ));
+        let mut restarted = snapshot("i2", json!([worker(9, json!("dsh"), "busy", Value::Null)]));
+        restarted["workspaces"] = json!([{ "key": "aaaa1111" }]);
+        watcher.apply(&restarted);
         let doc = watcher
             .take_emit()
             .expect("the restart emits a full document");
@@ -1877,6 +2961,54 @@ mod tests {
         assert!(members.contains_key("dsh-9"), "{members:?}");
         assert!(!members.contains_key("peer-1"), "{members:?}");
         assert_eq!(doc["head"], json!(0));
+        assert!(
+            watcher.labels.is_empty(),
+            "the old workspace labels are dropped"
+        );
+        assert_eq!(
+            doc["title"],
+            json!("acporter \u{2014} aaaa1111"),
+            "the old workspace label is not reused"
+        );
+    }
+
+    #[test]
+    fn malformed_snapshot_preserves_state() {
+        let mut watcher = Watcher::new("aaaa1111".to_owned(), "d".to_owned());
+        assert!(watcher.apply(&snapshot(
+            "i1",
+            json!([worker(1, json!("peer"), "idle", Value::Null)]),
+        )));
+        watcher.take_emit();
+        watcher.observation(&observation(
+            "turn_ended",
+            json!(1),
+            json!({ "elapsedMs": 5 }),
+            json!("end_turn"),
+        ));
+        watcher.take_emit();
+        let labels = watcher.labels.clone();
+        let ring = watcher.ring.clone();
+        let title = watcher.title.clone();
+        assert!(!watcher.apply(&snapshot("i2", Value::Null)));
+        assert!(!watcher.apply(&snapshot("i2", json!({}))));
+        assert_eq!(watcher.instance.as_deref(), Some("i1"));
+        assert_eq!(watcher.title, title);
+        assert_eq!(watcher.labels, labels);
+        assert_eq!(watcher.ring, ring);
+        assert_eq!(watcher.members.len(), 1);
+        assert!(watcher.members.contains_key("peer-1"));
+        assert!(
+            watcher.take_emit().is_none(),
+            "a refused snapshot emits nothing"
+        );
+        let mut fresh = Watcher::new("aaaa1111".to_owned(), "d".to_owned());
+        assert!(!fresh.apply(&snapshot("i1", Value::Null)));
+        assert!(!fresh.snapshot_ready);
+        assert!(
+            fresh.take_emit().is_none(),
+            "a refused first snapshot waits"
+        );
     }
 
     #[test]
@@ -1996,6 +3128,42 @@ mod tests {
         assert_eq!(messages[0]["agent"], json!("peer-1"));
     }
 
+    #[test]
+    fn multiple_ids_are_roster_only() {
+        let two = [OsString::from("abcd1234"), OsString::from("efgh5678")];
+        assert!(
+            matches!(parse_viewer(&two), Err((2, _))),
+            "implicit watch refuses two ids"
+        );
+        let watch = [
+            OsString::from("--watch"),
+            OsString::from("abcd1234"),
+            OsString::from("efgh5678"),
+        ];
+        assert!(
+            matches!(parse_viewer(&watch), Err((2, _))),
+            "explicit watch refuses two ids"
+        );
+        let both = [
+            OsString::from("--watch"),
+            OsString::from("--roster-only"),
+            OsString::from("abcd1234"),
+        ];
+        assert!(
+            matches!(parse_viewer(&both), Err((2, _))),
+            "watch and roster-only stay incompatible"
+        );
+        let roster = [
+            OsString::from("--json"),
+            OsString::from("--roster-only"),
+            OsString::from("abcd1234"),
+            OsString::from("efgh5678"),
+        ];
+        let parsed = parse_viewer(&roster).expect("roster-only accepts multiple ids");
+        assert!(parsed.roster && !parsed.watch_mode);
+        assert_eq!(parsed.ids, ["abcd1234", "efgh5678"]);
+    }
+
     /// `--db` and `--app-data-dir` operands stay native OS strings: a
     /// non-UTF-8 path parses, a non-UTF-8 id is refused.
     #[test]
@@ -2032,5 +3200,29 @@ mod tests {
         let setup = parse_setup("swarm-setup", &setup_args).expect("a native app data dir parses");
         assert_eq!(setup.app_data.as_deref(), Some(Path::new(&native)));
         assert_eq!(setup.conversation, Some("abcd1234"));
+    }
+
+    #[test]
+    fn stdin_eof_wins_over_a_full_event_queue() {
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAP);
+        let event = || WatchEvent::Observation {
+            conn: 1,
+            value: observation("capacity", Value::Null, json!({}), Value::Null),
+        };
+        for _ in 0..EVENT_QUEUE_CAP {
+            assert!(tx.try_send(event()).is_ok(), "the event queue has room");
+        }
+        assert!(
+            tx.try_send(event()).is_err(),
+            "the extra event proves the queue is full"
+        );
+        let wake = Wake::new().expect("the wake pipe opens");
+        let eof = AtomicBool::new(false);
+        eof.store(true, Ordering::Release);
+        wake.notify();
+        let outcome = wait_next_event(&rx, &wake, &eof, Instant::now() + CALL, false);
+        assert!(matches!(outcome, WaitOutcome::Exit));
+        let remaining: Vec<WatchEvent> = rx.try_iter().collect();
+        assert_eq!(remaining.len(), EVENT_QUEUE_CAP);
     }
 }

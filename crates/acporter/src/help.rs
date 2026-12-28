@@ -194,9 +194,9 @@ Example:
 Needs a terminal. Without '--all' the board follows this
 directory; with it, every workspace the daemon serves. Press '?'
 to open scrollable key help; Esc or '?' closes it and restores
-the previous view. 'q' quits outside editors and kill
-confirmation, Ctrl-C quits from anywhere, and Esc closes an
-editor, a text filter, or a full-content inspector.
+the previous view. 'q' quits outside editors (including help
+and kill confirmation), Ctrl-C quits from anywhere, and Esc
+closes an editor, a text filter, or a full-content inspector.
 
 Navigation: Up and Down move in the focused list, Tab and
 Shift-Tab switch between Workers and Findings when findings are
@@ -243,13 +243,14 @@ stay in memory only (128 KiB cap) and clear on disconnect.
 
 Worker control needs the daemon's 'workerControl' capability and
 a fresh snapshot. On a selected worker row: 'k' arms a kill
-prompt that a plain 'y' confirms and any other key cancels ('q'
-and Ctrl-C quit), 'i' interrupts its running turn, and 'm' opens
-a prompt editor that names its worker. The message editor and
-text filter support Left, Right, Home, End, Backspace and Delete
-at grapheme boundaries; bracketed paste inserts multiline text in
-the message editor without submitting, Enter sends one turn, and
-an empty prompt sends nothing. Set NO_COLOR to a non-empty value
+prompt that a plain 'y' confirms, plain 'q' and Ctrl-C quit, and
+other keys cancel; bracketed paste is ignored while the prompt is
+armed. 'i' interrupts its running turn, and 'm' opens a prompt
+editor that names its worker. The message editor and text filter
+support Left, Right, Home, End, Backspace and Delete at grapheme
+boundaries; bracketed paste inserts multiline text in the message
+editor without submitting, Enter sends one turn, and an empty
+prompt sends nothing. Set NO_COLOR to a non-empty value
 to disable colors. A refused or malformed snapshot disarms the
 unsent controls until a valid sample arrives, a control attempt
 while another is in flight is refused without losing its notes,

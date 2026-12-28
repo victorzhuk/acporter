@@ -7,8 +7,9 @@ mod support;
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write as _};
+use std::io::{self, BufRead, BufReader, Read as _, Write as _};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -172,11 +173,14 @@ fn read_line_bounded(reader: &mut BufReader<ChildStdout>, deadline: Duration) ->
         "the stdout descriptor turns nonblocking"
     );
     let end = Instant::now() + deadline;
+    let mut bytes = Vec::new();
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match reader.read_until(b'\n', &mut bytes) {
             Ok(0) => return None,
-            Ok(_) => return Some(line),
+            Ok(_) => {
+                let line = String::from_utf8(bytes).expect("the watcher writes UTF-8");
+                return Some(line);
+            }
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::Interrupted =>
@@ -243,18 +247,111 @@ fn next_doc(
 fn wait_exit(mut child: Child, deadline: Duration) -> i32 {
     let end = Instant::now() + deadline;
     loop {
-        match child.try_wait().expect("the watcher polls") {
-            Some(status) => {
+        match child.try_wait() {
+            Ok(Some(status)) => {
                 return status
                     .code()
                     .expect("the watcher exits on its own, not by signal");
             }
-            None => {
-                assert!(Instant::now() < end, "the watcher ignored stdin EOF");
+            Ok(None) => {
+                if Instant::now() >= end {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the watcher ignored stdin EOF");
+                }
                 thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the watcher polls: {error}");
             }
         }
     }
+}
+
+/// Waits for the watcher to exit while consuming its stdout, so the pipe
+/// stays drained until the process is gone.
+fn wait_exit_draining(child: &mut Child, rx: &Receiver<String>, deadline: Duration) -> i32 {
+    let end = Instant::now() + deadline;
+    loop {
+        while rx.try_recv().is_ok() {}
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return status
+                    .code()
+                    .expect("the watcher exits on its own, not by signal");
+            }
+            Ok(None) => {
+                if Instant::now() >= end {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the watcher ignored stdin EOF");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the watcher polls: {error}");
+            }
+        }
+    }
+}
+
+/// A watched child that is killed and reaped if a failed assertion
+/// unwinds the scenario first.
+struct Watcher(Option<Child>);
+
+impl Watcher {
+    fn new(child: Child) -> Watcher {
+        Watcher(Some(child))
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("the watcher is live")
+    }
+
+    fn close_stdin(&mut self) {
+        drop(self.child().stdin.take());
+    }
+
+    fn wait_exit(&mut self, deadline: Duration) -> i32 {
+        wait_exit(self.0.take().expect("the watcher is live"), deadline)
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Shrinks the watcher's stdout pipe to one page and returns the size the
+/// kernel set.
+fn shrink_stdout_pipe(stdout: &BufReader<ChildStdout>) -> usize {
+    let fd = stdout.get_ref().as_raw_fd();
+    let requested: libc::c_int = 4096;
+    // SAFETY: the descriptor is the reader's own; F_SETPIPE_SZ only resizes it.
+    let size = unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, requested) };
+    assert!(
+        size > 0,
+        "F_SETPIPE_SZ failed: {}",
+        io::Error::last_os_error()
+    );
+    size as usize
+}
+
+/// The unread bytes currently held by the watcher's stdout pipe.
+fn stdout_pipe_bytes(stdout: &BufReader<ChildStdout>) -> usize {
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: the descriptor is the reader's own and `bytes` is writable.
+    let status = unsafe { libc::ioctl(stdout.get_ref().as_raw_fd(), libc::FIONREAD, &mut bytes) };
+    assert_eq!(status, 0, "FIONREAD failed: {}", io::Error::last_os_error());
+    bytes.max(0) as usize
 }
 
 fn next_chained(
@@ -438,6 +535,50 @@ fn setup_anchors_a_conversation_idempotently() {
 }
 
 #[test]
+fn setup_refuses_a_non_utf8_executable_path() {
+    let exec_dir = private_dir();
+    let exe = exec_dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"acporter-\xff".to_vec()));
+    fs::copy(env!("CARGO_BIN_EXE_acporter"), &exe).expect("the binary copy is made");
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).expect("the copy is executable");
+
+    let app = private_dir();
+    fs::create_dir_all(app.path().join("brain").join(ID)).expect("the conversation dir is made");
+    let output = Command::new(&exe)
+        .args(["swarm-setup", "--conversation", ID])
+        .arg("--app-data-dir")
+        .arg(app.path())
+        .env_clear()
+        .output()
+        .expect("the copied binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot resolve the binary path: ")
+            && stderr.contains(" is not valid UTF-8"),
+        "{stderr}"
+    );
+    assert!(
+        !app.path()
+            .join(format!("brain/{ID}/.system_generated/swarm/swarm.json"))
+            .exists(),
+        "a refused setup writes no anchor"
+    );
+    assert!(
+        !app.path()
+            .join("builtin/plugins/swarm/sidecars/swarm_board/remote_board.json")
+            .exists(),
+        "a refused setup writes no board"
+    );
+}
+
+#[test]
 fn setup_refuses_conflicts_and_missing_conversations() {
     let app = private_dir();
     let out = run_setup(app.path(), ID);
@@ -462,6 +603,10 @@ fn setup_refuses_conflicts_and_missing_conversations() {
     assert!(stderr.contains("foreign swarm anchor"), "{stderr}");
     assert_eq!(fs::read_to_string(&anchor).unwrap(), foreign_anchor);
     assert!(!board.exists(), "a refused anchor writes no board");
+    assert!(
+        !app.path().join("builtin").exists(),
+        "a refused anchor creates no sidecar directory"
+    );
 
     fs::remove_file(&anchor).expect("the anchor is removed");
     fs::write(swarm_dir.join("members.json"), "[]").expect("members.json is written");
@@ -470,6 +615,10 @@ fn setup_refuses_conflicts_and_missing_conversations() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("local swarm"), "{stderr}");
     assert!(!anchor.exists(), "a refused local swarm writes no anchor");
+    assert!(
+        !app.path().join("builtin").exists(),
+        "a refused local swarm creates no sidecar directory"
+    );
 
     fs::remove_file(swarm_dir.join("members.json")).expect("members.json is removed");
     let first = run_setup(app.path(), ID);
@@ -733,6 +882,37 @@ impl Conn {
     }
 }
 
+/// Bounded accept for the scripted socket: a missing connection fails the
+/// scenario instead of blocking the test.
+fn accept_within(listener: &UnixListener, deadline: Duration) -> Conn {
+    listener
+        .set_nonblocking(true)
+        .expect("the scripted socket turns nonblocking");
+    let end = Instant::now() + deadline;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .expect("the accepted socket turns blocking");
+                return Conn {
+                    reader: BufReader::new(
+                        stream
+                            .try_clone()
+                            .expect("the scripted socket clones for reading"),
+                    ),
+                    writer: stream,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < end, "the watcher did not connect in time");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the scripted socket cannot accept: {error}"),
+        }
+    }
+}
+
 fn error_frame(id: u64, code: &str, message: &str) -> String {
     format!(
         "{}\n",
@@ -808,11 +988,7 @@ fn an_observation_gap_requires_a_new_snapshot_before_the_full_document() {
     assert!(members.contains_key("peer-3"), "{full}");
     let messages = full["messages"].as_array().expect("messages is a list");
     assert_eq!(messages.len(), 3, "{full}");
-    assert_eq!(
-        messages[0]["text"],
-        json!("starting in -"),
-        "{full}"
-    );
+    assert_eq!(messages[0]["text"], json!("starting in -"), "{full}");
     for (index, message) in messages[1..].iter().enumerate() {
         assert_eq!(message["seq"], json!(index + 2), "{full}");
         assert_eq!(
@@ -873,8 +1049,7 @@ fn watch_coalesces_sustained_burst_discards_stale_snapshot_and_exits_on_eof() {
     conn.write(&snapshot(burst_snap_id, 2));
     conn.write(&snapshot(post_gap_id, 9));
     let full = next_doc(&rx, CALL, |doc| {
-        doc["members"].get("peer-9").is_some()
-            || doc["members"].get("peer-2").is_some()
+        doc["members"].get("peer-9").is_some() || doc["members"].get("peer-2").is_some()
     });
     assert_eq!(full["since"], json!(0), "{full}");
     let members = full["members"].as_object().expect("members is an object");
@@ -913,16 +1088,65 @@ fn watch_coalesces_sustained_burst_discards_stale_snapshot_and_exits_on_eof() {
         "15 burst observations must coalesce, got {extra_snapshots} extra snapshots"
     );
 
-    // Closing stdin while idle exits promptly (< 500 ms).
+    // Start a burst longer than the 256-event queue and close stdin while
+    // the producer is still writing, not after the burst settles.
+    let mut writer = conn
+        .writer
+        .try_clone()
+        .expect("the scripted socket writer clones");
+    writer
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .expect("the producer write timeout is set");
+    let (started_tx, started_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut worker = 0usize;
+        loop {
+            if stop_rx.try_recv().is_ok() || Instant::now() >= deadline {
+                break;
+            }
+            worker += 1;
+            let kind = if worker.is_multiple_of(2) {
+                "turn_started"
+            } else {
+                "worker_started"
+            };
+            let frame = observation_frame(
+                observe_id,
+                kind,
+                json!({ "worker": worker, "source": "peer" }),
+            );
+            if writer.write_all(frame.as_bytes()).is_err() {
+                break;
+            }
+            if worker == 512 {
+                let _ = started_tx.send(());
+            }
+        }
+        let _ = done_tx.send(());
+    });
+
+    assert!(
+        started_rx.recv_timeout(AWAIT).is_ok(),
+        "the burst producer stopped before exceeding 256 observations"
+    );
     let eof_start = Instant::now();
     drop(child.stdin.take());
-    let status = wait_exit(child, Duration::from_millis(500));
+    let status = wait_exit_draining(&mut child, &rx, Duration::from_secs(5));
     assert_eq!(status, 0, "watch exited cleanly on stdin EOF");
     assert!(
-        eof_start.elapsed() < Duration::from_millis(500),
-        "stdin EOF took {:?}",
+        eof_start.elapsed() < Duration::from_secs(1),
+        "stdin EOF during a burst took {:?}",
         eof_start.elapsed()
     );
+    let _ = stop_tx.send(());
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the burst producer did not stop"
+    );
+    producer.join().expect("the burst producer joins");
 }
 
 #[test]
@@ -1040,9 +1264,65 @@ fn a_snapshot_error_reconnects_and_replays_a_full_document() {
     server.join().expect("the scripted server joins");
 }
 
+/// A refused observation subscription must close the connection, wait the
+/// reconnect delay, reopen the observation, and emit a full document.
+#[test]
+fn a_rejected_observe_reconnects_after_the_retry_delay() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let id = daemon_swarm_id();
+    let (mut child, rx) = spawn_bare_watch(runtime.path(), &id);
+    let mut first = accept_within(&listener, CALL);
+    first.handshake();
+    let observe_id = first.request_id("observe");
+    let _ = first.request_id("snapshot");
+    let refused_at = Instant::now();
+    first.write(&error_frame(observe_id, "unsupported", "observe refused"));
+    assert!(
+        read_to_eof(&mut first, CALL),
+        "the watcher kept the refused subscription open"
+    );
+    drop(first);
+
+    let mut second = accept_within(&listener, AWAIT);
+    let delay = refused_at.elapsed();
+    assert!(
+        delay >= Duration::from_millis(800),
+        "the watcher reconnected after only {delay:?}; the retry delay is 1s"
+    );
+    assert!(
+        delay < Duration::from_secs(10),
+        "the watcher took {delay:?} to reconnect"
+    );
+    second.handshake();
+    let _ = second.request_id("observe");
+    let snapshot_id = second.request_id("snapshot");
+    second.write(&format!(
+        "{}\n",
+        json!({ "id": snapshot_id, "ok": {
+            "v": 1, "instance": "scripted", "workers": [], "workspaces": [],
+        }})
+    ));
+    let doc = next_doc(&rx, CALL, |_| true);
+    assert_eq!(doc["version"], json!(1), "{doc}");
+    assert_eq!(doc["swarm_id"], json!(id), "{doc}");
+    assert_eq!(doc["since"], json!(0), "{doc}");
+    assert_eq!(doc["head"], json!(0), "{doc}");
+    assert_eq!(doc["members"], json!({}), "{doc}");
+    assert_eq!(doc["messages"], json!([]), "{doc}");
+
+    drop(child.stdin.take());
+    watch_exit_and_stop(child);
+    assert!(
+        read_to_eof(&mut second, Duration::from_secs(5)),
+        "the watcher released the reconnected socket"
+    );
+}
+
 /// A broken stdout must end the watcher and release its observation: with
-/// the reader side of the pipe closed, the next delta write fails, the
-/// process exits, and the scripted socket reads EOF.
+/// the reader side of the pipe closed and no observation sent, the process
+/// exits and the scripted socket reads EOF before the 30s reconcile.
 #[test]
 fn a_broken_stdout_ends_the_watcher_and_releases_the_socket() {
     let runtime = private_dir();
@@ -1051,10 +1331,11 @@ fn a_broken_stdout_ends_the_watcher_and_releases_the_socket() {
     let id = daemon_swarm_id();
     let (child, mut stdout) = spawn_bare_watch_holding_stdout(runtime.path(), &id);
     let (closed_tx, closed_rx) = mpsc::channel();
+    let before_reconcile = Duration::from_secs(5);
     let server = thread::spawn(move || {
-        let mut conn = Conn::accept(&listener);
+        let mut conn = accept_within(&listener, AWAIT);
         conn.handshake();
-        let observe_id = conn.request_id("observe");
+        let _ = conn.request_id("observe");
         let snapshot_id = conn.request_id("snapshot");
         conn.write(&format!(
             "{}\n",
@@ -1066,9 +1347,8 @@ fn a_broken_stdout_ends_the_watcher_and_releases_the_socket() {
             closed_rx.recv_timeout(AWAIT).is_ok(),
             "the reader side never closed"
         );
-        conn.write(&observation_frame(observe_id, "capacity", json!({})));
         assert!(
-            read_to_eof(&mut conn, AWAIT),
+            read_to_eof(&mut conn, before_reconcile),
             "the watcher held the observation open past a broken stdout"
         );
     });
@@ -1080,7 +1360,7 @@ fn a_broken_stdout_ends_the_watcher_and_releases_the_socket() {
 
     drop(stdout);
     assert!(closed_tx.send(()).is_ok(), "the scripted server is gone");
-    let code = wait_exit(child, Duration::from_secs(10));
+    let code = wait_exit(child, before_reconcile);
     assert_eq!(code, 0, "a broken stdout exits cleanly");
     server.join().expect("the scripted server joins");
 }
@@ -1123,6 +1403,162 @@ fn stdin_eof_releases_the_watcher_socket() {
     watch_exit_and_stop(child);
     assert!(eof_tx.send(()).is_ok(), "the scripted server is gone");
     server.join().expect("the scripted server joins");
+}
+
+/// A full stdout pipe must backpressure the watch without holding stdin
+/// EOF: the unread pipe keeps the watcher open until EOF, then the
+/// watcher exits while the reader side stays open and undrained.
+#[test]
+fn a_full_stdout_pipe_backpressures_watch_and_still_exits_on_stdin_eof() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let id = daemon_swarm_id();
+    let (child, stdout) = spawn_bare_watch_holding_stdout(runtime.path(), &id);
+    let mut watcher = Watcher::new(child);
+    let pipe_size = shrink_stdout_pipe(&stdout);
+    let member_len = pipe_size + 4096;
+    assert!(
+        member_len < 512 * 1024,
+        "the snapshot fixture must stay under the 1 MiB frame cap"
+    );
+    let source = "s".repeat(member_len);
+    let mut conn = accept_within(&listener, CALL);
+    conn.handshake();
+    let _ = conn.request_id("observe");
+    let snapshot_id = conn.request_id("snapshot");
+    conn.write(&format!(
+        "{}\n",
+        json!({ "id": snapshot_id, "ok": {
+            "v": 1, "instance": "full",
+            "workers": [{ "id": 1, "source": source, "state": "idle" }],
+            "workspaces": [],
+        }})
+    ));
+    let end = Instant::now() + AWAIT;
+    loop {
+        if stdout_pipe_bytes(&stdout) >= pipe_size {
+            break;
+        }
+        assert!(Instant::now() < end, "the stdout pipe never filled");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        watcher
+            .child()
+            .try_wait()
+            .expect("the watcher polls")
+            .is_none(),
+        "a full stdout pipe ended the watcher before stdin EOF"
+    );
+    watcher.close_stdin();
+    let code = watcher.wait_exit(Duration::from_secs(5));
+    assert_eq!(code, 0, "stdin EOF exits cleanly with a full stdout pipe");
+
+    let mut bytes = Vec::new();
+    stdout
+        .into_inner()
+        .read_to_end(&mut bytes)
+        .expect("the watcher stdout drains after exit");
+    assert_eq!(
+        bytes.len(),
+        pipe_size,
+        "the undrained pipe kept every written byte"
+    );
+}
+
+/// Draining the blocked opening document lets the watch resume while stdin
+/// stays open: the next complete document chains from the opening head and
+/// carries the observation message.
+#[test]
+fn a_blocked_initial_document_resumes_watch_output_when_read() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let id = daemon_swarm_id();
+    let (child, mut stdout) = spawn_bare_watch_holding_stdout(runtime.path(), &id);
+    let mut watcher = Watcher::new(child);
+    let pipe_size = shrink_stdout_pipe(&stdout);
+    let member_len = pipe_size + 4096;
+    assert!(
+        member_len < 512 * 1024,
+        "the snapshot fixture must stay under the 1 MiB frame cap"
+    );
+    let source = "s".repeat(member_len);
+    let mut conn = accept_within(&listener, CALL);
+    conn.handshake();
+    let observe_id = conn.request_id("observe");
+    let snapshot_id = conn.request_id("snapshot");
+    conn.write(&format!(
+        "{}\n",
+        json!({ "id": snapshot_id, "ok": {
+            "v": 1, "instance": "full",
+            "workers": [{ "id": 1, "source": source, "state": "idle" }],
+            "workspaces": [],
+        }})
+    ));
+    let end = Instant::now() + AWAIT;
+    loop {
+        if stdout_pipe_bytes(&stdout) >= pipe_size {
+            break;
+        }
+        assert!(Instant::now() < end, "the stdout pipe never filled");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let initial_line =
+        read_line_bounded(&mut stdout, AWAIT).expect("the blocked document drains completely");
+    assert!(
+        initial_line.ends_with('\n'),
+        "the initial record ends with LF"
+    );
+    let initial: Value =
+        serde_json::from_str(initial_line.trim_end()).expect("the document parses");
+    assert_eq!(initial["since"], json!(0), "{initial}");
+    assert!(initial["members"].get(format!("{source}-1")).is_some());
+    let head = initial["head"].as_u64().expect("the head is a number");
+
+    conn.write(&observation_frame(observe_id, "capacity", json!({})));
+    let delta_line =
+        read_line_bounded(&mut stdout, AWAIT).expect("the resumed watcher emits a delta");
+    assert!(delta_line.ends_with('\n'), "the delta ends with LF");
+    let delta: Value = serde_json::from_str(delta_line.trim_end()).expect("the delta parses");
+    assert_eq!(delta["since"], json!(head), "{delta}");
+    assert!(delta["head"].as_u64().is_some_and(|next| next > head));
+    assert!(
+        delta["messages"]
+            .as_array()
+            .expect("messages is a list")
+            .iter()
+            .any(|message| message["text"] == json!("spawn refused: capacity")),
+        "{delta}"
+    );
+
+    watcher.close_stdin();
+    let code = watcher.wait_exit(Duration::from_secs(5));
+    assert_eq!(code, 0, "stdin EOF exits cleanly after the pipe resumes");
+}
+
+/// A hello reply withheld while stdin closes must end the watch before
+/// the connect deadline, releasing the scripted connection.
+#[test]
+fn a_stalled_hello_exits_on_stdin_eof_before_the_connect_deadline() {
+    let runtime = private_dir();
+    let listener = UnixListener::bind(runtime.path().join("acporter.sock"))
+        .expect("the scripted socket binds");
+    let id = daemon_swarm_id();
+    let (child, _stdout) = spawn_bare_watch_holding_stdout(runtime.path(), &id);
+    let mut watcher = Watcher::new(child);
+    let mut conn = accept_within(&listener, CALL);
+    let hello = conn.read().expect("the watcher says hello");
+    assert_eq!(hello["op"], json!("hello"), "{hello}");
+    assert_eq!(hello["versions"][0], json!(1), "{hello}");
+    watcher.close_stdin();
+    let status = watcher.wait_exit(Duration::from_secs(1));
+    assert_eq!(status, 0, "stdin EOF exits cleanly during the handshake");
+    assert!(
+        read_to_eof(&mut conn, Duration::from_secs(5)),
+        "the watcher released the stalled handshake connection"
+    );
 }
 
 #[test]

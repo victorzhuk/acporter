@@ -541,13 +541,24 @@ mod tests {
         assert_eq!(model.view, View::Main);
         model.handle(ctrl(KeyCode::Char('h')));
         assert_eq!(model.view, View::Main);
-        model.view = View::History;
-        model.history.page = Some(Page {
-            from: 600,
-            to: 660,
-            cursor: Some("tok".to_owned()),
-            rows: Vec::new(),
-        });
+        model.handle(key(KeyCode::Char('h')));
+        assert_eq!(model.view, View::History);
+        let due = model.due_requests(now);
+        assert!(due.contains(&Demand::Page(PageDemand::Newest)), "{due:?}");
+        assert!(model.connection.pending_page);
+        model.connection.pending_page = false;
+        model.apply_page(
+            model.connection.generation,
+            &page_value(600, 660, Some("tok"), "marker"),
+        );
+        assert_eq!(
+            model
+                .history
+                .page
+                .as_ref()
+                .and_then(|page| page.cursor.as_deref()),
+            Some("tok")
+        );
         model.handle(key(KeyCode::PageUp));
         let due = model.due_requests(now);
         assert!(
@@ -1718,6 +1729,85 @@ mod tests {
         assert!(!text.contains("needs at least"), "{text}");
     }
 
+    #[test]
+    fn two_status_lines_and_empty_findings_keep_workers_at_minimum_sizes() {
+        let (mut ws, _) = model_with_f8();
+        ws.connection.connect_error = Some("status one".to_owned());
+        ws.connection.snapshot_error = Some("status two".to_owned());
+        assert!(ws.live.main_findings.is_empty());
+        let mut all = Model::new(true);
+        let now = Instant::now();
+        all.connected(now);
+        all.apply_snapshot(&f8(), now);
+        all.connection.connect_error = Some("status one".to_owned());
+        all.connection.snapshot_error = Some("status two".to_owned());
+        assert!(all.live.main_findings.is_empty());
+        for (model, width, expected_header) in [(&ws, 46, "SOURCE"), (&all, 52, "WORKSPACE")] {
+            let text = screen(model, width, 10);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 10, "{text}");
+            assert!(lines[3].contains("status one"), "{text}");
+            assert!(lines[4].contains("status two"), "{text}");
+            assert!(lines[5].contains("Workers"), "{text}");
+            assert!(lines[6].contains(expected_header), "{text}");
+            assert!(lines[7].contains(">7"), "{text}");
+            assert!(lines[8].starts_with('└'), "{text}");
+            assert!(!lines[9].contains("status"), "{text}");
+            assert!(!text.contains("no findings"), "{text}");
+        }
+    }
+
+    #[test]
+    fn selected_group_header_below_the_viewport_scrolls_into_view() {
+        let mut model = grouped_model();
+        model.handle(key(KeyCode::Up));
+        assert!(
+            matches!(
+                model.visible_lines().get(model.main.worker_cursor),
+                Some(MainLine::Header(name)) if name == "codex"
+            ),
+            "the selected line is the codex header"
+        );
+        let text = screen(&model, 46, 10);
+        assert!(text.contains("> \u{25BE} codex (1)"), "{text}");
+        assert!(
+            !text.contains("agy"),
+            "the first header scrolled off: {text}"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(46, 10)).expect("the terminal opens");
+        terminal
+            .draw(|frame| render(&model, frame))
+            .expect("the frame draws");
+        let buffer = terminal.backend().buffer();
+        let width = 46usize;
+        let y = (0..10)
+            .find(|y| {
+                let start = *y * width;
+                let line: String = buffer.content[start..start + width]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                line.contains("> \u{25BE} codex (1)")
+            })
+            .expect("the selected header renders at the resulting scroll row");
+        let line: String = buffer.content[y * width..(y + 1) * width]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let column = line.find('>').expect("the cursor marker is present");
+        let style = buffer.content[y * width + column].style();
+        assert!(
+            !style
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED),
+            "a selected group header is not styled as a worker: {style:?}"
+        );
+        assert!(
+            style.add_modifier.contains(ratatui::style::Modifier::BOLD),
+            "the group header keeps its header style: {style:?}"
+        );
+    }
+
     type StyleRun = (u16, u16, u16, Color, Color, Modifier);
 
     fn capture_buffer(model: &Model, width: u16, height: u16) -> (String, Vec<StyleRun>) {
@@ -2176,13 +2266,13 @@ sort id  Esc close  / filter  ↑/↓ move  ? help"#,
             12,
             r#"┌History  -  all sources  10:00..11:00 UTC  newest─────────────────────────────┐
 │History page 09:00..10:00 UTC unavailable (expired_cursor); showing the newest│
+│history offline                                                               │
 │turns   ▄▂░░·█  peak 5/m  last 5/m                                            │
 │ipc in  ▂▄░░·█  peak 8B  last 8B                                              │
 │ipc out ▂▄░░·█  peak 8B  last 8B                                              │
 │acp in  ▂▄░░·█  peak 8B  last 8B                                              │
 │acp out ▂▄░░·█  peak 8B  last 8B                                              │
 │zero ·   unavailable ░ (2 min)   max turns 5   max bytes 8B                   │
-│                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
 PgDn/→ newest  s src  h refresh  Esc back  q quit  ? help"#,
@@ -3094,6 +3184,104 @@ sort id  control unavailable: upgrade the daemon  / filter  n waiting  Enter ope
         assert!(text.contains("waiting"), "{text}");
         assert!(text.contains("warning"), "{text}");
         assert!(text.contains("stale 3s"), "{text}");
+    }
+
+    #[test]
+    fn history_shows_error_loading_and_offline_stale_with_cached_chart() {
+        let cached = || Page {
+            from: 600,
+            to: 603,
+            cursor: None,
+            rows: vec![TrendRow {
+                state: TrendState::Data,
+                turns: 5,
+                bytes: [8; 4],
+            }],
+        };
+        let mut model = Model::new(false);
+        model.view = View::History;
+        model.history.page = Some(cached());
+        model.history.page_error = Some("history malformed: malformed page reply".to_owned());
+        let text = screen(&model, 90, 12);
+        assert!(
+            text.contains("history malformed: malformed page reply"),
+            "{text}"
+        );
+        assert!(text.contains("turns"), "the cached chart stays: {text}");
+        model.history.page_error = None;
+        model.connection.connected = true;
+        model.connection.pending_page = true;
+        let text = screen(&model, 90, 12);
+        assert!(text.contains("history loading"), "{text}");
+        assert!(
+            text.contains("turns"),
+            "the cached chart stays while loading: {text}"
+        );
+
+        let (mut offline, now) = model_with_f8();
+        offline.view = View::History;
+        offline.history.page = Some(cached());
+        offline.history.page_note = Some(
+            "History page 09:00..10:00 UTC unavailable (expired_cursor); showing the newest page"
+                .to_owned(),
+        );
+        offline.history.page_error = Some("history malformed: malformed page reply".to_owned());
+        offline.connection_lost(now + Duration::from_secs(5));
+        offline.history.want_page = Some(PageDemand::Newest);
+        offline.connection.connect_error =
+            Some("permission decline failed: the daemon closed the connection".to_owned());
+        for (width, height, all) in [(46, 10, false), (52, 10, true)] {
+            offline.all = all;
+            let text = screen(&offline, width, height);
+            assert!(text.contains("history offline: stale 5s"), "{text}");
+            assert!(text.contains("permission decline failed:"), "{text}");
+            assert!(!text.contains("history loading"), "{text}");
+            for label in ["turns", "ipc in", "ipc out", "acp in", "acp out"] {
+                assert!(text.contains(label), "{label} missing: {text}");
+            }
+        }
+        offline.all = false;
+        let text = screen(&offline, 90, 14);
+        assert!(
+            text.contains("permission decline failed: the daemon closed the connection"),
+            "{text}"
+        );
+        assert!(
+            text.contains("history malformed: malformed page reply"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "History page 09:00..10:00 UTC unavailable (expired_cursor); showing the newest page"
+            ),
+            "{text}"
+        );
+
+        let mut unconfirmed = Model::new(false);
+        unconfirmed.view = View::History;
+        unconfirmed.history.page = Some(cached());
+        unconfirmed.connection.stale_for = Some(Duration::from_secs(5));
+        unconfirmed.connection.connect_error = Some("daemon: refused".to_owned());
+        let text = screen(&unconfirmed, 90, 12);
+        assert!(text.contains("history offline: stale 5s"), "{text}");
+        assert!(text.contains("daemon: refused"), "{text}");
+        assert!(text.contains("turns"), "the cached chart stays: {text}");
+
+        let mut initial = Model::new(false);
+        initial.view = View::History;
+        initial.history.page = Some(cached());
+        initial.connection.connect_error = Some("daemon: refused".to_owned());
+        let text = screen(&initial, 90, 12);
+        assert!(text.contains("history offline: daemon: refused"), "{text}");
+        assert!(!text.contains("stale "), "{text}");
+        assert!(text.contains("turns"), "the cached chart stays: {text}");
+
+        let (mut failed, _) = model_with_f8();
+        failed.view = View::History;
+        failed.connection.connected = false;
+        failed.connection.connect_error = Some("daemon: refused".to_owned());
+        let text = screen(&failed, 90, 12);
+        assert!(text.contains("history offline: daemon: refused"), "{text}");
     }
 
     #[test]

@@ -3,9 +3,11 @@
 //! layouts, unsafe labels, offline startup, restart while selected, and
 //! terminal restoration. No user manager.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -1148,6 +1150,69 @@ fn board_offline_startup_reconnects_and_restores_the_terminal() {
     quit(board);
 }
 
+#[test]
+fn board_rejects_a_non_utf8_cwd_unless_all_is_requested() {
+    require_prerequisites();
+    let runtime = support::private_dir();
+    let bad = runtime.path().join(OsStr::from_bytes(b"ws-\xff"));
+    fs::create_dir_all(&bad).expect("the non-UTF-8 workspace directory is created");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_acporter"));
+
+    let mut scoped = board_command(&exe, runtime.path(), &bad, &["board"]);
+    let mut pty = Pty::spawn(&mut scoped, 120, 40);
+    let status = pty
+        .wait(Duration::from_secs(10))
+        .expect("the scoped board exits");
+    assert_eq!(status.code(), Some(1), "the scoped board rejects the cwd");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let output = loop {
+        let text = String::from_utf8_lossy(&pty.output()).replace("\r\n", "\n");
+        if text.contains("acporter: the working directory is not valid UTF-8") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "the scoped board wrote {text:?}");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !output.contains("\u{1b}[?1049h"),
+        "the scoped board rejects before entering the alternate screen: {output:?}"
+    );
+
+    let (fake, script) = Fake::start(runtime.path());
+    script.set_snapshot(all_snapshot("a1"));
+    script.set_page(
+        "-|-|-|-|-|-|60",
+        newest_page("key-a", "a/proj", "all_marker", None),
+    );
+    let mut command = board_command(&exe, runtime.path(), &bad, &["board", "--all"]);
+    let pty = Pty::spawn(&mut command, 120, 40);
+    let mut screen = Screen::new(120, 40);
+    let rendered = wait_screen(&pty, &mut screen, Duration::from_secs(10), |text| {
+        text.contains("all workspaces (2)")
+            && text.contains("  connected  sample")
+            && text.contains("all_marker")
+    });
+    assert!(
+        rendered,
+        "the --all board renders from a non-UTF-8 cwd: {}",
+        screen.text()
+    );
+    let requests = script.requests();
+    assert!(
+        requests.iter().all(|request| request.get("cwd").is_none()),
+        "--all sends no cwd: {requests:?}"
+    );
+    let board = Board {
+        runtime,
+        canon: String::new(),
+        fake: Some(fake),
+        script: Some(script),
+        pty,
+        screen,
+    };
+    quit(board);
+}
+
 /// P2: both scopes render the scripted observation deterministically, the
 /// `--all` view sends no `cwd`, and the `w` and `s` selectors change the
 /// request and the rendered page.
@@ -1625,15 +1690,35 @@ fn board_replaces_an_expired_cursor_page_with_a_fresh_query() {
         &board.pty,
         &mut board.screen,
         Duration::from_secs(10),
-        |text| text.contains("  connected  sample") && text.contains("new_marker"),
+        |text| {
+            text.contains("  connected  sample")
+                && text.contains("findings unavailable: findings feed: retention removed the page")
+                && !text.contains("new_marker")
+        },
     );
-    assert!(ready, "the board connects: {}", board.screen.text());
+    assert!(
+        ready,
+        "the board connects and reports the feed fault: {}",
+        board.screen.text()
+    );
+    let requests_before_history = script.requests();
+    let before_history = requests_before_history.len();
+    let main_histories: Vec<Value> = requests_before_history
+        .into_iter()
+        .filter(|request| request.get("op").and_then(Value::as_str) == Some("history"))
+        .collect();
+    assert!(
+        main_histories
+            .iter()
+            .any(|request| request.get("cursor").and_then(Value::as_str) == Some("tok1")),
+        "Main followed the cursor before History: {main_histories:?}"
+    );
     board.pty.send(b"h");
     let newest = wait_screen(
         &board.pty,
         &mut board.screen,
         Duration::from_secs(3),
-        |text| text.contains("10:00..11:00 UTC  newest"),
+        |text| text.contains("10:00..11:00 UTC  newest") && !text.contains("history loading"),
     );
     assert!(newest, "the newest page renders: {}", board.screen.text());
     board.pty.send(b"\x1b[5~");
@@ -1651,8 +1736,17 @@ fn board_replaces_an_expired_cursor_page_with_a_fresh_query() {
     let histories: Vec<Value> = script
         .requests()
         .into_iter()
+        .skip(before_history)
         .filter(|request| request.get("op").and_then(Value::as_str) == Some("history"))
         .collect();
+    assert_eq!(
+        histories
+            .iter()
+            .filter(|request| request.get("cursor").and_then(Value::as_str) == Some("tok1"))
+            .count(),
+        1,
+        "History records its own cursor attempt: {histories:?}"
+    );
     let older = histories
         .get(
             histories

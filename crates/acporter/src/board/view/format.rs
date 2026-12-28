@@ -2,8 +2,6 @@ use std::time::Duration;
 
 use ratatui::text::Line;
 
-use crate::telemetry::rfc3339;
-
 use super::super::data::WorkerRow;
 
 pub(in crate::board) const TREND_LABEL_WIDTH: usize = 8;
@@ -61,8 +59,13 @@ pub(in crate::board) fn hhmm(minute: u64) -> String {
 }
 
 pub(in crate::board) fn hhmmss(at: u64) -> String {
-    let stamp = rfc3339(u128::from(at) * 1000);
-    stamp[11..19].to_owned()
+    let seconds = at % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 pub(in crate::board) fn short_key(key: &str) -> String {
@@ -138,4 +141,17 @@ pub(in crate::board) fn fit_peer_label(
     }
     let base_budget = max_width - suffix_w;
     format!("{}{}", truncate_ellipsis(base, base_budget), suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hhmmss_uses_the_day_remainder_without_slicing() {
+        assert_eq!(hhmmss(0), "00:00:00");
+        assert_eq!(hhmmss(3_723), "01:02:03");
+        assert_eq!(hhmmss(86_400 + 3_723), "01:02:03");
+        assert_eq!(hhmmss(u64::MAX), "07:00:15");
+    }
 }

@@ -24,8 +24,8 @@ use std::{
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use link::Link;
-use model::{Action, Demand, Model};
-use terminal::{Screen, terminal_error};
+use model::{Action, Demand, Model, View};
+use terminal::{ExitSignals, Screen, terminal_error};
 use theme::Theme;
 
 use crate::{endpoint, help};
@@ -53,9 +53,14 @@ pub fn run(args: &[&str]) -> Result<(), (i32, String)> {
     };
     let socket =
         endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
+    let signals = ExitSignals::install()
+        .map_err(|error| (1, format!("cannot install signal handlers: {error}")))?;
     let mut screen =
         Screen::enter().map_err(|error| (1, format!("cannot use the terminal: {error}")))?;
-    drive(&mut screen, scope, socket, all)
+    let result = drive(&mut screen, &signals, scope, socket, all);
+    drop(screen);
+    drop(signals);
+    result
 }
 
 /// One pass of the board loop: drain the replies, connect and send the due
@@ -63,6 +68,7 @@ pub fn run(args: &[&str]) -> Result<(), (i32, String)> {
 /// timer or input.
 fn drive(
     screen: &mut Screen,
+    signals: &ExitSignals,
     cwd: Option<String>,
     socket: PathBuf,
     all: bool,
@@ -80,6 +86,9 @@ fn drive(
     let mut resized = false;
     let mut last_drawn_size: Option<(u16, u16)> = None;
     loop {
+        if signals.requested() {
+            return Ok(());
+        }
         let now = Instant::now();
         // The replies are drained before any queued request is written, so
         // an observable disconnect or instance change revokes the queued
@@ -87,12 +96,41 @@ fn drive(
         if link.drain(&mut model, now) {
             dirty = true;
         }
+        if signals.requested() {
+            return Ok(());
+        }
         for demand in model.due_requests(now) {
             match demand {
-                Demand::Connect => link.connect(&mut model, now),
-                demand => link.send(&mut model, demand, cwd.clone(), Instant::now()),
+                Demand::Connect => {
+                    link.connect(&mut model, now);
+                    dirty = true;
+                }
+                Demand::Peers => {
+                    let available = model.peers.available;
+                    let load_state = model.peers.load_state;
+                    let error = model.peers.error.is_some();
+                    link.send(&mut model, Demand::Peers, cwd.clone(), Instant::now());
+                    dirty |= !model.connection.connected
+                        || model.peers.available != available
+                        || model.peers.load_state != load_state
+                        || model.peers.error.is_some() != error;
+                }
+                other => {
+                    let history_loading =
+                        matches!(&other, Demand::Page(_)) && model.view == View::History;
+                    let control = matches!(
+                        &other,
+                        Demand::Interrupt(_)
+                            | Demand::Kill(_)
+                            | Demand::Message(_, _)
+                            | Demand::PeerSend(_, _)
+                    );
+                    let connected = model.connection.connected;
+                    link.send(&mut model, other, cwd.clone(), Instant::now());
+                    dirty |=
+                        history_loading || control || (connected && !model.connection.connected);
+                }
             }
-            dirty = true;
         }
         if model.tick(Instant::now()) {
             dirty = true;
@@ -119,37 +157,77 @@ fn drive(
         let wait = model
             .next_due(now)
             .map_or(cap, |due| cap.min(due.saturating_duration_since(now)));
-        let mut pending = match event::poll(wait) {
-            Ok(ready) => ready,
-            Err(error) => return Err(terminal_error(error)),
+        let mut pending = match poll_event(wait, signals)? {
+            Some(ready) => ready,
+            None => return Ok(()),
         };
         while pending {
-            let quit = match event::read() {
-                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+            if signals.requested() {
+                return Ok(());
+            }
+            let event = match read_event(signals)? {
+                Some(event) => event,
+                None => return Ok(()),
+            };
+            if signals.requested() {
+                return Ok(());
+            }
+            let quit = match event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     dirty = true;
                     model.handle(key) == Action::Quit
                 }
-                Ok(Event::Resize(width, height)) => {
+                Event::Resize(width, height) => {
                     model.resize(width, height);
                     dirty = true;
                     resized = true;
                     false
                 }
-                Ok(Event::Paste(text)) => {
+                Event::Paste(text) => {
                     dirty = true;
                     model.handle_paste(&text);
                     false
                 }
-                Ok(_) => false,
-                Err(error) => return Err(terminal_error(error)),
+                _ => false,
             };
             if quit {
                 return Ok(());
             }
-            pending = match event::poll(Duration::ZERO) {
-                Ok(ready) => ready,
-                Err(error) => return Err(terminal_error(error)),
+            pending = match poll_event(Duration::ZERO, signals)? {
+                Some(ready) => ready,
+                None => return Ok(()),
             };
+        }
+    }
+}
+
+fn poll_event(wait: Duration, signals: &ExitSignals) -> Result<Option<bool>, (i32, String)> {
+    loop {
+        if signals.requested() {
+            return Ok(None);
+        }
+        match event::poll(wait) {
+            Ok(ready) => return Ok(Some(ready)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if signals.requested() {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(terminal_error(error)),
+        }
+    }
+}
+
+fn read_event(signals: &ExitSignals) -> Result<Option<Event>, (i32, String)> {
+    loop {
+        match event::read() {
+            Ok(event) => return Ok(Some(event)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if signals.requested() {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(terminal_error(error)),
         }
     }
 }

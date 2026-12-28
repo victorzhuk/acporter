@@ -276,13 +276,13 @@ fn counts_line(model: &Model) -> String {
         .live
         .rows
         .iter()
-        .filter(|row| row.state == "idle")
+        .filter(|row| row.wait_ms.is_none() && row.state == "idle")
         .count();
     let starting = model
         .live
         .rows
         .iter()
-        .filter(|row| row.state == "starting")
+        .filter(|row| row.wait_ms.is_none() && row.state == "starting")
         .count();
     let mut parts = vec![format!("workers {}", model.live.rows.len())];
     for (name, count) in [
@@ -437,12 +437,25 @@ fn render_workers(
         .border_style(model.theme.pane_border(focused));
     frame.render_widget(block, area);
     let selected = cursor_on_worker.then_some(model.main.worker_cursor);
+    let cursor = model
+        .main
+        .worker_cursor
+        .min(visible.len().saturating_sub(1));
+    let offset = if viewport == 0 {
+        0
+    } else {
+        cursor
+            .saturating_sub(viewport - 1)
+            .min(visible.len().saturating_sub(viewport))
+    };
     let highlight = model.theme.selected_row(focused);
     let table = Table::new(rows, widths)
         .header(Row::new(titles))
         .column_spacing(2)
         .row_highlight_style(highlight);
-    let mut state = TableState::default().with_selected(selected);
+    let mut state = TableState::default()
+        .with_offset(offset)
+        .with_selected(selected);
     frame.render_stateful_widget(table, table_area, &mut state);
     let offset = state.offset();
     if show_bar {

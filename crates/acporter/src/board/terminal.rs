@@ -2,7 +2,7 @@ use std::{
     io, panic,
     sync::{
         Once,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -24,6 +24,59 @@ const STEP_CURSOR: u8 = 1 << 3;
 
 static ACTIVE_STEPS: AtomicU8 = AtomicU8::new(0);
 static HOOK_INSTALLED: Once = Once::new();
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+const EXIT_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+extern "C" fn request_exit(_: libc::c_int) {
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Owns the SIGTERM, SIGINT, and SIGHUP dispositions replaced for one board
+/// session.
+pub(super) struct ExitSignals {
+    previous: [Option<(libc::c_int, libc::sigaction)>; 3],
+}
+
+impl ExitSignals {
+    pub(super) fn install() -> io::Result<Self> {
+        Self::install_for(EXIT_SIGNALS)
+    }
+
+    fn install_for(signals: [libc::c_int; 3]) -> io::Result<Self> {
+        EXIT_REQUESTED.store(false, Ordering::SeqCst);
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = request_exit as *const () as usize;
+        action.sa_flags = 0;
+        action.sa_restorer = None;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        let mut guard = Self {
+            previous: [None, None, None],
+        };
+        for (index, signal) in signals.into_iter().enumerate() {
+            let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(signal, &action, &mut previous) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            guard.previous[index] = Some((signal, previous));
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn requested(&self) -> bool {
+        EXIT_REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ExitSignals {
+    fn drop(&mut self) {
+        for (signal, previous) in self.previous.iter().flatten() {
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+        EXIT_REQUESTED.store(false, Ordering::SeqCst);
+    }
+}
 
 struct EnterOps {
     raw: fn() -> io::Result<()>,
@@ -118,11 +171,14 @@ pub(super) fn terminal_error(error: io::Error) -> (i32, String) {
 mod tests {
     use std::{
         os::fd::{AsRawFd, FromRawFd},
-        os::unix::process::CommandExt,
+        os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            process::CommandExt,
+        },
         process::{Command, ExitStatus, Stdio},
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -143,7 +199,95 @@ mod tests {
         assert_eq!(expected.c_ospeed, actual.c_ospeed, "c_ospeed");
     }
 
+    static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "acporter-board-{label}-{}-{}",
+                std::process::id(),
+                TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("private runtime directory creates");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .expect("private runtime directory permissions");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn current_disposition(signal: libc::c_int) -> libc::sigaction {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+            0
+        );
+        action
+    }
+
+    fn assert_disposition_eq(expected: &libc::sigaction, actual: &libc::sigaction) {
+        const MEANINGFUL_FLAGS: libc::c_int = libc::SA_NOCLDSTOP
+            | libc::SA_NOCLDWAIT
+            | libc::SA_SIGINFO
+            | libc::SA_ONSTACK
+            | libc::SA_RESTART
+            | libc::SA_NODEFER
+            | libc::SA_RESETHAND;
+        assert_eq!(
+            expected.sa_sigaction, actual.sa_sigaction,
+            "signal handler restored"
+        );
+        assert_eq!(
+            expected.sa_flags & MEANINGFUL_FLAGS,
+            actual.sa_flags & MEANINGFUL_FLAGS,
+            "signal flags restored"
+        );
+        for signal in 1..=64 {
+            assert_eq!(
+                unsafe { libc::sigismember(&expected.sa_mask, signal) },
+                unsafe { libc::sigismember(&actual.sa_mask, signal) },
+                "signal mask restored for {signal}"
+            );
+        }
+    }
+
+    fn bounded_output(bytes: &[u8]) -> String {
+        const LIMIT: usize = 4096;
+        let start = bytes.len().saturating_sub(LIMIT);
+        String::from_utf8_lossy(&bytes[start..])
+            .escape_default()
+            .to_string()
+    }
+
+    fn board_ready(bytes: &[u8]) -> bool {
+        const HEADER: &[u8] = b"\x1b[1;1Hacporter\x1b[1;10Hboard";
+        bytes.windows(8).any(|part| part == b"\x1b[?1049h")
+            && bytes.windows(8).any(|part| part == b"\x1b[?2004h")
+            && bytes.windows(HEADER.len()).any(|part| part == HEADER)
+    }
+
     fn run_child_in_pty(case: &str) -> (ExitStatus, Vec<u8>, libc::termios, libc::termios) {
+        run_child_in_pty_with(case, None, None)
+    }
+
+    fn run_child_in_pty_with(
+        case: &str,
+        runtime_dir: Option<&std::path::Path>,
+        signal: Option<libc::c_int>,
+    ) -> (ExitStatus, Vec<u8>, libc::termios, libc::termios) {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
         let size = libc::winsize {
@@ -186,6 +330,13 @@ mod tests {
             .stdin(unsafe { Stdio::from_raw_fd(slave_in) })
             .stdout(unsafe { Stdio::from_raw_fd(slave_out) })
             .stderr(unsafe { Stdio::from_raw_fd(slave_err) });
+        command
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET");
+        if let Some(dir) = runtime_dir {
+            command.env("XDG_RUNTIME_DIR", dir);
+        }
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0 {
@@ -250,18 +401,39 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut signaled = signal.is_none();
+        let mut send_error: Option<(libc::c_int, io::Error)> = None;
         let status = loop {
+            if let Some(signal) = signal
+                && !signaled
+            {
+                let ready = {
+                    let bytes = output.lock().unwrap();
+                    board_ready(bytes.as_slice())
+                };
+                if ready {
+                    let rc = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+                    signaled = true;
+                    if rc != 0 {
+                        send_error = Some((signal, io::Error::last_os_error()));
+                    }
+                }
+            }
             if let Some(status) = child.try_wait().expect("try_wait") {
                 break status;
             }
             if Instant::now() >= deadline {
+                let snapshot = output.lock().unwrap().clone();
                 let _ = child.kill();
                 let _ = child.wait();
                 reader_live.store(false, Ordering::Relaxed);
                 unsafe { libc::close(slave_fd) };
                 drop(master);
                 let _ = reader.join();
-                panic!("child timed out for case {case}");
+                panic!(
+                    "child timed out for case {case}; output: {}",
+                    bounded_output(&snapshot)
+                );
             }
             thread::sleep(Duration::from_millis(10));
         };
@@ -274,6 +446,17 @@ mod tests {
         drop(master);
         let _ = reader.join();
         let bytes = output.lock().unwrap().clone();
+        assert!(
+            signaled,
+            "child exited before the terminal was ready for case {case}: status {status}, output: {}",
+            bounded_output(&bytes)
+        );
+        if let Some((signal, error)) = send_error {
+            panic!(
+                "cannot send signal {signal} to child: {error}; output: {}",
+                bounded_output(&bytes)
+            );
+        }
         (status, bytes, original, restored)
     }
 
@@ -314,6 +497,24 @@ mod tests {
                 });
                 assert!(result.is_err());
                 std::process::exit(1);
+            }
+            "board_signal" => {
+                let before = EXIT_SIGNALS.map(current_disposition);
+                if let Err((code, message)) = crate::board::run(&["--all"]) {
+                    eprintln!("{message}");
+                    std::process::exit(code);
+                }
+                let after = EXIT_SIGNALS.map(current_disposition);
+                for index in 0..EXIT_SIGNALS.len() {
+                    assert_disposition_eq(&before[index], &after[index]);
+                }
+            }
+            "partial_signal_install" => {
+                let before = current_disposition(libc::SIGTERM);
+                let result = ExitSignals::install_for([libc::SIGTERM, libc::SIGKILL, libc::SIGHUP]);
+                assert!(result.is_err(), "an uncatchable signal fails installation");
+                let after = current_disposition(libc::SIGTERM);
+                assert_disposition_eq(&before, &after);
             }
             other => panic!("unknown terminal test case: {other}"),
         }
@@ -402,5 +603,55 @@ mod tests {
             .expect("alt screen left");
         assert!(paste_off < leave_alt);
         assert!(out.windows(6).any(|part| part == b"\x1b[?25h"));
+    }
+
+    #[test]
+    fn partial_signal_installation_restores_prior_dispositions() {
+        let (status, out, _, _) = run_child_in_pty("partial_signal_install");
+        assert!(
+            status.success(),
+            "child verifies and exits normally: {status}; output: {}",
+            bounded_output(&out)
+        );
+    }
+
+    #[test]
+    fn signal_exits_restore_the_terminal() {
+        let runtime = TempDir::new("signals");
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let (status, out, original, restored) =
+                run_child_in_pty_with("board_signal", Some(&runtime.path), Some(signal));
+            assert!(
+                status.success(),
+                "signal {signal} exits normally: {status}; output: {}",
+                bounded_output(&out)
+            );
+            assert_termios_eq(&original, &restored);
+            let enter_alt = out
+                .windows(8)
+                .position(|part| part == b"\x1b[?1049h")
+                .expect("alt screen entered");
+            let paste_on = out
+                .windows(8)
+                .position(|part| part == b"\x1b[?2004h")
+                .expect("paste enabled");
+            let paste_off = out
+                .windows(8)
+                .rposition(|part| part == b"\x1b[?2004l")
+                .expect("paste disabled");
+            let leave_alt = out
+                .windows(8)
+                .rposition(|part| part == b"\x1b[?1049l")
+                .expect("alt screen left");
+            let show = out
+                .windows(6)
+                .rposition(|part| part == b"\x1b[?25h")
+                .expect("cursor shown");
+            assert!(leave_alt > enter_alt, "alt screen left after enter");
+            assert!(paste_off > paste_on, "paste disabled after enable");
+            assert!(leave_alt > paste_on, "teardown after the active screen");
+            assert!(paste_off < leave_alt, "paste disables before alt exit");
+            assert!(show > leave_alt, "cursor shows after alt exit");
+        }
     }
 }

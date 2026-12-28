@@ -15,7 +15,7 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 | Key | Main, including the full-content inspector | Attached peers | History |
 |---|---|---|---|
 | `?` | Open scrollable key help (Esc or `?` closes; no action runs inside help) | Open scrollable key help | Open scrollable key help |
-| `q`, Ctrl-C | Quit outside editors and kill confirmation. Ctrl-C quits from anywhere. | Quit outside the message editor. Ctrl-C quits from anywhere. | Quit |
+| `q`, Ctrl-C | Quit outside editors (including help and kill confirmation). Ctrl-C quits from anywhere. | Quit outside the message editor. Ctrl-C quits from anywhere. | Quit |
 | Up, Down | Move in the focused list (scrolls inside Help) | Select a peer | |
 | Home, End | Jump to the first or last row in the focused list (top/bottom inside Help) | Select the first or last peer | |
 | `n` | Jump to the next visible waiting worker (wraps) | | |
@@ -31,7 +31,7 @@ For a current-workspace session summary, use `acporter status`. For machine-read
 | `w` | Next workspace filter (`--all` only) | | Query the next workspace (`--all` only) |
 | `s` | Next source filter | | Query the next source |
 | `f`, `o` | Cycle the state filter or toggle the sort order | | |
-| `k`, then `y` | Confirm close for the selected worker (other keys cancel) | | |
+| `k`, then `y` | Confirm close for the selected worker (`y` confirms, `q`/Ctrl-C quit, other keys cancel; bracketed paste is ignored) | | |
 | `i` | Interrupt the selected worker's running turn | | |
 | `m` | Open the message editor for the selected worker | Open the message editor for a fresh, addressable peer | |
 | `a` | Open Attached peers (when `peerMessaging` is advertised) | | |
@@ -44,7 +44,7 @@ Workspace and source selectors cycle from All through the sorted choices. Worksp
 
 Main controls require an advertised `workerControl` capability, a fresh snapshot, and a live worker row selected in Workers. They also work from the full-content inspector for that row. A controller header, an empty table, or Findings focus cannot target a worker. Without the capability, the Main footer reports `control unavailable: upgrade the daemon`.
 
-`k` asks `Kill worker <id>? y/N`. Only `y` confirms. `q` and Ctrl-C quit, and other keys (including `?` and pasted text) cancel without running a Main shortcut.
+`k` asks `Kill worker <id>? y/N`. Only plain `y` confirms. Plain `q` and Ctrl-C quit, and other keys (including `?`) cancel without running a Main shortcut. Bracketed paste during kill confirmation is ignored and leaves the prompt armed.
 
 In the `m` editor and the `/` text filter, printable keys enter text and `Left`, `Right`, `Home`, `End`, `Backspace`, and `Delete` edit at extended grapheme boundaries. Enter submits a nonempty message (or keeps the text filter), Esc cancels, and Ctrl-C quits. The message editor shows its target worker plus line and byte counts (`NL MB`).
 
