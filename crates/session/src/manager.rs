@@ -88,6 +88,53 @@ pub enum UnitEvent {
     Timeout,
 }
 
+const DAEMON_CONTROL_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// Restores daemon control signal handling in a helper process.
+///
+/// The daemon blocks `SIGTERM`, `SIGINT`, and `SIGHUP` so signals arrive on
+/// its main thread. A launched helper must start with those signals
+/// unblocked: an inherited `SIG_IGN` stays ignored, any other disposition
+/// resets to `SIG_DFL`, and the three signals unblock. Other signal mask bits
+/// and dispositions are untouched.
+pub fn restore_daemon_control_signals(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: the hook runs after fork in the child and calls only
+    // async-signal-safe syscalls. It does not allocate or take locks.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in DAEMON_CONTROL_SIGNALS {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut current) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if current.sa_sigaction != libc::SIG_IGN {
+                    let mut reset: libc::sigaction = std::mem::zeroed();
+                    reset.sa_sigaction = libc::SIG_DFL;
+                    if libc::sigaction(signal, &reset, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
+            let mut unblock: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut unblock) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for signal in DAEMON_CONTROL_SIGNALS {
+                if libc::sigaddset(&mut unblock, signal) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let error = libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, std::ptr::null_mut());
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            Ok(())
+        });
+    }
+}
+
 pub struct Manager {
     systemd_run: PathBuf,
     systemctl: PathBuf,
@@ -572,6 +619,7 @@ impl Manager {
             command.env(name, value);
         }
         command.env("LC_ALL", "C");
+        restore_daemon_control_signals(&mut command);
         command.spawn()
     }
 
@@ -749,6 +797,7 @@ impl Manager {
         for (name, value) in &self.control_env {
             command.env(name, value);
         }
+        restore_daemon_control_signals(&mut command);
         command
     }
 
@@ -1381,5 +1430,141 @@ esac
         fs::create_dir(&sub).unwrap();
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!is_executable_file(&sub));
+    }
+
+    extern "C" fn noop_signal_handler(_: libc::c_int) {}
+
+    fn install_signal_disposition(signal: libc::c_int, handler: libc::sighandler_t) {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = handler;
+        assert_eq!(
+            unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) },
+            0,
+            "install disposition for signal {signal}"
+        );
+    }
+
+    fn current_signal_disposition(signal: libc::c_int) -> libc::sighandler_t {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+            0,
+            "read disposition for signal {signal}"
+        );
+        action.sa_sigaction
+    }
+
+    fn current_signal_mask() -> libc::sigset_t {
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask) },
+            0,
+            "read current signal mask"
+        );
+        mask
+    }
+
+    #[test]
+    fn daemon_control_signals_restore_in_child() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut command = Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "manager::tests::daemon_control_signals_fixture",
+                "--nocapture",
+            ])
+            .env("ACP_TEST_SIGNAL_MODE", "setup")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = command.output().expect("setup process runs");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn daemon_control_signals_fixture() {
+        match std::env::var("ACP_TEST_SIGNAL_MODE").ok().as_deref() {
+            Some("setup") => {
+                let handler = noop_signal_handler as *const () as libc::sighandler_t;
+                install_signal_disposition(libc::SIGINT, handler);
+                install_signal_disposition(libc::SIGHUP, handler);
+                install_signal_disposition(libc::SIGTERM, libc::SIG_IGN);
+                install_signal_disposition(libc::SIGUSR2, libc::SIG_IGN);
+                let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+                assert_eq!(unsafe { libc::sigemptyset(&mut blocked) }, 0);
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1] {
+                    assert_eq!(unsafe { libc::sigaddset(&mut blocked, signal) }, 0);
+                }
+                assert_eq!(
+                    unsafe {
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut())
+                    },
+                    0,
+                    "block control signals before launching the probe"
+                );
+                let exe = std::env::current_exe().expect("test binary path");
+                let mut command = Command::new(exe);
+                command
+                    .args([
+                        "--exact",
+                        "manager::tests::daemon_control_signals_fixture",
+                        "--nocapture",
+                    ])
+                    .env("ACP_TEST_SIGNAL_MODE", "probe")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                restore_daemon_control_signals(&mut command);
+                let output = command.output().expect("probe process runs");
+                assert!(
+                    output.status.success(),
+                    "stdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Some("probe") => {
+                assert_eq!(
+                    current_signal_disposition(libc::SIGTERM),
+                    libc::SIG_IGN,
+                    "an inherited SIG_IGN stays ignored"
+                );
+                assert_eq!(
+                    current_signal_disposition(libc::SIGINT),
+                    libc::SIG_DFL,
+                    "a handler resets to SIG_DFL"
+                );
+                assert_eq!(
+                    current_signal_disposition(libc::SIGHUP),
+                    libc::SIG_DFL,
+                    "a handler resets to SIG_DFL"
+                );
+                assert_eq!(
+                    current_signal_disposition(libc::SIGUSR2),
+                    libc::SIG_IGN,
+                    "other dispositions stay untouched"
+                );
+                let mask = current_signal_mask();
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                    assert_eq!(
+                        unsafe { libc::sigismember(&mask, signal) },
+                        0,
+                        "signal {signal} is unblocked"
+                    );
+                }
+                assert_eq!(
+                    unsafe { libc::sigismember(&mask, libc::SIGUSR1) },
+                    1,
+                    "unrelated mask bits stay blocked"
+                );
+            }
+            _ => {}
+        }
     }
 }

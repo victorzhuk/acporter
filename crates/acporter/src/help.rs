@@ -115,12 +115,15 @@ option. The daemon and the source must support selection; a
 refused role fails the spawn before the first prompt. ROLE and
 AGENT exclude each other.
 
-  --fleet <NAME>  Restrict the agents and sources to the named
-                  fleet.
-  AGENT           Catalog agent to start; see 'acporter agents'.
-  --source        With AGENT: pin the binding of this source.
-  SOURCE          Without AGENT: source name to start.
-  PROMPT          First prompt, one argument.
+  --fleet <NAME>   Restrict the agents and sources to the named
+                   fleet.
+  --agent <NAME>   Catalog agent to start; see 'acporter agents'.
+  --role ROLE      Without AGENT: role the source advertises.
+  --source <SOURCE>
+                   With AGENT: pin the binding of this source; the
+                   pin may precede '--agent'.
+  SOURCE           Without AGENT: source name to start.
+  PROMPT           First prompt, one argument.
 
 Machine output:
 'acporter --json spawn [--fleet <NAME>] <SOURCE> <PROMPT>' prints
@@ -333,6 +336,8 @@ result.
 
   HOST              Host to register or verify.
   --profile <NAME>  Existing profile of the host to register.
+  --telemetry       Register the read-only telemetry bridge; takes
+                    no value and excludes '--fleet'.
   --fleet <NAME>    Register the bridge restricted to the named
                     fleet.
   --verify          Check an applied registration.
@@ -353,15 +358,16 @@ $XDG_CONFIG_HOME/acporter/config.toml, else
 $HOME/.config/acporter/config.toml; a missing file checks the
 packaged defaults. An explicit file must be a trusted registry:
 owned by this user and not writable by group or others, in a
-directory under the same rule.
+directory under the same rule. An explicit drop-in directory must
+exist.
 
   --file <PATH>         Check this file instead of the user registry.
   --drop-in-dir <DIR>   Check drop-ins from DIR instead of sibling conf.d.
 
 Machine output:
-'acporter --json config check [--file PATH]' prints one compact
-JSON line with 'ok', the catalog, the fleet counts, the telemetry
-export mode and the warnings.
+'acporter --json config check [--file PATH] [--drop-in-dir DIR]'
+prints one compact JSON line with 'ok', the catalog, the fleet
+counts, the telemetry export mode and the warnings.
 
 Executable checks use the calling process's PATH. The daemon uses
 its user service's PATH.
@@ -496,6 +502,8 @@ Without scope flags the current directory is read. from and to
 are Unix minutes and the window end defaults to now. A cursor
 page repeats the filters and carries no from, to or limit.
 
+  --all            Read every workspace.
+  --workspace PATH Read this workspace only.
   --source S       Only this source.
   --agent A        Only this agent label.
   --controller C   Only this controller.
@@ -520,6 +528,8 @@ to defaults to now and from defaults to one hour before the
 window end. A worker filter needs its instance. A cursor page
 repeats the filters and carries no from, to or limit.
 
+  --all            Read every workspace.
+  --workspace PATH Read this workspace only.
   --from MS        Window start, Unix milliseconds.
   --to MS          Window end, Unix milliseconds.
   --source S       Only this source.
@@ -582,9 +592,18 @@ pub(crate) fn root() -> &'static str {
     ROOT
 }
 
+/// The synopsis printed at the head of a command's help page.
+fn page_synopsis(command: &Command) -> &'static str {
+    match command.name {
+        "swarm" => "acporter swarm [--json] [--watch | --roster-only] [--db <PATH>] <ID>...",
+        "config" => "acporter config check [--file PATH] [--drop-in-dir DIR]",
+        _ => command.synopsis,
+    }
+}
+
 /// The page of one command, without its trailing newline.
 pub(crate) fn page(name: &str) -> Option<String> {
-    find(name).map(|command| format!("Usage: {}\n\n{}", command.synopsis, command.body))
+    find(name).map(|command| format!("Usage: {}\n\n{}", page_synopsis(command), command.body))
 }
 
 /// True when the operands open with a help flag; flags anywhere else

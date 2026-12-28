@@ -117,7 +117,6 @@ fn valid_overlay_name(name: &str) -> bool {
 }
 
 fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
-    let read_error = |error| (1, format!("gate: cannot read the release: {error}"));
     // The duplicate is read one byte at a time: bytes queued past the newline
     // belong to the source, so nothing beyond the release may be consumed.
     let duplicate = io::stdin()
@@ -125,11 +124,23 @@ fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
         .try_clone_to_owned()
         .map_err(read_error)?;
     let mut pipe = File::from(duplicate);
+    read_release(&mut pipe, names)
+}
+
+fn read_error(error: io::Error) -> (i32, String) {
+    (1, format!("gate: cannot read the release: {error}"))
+}
+
+fn read_release<R: Read>(pipe: &mut R, names: &[OsString]) -> Result<Release, (i32, String)> {
     let mut line = Vec::new();
     let mut byte = [0; 1];
     let mut count = 0;
     let newline = loop {
-        let read = pipe.read(&mut byte).map_err(read_error)?;
+        let read = match pipe.read(&mut byte) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        };
         if read == 0 {
             break false;
         }
@@ -165,16 +176,8 @@ fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
         return Err(unexpected_release());
     }
     let mut payload = vec![0u8; length];
-    let mut filled = 0;
-    while filled < length {
-        let read = pipe
-            .read(&mut payload[filled..])
-            .map_err(|_| unexpected_release())?;
-        if read == 0 {
-            return Err(unexpected_release());
-        }
-        filled += read;
-    }
+    pipe.read_exact(&mut payload)
+        .map_err(|_| unexpected_release())?;
     let value: Value = serde_json::from_slice(&payload).map_err(|_| unexpected_release())?;
     let Value::Object(entries) = value else {
         return Err(unexpected_release());
@@ -197,4 +200,69 @@ fn released(names: &[OsString]) -> Result<Release, (i32, String)> {
 
 fn unexpected_release() -> (i32, String) {
     (1, "gate: unexpected release".to_string())
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod tests {
+    use super::*;
+
+    /// Returns `Interrupted` before every underlying read.
+    struct Interrupting<R> {
+        inner: R,
+        interrupt_next: bool,
+        interrupted: usize,
+    }
+
+    impl<R: Read> Read for Interrupting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt_next) {
+                self.interrupted += 1;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.interrupt_next = true;
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn release_reads_retry_interrupted_reads_without_overreading() {
+        let names = [OsString::from("ACP_PEER_TOKEN")];
+        let payload = br#"{"ACP_PEER_TOKEN":"hidden"}"#;
+        let mut input = format!("go {}\n", payload.len()).into_bytes();
+        input.extend_from_slice(payload);
+        input.extend_from_slice(b"TRAILING");
+        let mut reader = Interrupting {
+            inner: io::Cursor::new(input),
+            interrupt_next: true,
+            interrupted: 0,
+        };
+        let Release::Overlay(overlay) = read_release(&mut reader, &names).unwrap() else {
+            panic!("expected an overlay release");
+        };
+        assert_eq!(
+            overlay.get("ACP_PEER_TOKEN").map(String::as_str),
+            Some("hidden")
+        );
+        assert!(reader.interrupted >= 2);
+        assert_eq!(
+            &reader.inner.get_ref()[reader.inner.position() as usize..],
+            b"TRAILING"
+        );
+    }
+
+    #[test]
+    fn release_reads_treat_interrupted_eof_as_absent() {
+        let names = [OsString::from("ACP_PEER_TOKEN")];
+        let mut reader = Interrupting {
+            inner: io::Cursor::new(Vec::new()),
+            interrupt_next: true,
+            interrupted: 0,
+        };
+        assert!(matches!(
+            read_release(&mut reader, &names).unwrap(),
+            Release::Absent
+        ));
+        assert_eq!(reader.interrupted, 1);
+    }
 }

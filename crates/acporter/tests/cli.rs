@@ -3,7 +3,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const DAEMON: &str = "acporter daemon [--memory-max-mib <MiB>] [--permission-timeout-secs <S>]";
 const SPAWN: &str = "acporter spawn [--fleet <NAME>] [--role ROLE] <SOURCE> <PROMPT> | acporter spawn [--fleet <NAME>] --agent <NAME> [--source <SOURCE>] <PROMPT>";
@@ -13,11 +13,13 @@ const CLOSE: &str = "acporter close <HANDLE>";
 const STATUS: &str = "acporter status [HANDLE]";
 const BOARD: &str = "acporter board [--all]";
 const SWARM: &str = "acporter swarm [--watch | --roster-only] [--db <PATH>] <ID>...";
+const SWARM_PAGE: &str = "acporter swarm [--json] [--watch | --roster-only] [--db <PATH>] <ID>...";
 const SWARM_SETUP: &str = "acporter swarm-setup --conversation <ID> [--app-data-dir <PATH>]";
 const BRIDGE: &str = "acporter stdio-bridge [--fleet <NAME>]";
 const SETUP: &str =
     "acporter setup <HOST> [--profile <NAME>] [--telemetry | --fleet <NAME>] [--verify]";
 const CONFIG: &str = "acporter config check [--file PATH]";
+const CONFIG_PAGE: &str = "acporter config check [--file PATH] [--drop-in-dir DIR]";
 const TELEMETRY: &str = "acporter telemetry [--all | --workspace <PATH>]";
 const HISTORY: &str = "acporter history [--all | --workspace <PATH>] [--source <S>] [--agent <A>] [--controller <C>] [--from <MIN>] [--to <MIN>] [--limit <N>] [--cursor <T>]";
 const EVENTS: &str = "acporter events [--all | --workspace <PATH>] [--from <MS>] [--to <MS>] [--source <S>] [--agent <A>] [--controller <C>] [--instance <I>] [--worker <N>] [--kind <K>] [--limit <N>] [--cursor <T>]";
@@ -65,13 +67,20 @@ fn unknown_commands_point_at_help() {
         (vec!["bogus"], "bogus"),
         (vec!["mcp"], "mcp"),
         (vec!["mcp", "x"], "mcp"),
-        (vec!["--version", "x"], "--version"),
     ] {
         assert_usage(
             &args,
             &format!("acporter: unknown command '{name}'. Run 'acporter --help'.\n"),
         );
     }
+}
+
+#[test]
+fn version_extra_operand_is_a_usage_error() {
+    assert_usage(
+        &["--version", "x"],
+        "acporter: invalid arguments. Usage: acporter --version. See 'acporter --help'.\n",
+    );
 }
 
 #[test]
@@ -380,7 +389,7 @@ fn every_command_has_a_help_page() {
         ("status", STATUS, "[HANDLE]"),
         ("agents", AGENTS, "STATE"),
         ("board", BOARD, "--all"),
-        ("swarm", SWARM, "--roster-only"),
+        ("swarm", SWARM_PAGE, "--roster-only"),
         ("swarm-setup", SWARM_SETUP, "--conversation <ID>"),
         ("stdio-bridge", BRIDGE, "stdio-bridge"),
         ("telemetry", TELEMETRY, "--workspace PATH"),
@@ -388,7 +397,7 @@ fn every_command_has_a_help_page() {
         ("events", EVENTS, "--instance I"),
         ("telemetry-bridge", TELEMETRY_BRIDGE, "acp_events"),
         ("setup", SETUP, "--verify"),
-        ("config", CONFIG, "--file"),
+        ("config", CONFIG_PAGE, "--file"),
         ("install", INSTALL, "--unit <PATH>"),
         ("gate", GATE, "--env NAME"),
     ] {
@@ -416,6 +425,68 @@ fn every_command_has_a_help_page() {
             assert!(stdout.contains("Example:"), "{name} misses an example");
             assert!(stdout.ends_with('\n'), "{name} {args:?}");
             assert!(!stdout.ends_with("\n\n"), "{name} ends in a blank line");
+        }
+    }
+}
+
+#[test]
+fn help_documents_new_option_descriptions() {
+    for (command, markers) in [
+        (
+            "setup",
+            vec!["--telemetry", "Register the read-only telemetry bridge"],
+        ),
+        (
+            "spawn",
+            vec![
+                "--role ROLE",
+                "Without AGENT: role the source advertises.",
+                "--agent <NAME>",
+                "Catalog agent to start; see 'acporter agents'.",
+            ],
+        ),
+        (
+            "swarm",
+            vec![
+                "--json",
+                "Accepted for the board protocol; output is always",
+            ],
+        ),
+        (
+            "config",
+            vec![
+                "--drop-in-dir <DIR>",
+                "Check drop-ins from DIR instead of sibling conf.d.",
+            ],
+        ),
+        (
+            "history",
+            vec![
+                "--all",
+                "Read every workspace.",
+                "--workspace PATH",
+                "Read this workspace only.",
+            ],
+        ),
+        (
+            "events",
+            vec![
+                "--all",
+                "Read every workspace.",
+                "--workspace PATH",
+                "Read this workspace only.",
+            ],
+        ),
+    ] {
+        let output = run(&["help", command]);
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        assert!(output.stderr.is_empty(), "{command}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for marker in markers {
+            assert!(
+                stdout.contains(marker),
+                "{command} help misses {marker}: {stdout}"
+            );
         }
     }
 }
@@ -540,6 +611,18 @@ fn the_global_json_prefix_stays_scoped() {
             "acporter: --json given more than once. Run 'acporter --help'.\n",
         );
     }
+    for (args, synopsis, command) in [
+        (vec!["--json", "spawn", "-h"], SPAWN, "spawn"),
+        (vec!["--json", "config", "--help"], CONFIG, "config"),
+        (vec!["--json", "config", "check", "-h"], CONFIG, "config"),
+        (
+            vec!["--json", "config", "check", "--help"],
+            CONFIG,
+            "config",
+        ),
+    ] {
+        assert_usage(&args, &usage_line(synopsis, command));
+    }
 }
 
 #[test]
@@ -604,6 +687,28 @@ fn version_line() {
         String::from_utf8_lossy(&output.stdout),
         format!("acporter {}\n", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[test]
+fn version_write_failure_is_one_line() {
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .arg("--version")
+        .stdout(Stdio::from(full))
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("acporter: cannot write the result: "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
 #[test]
@@ -1531,6 +1636,231 @@ fn spawn_passes_a_leading_fleet() {
     );
 }
 
+/// A pinned agent spawn carries its source and agent, then claims the
+/// returned handle in the same workspace.
+#[test]
+fn spawn_claims_the_pinned_agent_handle() {
+    let fixture = fixture_daemon_with_hello(
+        CATALOG_HELLO,
+        vec![
+            (
+                "spawn",
+                Scripted::Ok(json!({
+                    "handle": "fixture-handle",
+                    "stopReason": "end_turn",
+                    "answer": "hi",
+                })),
+            ),
+            ("claim", Scripted::Ok(json!({}))),
+        ],
+    );
+    let ws = private_dir();
+    let dir = fixture._dir.path();
+
+    let output = run_in(
+        &["spawn", "--source", "peer", "--agent", "probe", "hi"],
+        dir,
+        Some(ws.path()),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let cwd = ws.path().to_str().unwrap();
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "the spawn is followed by its claim");
+    assert_eq!(requests[0]["op"], json!("spawn"));
+    assert_eq!(requests[0]["agent"], json!("probe"));
+    assert_eq!(requests[0]["source"], json!("peer"));
+    assert_eq!(requests[0]["prompt"], json!("hi"));
+    assert_eq!(requests[0]["cwd"], json!(cwd));
+    assert_eq!(requests[1]["op"], json!("claim"));
+    assert_eq!(requests[1]["handle"], json!("fixture-handle"));
+    assert_eq!(requests[1]["cwd"], json!(cwd));
+}
+
+/// A rejected claim keeps stdout empty and reports the claim failure
+/// after the spawn reply arrived.
+#[test]
+fn a_rejected_claim_fails_before_writing_the_result() {
+    let fixture = fixture_daemon_with_hello(
+        CATALOG_HELLO,
+        vec![
+            (
+                "spawn",
+                Scripted::Ok(json!({
+                    "handle": "fixture-handle",
+                    "stopReason": "end_turn",
+                    "answer": "hi",
+                })),
+            ),
+            (
+                "claim",
+                Scripted::Error("busy", "the fixture refuses the claim"),
+            ),
+        ],
+    );
+    let ws = private_dir();
+    let dir = fixture._dir.path();
+
+    let output = run_in(
+        &["spawn", "--source", "peer", "--agent", "probe", "hi"],
+        dir,
+        Some(ws.path()),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "no result is written before claim"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("acporter: cannot claim the session:"),
+        "stderr: {stderr}"
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "the fixture sees spawn then claim");
+    assert_eq!(requests[0]["op"], json!("spawn"));
+    assert_eq!(requests[1]["op"], json!("claim"));
+    assert_eq!(requests[1]["handle"], json!("fixture-handle"));
+}
+
+/// When printing the turn result fails, the claimed handle is closed
+/// with the same handle and workspace as the claim.
+#[test]
+fn a_result_write_failure_closes_the_claimed_handle() {
+    let fixture = fixture_daemon_with_hello(
+        CATALOG_HELLO,
+        vec![
+            (
+                "spawn",
+                Scripted::Ok(json!({
+                    "handle": "fixture-handle",
+                    "stopReason": "end_turn",
+                    "answer": "hi",
+                })),
+            ),
+            ("claim", Scripted::Ok(json!({}))),
+            (
+                "close",
+                Scripted::Error("no_such_handle", "the fixture refuses the close"),
+            ),
+        ],
+    );
+    let ws = private_dir();
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_acporter"))
+        .args(["spawn", "--source", "peer", "--agent", "probe", "hi"])
+        .current_dir(ws.path())
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", fixture._dir.path())
+        .stdout(Stdio::from(full))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("acporter: cannot write the result:"),
+        "stderr: {stderr}"
+    );
+
+    let cwd = ws.path().to_str().unwrap();
+    let requests = fixture.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "the failed write is followed by a close request"
+    );
+    assert_eq!(requests[0]["op"], json!("spawn"));
+    assert_eq!(requests[1]["op"], json!("claim"));
+    assert_eq!(requests[2]["op"], json!("close"));
+    assert_eq!(
+        requests[2]["handle"], requests[1]["handle"],
+        "the close names the claimed handle"
+    );
+    assert_eq!(
+        requests[2]["cwd"], requests[1]["cwd"],
+        "the close names the claimed workspace"
+    );
+    assert_eq!(requests[1]["handle"], json!("fixture-handle"));
+    assert_eq!(requests[1]["cwd"], json!(cwd));
+    assert_eq!(requests[2]["handle"], json!("fixture-handle"));
+    assert_eq!(requests[2]["cwd"], json!(cwd));
+}
+
+/// A scoped command rejects a non-UTF-8 working directory before any
+/// connection, while `agents` and `reload` never read it.
+#[test]
+fn unscoped_commands_ignore_a_non_utf8_working_directory() {
+    let fixture = fixture_daemon_with_hello(
+        CATALOG_HELLO,
+        vec![
+            ("agents", Scripted::Ok(json!({"agents": [], "sources": []}))),
+            ("reload", Scripted::Ok(json!({"reloaded": true}))),
+        ],
+    );
+    let dir = private_dir();
+    let bad = dir.path().join(OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir(&bad).expect("the fixture directory is created");
+    let runtime = fixture._dir.path();
+
+    let output = run_in(&["status"], runtime, Some(&bad));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "acporter: the working directory is not valid UTF-8\n"
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        fixture.connections(),
+        0,
+        "the scoped command never connects"
+    );
+
+    let output = run_in(&["--json", "agents"], runtime, Some(&bad));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"agents\":[],\"sources\":[]}\n"
+    );
+
+    let output = run_in(&["--json", "reload"], runtime, Some(&bad));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"reloaded\":true}\n"
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2, "one frame per unscoped command");
+    assert_eq!(requests[0]["op"], json!("agents"));
+    assert_eq!(requests[1]["op"], json!("reload"));
+    for request in &requests {
+        assert!(
+            request.get("cwd").is_none(),
+            "unscoped frames carry no cwd: {request}"
+        );
+    }
+}
+
 /// Malformed leading `--fleet` pairs are usage errors that never
 /// touch the runtime directory.
 #[test]
@@ -2038,6 +2368,41 @@ fn config_check_rejects_a_missing_explicit_file() {
 }
 
 #[test]
+fn config_check_rejects_a_missing_explicit_drop_in_directory() {
+    let (dir, path) = config_fixture("[sources.ok]\ncommand = \"/bin/true\"\n");
+    let absent = dir.path().join("absent.d");
+    let missing = format!("{}: drop-in directory does not exist", absent.display());
+    let dir_text = absent.to_str().unwrap();
+    let file = path.to_str().unwrap();
+    let file_cases: [&[&str]; 2] = [&[], &["--file", file]];
+
+    for file_args in file_cases {
+        let mut json = vec!["--json", "config", "check"];
+        json.extend_from_slice(file_args);
+        json.extend(["--drop-in-dir", dir_text]);
+        let output = run_config(&json, &[]);
+        assert_eq!(output.status.code(), Some(1), "{json:?}");
+        assert!(output.stderr.is_empty(), "{json:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{{\"ok\":false,\"error\":\"{missing}\"}}\n"),
+        );
+
+        let mut human = vec!["config", "check"];
+        human.extend_from_slice(file_args);
+        human.extend(["--drop-in-dir", dir_text]);
+        let output = run_config(&human, &[]);
+        assert_eq!(output.status.code(), Some(1), "{human:?}");
+        assert!(output.stdout.is_empty(), "{human:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("acporter: config check: {missing}\n"),
+        );
+    }
+    drop(dir);
+}
+
+#[test]
 fn config_check_rejects_invalid_content() {
     let (dir, path) = config_fixture("[sources.bad\ncommand = \"/x\"\n");
     let output = run_config(
@@ -2343,6 +2708,15 @@ fn config_check_usage_errors() {
         vec!["config", "-h", "extra"],
         vec!["config", "check", "--file"],
         vec!["config", "check", "--file", "a", "--file", "b"],
+        vec!["config", "check", "--drop-in-dir"],
+        vec![
+            "config",
+            "check",
+            "--drop-in-dir",
+            "a",
+            "--drop-in-dir",
+            "b",
+        ],
         vec!["config", "check", "--file", "a", "b"],
         vec!["config", "check", "extra"],
         vec!["config", "check", "--json"],
@@ -2363,11 +2737,11 @@ fn config_check_help_forms() {
     assert!(page.stderr.is_empty());
     let stdout = String::from_utf8_lossy(&page.stdout);
     assert!(
-        stdout.starts_with("Usage: acporter config check [--file PATH]\n\n"),
+        stdout.starts_with(&format!("Usage: {CONFIG_PAGE}\n\n")),
         "{stdout}"
     );
     assert!(
-        stdout.contains("acporter --json config check [--file PATH]"),
+        stdout.contains("acporter --json config check [--file PATH] [--drop-in-dir DIR]"),
         "{stdout}"
     );
     assert!(

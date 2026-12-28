@@ -23,6 +23,9 @@ pub(crate) fn run(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
 
 fn check(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
     if args.len() == 1 && help::requested(args) {
+        if json {
+            return Err((2, help::usage_error("config")));
+        }
         return page();
     }
     let mut file: Option<&OsString> = None;
@@ -46,6 +49,15 @@ fn check(args: &[OsString], json: bool) -> Result<(), (i32, String)> {
             return fail(json, format!("cannot read the user identity: {error}"));
         }
     };
+    if let Some(dir) = drop_in_dir
+        && fs::symlink_metadata(dir)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return fail(
+            json,
+            format!("{}: drop-in directory does not exist", dir.display()),
+        );
+    }
     let registry = match (file, drop_in_dir) {
         (Some(path), Some(dir)) => {
             if fs::symlink_metadata(path)

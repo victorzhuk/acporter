@@ -8,11 +8,23 @@ use std::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use session::peer;
 use thiserror::Error;
+
+use crate::client::connect_attempt;
+
+/// The bound on a non-blocking probe of an existing socket.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The outcome of a probe that decides whether a socket may be reclaimed.
+enum Probe {
+    Live,
+    Refused,
+}
 
 #[derive(Debug)]
 pub struct Endpoint {
@@ -80,7 +92,7 @@ impl Endpoint {
             .parent()
             .expect("socket_path always names the socket inside its runtime directory")
             .to_path_buf();
-        let metadata = match fs::metadata(&dir) {
+        let metadata = match fs::symlink_metadata(&dir) {
             Ok(metadata) => metadata,
             Err(_) => {
                 return Err(EndpointError::UnsafeRuntimeDir {
@@ -101,7 +113,7 @@ impl Endpoint {
                 reason: "owned by another user",
             });
         }
-        if metadata.mode() & 0o777 != 0o700 {
+        if metadata.mode() & 0o7777 != 0o700 {
             return Err(EndpointError::UnsafeRuntimeDir {
                 path: dir.clone(),
                 reason: "mode must be 0700",
@@ -111,34 +123,54 @@ impl Endpoint {
             return Err(EndpointError::SocketPathTooLong { path: socket });
         }
         let lock_path = dir.join("acporter.lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
-            return Err(EndpointError::UnsafeRuntimeDir {
-                path: lock_path,
-                reason: "the lock file must be a regular file owned by this user",
-            });
-        }
-        let lock = OpenOptions::new()
+        let lock = match OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)
-            .map_err(|source| EndpointError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-        let lock_owner = lock
-            .metadata()
-            .map_err(|source| EndpointError::Io {
-                path: lock_path.clone(),
-                source,
-            })?
-            .uid();
-        if lock_owner != uid {
+        {
+            Ok(lock) => lock,
+            Err(source)
+                if matches!(
+                    source.raw_os_error(),
+                    Some(libc::ELOOP) | Some(libc::EISDIR)
+                ) =>
+            {
+                return Err(EndpointError::UnsafeRuntimeDir {
+                    path: lock_path,
+                    reason: "the lock file must be a regular file owned by this user",
+                });
+            }
+            Err(source) => {
+                return Err(EndpointError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        };
+        let lock_metadata = lock.metadata().map_err(|source| EndpointError::Io {
+            path: lock_path.clone(),
+            source,
+        })?;
+        if !lock_metadata.is_file() {
+            return Err(EndpointError::UnsafeRuntimeDir {
+                path: lock_path,
+                reason: "the lock file must be a regular file owned by this user",
+            });
+        }
+        if lock_metadata.uid() != uid {
             return Err(EndpointError::UnsafeRuntimeDir {
                 path: lock_path,
                 reason: "the lock file is owned by another user",
+            });
+        }
+        if lock_metadata.mode() & 0o7777 != 0o600 {
+            return Err(EndpointError::UnsafeRuntimeDir {
+                path: lock_path,
+                reason: "mode must be 0600",
             });
         }
         match lock.try_lock() {
@@ -157,9 +189,9 @@ impl Endpoint {
         }
         match fs::symlink_metadata(&socket) {
             Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == uid => {
-                match UnixStream::connect(&socket) {
-                    Ok(_probe) => return Err(EndpointError::InUse { path: socket }),
-                    Err(source) if source.kind() == io::ErrorKind::ConnectionRefused => {
+                match probe_socket(&socket) {
+                    Ok(Probe::Live) => return Err(EndpointError::InUse { path: socket }),
+                    Ok(Probe::Refused) => {
                         fs::remove_file(&socket).map_err(|source| EndpointError::Io {
                             path: socket.clone(),
                             source,
@@ -182,25 +214,8 @@ impl Endpoint {
                 });
             }
         }
-        let listener = match UnixListener::bind(&socket) {
-            Ok(listener) => listener,
-            Err(source) if source.kind() == io::ErrorKind::AddrInUse => {
-                return Err(EndpointError::InUse { path: socket });
-            }
-            Err(source) => {
-                return Err(EndpointError::Io {
-                    path: socket,
-                    source,
-                });
-            }
-        };
+        let listener = bind_private(&socket, &dir, uid)?;
         let state_root = (|| -> Result<PathBuf, EndpointError> {
-            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).map_err(|source| {
-                EndpointError::Io {
-                    path: socket.clone(),
-                    source,
-                }
-            })?;
             let state_root = dir.join("acporter");
             let state_root = match fs::symlink_metadata(&state_root) {
                 Ok(metadata)
@@ -262,6 +277,103 @@ impl Endpoint {
     pub fn admits(&self, stream: &UnixStream) -> bool {
         peer::credentials(stream).is_ok_and(|credentials| credentials.uid == self.uid)
     }
+}
+
+/// One bounded non-blocking connect. Only a confirmed refusal permits
+/// reclamation; a live or unsettled peer leaves the socket in place.
+fn probe_socket(socket: &Path) -> io::Result<Probe> {
+    match connect_attempt(socket, PROBE_TIMEOUT) {
+        Ok(_) => Ok(Probe::Live),
+        Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => Ok(Probe::Refused),
+        Err(error) => Err(error),
+    }
+}
+
+/// Binds on a staging name inside the private runtime directory, sets the
+/// socket mode, then links it into place. The public path never exists with a
+/// permissive mode.
+fn bind_private(socket: &Path, dir: &Path, uid: u32) -> Result<UnixListener, EndpointError> {
+    let staging = dir.join(".acporter.tmp");
+    match fs::symlink_metadata(&staging) {
+        Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == uid => {
+            match probe_socket(&staging) {
+                Ok(Probe::Refused) => {
+                    fs::remove_file(&staging).map_err(|source| EndpointError::Io {
+                        path: socket.to_path_buf(),
+                        source,
+                    })?;
+                }
+                Ok(Probe::Live) => {
+                    return Err(EndpointError::InUse {
+                        path: socket.to_path_buf(),
+                    });
+                }
+                Err(source) => {
+                    return Err(EndpointError::Io {
+                        path: socket.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(_) => return Err(EndpointError::NotSocket { path: staging }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(EndpointError::Io {
+                path: socket.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let listener = match UnixListener::bind(&staging) {
+        Ok(listener) => listener,
+        Err(source) if source.kind() == io::ErrorKind::AddrInUse => {
+            return Err(EndpointError::InUse {
+                path: socket.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(EndpointError::Io {
+                path: socket.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if let Err(source) = fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = fs::remove_file(&staging);
+        return Err(EndpointError::Io {
+            path: socket.to_path_buf(),
+            source,
+        });
+    }
+    match fs::hard_link(&staging, socket) {
+        Ok(()) => {}
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            drop(listener);
+            let _ = fs::remove_file(&staging);
+            return Err(EndpointError::InUse {
+                path: socket.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            drop(listener);
+            let _ = fs::remove_file(&staging);
+            return Err(EndpointError::Io {
+                path: socket.to_path_buf(),
+                source,
+            });
+        }
+    }
+    if let Err(source) = fs::remove_file(&staging) {
+        drop(listener);
+        let _ = fs::remove_file(socket);
+        return Err(EndpointError::Io {
+            path: socket.to_path_buf(),
+            source,
+        });
+    }
+    Ok(listener)
 }
 
 #[cfg(test)]
@@ -348,6 +460,28 @@ mod tests {
         );
         assert!(!home.path().join("acporter.sock").exists());
 
+        let home = private_dir();
+        let target = private_dir();
+        let link = home.path().join("runtime");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        let map = environment(&[("XDG_RUNTIME_DIR", link.to_str().unwrap())]);
+        expect_unsafe(
+            Endpoint::bind(|name| map.get(name).cloned()),
+            &link,
+            "not a directory",
+        );
+        assert!(!target.path().join("acporter.sock").exists());
+
+        let home = private_dir();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o1700)).unwrap();
+        let map = environment(&[("XDG_RUNTIME_DIR", home.path().to_str().unwrap())]);
+        expect_unsafe(
+            Endpoint::bind(|name| map.get(name).cloned()),
+            home.path(),
+            "mode must be 0700",
+        );
+        assert!(!home.path().join("acporter.sock").exists());
+
         if current_uid().unwrap() != 0 {
             let map = environment(&[("XDG_RUNTIME_DIR", "/usr")]);
             expect_unsafe(
@@ -416,6 +550,24 @@ mod tests {
         );
 
         fs::remove_file(&lock).unwrap();
+        let target = home.path().join("lock-target");
+        fs::write(&target, b"keep").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        match Endpoint::bind(|name| map.get(name).cloned()) {
+            Err(EndpointError::UnsafeRuntimeDir { path, reason }) => {
+                assert_eq!(path, lock);
+                assert_eq!(
+                    reason,
+                    "the lock file must be a regular file owned by this user"
+                );
+            }
+            other => panic!("expected UnsafeRuntimeDir, got {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(!home.path().join("acporter.sock").exists());
+
+        fs::remove_file(&lock).unwrap();
         fs::create_dir(&lock).unwrap();
         match Endpoint::bind(|name| map.get(name).cloned()) {
             Err(EndpointError::UnsafeRuntimeDir { path, reason }) => {
@@ -427,6 +579,19 @@ mod tests {
             }
             other => panic!("expected UnsafeRuntimeDir, got {other:?}"),
         }
+        assert!(!home.path().join("acporter.sock").exists());
+
+        fs::remove_dir(&lock).unwrap();
+        fs::write(&lock, b"").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        match Endpoint::bind(|name| map.get(name).cloned()) {
+            Err(EndpointError::UnsafeRuntimeDir { path, reason }) => {
+                assert_eq!(path, lock);
+                assert_eq!(reason, "mode must be 0600");
+            }
+            other => panic!("expected UnsafeRuntimeDir, got {other:?}"),
+        }
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, 0o644);
         assert!(!home.path().join("acporter.sock").exists());
     }
 
@@ -461,8 +626,10 @@ mod tests {
         let map = environment(&[("XDG_RUNTIME_DIR", home.path().to_str().unwrap())]);
         let endpoint = Endpoint::bind(|name| map.get(name).cloned()).unwrap();
         assert_eq!(endpoint.socket, socket);
-        let mode = fs::metadata(&socket).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+        let lock = home.path().join("acporter.lock");
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, 0o600);
+        assert!(!home.path().join(".acporter.tmp").exists());
         let client = UnixStream::connect(&socket).unwrap();
         endpoint.listener.accept().unwrap();
         drop(client);
@@ -498,6 +665,34 @@ mod tests {
         let endpoint = Endpoint::bind(|name| map.get(name).cloned()).unwrap();
         let client = UnixStream::connect(&endpoint.socket).unwrap();
         assert!(endpoint.admits(&client));
+    }
+
+    #[test]
+    fn stale_staging_socket_is_recovered() {
+        let home = private_dir();
+        let staging = home.path().join(".acporter.tmp");
+        drop(UnixListener::bind(&staging).unwrap());
+        let map = environment(&[("XDG_RUNTIME_DIR", home.path().to_str().unwrap())]);
+        let endpoint = Endpoint::bind(|name| map.get(name).cloned()).unwrap();
+        assert_eq!(
+            fs::metadata(&endpoint.socket).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn socket_probe_requires_confirmed_refusal() {
+        let home = private_dir();
+        let socket = home.path().join("probe.sock");
+        match probe_socket(&socket) {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            Ok(_) => panic!("expected a missing-socket error"),
+        }
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(matches!(probe_socket(&socket), Ok(Probe::Live)));
+        drop(listener);
+        assert!(matches!(probe_socket(&socket), Ok(Probe::Refused)));
     }
 
     #[test]

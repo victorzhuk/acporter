@@ -12,7 +12,7 @@ use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,68 @@ impl fmt::Display for CallError {
     }
 }
 
+/// A daemon capability that a request needs and the connected daemon omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedCapability {
+    SpawnRole,
+    SpawnAgent,
+    Fleets,
+    WorkerControl,
+    PeerMessaging,
+    FleetMesh,
+}
+
+impl fmt::Display for UnsupportedCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SpawnRole => {
+                "the connected daemon does not support role selection; upgrade the daemon to spawn with a role"
+            }
+            Self::SpawnAgent => {
+                "the connected daemon does not support the agent catalog; upgrade the daemon to use agents"
+            }
+            Self::Fleets => {
+                "the connected daemon does not support fleets; upgrade the daemon to use --fleet"
+            }
+            Self::WorkerControl => {
+                "the connected daemon does not support worker control; upgrade the daemon to control workers"
+            }
+            Self::PeerMessaging => {
+                "the connected daemon does not support peer messaging; enable [backends.omp-mesh] or upgrade the daemon"
+            }
+            Self::FleetMesh => {
+                "the connected daemon does not support fleet-scoped mesh peer operations; upgrade the daemon to use --fleet with mesh"
+            }
+        })
+    }
+}
+
+impl std::error::Error for UnsupportedCapability {}
+
+/// Why the capability gate refused a request before any frame was written.
+enum Refusal {
+    Capability(UnsupportedCapability),
+    InvalidCwd,
+}
+
+impl Refusal {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Capability(capability) => io::Error::new(io::ErrorKind::Unsupported, capability),
+            Self::InvalidCwd => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the events cwd is not valid UTF-8",
+            ),
+        }
+    }
+}
+
+impl From<UnsupportedCapability> for Refusal {
+    fn from(capability: UnsupportedCapability) -> Self {
+        Self::Capability(capability)
+    }
+}
+
 /// One daemon frame routed to its operation.
 #[derive(Debug)]
 pub enum Frame {
@@ -142,8 +204,6 @@ struct Inner {
     ops: Mutex<HashMap<u64, Arc<OpShared>>>,
     next_id: AtomicU64,
     dead: AtomicBool,
-    /// Set when the client drops; the demux thread then exits.
-    shutdown: AtomicBool,
 }
 
 struct WriterGuard<'a> {
@@ -152,7 +212,11 @@ struct WriterGuard<'a> {
 
 impl Drop for WriterGuard<'_> {
     fn drop(&mut self) {
-        *self.inner.writer.lock().unwrap() = false;
+        *self
+            .inner
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
         self.inner.writer_cv.notify_one();
     }
 }
@@ -172,18 +236,25 @@ impl Inner {
             return Err(Failure::Closed);
         }
         let timed_out = || Failure::Io(io::Error::from(io::ErrorKind::TimedOut));
-        let mut busy = self.writer.lock().unwrap();
+        let mut busy = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         while *busy {
             match deadline {
                 None => {
-                    busy = self.writer_cv.wait(busy).unwrap();
+                    busy = self
+                        .writer_cv
+                        .wait(busy)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
                 Some(deadline) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Err(timed_out());
                     }
-                    busy = self.writer_cv.wait_timeout(busy, remaining).unwrap().0;
+                    busy = self
+                        .writer_cv
+                        .wait_timeout(busy, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
             }
         }
@@ -193,19 +264,37 @@ impl Inner {
         if self.dead.load(Ordering::Acquire) {
             return Err(Failure::Closed);
         }
-        let result = match deadline {
-            Some(deadline) if Instant::now() >= deadline => return Err(timed_out()),
-            Some(deadline) => ipc::write_frame_bounded(&self.stream, frame, deadline)
-                .and_then(|()| self.stream.set_write_timeout(Some(WRITE_TIMEOUT))),
-            None => ipc::write_frame(&self.stream, frame),
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.fail_all();
-                Err(Failure::Io(error))
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + WRITE_TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        match ipc::write_frame_bounded_with_progress(&self.stream, frame, deadline) {
+            Ok(()) => self.restore_write_timeout(),
+            Err(failure) => {
+                let timeout = matches!(
+                    failure.error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                );
+                if !failure.wrote_any && timeout {
+                    self.restore_write_timeout()?;
+                    Err(timed_out())
+                } else {
+                    self.fail_all();
+                    Err(Failure::Io(failure.error))
+                }
             }
         }
+    }
+
+    /// Restores the blocking write timeout after a bounded write and severs
+    /// the connection when the socket refuses it.
+    fn restore_write_timeout(&self) -> Result<(), Failure> {
+        self.stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(|error| {
+                self.fail_all();
+                Failure::Io(error)
+            })
     }
 
     /// Marks the connection dead and closes both socket halves, so the
@@ -218,7 +307,7 @@ impl Inner {
     /// Ends every operation: the connection stopped delivering frames.
     fn fail_all(&self) {
         self.sever();
-        let ops = self.ops.lock().unwrap();
+        let ops = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
         for shared in ops.values() {
             shared.close();
         }
@@ -227,18 +316,26 @@ impl Inner {
     /// Drops one operation's slot. The owner's `Op` keeps its own handle
     /// on the shared state, so queued frames survive the removal.
     fn retire(&self, id: u64) {
-        self.ops.lock().unwrap().remove(&id);
+        self.ops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
     }
 
     #[cfg(test)]
     fn op_count(&self) -> usize {
-        self.ops.lock().unwrap().len()
+        self.ops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 
 /// A connection to the daemon: one handshake, many operations.
 pub struct Client {
     inner: Arc<Inner>,
+    #[cfg(test)]
+    demux: Option<thread::JoinHandle<()>>,
     // Typed contract; read by build() for CLI and bridge callers.
     build: String,
     // True only when the daemon's hello announced `spawnRole: true`.
@@ -272,40 +369,10 @@ struct Hello {
     fleet_mesh: bool,
 }
 
-/// The refusal text for an agent spawn or catalog listing against a daemon
-/// that announced no `spawnAgent` capability.
-const AGENT_CATALOG_UNSUPPORTED: &str =
-    "the connected daemon does not support the agent catalog; upgrade the daemon to use agents";
-
-/// The shared refusal every agent operation returns on such a daemon.
-fn unsupported_catalog() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, AGENT_CATALOG_UNSUPPORTED)
-}
-
-/// The refusal text for a fleet-scoped operation against a daemon whose
-/// hello announced no `fleets` capability.
-const FLEET_UNSUPPORTED: &str =
-    "the connected daemon does not support fleets; upgrade the daemon to use --fleet";
-
-/// The refusal text for a mesh peer operation against a daemon whose
-/// hello announced no `peerMessaging` capability.
-const PEER_MESSAGING_UNSUPPORTED: &str = "the connected daemon does not support peer messaging; enable [backends.omp-mesh] or upgrade the daemon";
-
-/// The shared refusal every fleet-scoped operation returns on such a
-/// daemon.
-fn unsupported_fleet() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, FLEET_UNSUPPORTED)
-}
-
-fn unsupported_peer_messaging() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, PEER_MESSAGING_UNSUPPORTED)
-}
-
 impl Client {
     /// Connects, speaks the hello handshake, and starts the demux thread.
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Client, ConnectError> {
-        let stream = UnixStream::connect(socket).map_err(ConnectError::Io)?;
-        Self::from_stream(stream, timeout)
+        Self::connect_bounded(socket, Instant::now() + timeout)
     }
 
     /// Connects for one readiness probe: the whole attempt stays within
@@ -323,28 +390,9 @@ impl Client {
 
     /// Handshakes an already connected socket. `UnixStream::pair` keeps
     /// the demux tests off the filesystem.
+    #[cfg(test)]
     fn from_stream(stream: UnixStream, timeout: Duration) -> Result<Client, ConnectError> {
-        stream
-            .set_write_timeout(Some(WRITE_TIMEOUT))
-            .map_err(ConnectError::Io)?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(ConnectError::Io)?;
-        ipc::write_frame(&stream, &ipc::hello(&[ipc::REVISION])).map_err(ConnectError::Io)?;
-        let mut reader = FrameReader::new(&stream).map_err(ConnectError::Io)?;
-        let reply = match reader.read_frame() {
-            Ok(Some(line)) => line,
-            Ok(None) => return Err(ConnectError::Closed),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                return Err(ConnectError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the handshake did not complete in time",
-                )));
-            }
-            Err(error) => return Err(ConnectError::Io(error)),
-        };
-        let hello = Self::handshake_reply(&reply)?;
-        Self::finish(stream, reader, hello)
+        Self::handshake_bounded(stream, Instant::now() + timeout)
     }
 
     /// The handshake phase of `connect_bounded`: the hello write and the
@@ -377,6 +425,9 @@ impl Client {
     /// build identity; a refusal is the daemon's error frame.
     fn handshake_reply(reply: &str) -> Result<Hello, ConnectError> {
         let value = serde_json::from_str::<Value>(reply).map_err(|_| ConnectError::Closed)?;
+        if ipc::repeated_key(reply) {
+            return Err(ConnectError::Closed);
+        }
         let Some(ok) = value.get("ok") else {
             return match value.get("error") {
                 Some(error) => Err(ConnectError::Refused {
@@ -447,12 +498,15 @@ impl Client {
             ops: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             dead: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
         });
         let demux_inner = Arc::clone(&inner);
-        thread::spawn(move || demux(reader, demux_inner));
+        let _demux_handle = thread::Builder::new()
+            .spawn(move || demux(reader, demux_inner))
+            .map_err(ConnectError::Io)?;
         Ok(Client {
             inner,
+            #[cfg(test)]
+            demux: Some(_demux_handle),
             build: hello.build,
             spawn_role: hello.spawn_role,
             worker_control: hello.worker_control,
@@ -553,9 +607,10 @@ impl Client {
 
     /// Registers a new operation and writes its request frame. The
     /// capability gate runs first: a role-bearing spawn, an agent spawn
-    /// or catalog listing, and a fleet-scoped operation are refused here,
-    /// before any frame is written, when the daemon's hello did not
-    /// announce the matching capability.
+    /// or catalog listing, a worker control request, a fleet-scoped
+    /// operation and a mesh peer operation are refused here, before any
+    /// frame is written, when the daemon's hello did not announce the
+    /// matching capability.
     pub fn request(&self, request: Request) -> Result<Op, Failure> {
         self.request_with_progress(request, true)
     }
@@ -564,7 +619,8 @@ impl Client {
     /// `false` on `Spawn` or `Send` against a daemon advertising
     /// `progressOptOut: true`.
     pub fn request_with_progress(&self, request: Request, progress: bool) -> Result<Op, Failure> {
-        self.require(&request).map_err(Failure::Io)?;
+        self.require(&request)
+            .map_err(|refusal| Failure::Io(refusal.into_io()))?;
         let wire_progress = progress || !self.progress_opt_out;
         self.submit(|id| request.frame_with_progress(id, wire_progress))
     }
@@ -572,7 +628,8 @@ impl Client {
     /// One `status` or `close` round trip. The catalog listing shares the
     /// bounded path, so its write and wait spend one deadline.
     pub fn call(&self, request: Request, timeout: Duration) -> Result<Value, CallError> {
-        self.require(&request).map_err(CallError::Io)?;
+        self.require(&request)
+            .map_err(|refusal| CallError::Io(refusal.into_io()))?;
         if let Request::Agents { .. } = request {
             let deadline = Instant::now() + timeout;
             return self.call_bounded(request, deadline);
@@ -582,34 +639,36 @@ impl Client {
 
     /// The capability gate every submission runs first, in this order: a
     /// role-bearing spawn needs `spawnRole`, an agent spawn or the
-    /// catalog listing needs `spawnAgent`, and a fleet-scoped request
-    /// needs `fleets`. A refusal never writes a frame, and no caller
-    /// retries a scoped request unscoped.
-    fn require(&self, request: &Request) -> io::Result<()> {
+    /// catalog listing needs `spawnAgent`, worker control needs
+    /// `workerControl`, a mesh peer operation needs `peerMessaging` or
+    /// `fleetMesh`, a fleet-scoped mesh operation needs `fleetMesh`, and
+    /// a fleet-scoped request needs `fleets`. A request whose `Events` cwd
+    /// is not UTF-8 is then refused as invalid input. A refusal never
+    /// writes a frame, and no caller retries a scoped request unscoped.
+    fn require(&self, request: &Request) -> Result<(), Refusal> {
         if let Request::Spawn { role: Some(_), .. } = request
             && !self.spawn_role
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the connected daemon does not support role selection; upgrade the daemon to spawn with a role",
-            ));
+            return Err(UnsupportedCapability::SpawnRole.into());
         }
         match request {
             Request::Spawn { agent: Some(_), .. } | Request::Agents { .. } if !self.spawn_agent => {
-                return Err(unsupported_catalog());
+                return Err(UnsupportedCapability::SpawnAgent.into());
+            }
+            Request::Interrupt { .. } | Request::Kill { .. } | Request::Message { .. }
+                if !self.worker_control =>
+            {
+                return Err(UnsupportedCapability::WorkerControl.into());
             }
             Request::Peers { .. } | Request::PeerSend { .. }
                 if !self.peer_messaging && !self.fleet_mesh =>
             {
-                return Err(unsupported_peer_messaging());
+                return Err(UnsupportedCapability::PeerMessaging.into());
             }
             Request::Peers { fleet: Some(_), .. } | Request::PeerSend { fleet: Some(_), .. }
                 if !self.fleet_mesh =>
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the connected daemon does not support fleet-scoped mesh peer operations; upgrade the daemon to use --fleet with mesh",
-                ));
+                return Err(UnsupportedCapability::FleetMesh.into());
             }
             Request::Spawn { fleet: Some(_), .. }
             | Request::Agents { fleet: Some(_) }
@@ -617,9 +676,14 @@ impl Client {
             | Request::PeerSend { fleet: Some(_), .. }
                 if !self.fleets =>
             {
-                return Err(unsupported_fleet());
+                return Err(UnsupportedCapability::Fleets.into());
             }
             _ => {}
+        }
+        if let Request::Events { cwd: Some(cwd), .. } = request
+            && cwd.to_str().is_none()
+        {
+            return Err(Refusal::InvalidCwd);
         }
         Ok(())
     }
@@ -653,7 +717,7 @@ impl Client {
         self.inner
             .ops
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(id, Arc::clone(&shared));
         match write(&frame(id)) {
             Ok(()) => Ok(Op {
@@ -662,7 +726,11 @@ impl Client {
                 shared,
             }),
             Err(failure) => {
-                self.inner.ops.lock().unwrap().remove(&id);
+                self.inner
+                    .ops
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
                 shared.close();
                 Err(failure)
             }
@@ -699,7 +767,8 @@ impl Client {
     /// The writer lock, request write, and reply wait share `deadline`.
     /// The capability gate refuses unsupported requests before any write.
     pub fn call_bounded(&self, request: Request, deadline: Instant) -> Result<Value, CallError> {
-        self.require(&request).map_err(CallError::Io)?;
+        self.require(&request)
+            .map_err(|refusal| CallError::Io(refusal.into_io()))?;
         let op = self
             .submit_bounded(|id| request.frame(id), deadline)
             .map_err(CallError::from)?;
@@ -709,8 +778,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.inner.shutdown.store(true, Ordering::Release);
-        self.inner.sever();
+        self.inner.fail_all();
     }
 }
 
@@ -744,7 +812,7 @@ struct OpShared {
 
 impl OpShared {
     fn close(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         drop(state);
         self.ready.notify_all();
@@ -757,7 +825,11 @@ impl Op {
     /// `Err`.
     pub fn next(&self, timeout: Duration) -> Result<Option<Frame>, Failure> {
         let deadline = Instant::now() + timeout;
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(frame) = state.frames.pop_front() {
                 return Ok(Some(frame));
@@ -773,7 +845,7 @@ impl Op {
                 .shared
                 .ready
                 .wait_timeout(state, deadline - now)
-                .unwrap();
+                .unwrap_or_else(PoisonError::into_inner);
             state = guard;
         }
     }
@@ -832,7 +904,12 @@ fn transport_bounded(socket: &Path, deadline: Instant) -> io::Result<UnixStream>
                 stream.set_nonblocking(false)?;
                 return Ok(stream);
             }
-            None => thread::sleep(CONNECT_TICK.min(budget)),
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    thread::sleep(CONNECT_TICK.min(remaining));
+                }
+            }
         }
     }
 }
@@ -845,6 +922,12 @@ fn connect_addr(socket: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the socket path does not fit in sockaddr_un",
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the socket path contains an embedded NUL",
         ));
     }
     let mut addr = libc::sockaddr_un {
@@ -860,7 +943,7 @@ fn connect_addr(socket: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t
 /// One non-blocking connect attempt. `Ok(Some(_))` carries a connected
 /// stream that is still in non-blocking mode; `Ok(None)` reports a full
 /// listen backlog or an interrupted wait and asks for a retry.
-fn connect_attempt(socket: &Path, budget: Duration) -> io::Result<Option<UnixStream>> {
+pub(crate) fn connect_attempt(socket: &Path, budget: Duration) -> io::Result<Option<UnixStream>> {
     let (addr, length) = connect_addr(socket)?;
     let raw = unsafe {
         libc::socket(
@@ -891,6 +974,9 @@ fn connect_attempt(socket: &Path, budget: Duration) -> io::Result<Option<UnixStr
         // Linux reports a full backlog as EAGAIN; a retry paces itself on
         // the caller's remaining budget.
         Some(libc::EAGAIN) => Ok(None),
+        // An interrupted connect asks the caller for a retry on a fresh
+        // descriptor; this attempt's descriptor closes on return.
+        Some(libc::EINTR) => Ok(None),
         Some(libc::EINPROGRESS) => wait_connected(fd, budget),
         _ => Err(error),
     }
@@ -907,9 +993,18 @@ fn wait_connected(fd: OwnedFd, budget: Duration) -> io::Result<Option<UnixStream
     let millis = budget.as_millis().min(i32::MAX as u128) as i32;
     let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), 1, millis) };
     match ready {
-        // A signal or a spent budget leaves the decision to the caller's
-        // loop, which recomputes the remaining time.
-        -1 | 0 => Ok(None),
+        -1 => {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                // A signal leaves the retry to the caller's loop, which
+                // recomputes the remaining time.
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
+        // A spent budget leaves the decision to the caller's loop.
+        0 => Ok(None),
         _ => {
             let mut code: libc::c_int = 0;
             let mut length = size_of::<libc::c_int>() as libc::socklen_t;
@@ -936,7 +1031,7 @@ fn wait_connected(fd: OwnedFd, budget: Duration) -> io::Result<Option<UnixStream
 
 fn demux(mut reader: FrameReader, inner: Arc<Inner>) {
     loop {
-        if inner.dead.load(Ordering::Acquire) || inner.shutdown.load(Ordering::Acquire) {
+        if inner.dead.load(Ordering::Acquire) {
             inner.fail_all();
             return;
         }
@@ -960,6 +1055,10 @@ fn route(inner: &Inner, line: &str) {
         inner.fail_all();
         return;
     };
+    if ipc::repeated_key(line) {
+        inner.fail_all();
+        return;
+    }
     let id = value.get("id").and_then(Value::as_u64);
     if value.get("accepted").and_then(Value::as_bool) == Some(true) {
         let Some(action) = value.get("action").and_then(Value::as_str) else {
@@ -970,24 +1069,41 @@ fn route(inner: &Inner, line: &str) {
         return;
     }
     if let Some(error) = value.get("error") {
-        let code = error["code"].as_str().unwrap_or_default().to_owned();
-        let message = error["message"].as_str().unwrap_or_default().to_owned();
-        if let Some(action) = value.get("action").and_then(Value::as_str) {
-            deliver(
-                inner,
-                id,
-                Frame::Rejected {
-                    action: action.to_owned(),
-                    code,
-                    message,
-                },
-            );
-        } else if id.is_some() {
-            // A terminal fault concerns one operation only.
-            deliver(inner, id, Frame::Error { code, message });
-        } else {
-            // A refusal carries no operation id and ends the connection.
+        let Some(code) = error.get("code").and_then(Value::as_str) else {
             inner.fail_all();
+            return;
+        };
+        let Some(message) = error.get("message").and_then(Value::as_str) else {
+            inner.fail_all();
+            return;
+        };
+        match value.get("action") {
+            Some(action) => {
+                let Some(action) = action.as_str() else {
+                    inner.fail_all();
+                    return;
+                };
+                deliver(
+                    inner,
+                    id,
+                    Frame::Rejected {
+                        action: action.to_owned(),
+                        code: code.to_owned(),
+                        message: message.to_owned(),
+                    },
+                );
+            }
+            None => {
+                // A terminal fault concerns one operation only.
+                deliver(
+                    inner,
+                    id,
+                    Frame::Error {
+                        code: code.to_owned(),
+                        message: message.to_owned(),
+                    },
+                );
+            }
         }
         return;
     }
@@ -1035,16 +1151,26 @@ fn route(inner: &Inner, line: &str) {
             }
             None => inner.fail_all(),
         }
+        return;
     }
+    inner.fail_all();
 }
 
 fn deliver(inner: &Inner, id: Option<u64>, frame: Frame) {
-    let Some(id) = id else { return };
+    let Some(id) = id else {
+        inner.fail_all();
+        return;
+    };
     let terminal = matches!(frame, Frame::Ok(_) | Frame::Error { .. });
-    let shared = inner.ops.lock().unwrap().get(&id).cloned();
+    let shared = inner
+        .ops
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+        .cloned();
     let Some(shared) = shared else { return };
     let queued_update = matches!(frame, Frame::Update(_) | Frame::Observation(_));
-    let mut state = shared.state.lock().unwrap();
+    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     if state.closed || (queued_update && state.frames.len() >= UPDATE_QUEUE_CAP) {
         return;
     }
@@ -1059,12 +1185,25 @@ fn deliver(inner: &Inner, id: Option<u64>, frame: Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::thread;
     use std::time::Instant;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// The typed capability inside an unsupported `io::Error` refusal.
+    fn capability(error: &io::Error) -> UnsupportedCapability {
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+        *error
+            .get_ref()
+            .expect("the refusal carries an inner error")
+            .downcast_ref::<UnsupportedCapability>()
+            .expect("the refusal carries a typed capability")
+    }
 
     /// Runs a scripted daemon peer on one half of a socket pair: the
     /// hello reply goes out first, then the scenario drives the frames.
@@ -1207,6 +1346,197 @@ mod tests {
         peer.join().unwrap();
     }
 
+    /// Shrinks the socket's send buffer so a small frame can fill it.
+    fn shrink_send_buffer(stream: &UnixStream) {
+        let size: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "the small send buffer is set");
+    }
+
+    /// Fills the send queue with non-blocking sends until the kernel refuses
+    /// more bytes, returning the queued byte count.
+    fn fill_send_queue(stream: &UnixStream) -> usize {
+        let chunk = [b'x'; 4096];
+        let mut queued = 0;
+        loop {
+            let sent = unsafe {
+                libc::send(
+                    stream.as_raw_fd(),
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if sent > 0 {
+                queued += sent as usize;
+                continue;
+            }
+            if sent == 0 {
+                return queued;
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::WouldBlock => return queued,
+                io::ErrorKind::Interrupted => continue,
+                _ => panic!("filling the send queue failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_byte_write_timeout_keeps_the_connection_and_a_live_operation() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        shrink_send_buffer(&mine);
+        let (request_seen, request_seen_rx) = std::sync::mpsc::channel();
+        let (drain, drain_rx) = std::sync::mpsc::channel::<usize>();
+        let peer = peer(theirs, move |reader| {
+            let id = read_request(reader);
+            request_seen.send(id).unwrap();
+            let filler = drain_rx.recv_timeout(TIMEOUT).expect("the test drains");
+            reader
+                .read_exact(&mut vec![0u8; filler])
+                .expect("the filler is discarded");
+            writeln!(reader.get_mut(), "{{\"id\":{id},\"ok\":{{}}}}").unwrap();
+            let next = read_request(reader);
+            writeln!(reader.get_mut(), "{{\"id\":{next},\"ok\":{{}}}}").unwrap();
+            let mut line = String::new();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let op = client.request(status_request()).unwrap();
+        request_seen_rx
+            .recv_timeout(TIMEOUT)
+            .expect("the live request arrives");
+        let filler = fill_send_queue(&client.inner.stream);
+        assert!(filler > 0, "the send queue filled");
+
+        let started = Instant::now();
+        let outcome = client.call_bounded(
+            status_request(),
+            Instant::now() + Duration::from_millis(200),
+        );
+        let spent = started.elapsed();
+        assert!(
+            matches!(&outcome, Err(CallError::Io(error)) if error.kind() == io::ErrorKind::TimedOut),
+            "a zero-byte write timeout reports timeout: {outcome:?}"
+        );
+        assert!(
+            spent >= Duration::from_millis(100),
+            "the write waited for the cutoff: {spent:?}"
+        );
+        assert!(
+            spent < Duration::from_secs(2),
+            "the write did not stretch past the cutoff: {spent:?}"
+        );
+        assert!(
+            client.is_alive(),
+            "the connection survives a zero-byte write timeout"
+        );
+        assert_eq!(
+            client.inner.stream.write_timeout().unwrap(),
+            Some(WRITE_TIMEOUT)
+        );
+
+        drain.send(filler).unwrap();
+        assert!(
+            matches!(op.next(TIMEOUT), Ok(Some(Frame::Ok(_)))),
+            "the live operation still completes"
+        );
+        let reply = client
+            .call_bounded(status_request(), Instant::now() + TIMEOUT)
+            .expect("the connection accepts the next bounded call");
+        assert_eq!(reply, serde_json::json!({}));
+        drop(client);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_partial_write_severs_the_connection() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        shrink_send_buffer(&mine);
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let peer = peer(theirs, move |reader| {
+            done_rx.recv_timeout(TIMEOUT).expect("the test finishes");
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let op = client.request(status_request()).unwrap();
+        let request = Request::Send {
+            cwd: "/".to_owned(),
+            handle: "h".to_owned(),
+            prompt: "x".repeat(64 * 1024),
+        };
+        let started = Instant::now();
+        let outcome = client.call_bounded(request, Instant::now() + Duration::from_millis(200));
+        let spent = started.elapsed();
+        assert!(
+            matches!(
+                &outcome,
+                Err(CallError::Io(error))
+                    if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ),
+            "a partial write fails on the deadline: {outcome:?}"
+        );
+        assert!(
+            spent < Duration::from_secs(2),
+            "the partial write returned promptly: {spent:?}"
+        );
+        assert!(!client.is_alive(), "a partial write severs the connection");
+        assert!(
+            matches!(op.next(TIMEOUT), Err(Failure::Closed)),
+            "the live operation fails with the severed connection"
+        );
+        drop(op);
+        drop(client);
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn the_ordinary_constructor_cuts_off_a_trickled_hello() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let hello = format!(
+            "{{\"ok\":{{\"revision\":{},\"build\":\"test\"}}}}\n",
+            ipc::REVISION
+        );
+        let peer = thread::spawn(move || {
+            let mut stream = theirs;
+            for byte in hello.as_bytes() {
+                if stream.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let Err(error) = Client::from_stream(mine, Duration::from_millis(150)) else {
+            panic!("a trickled hello must not complete the handshake");
+        };
+        let spent = started.elapsed();
+        let ConnectError::Io(error) = &error else {
+            panic!("a trickled hello reports an io error, got {error:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            spent >= Duration::from_millis(100),
+            "the constructor gave up after {spent:?} instead of spending the cutoff"
+        );
+        assert!(
+            spent < Duration::from_secs(2),
+            "the trickled hello stretched past the cutoff: {spent:?}"
+        );
+        peer.join().unwrap();
+    }
+
     /// The hello of a daemon that supports role selection.
     fn supporting_hello() -> String {
         format!(
@@ -1293,17 +1623,21 @@ mod tests {
             prompt: "echo".to_owned(),
         }) {
             Ok(_) => panic!("the agent spawn is refused"),
-            Err(error) => error,
+            Err(Failure::Io(error)) => error,
+            Err(other) => panic!("the agent spawn reports a capability refusal: {other:?}"),
         };
+        assert_eq!(capability(&refusal), UnsupportedCapability::SpawnAgent);
         assert!(
             refusal
                 .to_string()
                 .contains("does not support the agent catalog"),
             "{refusal}"
         );
-        let refusal = client
-            .call(Request::Agents { fleet: None }, TIMEOUT)
-            .expect_err("the catalog listing is refused");
+        let Err(CallError::Io(refusal)) = client.call(Request::Agents { fleet: None }, TIMEOUT)
+        else {
+            panic!("the catalog listing is refused");
+        };
+        assert_eq!(capability(&refusal), UnsupportedCapability::SpawnAgent);
         assert!(
             refusal
                 .to_string()
@@ -1342,9 +1676,12 @@ mod tests {
             );
         });
         let client = Client::from_stream(mine, TIMEOUT).unwrap();
-        let refusal = client
-            .call_bounded(Request::Agents { fleet: None }, Instant::now() + TIMEOUT)
-            .expect_err("the bounded catalog listing is refused");
+        let Err(CallError::Io(refusal)) =
+            client.call_bounded(Request::Agents { fleet: None }, Instant::now() + TIMEOUT)
+        else {
+            panic!("the bounded catalog listing is refused");
+        };
+        assert_eq!(capability(&refusal), UnsupportedCapability::SpawnAgent);
         assert!(
             refusal
                 .to_string()
@@ -1536,9 +1873,10 @@ mod tests {
             for (request, _) in scoped_requests() {
                 let (mine, handle) = silent_peer(hello.clone());
                 let client = Client::from_stream(mine, TIMEOUT).unwrap();
-                let Err(error) = client.request(request) else {
+                let Err(Failure::Io(error)) = client.request(request) else {
                     panic!("the scoped request is refused")
                 };
+                assert_eq!(capability(&error), UnsupportedCapability::Fleets);
                 assert!(
                     error.to_string().contains("does not support fleets"),
                     "{error}"
@@ -1550,9 +1888,10 @@ mod tests {
         // The agent gate keeps its precedence over the fleet gate.
         let (mine, handle) = silent_peer(plain_hello());
         let client = Client::from_stream(mine, TIMEOUT).unwrap();
-        let Err(error) = client.request(agent_spawn_with_fleet(Some("review"))) else {
+        let Err(Failure::Io(error)) = client.request(agent_spawn_with_fleet(Some("review"))) else {
             panic!("the agent spawn is refused")
         };
+        assert_eq!(capability(&error), UnsupportedCapability::SpawnAgent);
         assert!(
             error
                 .to_string()
@@ -1569,9 +1908,10 @@ mod tests {
             for (request, _) in scoped_requests() {
                 let (mine, handle) = silent_peer(hello.clone());
                 let client = Client::from_stream(mine, TIMEOUT).unwrap();
-                let Err(error) = client.call(request, TIMEOUT) else {
+                let Err(CallError::Io(error)) = client.call(request, TIMEOUT) else {
                     panic!("the scoped call is refused")
                 };
+                assert_eq!(capability(&error), UnsupportedCapability::Fleets);
                 assert!(
                     error.to_string().contains("does not support fleets"),
                     "{error}"
@@ -1588,9 +1928,12 @@ mod tests {
             for (request, _) in scoped_requests() {
                 let (mine, handle) = silent_peer(hello.clone());
                 let client = Client::from_stream(mine, TIMEOUT).unwrap();
-                let Err(error) = client.call_bounded(request, Instant::now() + TIMEOUT) else {
+                let Err(CallError::Io(error)) =
+                    client.call_bounded(request, Instant::now() + TIMEOUT)
+                else {
                     panic!("the scoped bounded call is refused")
                 };
+                assert_eq!(capability(&error), UnsupportedCapability::Fleets);
                 assert!(
                     error.to_string().contains("does not support fleets"),
                     "{error}"
@@ -1691,7 +2034,10 @@ mod tests {
         });
         let client = Client::from_stream(mine, TIMEOUT).unwrap();
         let refusal = client.request(role_spawn());
-        let error = refusal.err().expect("the role spawn is refused");
+        let Err(Failure::Io(error)) = refusal else {
+            panic!("the role spawn is refused");
+        };
+        assert_eq!(capability(&error), UnsupportedCapability::SpawnRole);
         assert!(
             error
                 .to_string()
@@ -1964,6 +2310,154 @@ mod tests {
     }
 
     #[test]
+    fn invalid_envelopes_close_pending_operations_promptly() {
+        let cases = vec![
+            ("ok missing id", r#"{"ok":{}}"#.to_owned()),
+            (
+                "update missing id",
+                r#"{"update":{"kind":"thought","text":"x"}}"#.to_owned(),
+            ),
+            (
+                "observation missing id",
+                r#"{"observation":{"event":1}}"#.to_owned(),
+            ),
+            (
+                "session missing id",
+                r#"{"session":{"handle":"h","worker":1,"source":"peer"}}"#.to_owned(),
+            ),
+            (
+                "permission missing id",
+                r#"{"permission":{"action":"a","toolCallId":"t","title":"x","options":[],"expiresInMs":1}}"#
+                    .to_owned(),
+            ),
+            (
+                "accepted missing id",
+                r#"{"accepted":true,"action":"a"}"#.to_owned(),
+            ),
+            (
+                "rejected missing id",
+                r#"{"action":"a","error":{"code":"x","message":"y"}}"#.to_owned(),
+            ),
+            ("ok with string id", r#"{"id":"1","ok":{}}"#.to_owned()),
+            (
+                "update with float id",
+                r#"{"id":1.5,"update":{}}"#.to_owned(),
+            ),
+            (
+                "observation with null id",
+                r#"{"id":null,"observation":{}}"#.to_owned(),
+            ),
+            (
+                "error with non-string code",
+                r#"{"id":1,"error":{"code":7,"message":"x"}}"#.to_owned(),
+            ),
+            (
+                "error with non-string message",
+                r#"{"id":1,"error":{"code":"x","message":false}}"#.to_owned(),
+            ),
+            (
+                "error without code",
+                r#"{"id":1,"error":{"message":"x"}}"#.to_owned(),
+            ),
+            (
+                "error without message",
+                r#"{"id":1,"error":{"code":"x"}}"#.to_owned(),
+            ),
+            (
+                "error not an object",
+                r#"{"id":1,"error":"x"}"#.to_owned(),
+            ),
+            (
+                "rejection with non-string action",
+                r#"{"id":1,"action":7,"error":{"code":"x","message":"y"}}"#.to_owned(),
+            ),
+            (
+                "rejection with null action",
+                r#"{"id":1,"action":null,"error":{"code":"x","message":"y"}}"#.to_owned(),
+            ),
+            (
+                "unrecognized envelope",
+                r#"{"id":1,"surprise":true}"#.to_owned(),
+            ),
+            ("empty object", r#"{}"#.to_owned()),
+            ("json array", r#"[1,2]"#.to_owned()),
+            (
+                "connection refusal without id",
+                ipc::error(None, "busy", "connection limit reached")
+                    .trim_end()
+                    .to_owned(),
+            ),
+        ];
+        for (label, frame) in cases {
+            let (mine, theirs) = UnixStream::pair().unwrap();
+            let handle = peer(theirs, move |reader| {
+                let _ = read_request(reader);
+                reader
+                    .get_mut()
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .unwrap();
+                let mut rest = String::new();
+                let read = reader.read_line(&mut rest);
+                assert!(
+                    matches!(read, Ok(0)),
+                    "{label}: the client closed the socket, got {read:?}"
+                );
+            });
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            let op = client.request(status_request()).unwrap();
+            let started = Instant::now();
+            let outcome = op.next(Duration::from_secs(2));
+            let spent = started.elapsed();
+            assert!(
+                matches!(outcome, Err(Failure::Closed)),
+                "{label}: the pending operation fails closed, got {outcome:?}"
+            );
+            assert!(
+                spent < Duration::from_secs(2),
+                "{label}: the pending operation closed in {spent:?}"
+            );
+            assert!(!client.is_alive(), "{label}: the connection is dead");
+            drop(op);
+            drop(client);
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_valid_frame_for_a_retired_operation_is_ignored() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer(theirs, |reader| {
+            let first = read_request(reader);
+            reader
+                .get_mut()
+                .write_all(ipc::ok(first, serde_json::json!({"sessions": []})).as_bytes())
+                .unwrap();
+            let second = read_request(reader);
+            reader
+                .get_mut()
+                .write_all(ipc::ok(first, serde_json::json!({"stale": true})).as_bytes())
+                .unwrap();
+            reader
+                .get_mut()
+                .write_all(ipc::ok(second, serde_json::json!({"sessions": []})).as_bytes())
+                .unwrap();
+            let mut rest = String::new();
+            let _ = reader.read_to_string(&mut rest);
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let first = client.request(status_request()).unwrap();
+        assert!(matches!(first.next(TIMEOUT), Ok(Some(Frame::Ok(_)))));
+        drop(first);
+        assert_eq!(client.inner.op_count(), 0);
+        let second = client.request(status_request()).unwrap();
+        assert!(matches!(second.next(TIMEOUT), Ok(Some(Frame::Ok(_)))));
+        assert!(client.is_alive(), "a stale frame kills nothing");
+        drop(second);
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn abandoned_ops_retire_and_drop_closes_the_socket() {
         let (mine, theirs) = UnixStream::pair().unwrap();
         let peer = peer(theirs, |reader| {
@@ -1994,6 +2488,10 @@ mod tests {
         for (reply, good) in [
             ("{\"ok\":{\"revision\":2,\"build\":\"test\"}}", false),
             ("{\"ok\":{\"revision\":1,\"build\":\"\"}}", false),
+            (
+                "{\"ok\":{\"revision\":1,\"build\":\"0.9.0\",\"build\":\"test\"}}",
+                false,
+            ),
             ("{\"ok\":{\"revision\":1,\"build\":\"0.9.0\"}}", true),
         ] {
             let (mine, theirs) = UnixStream::pair().unwrap();
@@ -2025,6 +2523,131 @@ mod tests {
         }
     }
 
+    static SIGNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SIGNAL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn count_signal(_: libc::c_int) {
+        SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    struct SignalGuard {
+        signal: libc::c_int,
+        previous: libc::sigaction,
+    }
+
+    impl SignalGuard {
+        fn install(signal: libc::c_int) -> Self {
+            SIGNAL_COUNT.store(0, Ordering::SeqCst);
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = count_signal as *const () as usize;
+                action.sa_flags = 0;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(signal, &action, &mut previous), 0);
+                Self { signal, previous }
+            }
+        }
+    }
+
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            unsafe {
+                assert_eq!(
+                    libc::sigaction(self.signal, &self.previous, std::ptr::null_mut()),
+                    0
+                );
+            }
+        }
+    }
+
+    fn thread_id() -> libc::pid_t {
+        unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    }
+
+    fn wait_until_polling(tid: libc::pid_t) {
+        let path = format!("/proc/self/task/{tid}/syscall");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let poll = libc::SYS_poll as libc::c_long;
+        let ppoll = libc::SYS_ppoll as libc::c_long;
+        loop {
+            let active = std::fs::read_to_string(&path).ok().and_then(|text| {
+                text.split_whitespace()
+                    .next()
+                    .and_then(|number| number.parse::<libc::c_long>().ok())
+            });
+            if active.is_some_and(|number| number == poll || number == ppoll) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the thread blocks in poll");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn interrupt_thread(tid: libc::pid_t, signal: libc::c_int) {
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, signal) };
+        assert_eq!(sent, 0, "the signal is delivered");
+    }
+
+    #[test]
+    fn interrupted_connect_wait_returns_a_retry_and_a_fresh_wait_connects() {
+        let _lock = SIGNAL_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _guard = SignalGuard::install(libc::SIGUSR2);
+        let (mine, _theirs) = UnixStream::pair().expect("a socket pair opens");
+        let size: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                mine.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "the small send buffer is set");
+        mine.set_nonblocking(true)
+            .expect("the pair is non-blocking");
+        let chunk = [0u8; 16 * 1024];
+        loop {
+            match (&mine).write(&chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling the socket failed: {error}"),
+            }
+        }
+        let tid = thread_id();
+        let interrupter = thread::spawn(move || {
+            wait_until_polling(tid);
+            interrupt_thread(tid, libc::SIGUSR2);
+        });
+        let outcome = wait_connected(OwnedFd::from(mine), TIMEOUT);
+        interrupter.join().expect("the interrupter finishes");
+        assert!(
+            outcome
+                .expect("an interrupted wait is not an error")
+                .is_none(),
+            "an interrupted poll asks the caller for a retry"
+        );
+        assert!(SIGNAL_COUNT.load(Ordering::SeqCst) >= 1);
+
+        let (ready, _peer) = UnixStream::pair().expect("a second pair opens");
+        ready
+            .set_nonblocking(true)
+            .expect("the second pair is non-blocking");
+        let stream = wait_connected(OwnedFd::from(ready), TIMEOUT)
+            .expect("a fresh wait is not an error")
+            .expect("the writable socket connects");
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "the stream descriptor is readable");
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "the wait keeps non-blocking mode for transport to restore"
+        );
+    }
+
     /// Fills the listener's accept queue by holding every connection that
     /// the kernel accepts; the first refused attempt means it is full.
     /// The cap covers any listen backlog up to `net.core.somaxconn`.
@@ -2037,6 +2660,76 @@ mod tests {
             }
         }
         panic!("the backlog never filled with {} streams held", held.len());
+    }
+
+    fn quiet_client() -> (Client, thread::JoinHandle<()>) {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer(theirs, |reader| {
+            let mut rest = String::new();
+            reader
+                .read_to_string(&mut rest)
+                .expect("the socket ends when the client drops");
+            assert!(
+                rest.is_empty(),
+                "a refused frame reached the daemon: {rest}"
+            );
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        (client, handle)
+    }
+
+    fn non_utf8_events() -> Request {
+        Request::Events {
+            cwd: Some(PathBuf::from(OsString::from_vec(b"/ws/\xff".to_vec()))),
+            workspace: None,
+            from: 0,
+            to: None,
+            source: None,
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+            limit: 0,
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_events_cwd_is_refused_before_any_write() {
+        let (client, handle) = quiet_client();
+        let Err(Failure::Io(error)) = client.request_with_progress(non_utf8_events(), true) else {
+            panic!("the non-UTF-8 cwd is refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        drop(client);
+        handle.join().unwrap();
+
+        let (client, handle) = quiet_client();
+        let Err(CallError::Io(error)) = client.call(non_utf8_events(), TIMEOUT) else {
+            panic!("the non-UTF-8 cwd is refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        drop(client);
+        handle.join().unwrap();
+
+        let (client, handle) = quiet_client();
+        let Err(CallError::Io(error)) =
+            client.call_bounded(non_utf8_events(), Instant::now() + TIMEOUT)
+        else {
+            panic!("the non-UTF-8 cwd is refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn connect_addr_rejects_an_embedded_nul() {
+        let Err(error) = connect_addr(Path::new("/tmp/daemon\0.sock")) else {
+            panic!("a path with an embedded NUL is rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     }
 
     #[test]
@@ -2159,31 +2852,99 @@ mod tests {
     #[test]
     fn dropping_client_wakes_blocked_demux_promptly() {
         let (a, mut b) = UnixStream::pair().expect("pair");
-        let handshake = thread::spawn(move || {
+        let peer = thread::spawn(move || {
             let mut reader = FrameReader::new(&b).unwrap();
             let _ = reader.read_frame().unwrap();
             let _ = ipc::write_frame(
                 &b,
                 &ipc::hello_reply(ipc::REVISION, true, true, true, true, true),
             );
-            // Keep peer open and silent while client drops.
-            let mut buf = [0u8; 16];
-            let _ = b.read(&mut buf);
+            // Keep the peer open and silent while the client drops.
+            let mut buf = [0u8; 64];
+            while let Ok(read) = b.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+            }
         });
-        let client = Client::from_stream(a, Duration::from_secs(5)).expect("connected");
-        let inner = Arc::clone(&client.inner);
+        let mut client = Client::from_stream(a, TIMEOUT).expect("connected");
+        let demux = client.demux.take().expect("the demux handle");
+        let op = client
+            .request(status_request())
+            .expect("the request writes");
         let started = Instant::now();
         drop(client);
+        let Err(failure) = op.next(Duration::from_millis(100)) else {
+            panic!("the pending operation must close with the client");
+        };
+        assert!(matches!(&failure, Failure::Closed), "{failure:?}");
         let deadline = started + Duration::from_millis(100);
-        while !inner.dead.load(Ordering::Acquire) && Instant::now() < deadline {
+        while !demux.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(
-            inner.dead.load(Ordering::Acquire),
+            demux.is_finished(),
             "client drop must wake demux immediately"
         );
         assert!(started.elapsed() < Duration::from_millis(100));
-        handshake.join().unwrap();
+        demux.join().unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_repeated_key_result_closes_the_connection() {
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let peer = peer(theirs, |reader| {
+            let id = read_request(reader);
+            writeln!(
+                reader.get_mut(),
+                "{{\"id\":{id},\"ok\":{{\"a\":1,\"a\":2}}}}"
+            )
+            .unwrap();
+            let mut line = String::new();
+            assert_eq!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "the socket closes after the repeated-key result"
+            );
+        });
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let op = client
+            .request(status_request())
+            .expect("the status request is admitted");
+        assert!(
+            matches!(op.next(TIMEOUT), Err(Failure::Closed)),
+            "the repeated-key result must not deliver an ambiguous frame"
+        );
+        assert!(!client.is_alive());
+        drop(client);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_client_closes_pending_operation_with_poisoned_op_map() {
+        let (mine, theirs) = UnixStream::pair().expect("pair");
+        let peer = peer(theirs, |reader| {
+            let _ = read_request(reader);
+            let mut line = String::new();
+            assert_eq!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "the socket closes on client drop"
+            );
+        });
+        let client = Client::from_stream(mine, TIMEOUT).expect("connected");
+        let op = client
+            .request(status_request())
+            .expect("the request writes");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = client.inner.ops.lock().expect("operation map");
+            panic!("poison the operation map");
+        }));
+        assert!(poisoned.is_err(), "the operation map is poisoned");
+        drop(client);
+        assert!(matches!(op.next(TIMEOUT), Err(Failure::Closed)));
+        peer.join().unwrap();
     }
 
     #[test]
@@ -2241,6 +3002,92 @@ mod tests {
     }
 
     #[test]
+    fn worker_control_requests_refuse_on_a_legacy_hello_and_write_no_frames() {
+        let worker_requests = || {
+            [
+                Request::Interrupt {
+                    cwd: Some("/ws".to_owned()),
+                    worker: 7,
+                },
+                Request::Kill {
+                    cwd: None,
+                    worker: 7,
+                },
+                Request::Message {
+                    cwd: Some("/ws".to_owned()),
+                    worker: 7,
+                    prompt: "hi".to_owned(),
+                },
+            ]
+        };
+        for hello in [
+            plain_hello(),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"workerControl\":\"true\"}}}}\n",
+                ipc::REVISION
+            ),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"workerControl\":1}}}}\n",
+                ipc::REVISION
+            ),
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"workerControl\":false}}}}\n",
+                ipc::REVISION
+            ),
+        ] {
+            let (mine, handle) = silent_peer(hello);
+            let client = Client::from_stream(mine, TIMEOUT).unwrap();
+            assert!(!client.worker_control());
+            for request in worker_requests() {
+                let Err(Failure::Io(error)) = client.request(request) else {
+                    panic!("a worker control request is refused");
+                };
+                assert_eq!(capability(&error), UnsupportedCapability::WorkerControl);
+            }
+            for request in worker_requests() {
+                let Err(CallError::Io(error)) = client.call(request, TIMEOUT) else {
+                    panic!("a worker control call is refused");
+                };
+                assert_eq!(capability(&error), UnsupportedCapability::WorkerControl);
+            }
+            for request in worker_requests() {
+                let Err(CallError::Io(error)) =
+                    client.call_bounded(request, Instant::now() + TIMEOUT)
+                else {
+                    panic!("a worker control bounded call is refused");
+                };
+                assert_eq!(capability(&error), UnsupportedCapability::WorkerControl);
+            }
+            drop(client);
+            handle.join().unwrap();
+        }
+
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let handle = peer_hello(
+            theirs,
+            format!(
+                "{{\"ok\":{{\"revision\":{},\"build\":\"test\",\"workerControl\":true}}}}\n",
+                ipc::REVISION
+            ),
+            |reader| {
+                let request = next_request(reader);
+                assert_eq!(request["op"], "interrupt", "{request}");
+                assert_eq!(request["worker"], 7, "{request}");
+            },
+        );
+        let client = Client::from_stream(mine, TIMEOUT).unwrap();
+        let op = client
+            .request(Request::Interrupt {
+                cwd: Some("/ws".to_owned()),
+                worker: 7,
+            })
+            .expect("worker control is advertised");
+        drop(op);
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn peer_messaging_requires_exact_boolean_true_and_refuses_without_writing() {
         for (reply, expected) in [
             (
@@ -2289,14 +3136,16 @@ mod tests {
             let client = Client::from_stream(a, Duration::from_secs(5)).expect("connected");
             assert_eq!(client.peer_messaging(), expected);
             if !expected {
-                assert!(matches!(
-                    client.peers(Some("/w"), Duration::from_secs(1)),
-                    Err(CallError::Io(ref e)) if e.kind() == io::ErrorKind::Unsupported
-                ));
-                assert!(matches!(
-                    client.peer_send(Some("/w"), "p-1", "hi", None),
-                    Err(Failure::Io(ref e)) if e.kind() == io::ErrorKind::Unsupported
-                ));
+                let Err(CallError::Io(error)) = client.peers(Some("/w"), Duration::from_secs(1))
+                else {
+                    panic!("the peer listing is refused");
+                };
+                assert_eq!(capability(&error), UnsupportedCapability::PeerMessaging);
+                let Err(Failure::Io(error)) = client.peer_send(Some("/w"), "p-1", "hi", None)
+                else {
+                    panic!("the peer message is refused");
+                };
+                assert_eq!(capability(&error), UnsupportedCapability::PeerMessaging);
             }
             drop(client);
             let received = peer.join().unwrap();
@@ -2384,10 +3233,10 @@ mod tests {
             if expected {
                 assert_eq!(result.expect("reply")["peers"], serde_json::json!([]));
             } else {
-                assert!(matches!(
-                    &result,
-                    Err(CallError::Io(e)) if e.kind() == io::ErrorKind::Unsupported
-                ));
+                let Err(CallError::Io(error)) = &result else {
+                    panic!("the fleet peer listing is refused");
+                };
+                assert_eq!(capability(error), UnsupportedCapability::FleetMesh);
             }
             drop(client);
             peer.join().unwrap();

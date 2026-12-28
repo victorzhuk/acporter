@@ -553,7 +553,10 @@ fn status_omits_handles_and_prompts() {
         "end_turn"
     );
 
-    for (handled, request) in [(false, status(ws.path())), (true, status_of(ws.path(), &handle))] {
+    for (handled, request) in [
+        (false, status(ws.path())),
+        (true, status_of(ws.path(), &handle)),
+    ] {
         let reply = ok_of(daemon.client().call(request, CALL));
         assert_eq!(
             reply["sessions"].as_array().map(|sessions| sessions.len()),
@@ -2437,7 +2440,7 @@ fn a_catalog_above_the_frame_budget_refuses_startup() {
         extra.push_str(&format!("[sources.pad-{bind}]\ncommand = \"true\"\n\n"));
     }
     let value = "\"".repeat(256);
-    for agent in 0..64 {
+    for agent in 0..48 {
         extra.push_str(&format!(
             "[[agent]]\nname = \"agent-{agent:02}\"\ndescription = \"Fills the frame\"\n"
         ));
@@ -2883,6 +2886,92 @@ fn handshake_precedes_dispatch_and_reports_the_build() {
 
 #[ignore]
 #[test]
+fn shutdown_drops_incomplete_handshakes_and_removes_the_socket() {
+    let mut daemon = Daemon::start(&[], &[], &[]);
+
+    // Fill every connection slot with pending handshakes: half idle, half
+    // holding a hello without its newline.
+    let began = Instant::now();
+    let mut peers = Vec::with_capacity(64);
+    for index in 0..64 {
+        let mut peer = Client::raw(&daemon.socket).expect("the socket accepts a client");
+        if index % 2 == 1 {
+            peer.send_raw(hello().to_string().as_bytes());
+        }
+        peers.push(peer);
+    }
+
+    // While the first wave holds the slots, an extra peer is refused without
+    // correlation instead of waiting for a handshake.
+    let mut extra = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    let refused = frame_of(&mut extra, CALL);
+    assert_eq!(refused["id"], Value::Null);
+    assert_eq!(refused["error"]["code"], "busy");
+    assert_eq!(refused["error"]["message"], "connection limit reached");
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the busy limit response waited for a slot to release: {:?}",
+        began.elapsed()
+    );
+
+    // Every pending handshake expires once, reports the timeout, and closes
+    // within one common deadline; the first expiry must wait for the deadline.
+    let end = began + Duration::from_secs(10);
+    let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut).to_string();
+    for (index, peer) in peers.iter_mut().enumerate() {
+        let now = Instant::now();
+        assert!(
+            now < end,
+            "peer {index} outlived the common handshake deadline"
+        );
+        let refusal = frame_of(peer, end - now);
+        if index == 0 {
+            assert!(
+                began.elapsed() >= Duration::from_secs(4),
+                "the first handshake expired immediately: {:?}",
+                began.elapsed()
+            );
+        }
+        assert_eq!(refusal["id"], Value::Null);
+        assert_eq!(refusal["error"]["code"], "invalid_request");
+        assert_eq!(refusal["error"]["message"], timed_out);
+        assert_connection_closed(peer, "pending handshake");
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "pending handshakes outlived the common deadline: {:?}",
+        began.elapsed()
+    );
+
+    // Released slots serve a normal status again.
+    let mut healthy = daemon.client();
+    let listed = ok_of(healthy.call(status(Path::new("/tmp")), CALL));
+    assert_eq!(
+        listed["sessions"].as_array().map(|sessions| sessions.len()),
+        Some(0)
+    );
+
+    // Another incomplete hello and the healthy client stay open through the
+    // signal; shutdown must close them and remove the socket.
+    let mut incomplete = Client::raw(&daemon.socket).expect("the socket accepts a client");
+    incomplete.send_raw(hello().to_string().as_bytes());
+    let start = Instant::now();
+    let exit = daemon.terminate().expect("the foreground daemon exits");
+    assert!(exit.success(), "{exit}: {}", daemon.log());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "shutdown exceeded 5s with open handshakes: {:?}",
+        start.elapsed()
+    );
+    assert!(!daemon.socket.exists());
+    drop(incomplete);
+    drop(healthy);
+    drop(peers);
+    drop(extra);
+}
+
+#[ignore]
+#[test]
 fn operations_are_correlated_per_connection() {
     let ws = private_dir();
     let daemon = Daemon::start(&[], &[], &[]);
@@ -3319,7 +3408,10 @@ fn turn_telemetry_reaches_ipc_spawn_send_and_handled_status() {
             "usage"
         ]
     );
-    assert!(cold["spawnMs"].is_u64(), "a cold turn reports the spawn: {cold}");
+    assert!(
+        cold["spawnMs"].is_u64(),
+        "a cold turn reports the spawn: {cold}"
+    );
     assert!(cold["firstUpdateMs"].is_u64(), "{cold}");
     assert!(
         cold["turnMs"].as_u64().expect("the turn length")
@@ -3340,12 +3432,19 @@ fn turn_telemetry_reaches_ipc_spawn_send_and_handled_status() {
     let sent = ok_of(client.call(send(ws.path(), &handle, "usage"), CALL));
     assert_eq!(keys(&sent), ["stopReason", "answer", "turnTelemetry"]);
     let warm = &sent["turnTelemetry"];
-    assert_eq!(warm["spawnMs"], Value::Null, "a warm turn names no spawn: {warm}");
+    assert_eq!(
+        warm["spawnMs"],
+        Value::Null,
+        "a warm turn names no spawn: {warm}"
+    );
     assert_eq!(warm["usageSource"], json!("acp_context"));
     assert_eq!(warm["usage"], cold["usage"]);
 
     let listed = ok_of(client.call(status_of(ws.path(), &handle), CALL));
-    assert_eq!(listed["sessions"][0]["turnTelemetry"], sent["turnTelemetry"]);
+    assert_eq!(
+        listed["sessions"][0]["turnTelemetry"],
+        sent["turnTelemetry"]
+    );
 
     let unfiltered = ok_of(client.call(status(ws.path()), CALL));
     assert!(
@@ -3353,7 +3452,10 @@ fn turn_telemetry_reaches_ipc_spawn_send_and_handled_status() {
         "a list row stays bare: {unfiltered}"
     );
 
-    assert_eq!(ok_of(client.call(close(ws.path(), &handle), CALL)), json!({}));
+    assert_eq!(
+        ok_of(client.call(close(ws.path(), &handle), CALL)),
+        json!({})
+    );
 }
 
 #[ignore]
@@ -3417,7 +3519,10 @@ fn binding_keys_reach_the_catalog_and_never_the_values() {
         );
         let printed = String::from_utf8_lossy(&output.stdout);
         for value in ["zeta-value", "alpha-value", "one-value"] {
-            assert!(!printed.contains(value), "{value} reached the cli: {printed}");
+            assert!(
+                !printed.contains(value),
+                "{value} reached the cli: {printed}"
+            );
         }
         let listed: Value = serde_json::from_str(printed.trim_end()).expect("one catalog line");
         for agent in listed["agents"].as_array().expect("agent rows") {
@@ -3454,7 +3559,12 @@ fn extra_ipc_spawn_fields_never_enter_the_plan() {
         "",
     );
     daemon.await_ready();
-    let mut client = daemon.client();
+    let mut client = Client::raw(&daemon.socket).expect("the socket accepts a probe");
+    client.send_raw(format!("{}\n", hello()).as_bytes());
+    let reply = client
+        .read_line(Duration::from_secs(5))
+        .expect("the hello reply arrives");
+    assert!(reply.contains("\"ok\""), "the hello failed: {reply}");
     let cwd = ws.path().to_string_lossy().into_owned();
     let frame = json!({
         "id": 7,
@@ -3464,36 +3574,33 @@ fn extra_ipc_spawn_fields_never_enter_the_plan() {
         "prompt": "binding",
         "env": {"ACP_PEER_LITERAL": "leaked-value"},
         "body": "/tmp/injected-body.md",
-    });
-    let spawned = ok_of(client.call(frame, CALL));
-    assert_eq!(spawned["stopReason"], "end_turn", "{spawned}");
-    let answer = spawned["answer"].as_str().expect("the answer");
-    assert!(
-        answer.starts_with("binding-probe: literal=unset token="),
-        "the worker saw no literal: {answer}"
+    })
+    .to_string();
+    client.send_raw(format!("{frame}\n").as_bytes());
+    let reply = client
+        .read_line(Duration::from_secs(5))
+        .expect("the refusal arrives");
+    let refusal: Value = serde_json::from_str(reply.trim()).expect("the refusal is JSON");
+    assert_eq!(refusal["error"]["code"], "invalid_request", "{refusal}");
+    assert_eq!(
+        refusal["error"]["message"], "a spawn request carries an unknown field",
+        "{refusal}"
     );
+    assert!(refusal["id"].is_null(), "{refusal}");
+    assert_connection_closed(&mut client, &frame);
 
-    let transcript = fs::read_to_string(&transcript).expect("the transcript exists");
-    let requests: Vec<Value> = transcript
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("a transcript line"))
-        .collect();
-    assert_eq!(requests[0]["method"], json!("initialize"));
-    let new_session = requests
-        .iter()
-        .find(|request| request["method"] == "session/new")
-        .expect("session/new");
     assert!(
-        new_session["params"].get("systemPrompt").is_none(),
-        "a stray body reached session/new: {new_session}"
+        !transcript.exists(),
+        "the refused spawn started a worker: {}",
+        transcript.display()
     );
+    assert_eq!(daemon.state_dirs(), Vec::<String>::new());
 
     let log = daemon.log();
     assert!(
         !log.contains("injected-body") && !log.contains("leaked-value"),
         "the extra fields reached the daemon log: {log}"
     );
-    ok_of(client.call(close(ws.path(), &handle_of(spawned)), CALL));
 }
 
 #[ignore]
@@ -3575,6 +3682,8 @@ fn catalog_frame_budget_counts_binding_keys() {
         json!({
             "agents": agents,
             "sources": ["agy", "droid", "dsh", "omp", "peer", "peer1", "peer2", "peer3", "peer4", "peer5", "peer6", "peer7"],
+            "mesh": true,
+            "meshScope": "workspace",
         })
     }
 
@@ -3662,7 +3771,13 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
             .is_some_and(|telemetry| telemetry["turnMs"].is_u64()),
         "the precondition turn carries telemetry: {spawned}"
     );
-    let leaked = ["turnTelemetry", "spawnMs", "firstUpdateMs", "usageSource", "contextUsed"];
+    let leaked = [
+        "turnTelemetry",
+        "spawnMs",
+        "firstUpdateMs",
+        "usageSource",
+        "contextUsed",
+    ];
     let absent = |value: &Value, surface: &str| {
         let text = serde_json::to_string(value).expect("the reply serializes");
         for key in leaked {
@@ -3670,25 +3785,35 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
         }
     };
 
-    absent(&ok_of(client.call(snapshot(Some(ws.path())), CALL)), "the workspace snapshot");
-    absent(&ok_of(client.call(snapshot(None), CALL)), "the daemon snapshot");
+    absent(
+        &ok_of(client.call(snapshot(Some(ws.path())), CALL)),
+        "the workspace snapshot",
+    );
+    absent(
+        &ok_of(client.call(snapshot(None), CALL)),
+        "the daemon snapshot",
+    );
 
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .expect("the clock is set")
         .as_millis() as u64;
-    absent(&ok_of(client.call(json!({"id": 0, "op": "history"}), CALL)), "the history page");
     absent(
-        &ok_of(
-            client.call(
-                json!({"id": 0, "op": "events", "from": now - 3_600_000, "to": now, "limit": 500}),
-                CALL,
-            ),
-        ),
+        &ok_of(client.call(json!({"id": 0, "op": "history"}), CALL)),
+        "the history page",
+    );
+    absent(
+        &ok_of(client.call(
+            json!({"id": 0, "op": "events", "from": now - 3_600_000, "to": now, "limit": 500}),
+            CALL,
+        )),
         "the journal page",
     );
 
-    for args in [vec!["--json", "telemetry"], vec!["--json", "history", "--all"]] {
+    for args in [
+        vec!["--json", "telemetry"],
+        vec!["--json", "history", "--all"],
+    ] {
         let output = daemon.command(&args).output().expect("the cli runs");
         assert_eq!(
             output.status.code(),
@@ -3745,7 +3870,11 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
                 assert!(!text.contains(key), "{key} rode a progress frame: {text}");
             }
             assert_eq!(
-                frame.as_object().expect("a frame object").keys().collect::<Vec<_>>(),
+                frame
+                    .as_object()
+                    .expect("a frame object")
+                    .keys()
+                    .collect::<Vec<_>>(),
                 ["id", "update"],
                 "a progress frame keeps its keys: {frame}"
             );
@@ -3761,10 +3890,7 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
             break;
         }
     }
-    assert!(
-        announced,
-        "the streamed spawn announced no early handle"
-    );
+    assert!(announced, "the streamed spawn announced no early handle");
     assert!(
         !updates.is_empty(),
         "the notify turn streamed no progress frames"
@@ -3783,10 +3909,15 @@ fn turn_telemetry_stays_off_snapshots_history_events_analyst_and_board() {
     );
     let rendered = screen.text();
     for key in leaked {
-        assert!(!rendered.contains(key), "{key} reached the board: {rendered}");
+        assert!(
+            !rendered.contains(key),
+            "{key} reached the board: {rendered}"
+        );
     }
     pty.send(b"q");
-    let status = pty.wait(Duration::from_secs(5)).expect("the board quits on q");
+    let status = pty
+        .wait(Duration::from_secs(5))
+        .expect("the board quits on q");
     assert_restored(&pty, status);
 
     assert_eq!(
@@ -3824,7 +3955,14 @@ fn a_restricted_fleet_catalog_lists_bindings_without_values() {
         rows.iter()
             .map(|row| row["name"].as_str().expect("the name"))
             .collect::<Vec<_>>(),
-        ["body-only", "both", "empty-env", "env-only", "neither", "split"],
+        [
+            "body-only",
+            "both",
+            "empty-env",
+            "env-only",
+            "neither",
+            "split"
+        ],
         "the fleet keeps its admitted agents in name order: {scoped}"
     );
     let binds = |name: &str| {
@@ -3861,12 +3999,23 @@ fn a_restricted_fleet_catalog_lists_bindings_without_values() {
     );
     assert_eq!(
         binds("split"),
-        vec![json!({"source": "peer", "set": set_row, "body": body.to_string_lossy(), "env": ["ACP_PROBE_THREE"]})],
+        vec![
+            json!({"source": "peer", "set": set_row, "body": body.to_string_lossy(), "env": ["ACP_PROBE_THREE"]})
+        ],
         "the binding outside the fleet sources is dropped without reordering"
     );
     let text = serde_json::to_string(&scoped).expect("the catalog serializes");
-    for value in ["zeta-value", "alpha-value", "one-value", "two-value", "three-value"] {
-        assert!(!text.contains(value), "{value} reached the scoped catalog: {text}");
+    for value in [
+        "zeta-value",
+        "alpha-value",
+        "one-value",
+        "two-value",
+        "three-value",
+    ] {
+        assert!(
+            !text.contains(value),
+            "{value} reached the scoped catalog: {text}"
+        );
     }
     assert!(
         !scoped["sources"]
@@ -3900,8 +4049,17 @@ fn a_restricted_fleet_catalog_lists_bindings_without_values() {
         String::from_utf8_lossy(&output.stderr)
     );
     let printed = String::from_utf8_lossy(&output.stdout);
-    for value in ["zeta-value", "alpha-value", "one-value", "two-value", "three-value"] {
-        assert!(!printed.contains(value), "{value} reached the cli: {printed}");
+    for value in [
+        "zeta-value",
+        "alpha-value",
+        "one-value",
+        "two-value",
+        "three-value",
+    ] {
+        assert!(
+            !printed.contains(value),
+            "{value} reached the cli: {printed}"
+        );
     }
     let listed: Value = serde_json::from_str(printed.trim_end()).expect("one catalog line");
     assert_eq!(
@@ -3910,7 +4068,10 @@ fn a_restricted_fleet_catalog_lists_bindings_without_values() {
         "the cli prints the configured body path"
     );
 
-    assert!(!body.exists(), "the body file must stay absent for this proof");
+    assert!(
+        !body.exists(),
+        "the body file must stay absent for this proof"
+    );
     let log = daemon.log();
     assert!(
         !log.contains("never-written.md"),
@@ -4055,7 +4216,10 @@ fn early_handle_arrives_first_and_a_claim_is_busy_until_cancel() {
     let ws = private_dir();
     let cwd = cwd_of(ws.path());
     let client = crate_client_of(&daemon);
-    assert!(client.early_handle(), "the daemon must advertise the handle");
+    assert!(
+        client.early_handle(),
+        "the daemon must advertise the handle"
+    );
 
     let op = spawn_op(&client, &cwd, "await-cancel");
     let (handle, _worker, source, agent, model) = expect_started(&op, CALL);
@@ -4069,6 +4233,11 @@ fn early_handle_arrives_first_and_a_claim_is_busy_until_cancel() {
     assert_eq!(row["model"], json!(model));
 
     let (code, message) = expect_fault(client.claim(&cwd, &handle));
+    assert_eq!(code, "busy");
+    assert_eq!(message, "the session is running a turn");
+
+    let fresh = crate_client_of(&daemon);
+    let (code, message) = expect_fault(fresh.claim(&cwd, &handle));
     assert_eq!(code, "busy");
     assert_eq!(message, "the session is running a turn");
 
@@ -4092,7 +4261,10 @@ fn early_handle_matches_the_spawn_reply_and_claims_after_it() {
     assert_eq!(reply["handle"], json!(handle));
     assert_eq!(reply["stopReason"], "end_turn");
 
-    assert_eq!(client.claim(&cwd, &handle).expect("the claim succeeds"), json!({}));
+    assert_eq!(
+        client.claim(&cwd, &handle).expect("the claim succeeds"),
+        json!({})
+    );
 
     let sent = client
         .call(
@@ -4180,32 +4352,38 @@ fn early_handle_guards_the_unregistered_window_and_the_second_claim() {
     let ws = private_dir();
     let cwd = cwd_of(ws.path());
     let client = crate_client_of(&daemon);
-    assert!(client.early_handle(), "the daemon must advertise the handle");
+    assert!(
+        client.early_handle(),
+        "the daemon must advertise the handle"
+    );
 
     let op = spawn_op(&client, &cwd, "await-cancel");
     let (handle, worker, ..) = expect_started(&op, CALL);
+    let peer = crate_client_of(&daemon);
 
     // The spawn still runs and the registry holds no entry: a send and a
     // close of the announced handle would adopt nothing, so they stay busy
-    // instead of racing the reaper. The prompt never finishes alone, so
-    // the window is deterministic.
-    let (send_code, _) = expect_fault(client.call(
-        Request::Send {
-            cwd: cwd.clone(),
-            handle: handle.clone(),
-            prompt: "echo".to_owned(),
-        },
-        CALL,
-    ));
-    assert_eq!(send_code, "busy");
-    let (close_code, _) = expect_fault(client.call(
-        Request::Close {
-            cwd: cwd.clone(),
-            handle: handle.clone(),
-        },
-        CALL,
-    ));
-    assert_eq!(close_code, "busy");
+    // instead of racing the reaper on either connection. The prompt never
+    // finishes alone, so the window is deterministic.
+    for probe in [&client, &peer] {
+        let (send_code, _) = expect_fault(probe.call(
+            Request::Send {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+                prompt: "echo".to_owned(),
+            },
+            CALL,
+        ));
+        assert_eq!(send_code, "busy");
+        let (close_code, _) = expect_fault(probe.call(
+            Request::Close {
+                cwd: cwd.clone(),
+                handle: handle.clone(),
+            },
+            CALL,
+        ));
+        assert_eq!(close_code, "busy");
+    }
     let (message_code, _) = expect_fault(client.call(
         Request::Message {
             cwd: Some(cwd.clone()),
@@ -4244,12 +4422,28 @@ fn early_handle_guards_the_unregistered_window_and_the_second_claim() {
         .expect("the send works after the claim");
     assert_eq!(sent["stopReason"], "end_turn");
 
-    // A second claim of the live handle probes status instead of
-    // answering busy again.
+    // Keep a later turn busy until both repeated claims finish.
+    let op = client
+        .request(Request::Send {
+            cwd: cwd.clone(),
+            handle: handle.clone(),
+            prompt: "await-cancel".to_owned(),
+        })
+        .expect("the daemon accepts the send");
+    wait_turn_busy(&client, &cwd, &handle);
     assert_eq!(
-        client.claim(&cwd, &handle).expect("the second claim succeeds"),
+        client
+            .claim(&cwd, &handle)
+            .expect("the same connection can claim twice"),
         json!({})
     );
+    assert_eq!(
+        peer.claim(&cwd, &handle).expect("the peer claim succeeds"),
+        json!({})
+    );
+    assert!(op.cancel().is_ok(), "the daemon accepts the cancel");
+    let reply = ok_reply_of(expect_terminal(&op, CALL));
+    assert_eq!(reply["stopReason"], "cancelled");
 
     client
         .call(
@@ -4274,8 +4468,14 @@ fn early_handle_round_trips_every_operation_through_the_crate() {
     let catalog = client
         .call(Request::Agents { fleet: None }, CALL)
         .expect("the catalog answers");
-    assert!(catalog["agents"].is_array(), "the catalog lists agents: {catalog}");
-    assert!(catalog["sources"].is_array(), "the catalog lists sources: {catalog}");
+    assert!(
+        catalog["agents"].is_array(),
+        "the catalog lists agents: {catalog}"
+    );
+    assert!(
+        catalog["sources"].is_array(),
+        "the catalog lists sources: {catalog}"
+    );
 
     // Spawn A: the full lifecycle of an announced session.
     let op_a = spawn_op(&client, &cwd, "slow 300");
@@ -4379,7 +4579,13 @@ fn early_handle_round_trips_every_operation_through_the_crate() {
     wait_turn_busy(&client, &cwd, &handle_a);
     assert_eq!(
         client
-            .call(Request::Interrupt { cwd: None, worker: worker_a }, CALL)
+            .call(
+                Request::Interrupt {
+                    cwd: None,
+                    worker: worker_a
+                },
+                CALL
+            )
             .expect("the interrupt succeeds"),
         json!({})
     );
@@ -4407,7 +4613,13 @@ fn early_handle_round_trips_every_operation_through_the_crate() {
     let op_b = spawn_op(&client, &cwd, "await-cancel");
     let (handle_b, worker_b, ..) = expect_started(&op_b, TURN);
     client
-        .call(Request::Kill { cwd: None, worker: worker_b }, CALL)
+        .call(
+            Request::Kill {
+                cwd: None,
+                worker: worker_b,
+            },
+            CALL,
+        )
         .expect("the kill succeeds");
     assert_eq!(fault_code_of(expect_terminal(&op_b, CALL)), "cancelled");
     assert_eq!(refused_status(&client, &cwd, &handle_b), "unknown_handle");
@@ -4641,7 +4853,10 @@ fn workspace_and_prompt_limits_enforce_without_fallback() {
         .current_dir(ws2.path())
         .output()
         .expect("cli spawn runs");
-    assert!(!cli_out.status.success(), "cli spawn must reject oversize prompt");
+    assert!(
+        !cli_out.status.success(),
+        "cli spawn must reject oversize prompt"
+    );
     let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
     assert!(
         cli_stderr.contains("prompt") || cli_stderr.contains("limit"),
@@ -4717,7 +4932,11 @@ fn workspace_and_prompt_limits_enforce_without_fallback() {
     fs::create_dir_all(&drop_dir).unwrap();
     chmod(&drop_dir, 0o700);
     let cap_path = drop_dir.join("20-cap.toml");
-    fs::write(&cap_path, "[limits]\nmax_per_workspace = 1\nmax_prompt_bytes = 6\n").unwrap();
+    fs::write(
+        &cap_path,
+        "[limits]\nmax_per_workspace = 1\nmax_prompt_bytes = 6\n",
+    )
+    .unwrap();
     chmod(&cap_path, 0o600);
     client.call(Request::Reload, CALL).expect("reload succeeds");
 
@@ -4811,7 +5030,10 @@ fn progress_opt_out_and_off_sweeper_reap_keep_daemon_responsive() {
         }
     };
     let total_ms = t0.elapsed().as_millis();
-    assert_eq!(opt_out_updates, 0, "progress=false must emit 0 update frames");
+    assert_eq!(
+        opt_out_updates, 0,
+        "progress=false must emit 0 update frames"
+    );
 
     let op_on = client
         .request_with_progress(
@@ -4887,13 +5109,7 @@ fn progress_opt_out_and_off_sweeper_reap_keep_daemon_responsive() {
     });
     let probe_start = Instant::now();
     client
-        .call(
-            Request::Status {
-                cwd,
-                handle: None,
-            },
-            CALL,
-        )
+        .call(Request::Status { cwd, handle: None }, CALL)
         .expect("status stays responsive");
     client
         .call(Request::Snapshot { cwd: None }, CALL)
@@ -4962,6 +5178,28 @@ fn reload_overlapping_active_work_applies_limits_and_identity_together() {
     )
     .unwrap();
     chmod(&drop_path, 0o600);
+
+    let probe = std::os::unix::net::UnixStream::connect(&daemon.socket)
+        .expect("the socket accepts a reload probe");
+    let cred = session::peer::credentials(&probe).expect("the daemon peer credentials");
+    assert!(cred.pid > 0, "the daemon pid is positive: {}", cred.pid);
+    assert_eq!(
+        unsafe { libc::kill(cred.pid, libc::SIGHUP) },
+        0,
+        "SIGHUP reaches the daemon"
+    );
+    drop(probe);
+
+    let mut signalled = Value::Null;
+    assert!(
+        wait_until(CALL, || {
+            signalled = reload_client
+                .call(Request::Snapshot { cwd: None }, CALL)
+                .expect("snapshot during the SIGHUP reload");
+            signalled["limits"]["maxSessions"] == json!(7)
+        }),
+        "the SIGHUP reload applies max_sessions: {signalled}"
+    );
 
     let reloaded = reload_client
         .call(Request::Reload, CALL)

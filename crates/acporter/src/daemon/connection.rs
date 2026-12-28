@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,19 @@ use super::{Shared, lock};
 const MAX_IN_FLIGHT: usize = 64;
 /// Trailing coalesce window for rapid `Update::Thought` bursts.
 const THOUGHT_COALESCE: Duration = Duration::from_millis(150);
+/// Retry delay for a due thought flush while the connection writer is busy.
+const THOUGHT_RETRY: Duration = Duration::from_millis(20);
+/// Absolute deadline of the initial hello frame.
+const HELLO_DEADLINE: Duration = Duration::from_secs(5);
+/// Short absolute cutoff for `EINTR` retries on the nonblocking timer path.
+const NONBLOCKING_EINTR_CUTOFF: Duration = Duration::from_millis(50);
+
+/// Whether one frame write waits for socket space or severs on backpressure.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Blocking,
+    Nonblocking,
+}
 
 /// The telemetry class of one frame: which scope and operation its
 /// lengths count.
@@ -58,7 +72,7 @@ pub(super) struct Connection {
     /// accept time for the board's grouping; `None` is unattributed.
     controller: Option<String>,
     caller_pid: Option<libc::pid_t>,
-    ops: Mutex<HashMap<u64, Arc<Op>>>,
+    ops: Arc<Mutex<HashMap<u64, Arc<Op>>>>,
     _guard: Guard,
 }
 
@@ -67,6 +81,32 @@ struct Guard(Arc<AtomicUsize>);
 impl Drop for Guard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Removes one reserved operation id when its worker ends, unwinds, or
+/// fails to spawn.
+struct OpRegistration {
+    ops: Arc<Mutex<HashMap<u64, Arc<Op>>>>,
+    id: u64,
+}
+
+impl Drop for OpRegistration {
+    fn drop(&mut self) {
+        lock(&self.ops).remove(&self.id);
+    }
+}
+
+/// Ends one observation subscription when its worker ends, unwinds, or
+/// fails to spawn.
+struct SubscriberGuard {
+    collector: Arc<Collector>,
+    id: u64,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.collector.unsubscribe(self.id);
     }
 }
 
@@ -105,16 +145,16 @@ struct FlusherState {
 }
 
 /// Single daemon-wide timer thread that flushes trailing buffered `Thought`
-/// chunks once their coalesce window elapses. Lock order is always
-/// `ThoughtSlot::buf` -> `Op::labels` -> `Connection::writer`;
-/// `ThoughtFlusher::state` is a leaf lock.
+/// chunks once their coalesce window elapses. A thought flush acquires
+/// `Connection::writer` before `ThoughtSlot::buf` and releases the slot
+/// before any socket I/O; `ThoughtFlusher::state` is a leaf lock.
 pub(super) struct ThoughtFlusher {
     state: Arc<(Mutex<FlusherState>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ThoughtFlusher {
-    pub(super) fn start() -> Self {
+    pub(super) fn start() -> io::Result<Self> {
         let state = Arc::new((
             Mutex::new(FlusherState {
                 stopping: false,
@@ -126,12 +166,11 @@ impl ThoughtFlusher {
         let shared = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name("thought-flusher".to_owned())
-            .spawn(move || Self::run(&shared))
-            .expect("spawn thought flusher");
-        Self {
+            .spawn(move || Self::run(&shared))?;
+        Ok(Self {
             state,
             worker: Mutex::new(Some(handle)),
-        }
+        })
     }
 
     fn schedule(&self, deadline: Instant, job: FlusherJob) {
@@ -205,15 +244,122 @@ pub(super) fn route_update(
     }
 }
 
-fn emit_thought_chunk(connection: &Connection, op: &Op, id: u64, text: &str) {
-    if let Some(frame) = ipc::update(
+fn thought_frame(id: u64, text: &str) -> Option<String> {
+    ipc::update(
         id,
         &Update::Thought {
             text: text.to_owned(),
         },
-    ) {
-        let _ = connection.write(&frame, op.class());
+    )
+}
+
+fn emit_thought_chunk(
+    connection: &Connection,
+    op: &Op,
+    id: u64,
+    writer: &mut UnixStream,
+    text: &str,
+    mode: WriteMode,
+) -> io::Result<()> {
+    let Some(frame) = thought_frame(id, text) else {
+        return Ok(());
+    };
+    connection.write_locked(writer, &frame, op.class(), mode)
+}
+
+fn schedule_thought_timer(
+    connection: &Arc<Connection>,
+    op: &Arc<Op>,
+    id: u64,
+    token: Instant,
+    at: Instant,
+) {
+    let conn_weak = Arc::downgrade(connection);
+    let op_weak = Arc::downgrade(op);
+    connection.shared.thought_flusher.schedule(
+        at,
+        Box::new(move || {
+            let (Some(connection), Some(op)) = (conn_weak.upgrade(), op_weak.upgrade()) else {
+                return;
+            };
+            flush_thought_timer(&connection, &op, id, token);
+        }),
+    );
+}
+
+fn flush_thought_timer(connection: &Arc<Connection>, op: &Arc<Op>, id: u64, token: Instant) {
+    if connection.dead.load(Ordering::Acquire) {
+        return;
     }
+    let now = Instant::now();
+    let retry_at = flush_thought_due_locked(
+        &op.thought,
+        &connection.writer,
+        token,
+        now,
+        |writer, text| {
+            let _ = emit_thought_chunk(connection, op, id, writer, text, WriteMode::Nonblocking);
+        },
+    );
+    if let Some(retry_at) = retry_at
+        && !connection.dead.load(Ordering::Acquire)
+    {
+        schedule_thought_timer(connection, op, id, token, retry_at);
+    }
+}
+
+/// Flushes a thought due for `token` under a nonblocking writer attempt. A
+/// busy writer leaves the slot untouched and returns the bounded retry
+/// deadline; a stale token matches nothing and schedules no retry.
+fn flush_thought_due_locked<W>(
+    thought: &ThoughtSlot,
+    writer: &Mutex<W>,
+    token: Instant,
+    now: Instant,
+    mut emit: impl FnMut(&mut W, &str),
+) -> Option<Instant> {
+    let mut writer = match writer.try_lock() {
+        Ok(writer) => writer,
+        Err(TryLockError::WouldBlock) => {
+            return thought_due(thought, token, now).then_some(now + THOUGHT_RETRY);
+        }
+        Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+    };
+    if let Some(pending) = take_thought_if_due(thought, Some(token), now) {
+        emit(&mut writer, &pending);
+    }
+    None
+}
+
+fn thought_due(thought: &ThoughtSlot, token: Instant, now: Instant) -> bool {
+    let slot = lock(&thought.buf);
+    thought_buf_due(&slot, Some(token), now)
+}
+
+fn thought_buf_due(slot: &ThoughtBuf, token: Option<Instant>, now: Instant) -> bool {
+    let Some(deadline) = slot.deadline else {
+        return false;
+    };
+    if !slot.live || slot.buf.is_empty() || now < deadline {
+        return false;
+    }
+    token.is_none_or(|token| token == deadline)
+}
+
+fn take_thought_if_due(
+    thought: &ThoughtSlot,
+    token: Option<Instant>,
+    now: Instant,
+) -> Option<String> {
+    let mut slot = lock(&thought.buf);
+    if !thought_buf_due(&slot, token, now) {
+        return None;
+    }
+    let pending = std::mem::take(&mut slot.buf);
+    slot.buf_chars = 0;
+    slot.deadline = None;
+    slot.last_emit = Some(now);
+    Some(pending)
 }
 
 pub(super) fn push_thought(
@@ -223,116 +369,127 @@ pub(super) fn push_thought(
     raw: &str,
     now: Instant,
 ) {
-    let conn_weak = Arc::downgrade(connection);
-    let op_weak = Arc::downgrade(op);
-    push_thought_with(
-        &connection.shared.thought_flusher,
-        &op.thought,
-        raw,
-        now,
-        |text| emit_thought_chunk(connection, op, id, text),
-        move || {
-            let (Some(connection), Some(op)) = (conn_weak.upgrade(), op_weak.upgrade()) else {
-                return;
-            };
-            flush_thought_if_due_with(&op.thought, Instant::now(), |text| {
-                emit_thought_chunk(&connection, &op, id, text);
-            });
-        },
-    );
+    let mut writer = lock(&connection.writer);
+    let schedule_at = push_thought_snapshot(&op.thought, raw, now, |text| {
+        let _ = emit_thought_chunk(connection, op, id, &mut writer, text, WriteMode::Blocking);
+    });
+    drop(writer);
+    if let Some(deadline) = schedule_at {
+        schedule_thought_timer(connection, op, id, deadline, deadline);
+    }
 }
 
-fn push_thought_with(
-    flusher: &ThoughtFlusher,
+fn push_thought_snapshot(
     thought: &ThoughtSlot,
     raw: &str,
     now: Instant,
     mut emit: impl FnMut(&str),
-    on_due: impl FnOnce() + Send + 'static,
-) {
+) -> Option<Instant> {
     let chunk: &str = match raw.char_indices().nth(ipc::UPDATE_TEXT_CUT) {
         Some((byte, _)) => &raw[..byte],
         None => raw,
     };
     if chunk.is_empty() {
-        return;
+        return None;
     }
     let chunk_chars = chunk.chars().count();
+    let mut direct = None;
+    let mut first = None;
+    let mut second = None;
     let mut schedule_at = None;
     {
         let mut slot = lock(&thought.buf);
         if !slot.live {
-            return;
+            return None;
         }
         let idle = slot
             .last_emit
             .is_none_or(|last| now.saturating_duration_since(last) >= THOUGHT_COALESCE);
         if slot.buf.is_empty() && idle {
-            emit(chunk);
+            direct = Some(chunk);
             slot.last_emit = Some(now);
             slot.deadline = None;
-            return;
-        }
-        if slot.buf_chars + chunk_chars > ipc::UPDATE_TEXT_CUT {
-            let pending = std::mem::take(&mut slot.buf);
-            slot.buf_chars = 0;
-            slot.deadline = None;
-            emit(&pending);
-            slot.last_emit = Some(now);
-        }
-        slot.buf.push_str(chunk);
-        slot.buf_chars += chunk_chars;
-        if slot.buf_chars == ipc::UPDATE_TEXT_CUT {
-            let pending = std::mem::take(&mut slot.buf);
-            slot.buf_chars = 0;
-            slot.deadline = None;
-            emit(&pending);
-            slot.last_emit = Some(now);
-        } else if slot.deadline.is_none() {
-            let deadline = now + THOUGHT_COALESCE;
-            slot.deadline = Some(deadline);
-            schedule_at = Some(deadline);
+        } else {
+            if slot.buf_chars + chunk_chars > ipc::UPDATE_TEXT_CUT {
+                first = Some(std::mem::take(&mut slot.buf));
+                slot.buf_chars = 0;
+                slot.deadline = None;
+                slot.last_emit = Some(now);
+            }
+            slot.buf.push_str(chunk);
+            slot.buf_chars += chunk_chars;
+            if slot.buf_chars == ipc::UPDATE_TEXT_CUT {
+                second = Some(std::mem::take(&mut slot.buf));
+                slot.buf_chars = 0;
+                slot.deadline = None;
+                slot.last_emit = Some(now);
+            } else if slot.deadline.is_none() {
+                let deadline = now + THOUGHT_COALESCE;
+                slot.deadline = Some(deadline);
+                schedule_at = Some(deadline);
+            }
         }
     }
-    if let Some(deadline) = schedule_at {
+    if let Some(text) = direct {
+        emit(text);
+    }
+    if let Some(text) = first {
+        emit(&text);
+    }
+    if let Some(text) = second {
+        emit(&text);
+    }
+    schedule_at
+}
+
+#[cfg(test)]
+fn push_thought_with(
+    flusher: &ThoughtFlusher,
+    thought: &ThoughtSlot,
+    raw: &str,
+    now: Instant,
+    emit: impl FnMut(&str),
+    on_due: impl FnOnce() + Send + 'static,
+) {
+    if let Some(deadline) = push_thought_snapshot(thought, raw, now, emit) {
         flusher.schedule(deadline, Box::new(on_due));
     }
 }
 
+#[cfg(test)]
 fn flush_thought_if_due_with(thought: &ThoughtSlot, now: Instant, mut emit: impl FnMut(&str)) {
-    let mut slot = lock(&thought.buf);
-    if !slot.live || slot.buf.is_empty() || slot.deadline.is_none_or(|deadline| now < deadline) {
-        return;
+    if let Some(pending) = take_thought_if_due(thought, None, now) {
+        emit(&pending);
     }
-    let pending = std::mem::take(&mut slot.buf);
-    slot.buf_chars = 0;
-    slot.deadline = None;
-    emit(&pending);
-    slot.last_emit = Some(now);
 }
 
 pub(super) fn flush_thought_now(connection: &Connection, op: &Op, id: u64, now: Instant) {
+    let mut writer = lock(&connection.writer);
     flush_thought_now_with(&op.thought, now, |text| {
-        emit_thought_chunk(connection, op, id, text);
+        let _ = emit_thought_chunk(connection, op, id, &mut writer, text, WriteMode::Blocking);
     });
 }
 
 fn flush_thought_now_with(thought: &ThoughtSlot, now: Instant, mut emit: impl FnMut(&str)) {
-    let mut slot = lock(&thought.buf);
-    if !slot.live || slot.buf.is_empty() {
+    let pending = {
+        let mut slot = lock(&thought.buf);
+        if !slot.live || slot.buf.is_empty() {
+            slot.deadline = None;
+            return;
+        }
+        let pending = std::mem::take(&mut slot.buf);
+        slot.buf_chars = 0;
         slot.deadline = None;
-        return;
-    }
-    let pending = std::mem::take(&mut slot.buf);
-    slot.buf_chars = 0;
-    slot.deadline = None;
+        slot.last_emit = Some(now);
+        pending
+    };
     emit(&pending);
-    slot.last_emit = Some(now);
 }
 
 fn finish_thought(connection: &Connection, op: &Op, id: u64, flush: bool, now: Instant) {
+    let mut writer = lock(&connection.writer);
     finish_thought_with(&op.thought, flush, now, |text| {
-        emit_thought_chunk(connection, op, id, text);
+        let _ = emit_thought_chunk(connection, op, id, &mut writer, text, WriteMode::Blocking);
     });
 }
 
@@ -342,27 +499,32 @@ fn finish_thought_with(
     now: Instant,
     mut emit: impl FnMut(&str),
 ) {
-    let mut slot = lock(&thought.buf);
-    if !flush {
+    let pending = {
+        let mut slot = lock(&thought.buf);
+        if !flush {
+            slot.live = false;
+            slot.buf.clear();
+            slot.buf_chars = 0;
+            slot.deadline = None;
+            return;
+        }
+        let should_emit = slot.live && !slot.buf.is_empty();
+        let pending = if should_emit {
+            Some(std::mem::take(&mut slot.buf))
+        } else {
+            slot.buf.clear();
+            None
+        };
         slot.live = false;
-        slot.buf.clear();
         slot.buf_chars = 0;
         slot.deadline = None;
-        return;
-    }
-    let should_emit = slot.live && !slot.buf.is_empty();
-    let pending = if should_emit {
-        std::mem::take(&mut slot.buf)
-    } else {
-        slot.buf.clear();
-        String::new()
+        if should_emit {
+            slot.last_emit = Some(now);
+        }
+        pending
     };
-    slot.live = false;
-    slot.buf_chars = 0;
-    slot.deadline = None;
-    if should_emit {
+    if let Some(pending) = pending {
         emit(&pending);
-        slot.last_emit = Some(now);
     }
 }
 
@@ -380,15 +542,6 @@ pub(super) struct Op {
     pub(super) action: Mutex<Option<Pending>>,
     pub(super) action_cv: Condvar,
     thought: Arc<ThoughtSlot>,
-    /// The handle a spawn announced before its first turn, set once; a
-    /// claim of that handle on this connection stays busy while the spawn
-    /// still runs.
-    pub(super) announced: OnceLock<String>,
-    /// Set under the registry lock when the spawn result registers. Ends
-    /// the announcement's busy window: a later claim, send or close of the
-    /// live handle probes the registered session instead of answering
-    /// busy.
-    pub(super) registered: AtomicBool,
 }
 
 pub(super) enum Kind {
@@ -405,6 +558,7 @@ pub(super) enum Kind {
         handle: String,
     },
     Observe,
+    Read,
     Peers,
     PeerSend {
         peer: String,
@@ -441,8 +595,6 @@ impl Op {
             action: Mutex::new(None),
             action_cv: Condvar::new(),
             thought: ThoughtSlot::new(),
-            announced: OnceLock::new(),
-            registered: AtomicBool::new(false),
         }
     }
 
@@ -459,23 +611,13 @@ impl Op {
         self.action_cv.notify_all();
     }
 
-    /// True while this op announced `handle` and the spawn has not
-    /// registered its result yet: the registry holds no entry in that
-    /// window, so claims and handle-taking calls of the handle stay busy.
-    fn pending_announcement(&self, handle: &str) -> bool {
-        self.announced
-            .get()
-            .is_some_and(|announced| announced == handle)
-            && !self.registered.load(Ordering::Acquire)
-    }
-
     /// The class the operation's frames count under.
     pub(super) fn class(&self) -> Class {
         let op = match &self.kind {
             Kind::Spawn { .. } => Operation::Spawn,
             Kind::Send { .. } => Operation::Send,
             Kind::Close { .. } => Operation::Close,
-            Kind::Observe => return Class::Observation,
+            Kind::Observe | Kind::Read => return Class::Observation,
             Kind::Peers | Kind::PeerSend { .. } => return Class::Unclassified,
         };
         let (source, agent, controller) = lock(&self.labels).clone();
@@ -521,23 +663,9 @@ impl Connection {
             nested,
             controller,
             caller_pid,
-            ops: Mutex::new(HashMap::new()),
+            ops: Arc::new(Mutex::new(HashMap::new())),
             _guard: Guard(connections),
         })
-    }
-
-    /// Marks an announced handle registered while the caller holds the
-    /// unclaimed-handle lock.
-    pub(super) fn mark_registered(&self, handle: &str) {
-        for op in lock(&self.ops).values() {
-            if op
-                .announced
-                .get()
-                .is_some_and(|announced| announced == handle)
-            {
-                op.registered.store(true, Ordering::Release);
-            }
-        }
     }
 
     /// Serializes one frame behind the write timeout and counts its
@@ -547,26 +675,51 @@ impl Connection {
         if self.dead.load(Ordering::Acquire) {
             return Err(io::Error::from(ErrorKind::BrokenPipe));
         }
-        let (written, result) = {
-            let mut writer = lock(&self.writer);
-            if self.shared.backends.is_stopping() {
-                self.kill();
-                return Err(io::Error::from(ErrorKind::BrokenPipe));
+        let mut writer = lock(&self.writer);
+        self.write_locked(&mut writer, frame, class, WriteMode::Blocking)
+    }
+
+    /// Writes one frame while the caller already holds `Connection::writer`,
+    /// counting its lengths and severing the connection on any failure except
+    /// a nonblocking zero-byte `WouldBlock`.
+    fn write_locked(
+        &self,
+        writer: &mut UnixStream,
+        frame: &str,
+        class: Class,
+        mode: WriteMode,
+    ) -> io::Result<()> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err(io::Error::from(ErrorKind::BrokenPipe));
+        }
+        if self.shared.backends.is_stopping() {
+            self.kill();
+            return Err(io::Error::from(ErrorKind::BrokenPipe));
+        }
+        let backpressure = || {
+            if counts_backpressure(&class) {
+                self.shared.collector.backpressure(Link::Ipc);
             }
-            counted_write(frame.as_bytes(), &mut writer, &|| {
-                if counts_backpressure(&class) {
-                    self.shared.collector.backpressure(Link::Ipc);
-                }
-            })
+        };
+        let (written, result) = match mode {
+            WriteMode::Blocking => counted_write(frame.as_bytes(), writer, &backpressure),
+            WriteMode::Nonblocking => counted_write_with(
+                frame.as_bytes(),
+                |chunk| send_nonblocking(writer, chunk),
+                Some(Instant::now() + NONBLOCKING_EINTR_CUTOFF),
+                &backpressure,
+            ),
         };
         report_out(&self.shared.collector, &class, written, result.is_ok());
-        if result.is_err() {
+        if let Err(error) = &result
+            && write_failure_is_fatal(mode, written, error)
+        {
             self.kill();
         }
         result
     }
 
-    fn kill(&self) {
+    pub(super) fn kill(&self) {
         self.dead.store(true, Ordering::Release);
         let _ = self.stream.shutdown(Shutdown::Both);
     }
@@ -583,7 +736,11 @@ impl Connection {
             Ok(reader) => reader,
             Err(_) => return self.end(),
         };
-        match reader.read_frame() {
+        let request_timeout = match self.stream.read_timeout() {
+            Ok(timeout) => timeout,
+            Err(_) => return self.end(),
+        };
+        match reader.read_frame_bounded(Instant::now() + HELLO_DEADLINE) {
             Ok(Some(line)) => match parse_line(&line) {
                 Ok((Input::Hello { versions }, _)) if versions.contains(&ipc::REVISION) => {
                     let peer_messaging = self.shared.live().peer_messaging;
@@ -637,6 +794,10 @@ impl Connection {
                 self.refuse(&error.to_string(), Class::Handshake);
                 return self.end();
             }
+        }
+        if self.stream.set_read_timeout(request_timeout).is_err() {
+            self.count_uncounted(&mut reader);
+            return self.end();
         }
         loop {
             let line = match reader.read_frame() {
@@ -1125,11 +1286,8 @@ impl Connection {
                 worker: request.worker,
                 kind: request.kind.as_deref(),
             };
-            let stored = match cursors
-                .lock()
-                .expect("telemetry cursors")
-                .take(token, &binding)
-            {
+            let taken = lock(&cursors).take(token, &binding);
+            let stored = match taken {
                 Ok(stored) => stored,
                 Err(history::HistoryError::ForeignCursor) => {
                     let _ = self.write(
@@ -1212,7 +1370,7 @@ impl Connection {
                     position: Some(position.clone()),
                     history: None,
                 };
-                cursors.lock().expect("telemetry cursors").insert(cursor)
+                lock(&cursors).insert(cursor)
             }
             _ => None,
         };
@@ -1322,17 +1480,13 @@ impl Connection {
                 return;
             }
             Request::Reload => {
-                match self.shared.reload() {
-                    Ok(summary) => {
-                        let _ = self.write(&ipc::ok(id, summary), Class::Observation);
-                    }
-                    Err(error) => {
-                        let _ = self.write(
-                            &ipc::error(Some(id), "reload_failed", &error),
-                            Class::Observation,
-                        );
-                    }
-                }
+                self.spawn_read(id, move |connection| {
+                    let reply = match connection.shared.reload() {
+                        Ok(summary) => ipc::ok(id, summary),
+                        Err(error) => ipc::error(Some(id), "reload_failed", &error),
+                    };
+                    let _ = connection.write(&reply, Class::Observation);
+                });
                 return;
             }
             Request::Peers { cwd, fleet } => {
@@ -1374,8 +1528,7 @@ impl Connection {
                 ) else {
                     return;
                 };
-                let connection = Arc::clone(self);
-                thread::spawn(move || {
+                self.spawn_operation(id, op, move |connection, _op| {
                     let _slot = slot;
                     let reply = match mesh.peers(scope.as_deref(), mesh_scope) {
                         Ok(peers) => {
@@ -1393,8 +1546,6 @@ impl Connection {
                         Err(err) => ipc::error(Some(id), err.code, &err.message),
                     };
                     let _ = connection.write(&reply, Class::Unclassified);
-                    drop(op);
-                    lock(&connection.ops).remove(&id);
                 });
                 return;
             }
@@ -1462,8 +1613,7 @@ impl Connection {
                 ) else {
                     return;
                 };
-                let connection = Arc::clone(self);
-                thread::spawn(move || {
+                self.spawn_operation(id, op, move |connection, op| {
                     let _slot = slot;
                     let Kind::PeerSend {
                         peer,
@@ -1487,7 +1637,6 @@ impl Connection {
                         Err(err) => ipc::error(Some(id), err.code, &err.message),
                     };
                     let _ = connection.write(&reply, Class::Unclassified);
-                    lock(&connection.ops).remove(&id);
                 });
                 return;
             }
@@ -1510,12 +1659,10 @@ impl Connection {
                 cursor,
                 limit,
             } => {
-                self.reply_history(
-                    id,
-                    HistoryRead::new(
-                        cwd, workspace, source, agent, controller, from, to, cursor, limit, false,
-                    ),
+                let read = HistoryRead::new(
+                    cwd, workspace, source, agent, controller, from, to, cursor, limit, false,
                 );
+                self.spawn_read(id, move |connection| connection.reply_history(id, read));
                 return;
             }
             Request::AnalystHistory {
@@ -1529,12 +1676,10 @@ impl Connection {
                 cursor,
                 limit,
             } => {
-                self.reply_history(
-                    id,
-                    HistoryRead::new(
-                        cwd, workspace, source, agent, controller, from, to, cursor, limit, true,
-                    ),
+                let read = HistoryRead::new(
+                    cwd, workspace, source, agent, controller, from, to, cursor, limit, true,
                 );
+                self.spawn_read(id, move |connection| connection.reply_history(id, read));
                 return;
             }
             Request::Events {
@@ -1551,23 +1696,21 @@ impl Connection {
                 limit,
                 cursor,
             } => {
-                self.reply_events(
-                    id,
-                    EventsRead {
-                        cwd,
-                        workspace,
-                        from,
-                        to,
-                        source,
-                        agent,
-                        controller,
-                        instance,
-                        worker,
-                        kind,
-                        limit,
-                        cursor,
-                    },
-                );
+                let read = EventsRead {
+                    cwd,
+                    workspace,
+                    from,
+                    to,
+                    source,
+                    agent,
+                    controller,
+                    instance,
+                    worker,
+                    kind,
+                    limit,
+                    cursor,
+                };
+                self.spawn_read(id, move |connection| connection.reply_events(id, read));
                 return;
             }
             Request::Observe { cwd } => {
@@ -1592,6 +1735,10 @@ impl Connection {
                         return;
                     }
                 };
+                let subscriber = SubscriberGuard {
+                    collector: Arc::clone(&self.shared.collector),
+                    id: subscriber,
+                };
                 let workspace = cwd.map(PathBuf::from).unwrap_or_default();
                 let Some(op) = self.open(
                     id,
@@ -1604,11 +1751,11 @@ impl Connection {
                     None,
                     false,
                 ) else {
-                    self.shared.collector.unsubscribe(subscriber);
                     return;
                 };
-                let connection = Arc::clone(self);
-                thread::spawn(move || connection.observe(id, op, subscriber, receiver));
+                self.spawn_operation(id, op, move |connection, op| {
+                    connection.observe(id, op, subscriber, receiver);
+                });
                 return;
             }
             Request::Status { cwd, handle } => {
@@ -1798,8 +1945,20 @@ impl Connection {
         ) else {
             return;
         };
-        let connection = Arc::clone(self);
-        thread::spawn(move || connection.operate(id, op, progress));
+        self.spawn_operation(id, op, move |connection, op| {
+            if let Some(handle) = handle
+                && let Err(fault) = connection.shared.backends.acp.adopt(
+                    &connection,
+                    &handle,
+                    &op.workspace,
+                    check_busy_window,
+                )
+            {
+                let _ = connection.write(&fault_frame(id, &fault), op.class());
+                return;
+            }
+            connection.operate(id, op, progress);
+        });
     }
 
     fn acquire_mesh_slot(self: &Arc<Self>) -> Option<MeshSlot> {
@@ -1821,6 +1980,57 @@ impl Connection {
         }
     }
 
+    /// Runs one admitted operation on a worker thread. The registration
+    /// guard moves into the closure before the spawn, so a failed spawn and
+    /// a worker unwind both roll back the reserved id before any busy reply.
+    fn spawn_operation<F>(self: &Arc<Self>, id: u64, op: Arc<Op>, work: F)
+    where
+        F: FnOnce(Arc<Connection>, Arc<Op>) + Send + 'static,
+    {
+        let class = op.class();
+        let connection = Arc::clone(self);
+        let registration = OpRegistration {
+            ops: Arc::clone(&self.ops),
+            id,
+        };
+        let spawned = thread::Builder::new().spawn(move || {
+            let _registration = registration;
+            work(connection, op);
+        });
+        if spawned.is_err() {
+            let _ = self.write(
+                &ipc::error(
+                    Some(id),
+                    "busy",
+                    "the daemon cannot start an operation thread",
+                ),
+                class,
+            );
+        }
+    }
+
+    /// Runs one observation read on a worker thread within the shared
+    /// observation budget. Reads are one-shot and not cancellable.
+    fn spawn_read<F>(self: &Arc<Self>, id: u64, work: F)
+    where
+        F: FnOnce(Arc<Connection>) + Send + 'static,
+    {
+        let Some(op) = self.open(
+            id,
+            Kind::Read,
+            PathBuf::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ) else {
+            return;
+        };
+        self.spawn_operation(id, op, move |connection, _op| work(connection));
+    }
+
     /// Admit an operation within the per-connection budget.
     #[allow(clippy::too_many_arguments)]
     fn open(
@@ -1835,8 +2045,8 @@ impl Connection {
         handle: Option<&str>,
         check_busy_window: bool,
     ) -> Option<Arc<Op>> {
-        // A refused observe counts like every other observation reply.
-        let refusal_class = if matches!(kind, Kind::Observe) {
+        // A refused observe or read counts like every other observation reply.
+        let refusal_class = if matches!(kind, Kind::Observe | Kind::Read) {
             Class::Observation
         } else {
             Class::Unclassified
@@ -1845,7 +2055,7 @@ impl Connection {
             let ops = lock(&self.ops);
             if ops.len() >= MAX_IN_FLIGHT {
                 drop(ops);
-                if !matches!(kind, Kind::Observe) {
+                if !matches!(kind, Kind::Observe | Kind::Read) {
                     self.shared.collector.rejection(Rejection::InFlight);
                 }
                 let _ = self.write(
@@ -1855,32 +2065,18 @@ impl Connection {
                 return None;
             }
         }
-        // Before dispatch: the operation may finish while this thread is
-        // still inserting, and a finished spawn result must never be
-        // reclaimed from its new owner. Adoption stays inside the workspace
-        // that owns the session.
+        // Before dispatch: reject a tombstoned handle, and an announced one
+        // for a request that meets the spawn window, before reserving a
+        // thread. The worker adopts the handle under the same gate.
         let op = Arc::new(Op::new(kind, workspace, key, source, agent, controller));
-        // A send or a close of a handle this connection's unfinished spawn
-        // announced would adopt nothing: the registry gets its entry only
-        // when the spawn registers, so the reaper could reclaim the session
-        // mid-call. Same fault and window as `claim`. A kill is exempt: it
-        // tears the session down and runs no turn.
-        let busy_window = check_busy_window
-            && matches!(&op.kind, Kind::Send { .. } | Kind::Close { .. })
-            && handle.is_some_and(|handle| {
-                let announced = lock(&self.ops)
-                    .values()
-                    .any(|other| other.pending_announcement(handle));
-                announced && !self.shared.backends.acp.has_unclaimed(handle)
-            });
-        if busy_window {
-            let _ = self.write(&fault_frame(id, &Fault::Busy), op.class());
-            return None;
-        }
         if let Some(handle) = handle
-            && !self.shared.backends.acp.adopt(handle, &op.workspace)
+            && let Err(fault) = self
+                .shared
+                .backends
+                .acp
+                .check_adoption(handle, check_busy_window)
         {
-            let _ = self.write(&fault_frame(id, &Fault::UnknownHandle), op.class());
+            let _ = self.write(&fault_frame(id, &fault), op.class());
             return None;
         }
         lock(&self.ops).insert(id, Arc::clone(&op));
@@ -1899,13 +2095,8 @@ impl Connection {
         if self.duplicate(id, Class::Unclassified) {
             return;
         }
-        // Read alone: no path holds the operation lock while it takes the
-        // registry lock.
-        let announced = lock(&self.ops)
-            .values()
-            .any(|op| op.pending_announcement(handle));
         let target = canonical.unwrap_or_else(|| Path::new(cwd));
-        let reply = match self.shared.backends.acp.claim(target, handle, announced) {
+        let reply = match self.shared.backends.acp.claim(target, handle) {
             Ok(()) => ipc::ok(id, json!({})),
             Err(fault) => fault_frame(id, &fault),
         };
@@ -1943,7 +2134,7 @@ impl Connection {
                 op.abort.store(true, Ordering::Release);
                 cancel.cancel();
             }
-            Kind::Close { .. } | Kind::Peers => {}
+            Kind::Close { .. } | Kind::Peers | Kind::Read => {}
         }
     }
 
@@ -1985,7 +2176,7 @@ impl Connection {
                     op.abort.store(true, Ordering::Release);
                     cancel.cancel();
                 }
-                Kind::Close { .. } | Kind::Peers => {}
+                Kind::Close { .. } | Kind::Peers | Kind::Read => {}
             }
         }
         self.shared.backends.acp.drop_connection(self.id);
@@ -2050,8 +2241,8 @@ impl Connection {
                         Err(fault) => Terminal::Fault(fault),
                     }
                 }
-                // The observe, peers and peer-send threads end themselves; operate never runs for them.
-                Kind::Observe | Kind::Peers | Kind::PeerSend { .. } => return,
+                // Observe, read, peers and peer-send threads end themselves; operate never runs for them.
+                Kind::Observe | Kind::Read | Kind::Peers | Kind::PeerSend { .. } => return,
             }
         };
         match outcome {
@@ -2128,12 +2319,17 @@ impl Connection {
                 let _ = self.write(&fault_frame(id, &fault), op.class());
             }
         }
-        lock(&self.ops).remove(&id);
     }
 
     /// Streams observations to one subscriber until the connection dies,
     /// the operation is aborted, or the collector drops the stream.
-    fn observe(self: Arc<Self>, id: u64, op: Arc<Op>, subscriber: u64, receiver: Receiver<Value>) {
+    fn observe(
+        self: Arc<Self>,
+        id: u64,
+        op: Arc<Op>,
+        _subscriber: SubscriberGuard,
+        receiver: Receiver<Value>,
+    ) {
         loop {
             if self.dead.load(Ordering::Acquire) || op.abort.load(Ordering::Acquire) {
                 break;
@@ -2154,8 +2350,6 @@ impl Connection {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        self.shared.collector.unsubscribe(subscriber);
-        lock(&self.ops).remove(&id);
     }
 }
 
@@ -2242,23 +2436,36 @@ fn request_canonical_cwd(request: &Request) -> Option<PathBuf> {
 
 fn parse_line(line: &str) -> Result<(Input, bool), &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "request must be a JSON object")?;
-    if value.get("op").and_then(Value::as_str) == Some("spawn") && ipc::repeated_key(line) {
-        return Err("a spawn field repeats");
+    if ipc::repeated_key(line) {
+        return Err(match value.get("op").and_then(Value::as_str) {
+            Some("spawn") => "a spawn field repeats",
+            _ => "a field repeats",
+        });
     }
     ipc::parse_with_progress(&value)
 }
 
 /// Writes the frame bytes in bounded steps and counts the bytes that
 /// reached the stream. A blocked write counts one backpressure event and
-/// returns the bytes written so far.
+/// returns the bytes written so far. `EINTR` retries stop at `eintr_cutoff`
+/// when set; partial progress and the error stay visible.
 fn counted_write(
     bytes: &[u8],
     writer: &mut UnixStream,
     backpressure: &dyn Fn(),
 ) -> (usize, io::Result<()>) {
+    counted_write_with(bytes, |chunk| writer.write(chunk), None, backpressure)
+}
+
+fn counted_write_with(
+    bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    eintr_cutoff: Option<Instant>,
+    backpressure: &dyn Fn(),
+) -> (usize, io::Result<()>) {
     let mut written = 0usize;
     loop {
-        match writer.write(&bytes[written..]) {
+        match write(&bytes[written..]) {
             Ok(0) => return (written, Err(io::Error::from(ErrorKind::WriteZero))),
             Ok(count) => {
                 written += count;
@@ -2266,7 +2473,11 @@ fn counted_write(
                     return (written, Ok(()));
                 }
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                if eintr_cutoff.is_some_and(|cutoff| Instant::now() >= cutoff) {
+                    return (written, Err(error));
+                }
+            }
             Err(error) => {
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                     backpressure();
@@ -2275,6 +2486,31 @@ fn counted_write(
             }
         }
     }
+}
+
+/// Only a nonblocking zero-byte `WouldBlock` leaves the connection usable;
+/// partial framing and fatal socket errors still sever it.
+fn write_failure_is_fatal(mode: WriteMode, written: usize, error: &io::Error) -> bool {
+    !(matches!(mode, WriteMode::Nonblocking)
+        && written == 0
+        && error.kind() == ErrorKind::WouldBlock)
+}
+
+fn send_nonblocking(writer: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
+    // SAFETY: the pointer and length borrow the live `bytes` slice for the
+    // duration of the syscall.
+    let sent = unsafe {
+        libc::send(
+            writer.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent >= 0 {
+        return Ok(sent as usize);
+    }
+    Err(io::Error::last_os_error())
 }
 
 /// Reports the outbound lengths of one frame: workload traffic under its
@@ -2526,6 +2762,47 @@ mod tests {
     }
 
     #[test]
+    fn failed_spawn_and_worker_unwind_roll_back_the_reserved_operation() {
+        let ops: Arc<Mutex<HashMap<u64, Arc<Op>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let op = Arc::new(Op::new(
+            Kind::Peers,
+            PathBuf::from("."),
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        lock(&ops).insert(41, Arc::clone(&op));
+        let registration = OpRegistration {
+            ops: Arc::clone(&ops),
+            id: 41,
+        };
+        let worker = move || {
+            let _registration = registration;
+        };
+        drop(worker);
+        assert!(
+            lock(&ops).is_empty(),
+            "a failed spawn removes the reserved id"
+        );
+        assert_eq!(Arc::strong_count(&op), 1);
+
+        lock(&ops).insert(42, Arc::clone(&op));
+        let registration = OpRegistration {
+            ops: Arc::clone(&ops),
+            id: 42,
+        };
+        let panicked = thread::spawn(move || {
+            let _registration = registration;
+            panic!("worker unwinds");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(lock(&ops).is_empty(), "an unwind removes the reserved id");
+    }
+
+    #[test]
     fn decision_closes_one_pending_action() {
         let mut pending = Some(Pending {
             id: "abc".into(),
@@ -2721,7 +2998,7 @@ mod tests {
 
     #[test]
     fn thought_leading_edge_coalesces_two_chunks_and_flushes_after_pause() {
-        let flusher = ThoughtFlusher::start();
+        let flusher = ThoughtFlusher::start().expect("start thought flusher");
         let slot = ThoughtSlot::new();
         let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let start = Instant::now();
@@ -2775,7 +3052,7 @@ mod tests {
 
     #[test]
     fn thought_multibyte_split_sync_flush_cancel_and_id_reuse() {
-        let flusher = ThoughtFlusher::start();
+        let flusher = ThoughtFlusher::start().expect("start thought flusher");
         let emitted: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let t0 = Instant::now();
 
@@ -2915,12 +3192,326 @@ mod tests {
     }
 
     #[test]
+    fn thought_flush_releases_buffer_for_sibling_progress() {
+        let flusher = Arc::new(ThoughtFlusher::start().expect("start thought flusher"));
+        let slot = Arc::new(ThoughtSlot::new());
+        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        push_thought_with(
+            &flusher,
+            &slot,
+            "lead",
+            t0,
+            |text| lock(&emitted).push(text.to_owned()),
+            || {},
+        );
+        push_thought_with(
+            &flusher,
+            &slot,
+            "trail",
+            t0 + Duration::from_millis(5),
+            |text| lock(&emitted).push(text.to_owned()),
+            || {},
+        );
+        let due = t0 + Duration::from_millis(5) + THOUGHT_COALESCE + Duration::from_millis(1);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let flush_slot = Arc::clone(&slot);
+        let flush_emitted = Arc::clone(&emitted);
+        let blocked = thread::spawn(move || {
+            flush_thought_if_due_with(&flush_slot, due, |text| {
+                entered_tx.send(()).expect("entered");
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("release");
+                lock(&flush_emitted).push(text.to_owned());
+            });
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("flush reaches I/O");
+        assert_eq!(*lock(&emitted), vec!["lead".to_owned()]);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sibling_flusher = Arc::clone(&flusher);
+        let sibling_slot = Arc::clone(&slot);
+        let sibling_emitted = Arc::clone(&emitted);
+        thread::spawn(move || {
+            push_thought_with(
+                &sibling_flusher,
+                &sibling_slot,
+                "sibling",
+                due,
+                |text| lock(&sibling_emitted).push(text.to_owned()),
+                || {},
+            );
+            done_tx.send(()).expect("done");
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sibling push progresses while thought I/O is blocked");
+        release_tx.send(()).expect("release flush");
+        blocked.join().expect("blocked flush ends");
+        assert_eq!(*lock(&emitted), vec!["lead".to_owned(), "trail".to_owned()]);
+        assert_eq!(lock(&slot.buf).buf, "sibling");
+        flush_thought_now_with(&slot, due + Duration::from_millis(1), |text| {
+            lock(&emitted).push(text.to_owned());
+        });
+        assert_eq!(
+            *lock(&emitted),
+            vec!["lead".to_owned(), "trail".to_owned(), "sibling".to_owned(),]
+        );
+        flusher.stop();
+    }
+
+    #[test]
+    fn thought_timer_defers_while_writer_occupied() {
+        let slot = ThoughtSlot::new();
+        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        assert!(
+            push_thought_snapshot(&slot, "lead", t0, |text| {
+                lock(&emitted).push(text.to_owned());
+            })
+            .is_none()
+        );
+        let deadline =
+            push_thought_snapshot(&slot, "trail", t0 + Duration::from_millis(5), |text| {
+                lock(&emitted).push(text.to_owned());
+            })
+            .expect("trail schedules");
+        let due = deadline + Duration::from_millis(1);
+        let writer = Mutex::new(());
+        let guard = writer.lock().expect("writer guard");
+        let retry_at = flush_thought_due_locked(&slot, &writer, deadline, due, |_, text| {
+            lock(&emitted).push(text.to_owned());
+        });
+        assert_eq!(retry_at, Some(due + THOUGHT_RETRY));
+        assert_eq!(*lock(&emitted), vec!["lead".to_owned()]);
+        assert_eq!(lock(&slot.buf).buf, "trail");
+        let retry_next =
+            flush_thought_due_locked(&slot, &writer, deadline, due + THOUGHT_RETRY, |_, text| {
+                lock(&emitted).push(text.to_owned());
+            });
+        assert_eq!(retry_next, Some(due + THOUGHT_RETRY + THOUGHT_RETRY));
+        assert_eq!(lock(&slot.buf).buf, "trail");
+        drop(guard);
+        let done = flush_thought_due_locked(
+            &slot,
+            &writer,
+            deadline,
+            due + THOUGHT_RETRY + Duration::from_millis(1),
+            |_, text| {
+                lock(&emitted).push(text.to_owned());
+            },
+        );
+        assert_eq!(done, None);
+        assert_eq!(*lock(&emitted), vec!["lead".to_owned(), "trail".to_owned()]);
+        assert!(lock(&slot.buf).buf.is_empty());
+        assert!(lock(&slot.buf).deadline.is_none());
+
+        let later = push_thought_snapshot(
+            &slot,
+            "later",
+            due + THOUGHT_RETRY + Duration::from_millis(2),
+            |text| lock(&emitted).push(text.to_owned()),
+        )
+        .expect("later schedules");
+        assert_ne!(later, deadline);
+        let later_due = later + Duration::from_millis(1);
+        let guard = writer.lock().expect("writer guard");
+        let stale_retry =
+            flush_thought_due_locked(&slot, &writer, deadline, later_due, |_, text| {
+                lock(&emitted).push(text.to_owned());
+            });
+        assert_eq!(stale_retry, None, "a stale token reschedules nothing");
+        assert_eq!(lock(&slot.buf).buf, "later");
+        assert_eq!(lock(&slot.buf).deadline, Some(later));
+        drop(guard);
+        let stale_done =
+            flush_thought_due_locked(&slot, &writer, deadline, later_due, |_, text| {
+                lock(&emitted).push(text.to_owned());
+            });
+        assert_eq!(stale_done, None, "a stale token takes nothing");
+        assert_eq!(lock(&slot.buf).buf, "later");
+        assert_eq!(lock(&slot.buf).deadline, Some(later));
+        let fresh = flush_thought_due_locked(&slot, &writer, later, later_due, |_, text| {
+            lock(&emitted).push(text.to_owned());
+        });
+        assert_eq!(fresh, None);
+        assert!(lock(&slot.buf).buf.is_empty());
+        assert!(lock(&slot.buf).deadline.is_none());
+        assert_eq!(
+            *lock(&emitted),
+            vec!["lead".to_owned(), "trail".to_owned(), "later".to_owned()]
+        );
+    }
+
+    #[test]
+    fn cancel_thought_does_not_wait_for_writer() {
+        let op = Arc::new(Op::new(
+            Kind::Observe,
+            PathBuf::from("."),
+            None,
+            None,
+            None,
+            None,
+        ));
+        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        let _ = push_thought_snapshot(&op.thought, "lead", t0, |text| {
+            lock(&emitted).push(text.to_owned());
+        });
+        let deadline = push_thought_snapshot(
+            &op.thought,
+            "trail",
+            t0 + Duration::from_millis(5),
+            |text| {
+                lock(&emitted).push(text.to_owned());
+            },
+        )
+        .expect("trail schedules");
+        let writer = Mutex::new(());
+        let guard = writer.lock().expect("writer guard");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cancel_op = Arc::clone(&op);
+        let cancel = thread::spawn(move || {
+            cancel_op.cancel_thought();
+            done_tx.send(()).expect("cancelled");
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel does not wait for the writer");
+        cancel.join().expect("cancel thread ends");
+        {
+            let slot = lock(&op.thought.buf);
+            assert!(!slot.live);
+            assert!(slot.buf.is_empty());
+            assert!(slot.deadline.is_none());
+        }
+        drop(guard);
+        let result = flush_thought_due_locked(
+            &op.thought,
+            &writer,
+            deadline,
+            deadline + Duration::from_millis(1),
+            |_, text| {
+                lock(&emitted).push(text.to_owned());
+            },
+        );
+        assert_eq!(result, None);
+        assert_eq!(*lock(&emitted), vec!["lead".to_owned()]);
+    }
+
+    #[test]
+    fn counted_write_retries_interrupted_and_counts_backpressure() {
+        let mut attempts = 0;
+        let mut seen = Vec::new();
+        let backpressure = AtomicUsize::new(0);
+        let (written, result) = counted_write_with(
+            b"abcdef",
+            |bytes| {
+                seen.push(bytes.len());
+                let result = match attempts {
+                    0 => Err(io::Error::from(ErrorKind::Interrupted)),
+                    1 => Ok(3),
+                    _ => Err(io::Error::from(ErrorKind::WouldBlock)),
+                };
+                attempts += 1;
+                result
+            },
+            None,
+            &|| {
+                backpressure.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        assert_eq!(written, 3);
+        let error = result.expect_err("partial send fails");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(
+            write_failure_is_fatal(WriteMode::Nonblocking, written, &error),
+            "partial framing failure severs the connection"
+        );
+        assert_eq!(seen, vec![6, 6, 3]);
+        assert_eq!(attempts, 3);
+        assert_eq!(backpressure.load(Ordering::Acquire), 1);
+
+        let (written, result) = counted_write_with(
+            b"frame",
+            |_| Err(io::Error::from(ErrorKind::WouldBlock)),
+            None,
+            &|| {},
+        );
+        assert_eq!(written, 0);
+        let error = result.expect_err("full socket refuses");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(
+            !write_failure_is_fatal(WriteMode::Nonblocking, written, &error),
+            "a zero-byte nonblocking refusal is recoverable"
+        );
+        assert!(
+            write_failure_is_fatal(WriteMode::Blocking, written, &error),
+            "a blocking refusal severs the connection"
+        );
+        let fatal = io::Error::from(ErrorKind::BrokenPipe);
+        assert!(
+            write_failure_is_fatal(WriteMode::Nonblocking, 0, &fatal),
+            "fatal socket errors sever the connection"
+        );
+    }
+
+    #[test]
+    fn nonblocking_send_returns_would_block_without_waiting() {
+        let (mine, _theirs) = UnixStream::pair().expect("a socket pair opens");
+        let chunk = [b'x'; 4096];
+        let mut filled = false;
+        for _ in 0..4096 {
+            match send_nonblocking(&mine, &chunk) {
+                Ok(0) => panic!("send wrote zero bytes"),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    filled = true;
+                    break;
+                }
+                Err(error) => panic!("filling the socket failed: {error}"),
+            }
+        }
+        assert!(filled, "the nonblocking send fills the socket");
+        let start = Instant::now();
+        let backpressure = AtomicUsize::new(0);
+        let (written, result) = counted_write_with(
+            b"frame",
+            |bytes| send_nonblocking(&mine, bytes),
+            Some(Instant::now() + NONBLOCKING_EINTR_CUTOFF),
+            &|| {
+                backpressure.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        assert_eq!(written, 0);
+        let error = result.expect_err("full socket refuses");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(!write_failure_is_fatal(
+            WriteMode::Nonblocking,
+            written,
+            &error
+        ));
+        assert_eq!(backpressure.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
     fn parse_line_rejects_escaped_spawn_and_nested_duplicates() {
         let escaped_dup = r#"{"id":1,"\u006fp":"\u0073pawn","cwd":"/tmp","source":"peer","prompt":"hi","prompt":"dup"}"#;
         assert_eq!(parse_line(escaped_dup), Err("a spawn field repeats"));
 
         let nested_dup = r#"{"id":2,"op":"\u0073pawn","cwd":"/tmp","source":"peer","prompt":"hi","extra":{"a":1,"a":2}}"#;
         assert_eq!(parse_line(nested_dup), Err("a spawn field repeats"));
+
+        let hello_dup = r#"{"op":"hello","versions":[1],"versions":[1]}"#;
+        assert_eq!(parse_line(hello_dup), Err("a field repeats"));
+
+        let decision_nested_dup = r#"{"id":5,"op":"decision","action":"ab","decision":{"option":"allow","option":"deny"}}"#;
+        assert_eq!(parse_line(decision_nested_dup), Err("a field repeats"));
 
         let non_spawn_progress =
             r#"{"id":3,"op":"send","cwd":"/tmp","handle":"h1","prompt":"hi","progress":false}"#;

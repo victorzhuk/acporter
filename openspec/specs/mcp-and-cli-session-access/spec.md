@@ -148,12 +148,17 @@ The bridge and daemon SHALL bound input and output and remain responsive to canc
 
 ### Requirement: Offline CLI help
 
-The CLI SHALL offer root and command help on stdout without the daemon, a parent host, or a terminal. Invalid invocation SHALL return a command-specific diagnostic when the command is known. Help SHALL cover board and mirror commands, agent catalog and spawn, fleet selection, analyst commands, telemetry registration, and offline config check. The mirror's existing command-specific `--json` form SHALL NOT introduce a global alias.
+The CLI SHALL offer root and command help on stdout without the daemon, a parent host, or a terminal. `--json` combined with `-h` or `--help` SHALL exit 2. Invalid invocation SHALL return a command-specific diagnostic. Help SHALL accurately document `setup --telemetry`, `spawn --role`/`--agent`, `swarm --json`, `config --drop-in-dir`, and `history`/`events` scope flags.
 
 #### Scenario: Root and command help
 
 - **WHEN** the operator invokes `-h`, `--help`, `help`, `help COMMAND`, or `COMMAND -h` or `COMMAND --help` without extra operands
 - **THEN** the CLI exits 0 with no stderr and prints the applicable synopsis on stdout
+
+#### Scenario: Global JSON rejects help flags
+
+- **WHEN** the operator invokes `acporter --json spawn --help` or `acporter --json config check --help`
+- **THEN** the CLI exits 2 with no stdout and a diagnostic on stderr
 
 #### Scenario: Invalid invocation
 
@@ -191,7 +196,7 @@ The CLI SHALL offer root and command help on stdout without the daemon, a parent
 
 - **WHEN** the operator invokes `config -h`, `config --help`, `config check -h`, `config check --help`, `help config`, or `help config check`
 - **THEN** the CLI prints the same offline help page on stdout and exits 0 with no stderr
-- **AND** the page shows `acporter config check [--file PATH]`, the global JSON form, and the calling-process PATH limitation
+- **AND** the page shows `acporter config check [--file PATH] [--drop-in-dir DIR]`, the global JSON form, and the calling-process PATH limitation
 
 ### Requirement: CLI result destinations
 
@@ -394,18 +399,18 @@ Single-handle status SHALL carry the last completed result at `sessions[0].turnT
 
 ### Requirement: Config check result destinations
 
-The CLI SHALL accept only the global `--json` prefix for configuration checks. It SHALL preserve the predecessor CLI help and result contracts.
+The CLI SHALL accept only the global `--json` prefix for configuration checks. An explicitly specified missing `--file` or `--drop-in-dir` SHALL exit 1 with a diagnostic instead of succeeding with empty drop-ins.
 
 #### Scenario: Config JSON output
 
-- **WHEN** the operator invokes `acporter --json config check [--file PATH]`
+- **WHEN** the operator invokes `acporter --json config check [--file PATH] [--drop-in-dir DIR]`
 - **THEN** stdout contains one compact JSON value and one terminating newline
-- **AND** a valid check exits 0 and an invalid, untrusted, or explicitly missing file exits 1
+- **AND** a valid check exits 0 and an invalid, untrusted, or explicitly missing file or drop-in directory exits 1
 - **AND** stderr is empty in both cases
 
 #### Scenario: Config human output
 
-- **WHEN** the operator invokes `acporter config check [--file PATH]`
+- **WHEN** the operator invokes `acporter config check [--file PATH] [--drop-in-dir DIR]`
 - **THEN** success writes the agent table, sources, fleets, telemetry export, and warnings to stdout with no stderr
 - **AND** failure exits 1 with no stdout and writes `acporter: config check: <text>` on stderr
 
@@ -413,12 +418,11 @@ The CLI SHALL accept only the global `--json` prefix for configuration checks. I
 
 - **WHEN** an operator repeats `--json`, places it after the command, or supplies invalid arguments
 - **THEN** the CLI exits 2 before connecting and preserves the predecessor usage diagnostic contract
-- **AND** a config usage error writes `acporter: invalid arguments. Usage: acporter config check [--file PATH]. See 'acporter config --help'.` on stderr with no stdout
 - **AND** the global JSON scope diagnostic lists `config`
 
 ### Requirement: Request and handle ownership
 
-The daemon SHALL apply request ID uniqueness to every new operation and serialize disconnect reclamation with handle adoption. The daemon SHALL answer a claim, a send, or a close with `busy` while the spawn that announced the handle still runs on that connection. A kill of that worker SHALL succeed.
+The daemon SHALL apply request ID uniqueness to every new operation and serialize disconnect reclamation with handle adoption. A claim, send, or close SHALL return `busy` while the spawn announcing the handle still runs (including across connections). CLI `emit_turn` SHALL claim before writing stdout. `mcp::claim_spawn` SHALL return a tool error instead of exiting the process.
 
 #### Scenario: A pending ID is reused
 
@@ -437,7 +441,7 @@ The daemon SHALL apply request ID uniqueness to every new operation and serializ
 
 #### Scenario: Claim during the first turn
 
-- **WHEN** a claim names a handle that a spawn on the same connection announced and whose first turn still runs
+- **WHEN** a claim from the same or another connection names a handle whose first turn still runs
 - **THEN** the claim receives `busy` and the session stays with the spawning operation
 
 #### Scenario: Claim after the first turn
@@ -459,6 +463,11 @@ The daemon SHALL apply request ID uniqueness to every new operation and serializ
 
 - **WHEN** a kill names the worker of a spawn whose first turn still runs
 - **THEN** the kill succeeds and the operation ends with `cancelled`
+
+#### Scenario: CLI claims before printing and MCP survives failed claim
+
+- **WHEN** CLI stdout is backpressured during spawn or one `mcp::claim_spawn` call fails
+- **THEN** CLI calls `client.claim` before writing stdout (closing the handle on write error) and MCP removes the provisional handle and returns `tool_failure` instead of exiting
 
 ### Requirement: Early session frame
 
@@ -565,3 +574,65 @@ On opt-out, the daemon SHALL suppress `ipc::update` frames and preserve startup,
 - **WHEN** a decoded IPC spawn or MCP `acp_spawn` contains duplicate keys, including escaped equivalents in nested arguments
 - **THEN** the request fails before admission even when the operation name uses JSON escapes
 - **AND** unrelated requests containing spawn text retain their existing parsing behavior
+
+### Requirement: Daemon signal safety, non-blocking accept, and isolated thought flushing
+
+The daemon SHALL route `SIGTERM`, `SIGINT`, and `SIGHUP` to its poll thread, preserve `errno` in `record_signal`, roll back partial `sigaction` installs, run `SIGHUP` reloads on a coalescing background worker, accept non-blockingly, bound handshakes to 5–10 s, and flush trailing thoughts without holding `op.thought.buf` across blocking socket writes.
+
+#### Scenario: Slow reader cannot stall unrelated thought flushes or cancel
+
+- **WHEN** one client fills its socket buffer while another turn streams thoughts or receives `cancel`
+- **THEN** the global `thought-flusher` thread does not block for 10 seconds on the slow client and `cancel`/`end` finish promptly
+
+#### Scenario: Slowloris handshake and blocking accept mitigated
+
+- **WHEN** 64 clients connect and send zero or trickling bytes, or a peer aborts between `poll` and `accept`
+- **THEN** handshakes expire at 5–10 s instead of 300 s and `accept()` ignores `WouldBlock` without blocking `SIGTERM`
+
+#### Scenario: Clean daemon shutdown order
+
+- **WHEN** the daemon receives `SIGTERM`
+- **THEN** active connections are severed/joined, `backends` stop before `thought_flusher`, and `endpoint.socket` is unlinked while the endpoint lock is still held
+
+#### Scenario: Thread exhaustion handled without daemon panic
+
+- **WHEN** `thread::Builder::new().spawn` returns `EAGAIN`
+- **THEN** admission rolls back `ops`/`connections`/`inflight` via RAII guards and replies `busy` without crashing the daemon
+
+### Requirement: Bounded MCP memory and non-blocking cancellation
+
+`stdio-bridge` SHALL bound `server.provisional`, enforce `ID_LIMIT` on `id` and `requestId`, store `Arc<str>` once in `Tombstones`, check caller eligibility in `retry_call` before consuming pending continuations, and execute blocking cancel writes off the stdin reader thread.
+
+#### Scenario: Large requestId notifications cannot amplify memory
+
+- **WHEN** a client sends 1,024 `notifications/cancelled` frames carrying 1 MiB `requestId` values
+- **THEN** the bridge rejects or bounds IDs at `ID_LIMIT` instead of allocating ~2 GiB
+
+#### Scenario: Ineligible retry preserves continuation
+
+- **WHEN** a legacy or non-elicitation caller replays a valid `requestState` before expiry
+- **THEN** `retry_call` rejects it without consuming the continuation so the originating caller can still respond
+
+#### Scenario: Cancel notification never starves stdin reads
+
+- **WHEN** `notifications/cancelled` arrives while `gate.writer` is blocked on a concurrent elicitation
+- **THEN** the stdin reader marks cancellation and retires continuations immediately while blocking cancel writes run off the reader thread
+
+### Requirement: Strict JSON-RPC envelope and wire parity
+
+`mcp.rs` SHALL validate JSON-RPC envelopes, legacy initialization, and `modern_guard` before checking duplicate keys inside `params.arguments`. `ipc.rs` SHALL reject unknown fields on `spawn` and session ops, run `repeated_key` across all IPC frames, and keep `Request::Events` serialization valid. CLI `spawn` SHALL validate `--source` without `--agent` after option parsing and preserve `cwd` UTF-8 checks.
+
+#### Scenario: Duplicate keys in notification or malformed envelope
+
+- **WHEN** an uninitialized client or notification sends `tools/call` for `acp_spawn` with repeated keys
+- **THEN** JSON-RPC envelope, initialization, and `modern_guard` checks execute first and never emit a tool `result` for a notification
+
+#### Scenario: Unknown spawn IPC fields rejected
+
+- **WHEN** a direct IPC `spawn` frame includes unknown fields such as `body` or `env`
+- **THEN** `ipc.rs` rejects it before admission
+
+#### Scenario: Reordered CLI spawn flags and non-UTF-8 cwd
+
+- **WHEN** an operator invokes `acporter spawn --source codex --agent review "prompt"` or runs from a non-UTF-8 directory
+- **THEN** reordered `--source` + `--agent` succeeds and non-UTF-8 `cwd` fails explicitly instead of substituting `U+FFFD`

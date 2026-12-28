@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -181,10 +181,27 @@ impl AcpBackend {
         self.supervisor.close_unclaimed(handle)
     }
 
-    /// Publishes a spawn result for its owner to claim. The dead check and
-    /// the insert share the registry lock with `end`'s sweep, so a
-    /// connection that ended either refuses the registration or the sweep
-    /// still closes the entry.
+    /// Announces a handle before its spawn emits `Started`, so a claim or
+    /// handle-taking call from any connection meets the busy window.
+    fn announce(&self, handle: &str) {
+        lock(&self.unclaimed)
+            .entries
+            .insert(handle.to_owned(), Claim::Announced);
+    }
+
+    /// Removes the announcement of a spawn that ended without publishing its
+    /// result; a published or reclaimed entry is left alone.
+    fn withdraw_announcement(&self, handle: &str) {
+        let mut registry = lock(&self.unclaimed);
+        if matches!(registry.entries.get(handle), Some(Claim::Announced)) {
+            registry.entries.remove(handle);
+        }
+    }
+
+    /// Publishes a spawn result for its owner to claim, replacing the sink's
+    /// announcement under the registry lock. The dead check and the insert
+    /// share that lock with `end`'s sweep, so a connection that ended either
+    /// refuses the registration or the sweep still closes the entry.
     pub(super) fn register(
         &self,
         connection: &Connection,
@@ -201,54 +218,65 @@ impl AcpBackend {
                 workspace,
                 connection: connection.id,
                 deadline: Instant::now() + CLAIM_TTL,
+                reaped: Arc::new(AtomicBool::new(false)),
             }),
         );
-        // The announcement's busy window ends under the registry lock, the
-        // lock the claim and adoption decisions read: once the entry is
-        // live, a second claim of the handle takes the status probe and a
-        // send or close takes the adoption path.
-        connection.mark_registered(handle);
         true
     }
 
     /// A send or close that names a handle adopts it, so the reaper cannot
-    /// reclaim a session now in use. The entry only moves for the workspace
-    /// that owns the session; a tombstone never moves.
-    pub(super) fn adopt(&self, handle: &str, workspace: &Path) -> bool {
-        let mut registry = lock(&self.unclaimed);
-        let adopted = match registry.entries.get(handle) {
-            Some(Claim::Live(entry)) => same_workspace(&entry.workspace, workspace),
-            Some(Claim::Reaped) => return false,
-            None => false,
+    /// reclaim a session now in use. A tombstoned handle is unknown; an
+    /// announced handle is busy only for calls that meet the spawn window,
+    /// while a kill is exempt. The entry only moves for the workspace that
+    /// owns the session, and only while the requesting connection is live.
+    pub(super) fn adopt(
+        &self,
+        connection: &Connection,
+        handle: &str,
+        workspace: &Path,
+        check_busy_window: bool,
+    ) -> Result<(), Fault> {
+        let Some((stored, reaped)) =
+            lock(&self.unclaimed).adopt_snapshot(handle, check_busy_window)?
+        else {
+            return Ok(());
         };
-        if adopted {
-            registry.entries.remove(handle);
-        }
-        true
+        let matches = same_workspace(&stored, workspace);
+        lock(&self.unclaimed).adopt_finish(
+            handle,
+            matches,
+            &reaped,
+            check_busy_window,
+            &connection.dead,
+        )
     }
 
-    pub(super) fn has_unclaimed(&self, handle: &str) -> bool {
-        lock(&self.unclaimed).entries.contains_key(handle)
+    /// Applies the adoption gates without removing a live entry, so a caller
+    /// can reject a busy or tombstoned handle before its work starts and
+    /// adopt it later under the same gate.
+    pub(super) fn check_adoption(
+        &self,
+        handle: &str,
+        check_busy_window: bool,
+    ) -> Result<(), Fault> {
+        lock(&self.unclaimed).adoption_gate(handle, check_busy_window)
     }
 
-    /// Held across the status probe so the reaper cannot reclaim the
-    /// session between the probe and the removal. A tombstone means the
-    /// reaper won: the session is in teardown and stays unclaimed.
-    pub(super) fn claim(&self, target: &Path, handle: &str, announced: bool) -> Result<(), Fault> {
-        let mut registry = lock(&self.unclaimed);
-        if matches!(registry.entries.get(handle), Some(Claim::Reaped)) {
-            return Err(Fault::UnknownHandle);
-        }
-        if announced && !registry.entries.contains_key(handle) {
-            return Err(Fault::Busy);
-        }
+    /// Probes the session state outside the registry lock, so path
+    /// canonicalization and the supervisor scan never block the reaper. The
+    /// reap marker and gates run again under the lock before removal: a
+    /// tombstone, a reap, or an announcement written during the probe still
+    /// wins.
+    pub(super) fn claim(&self, target: &Path, handle: &str) -> Result<(), Fault> {
+        let reaped = lock(&self.unclaimed).claim_snapshot(handle)?;
         self.supervisor.status(target, Some(handle))?;
-        registry.entries.remove(handle);
-        Ok(())
+        lock(&self.unclaimed).claim_finish(handle, reaped.as_ref())
     }
 
     pub(super) fn drop_connection(&self, connection: u64) {
-        self.reclaim_matching(|entry| entry.connection == connection, false);
+        let mut registry = lock(&self.unclaimed);
+        let due = registry.take_for_reclaim(|entry| entry.connection == connection);
+        registry.pending_reap.extend(due);
     }
 
     pub(super) fn expire_unclaimed(&self) {
@@ -287,46 +315,23 @@ impl AcpBackend {
             }
         }
     }
-
-    fn reclaim_matching(&self, matches: impl Fn(&Entry) -> bool, announce: bool) {
-        let due = lock(&self.unclaimed).take_for_reclaim(matches);
-        self.reclaim(due, announce);
-    }
-
-    /// Closes the sessions of reaped entries outside the registry lock, then
-    /// retires their tombstones. While a tombstone stands, a claim fails
-    /// instead of adopting a session in teardown.
-    fn reclaim(&self, due: Vec<String>, announce: bool) {
-        for handle in &due {
-            if self.supervisor.close_unclaimed(handle).is_ok() && announce {
-                eprintln!("acporter: reclaimed an unclaimed session");
-            }
-        }
-        if due.is_empty() {
-            return;
-        }
-        let mut registry = lock(&self.unclaimed);
-        for handle in &due {
-            if matches!(registry.entries.get(handle), Some(Claim::Reaped)) {
-                registry.entries.remove(handle);
-            }
-        }
-    }
 }
 
 /// The unclaimed spawn results.
 struct Unclaimed {
     entries: HashMap<String, Claim>,
-    /// Expired handles waiting for reaper pool capacity while their
+    /// Reaped handles waiting for reaper pool capacity while their
     /// `Claim::Reaped` tombstones prevent adoption.
     pending_reap: VecDeque<String>,
 }
 
-/// A live claim window, or the tombstone the reaper or a connection sweep
-/// leaves while its close still runs: a claim in that window must fail
-/// instead of adopting a session that is about to disappear.
+/// A live claim window, an announcement whose spawn still runs its first
+/// turn, or the tombstone the reaper or a connection sweep leaves while its
+/// close still runs: a claim in that window must fail instead of adopting a
+/// session that is about to disappear.
 enum Claim {
     Live(Entry),
+    Announced,
     Reaped,
 }
 
@@ -334,20 +339,107 @@ struct Entry {
     workspace: PathBuf,
     connection: u64,
     deadline: Instant,
+    /// Shared with a claim that took its snapshot while this entry was live,
+    /// so the claim still fails after the reaper retires its tombstone.
+    reaped: Arc<AtomicBool>,
 }
 
 impl Unclaimed {
+    fn claim_snapshot(&self, handle: &str) -> Result<Option<Arc<AtomicBool>>, Fault> {
+        claim_gate(self, handle)?;
+        Ok(match self.entries.get(handle) {
+            Some(Claim::Live(entry)) => Some(Arc::clone(&entry.reaped)),
+            _ => None,
+        })
+    }
+
+    fn claim_finish(
+        &mut self,
+        handle: &str,
+        reaped: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), Fault> {
+        if reaped.is_some_and(|marker| marker.load(Ordering::Acquire)) {
+            return Err(Fault::UnknownHandle);
+        }
+        claim_gate(self, handle)?;
+        self.entries.remove(handle);
+        Ok(())
+    }
+
+    /// Snapshots the live entry's workspace and reap marker after the gates,
+    /// so path resolution runs outside the registry lock.
+    fn adopt_snapshot(
+        &self,
+        handle: &str,
+        check_busy_window: bool,
+    ) -> Result<Option<(PathBuf, Arc<AtomicBool>)>, Fault> {
+        self.adoption_gate(handle, check_busy_window)?;
+        Ok(match self.entries.get(handle) {
+            Some(Claim::Live(entry)) => Some((entry.workspace.clone(), Arc::clone(&entry.reaped))),
+            _ => None,
+        })
+    }
+
+    /// Removes the matching live entry from the snapshotted epoch only while
+    /// the requesting connection is live. The dead check shares the registry
+    /// lock with registration and the disconnect sweep, so an adoption
+    /// admitted before disconnect keeps this removal while a late one leaves
+    /// the entry for the sweep or TTL.
+    fn adopt_finish(
+        &mut self,
+        handle: &str,
+        workspace_matches: bool,
+        reaped: &Arc<AtomicBool>,
+        check_busy_window: bool,
+        dead: &AtomicBool,
+    ) -> Result<(), Fault> {
+        if reaped.load(Ordering::Acquire) {
+            return Err(Fault::UnknownHandle);
+        }
+        self.adoption_gate(handle, check_busy_window)?;
+        let adopted = workspace_matches
+            && matches!(
+                self.entries.get(handle),
+                Some(Claim::Live(entry)) if Arc::ptr_eq(&entry.reaped, reaped)
+            );
+        if adopted && dead.load(Ordering::Acquire) {
+            return Err(Fault::Cancelled);
+        }
+        if adopted {
+            self.entries.remove(handle);
+        }
+        Ok(())
+    }
+
+    fn adoption_gate(&self, handle: &str, check_busy_window: bool) -> Result<(), Fault> {
+        match self.entries.get(handle) {
+            Some(Claim::Reaped) => Err(Fault::UnknownHandle),
+            Some(Claim::Announced) if check_busy_window => Err(Fault::Busy),
+            _ => Ok(()),
+        }
+    }
+
     fn take_for_reclaim(&mut self, matches: impl Fn(&Entry) -> bool) -> Vec<String> {
         let mut due = Vec::new();
         for (handle, claim) in &mut self.entries {
             if let Claim::Live(entry) = claim
                 && matches(entry)
             {
+                entry.reaped.store(true, Ordering::Release);
                 due.push(handle.clone());
                 *claim = Claim::Reaped;
             }
         }
         due
+    }
+}
+
+/// Rejects a tombstoned handle and an announced handle whose spawn still runs.
+fn claim_gate(registry: &Unclaimed, handle: &str) -> Result<(), Fault> {
+    match registry.entries.get(handle) {
+        Some(Claim::Reaped) => Err(Fault::UnknownHandle),
+        Some(Claim::Announced) => Err(Fault::Busy),
+        _ => Ok(()),
     }
 }
 
@@ -384,6 +476,9 @@ pub(super) struct IpcSink {
     id: u64,
     progress: bool,
     deadline_passed: bool,
+    /// The handle a spawn announced, kept only so an unfinished spawn
+    /// withdraws its announcement on drop.
+    announced: Option<String>,
 }
 
 impl IpcSink {
@@ -394,24 +489,37 @@ impl IpcSink {
             id,
             progress,
             deadline_passed: false,
+            announced: None,
+        }
+    }
+}
+
+impl Drop for IpcSink {
+    fn drop(&mut self) {
+        if let Some(handle) = self.announced.take() {
+            self.connection
+                .shared
+                .backends
+                .acp
+                .withdraw_announcement(&handle);
         }
     }
 }
 
 impl TurnSink for IpcSink {
     fn started(&mut self, session: &SessionStarted) {
-        // Record winning labels before emitting `Started`, so `Started`,
-        // `Update`, `Permission`, and terminal frames follow fallback.
+        // Record winning labels and announce the handle before emitting
+        // `Started`, so a claim racing the frame finds the announcement and
+        // subsequent frames follow fallback.
         if let Kind::Spawn { controller, .. } = &self.op.kind {
             *lock(&self.op.labels) = (
                 self.connection.known_source(session.source),
                 session.agent.map(str::to_owned),
                 controller.clone(),
             );
+            self.connection.shared.backends.acp.announce(session.handle);
+            self.announced = Some(session.handle.to_owned());
         }
-        // The record precedes the write so a claim racing the frame finds
-        // the announcement.
-        let _ = self.op.announced.set(session.handle.to_owned());
         let frame = ipc::session_frame(self.id, session);
         let _ = self.connection.write(&frame, self.op.class());
     }
@@ -526,6 +634,7 @@ mod tests {
                 workspace: PathBuf::from("/tmp"),
                 connection: 1,
                 deadline: now - Duration::from_secs(1),
+                reaped: Arc::new(AtomicBool::new(false)),
             }),
         );
         unclaimed.entries.insert(
@@ -534,6 +643,7 @@ mod tests {
                 workspace: PathBuf::from("/tmp"),
                 connection: 2,
                 deadline: now + Duration::from_secs(60),
+                reaped: Arc::new(AtomicBool::new(false)),
             }),
         );
 
@@ -561,5 +671,184 @@ mod tests {
         }
         assert!(!unclaimed.entries.contains_key("h1"));
         assert!(matches!(unclaimed.entries.get("h2"), Some(Claim::Live(_))));
+    }
+
+    #[test]
+    fn claim_rejected_after_reap_and_tombstone_removal() {
+        let now = Instant::now();
+        let mut unclaimed = Unclaimed {
+            entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
+        };
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 1,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+
+        let reaped = unclaimed.claim_snapshot("h1").expect("live snapshot");
+        let due = unclaimed.take_for_reclaim(|entry| entry.connection == 1);
+        assert_eq!(due, vec!["h1".to_owned()]);
+        assert!(matches!(unclaimed.entries.get("h1"), Some(Claim::Reaped)));
+        unclaimed.entries.remove("h1");
+        assert!(matches!(
+            unclaimed.claim_finish("h1", reaped.as_ref()),
+            Err(Fault::UnknownHandle)
+        ));
+    }
+
+    #[test]
+    fn dead_connection_adoption_returns_cancelled_and_preserves_entry() {
+        let now = Instant::now();
+        let mut unclaimed = Unclaimed {
+            entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
+        };
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 1,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let dead = AtomicBool::new(true);
+        let (stored, reaped) = unclaimed
+            .adopt_snapshot("h1", true)
+            .expect("snapshot")
+            .expect("live entry");
+        let matches = same_workspace(&stored, Path::new("/tmp"));
+        assert!(matches);
+        assert!(matches!(
+            unclaimed.adopt_finish("h1", matches, &reaped, true, &dead),
+            Err(Fault::Cancelled)
+        ));
+        assert!(matches!(
+            unclaimed.entries.get("h1"),
+            Some(Claim::Live(entry)) if entry.connection == 1
+        ));
+    }
+
+    #[test]
+    fn stale_adoption_snapshot_rejected_after_tombstone_retirement() {
+        let now = Instant::now();
+        let mut unclaimed = Unclaimed {
+            entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
+        };
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 1,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+
+        let (stored, reaped) = unclaimed
+            .adopt_snapshot("h1", true)
+            .expect("snapshot")
+            .expect("live entry");
+        let matches = same_workspace(&stored, Path::new("/tmp"));
+        assert!(matches);
+
+        let due = unclaimed.take_for_reclaim(|entry| entry.connection == 1);
+        assert_eq!(due, vec!["h1".to_owned()]);
+        unclaimed.entries.remove("h1");
+
+        let fresh = Arc::new(AtomicBool::new(false));
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 2,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::clone(&fresh),
+            }),
+        );
+        let live = AtomicBool::new(false);
+        assert!(matches!(
+            unclaimed.adopt_finish("h1", matches, &reaped, true, &live),
+            Err(Fault::UnknownHandle)
+        ));
+        assert!(matches!(
+            unclaimed.entries.get("h1"),
+            Some(Claim::Live(entry)) if entry.connection == 2 && Arc::ptr_eq(&entry.reaped, &fresh)
+        ));
+    }
+
+    #[test]
+    fn adoption_removes_only_the_snapshotted_epoch() {
+        let now = Instant::now();
+        let mut unclaimed = Unclaimed {
+            entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
+        };
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 1,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+
+        let (stored, reaped) = unclaimed
+            .adopt_snapshot("h1", true)
+            .expect("snapshot")
+            .expect("live entry");
+        let matches = same_workspace(&stored, Path::new("/tmp"));
+        assert!(matches);
+
+        let fresh = Arc::new(AtomicBool::new(false));
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 2,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::clone(&fresh),
+            }),
+        );
+        let live = AtomicBool::new(false);
+        assert!(
+            unclaimed
+                .adopt_finish("h1", matches, &reaped, true, &live)
+                .is_ok()
+        );
+        assert!(matches!(
+            unclaimed.entries.get("h1"),
+            Some(Claim::Live(entry)) if entry.connection == 2 && Arc::ptr_eq(&entry.reaped, &fresh)
+        ));
+    }
+
+    #[test]
+    fn concurrent_claims_of_a_live_handle_both_succeed() {
+        let now = Instant::now();
+        let mut unclaimed = Unclaimed {
+            entries: HashMap::new(),
+            pending_reap: VecDeque::new(),
+        };
+        unclaimed.entries.insert(
+            "h1".to_owned(),
+            Claim::Live(Entry {
+                workspace: PathBuf::from("/tmp"),
+                connection: 1,
+                deadline: now + Duration::from_secs(60),
+                reaped: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+
+        let first = unclaimed.claim_snapshot("h1").expect("first snapshot");
+        let second = unclaimed.claim_snapshot("h1").expect("second snapshot");
+        assert!(unclaimed.claim_finish("h1", first.as_ref()).is_ok());
+        assert!(unclaimed.claim_finish("h1", second.as_ref()).is_ok());
     }
 }

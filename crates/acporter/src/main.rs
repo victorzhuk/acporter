@@ -18,14 +18,20 @@ use std::{env, ffi::OsString, process::ExitCode};
 use crate::board::clean;
 
 fn run(args: &[OsString]) -> Result<(), (i32, String)> {
-    if args == [OsString::from("--version")] {
-        println!("acporter {}", ipc::BUILD);
-        return Ok(());
-    }
     let Some((command, rest)) = args.split_first() else {
         return Err((2, help::MISSING.to_owned()));
     };
     let name = command.to_str();
+    if name == Some("--version") {
+        return if rest.is_empty() {
+            cli::print_result(&format!("acporter {}", ipc::BUILD))
+        } else {
+            Err((
+                2,
+                "invalid arguments. Usage: acporter --version. See 'acporter --help'.".to_owned(),
+            ))
+        };
+    }
     if matches!(name, Some("-h" | "--help")) {
         return if rest.is_empty() {
             cli::print_result(help::root())
@@ -40,6 +46,12 @@ fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         return Err((2, help::unknown(None)));
     };
     let (name, rest, json) = global_json(name, rest)?;
+    if json
+        && let [flag] = rest
+        && matches!(flag.to_str(), Some("-h" | "--help"))
+    {
+        return Err((2, help::usage_error(name)));
+    }
     if help::requested(rest)
         && let Some(page) = help::page(name)
         && let [_] = rest

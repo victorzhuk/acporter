@@ -93,6 +93,20 @@ const EVENTS_FIELDS: [&str; 14] = [
     "limit",
     "cursor",
 ];
+const HELLO_FIELDS: [&str; 2] = ["op", "versions"];
+const STATUS_FIELDS: [&str; 4] = ["id", "op", "cwd", "handle"];
+const SPAWN_FIELDS: [&str; 9] = [
+    "id", "op", "cwd", "source", "role", "agent", "fleet", "prompt", "progress",
+];
+const SEND_FIELDS: [&str; 6] = ["id", "op", "cwd", "handle", "prompt", "progress"];
+const CLOSE_FIELDS: [&str; 4] = ["id", "op", "cwd", "handle"];
+const AGENTS_FIELDS: [&str; 3] = ["id", "op", "fleet"];
+const SNAPSHOT_FIELDS: [&str; 3] = ["id", "op", "cwd"];
+const WORKER_FIELDS: [&str; 4] = ["id", "op", "cwd", "worker"];
+const MESSAGE_FIELDS: [&str; 5] = ["id", "op", "cwd", "worker", "prompt"];
+const DECISION_FIELDS: [&str; 4] = ["id", "op", "action", "decision"];
+const CANCEL_FIELDS: [&str; 2] = ["id", "op"];
+const CLAIM_FIELDS: [&str; 4] = ["id", "op", "cwd", "handle"];
 const WORKER_MESSAGE: &str = "worker must be a positive integer";
 const DECISION_MESSAGE: &str = "decision must be \"cancel\" or {\"option\": \"<id>\"}";
 pub const UPDATE_TEXT_CUT: usize = 256;
@@ -233,6 +247,7 @@ pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str>
         }
         Some(_) => return Err("progress is supported only on spawn and send"),
     };
+    check_known_fields(op, object)?;
     let input = match op {
         "hello" => Ok(Input::Hello {
             versions: versions_of(object)?,
@@ -352,6 +367,51 @@ pub fn parse_with_progress(frame: &Value) -> Result<(Input, bool), &'static str>
         _ => Err(OP_MESSAGE),
     }?;
     Ok((input, progress))
+}
+
+/// Refuses any member outside the operation's accepted fields. Operations
+/// with a dedicated unknown-field diagnostic keep their own check.
+fn check_known_fields(op: &str, object: &Map<String, Value>) -> Result<(), &'static str> {
+    let (fields, message): (&[&str], &'static str) = match op {
+        "hello" => (&HELLO_FIELDS, "a hello request carries an unknown field"),
+        "status" => (&STATUS_FIELDS, "a status request carries an unknown field"),
+        "spawn" => (&SPAWN_FIELDS, "a spawn request carries an unknown field"),
+        "send" => (&SEND_FIELDS, "a send request carries an unknown field"),
+        "close" => (&CLOSE_FIELDS, "a close request carries an unknown field"),
+        "agents" => (&AGENTS_FIELDS, "an agents request carries an unknown field"),
+        "snapshot" => (
+            &SNAPSHOT_FIELDS,
+            "a snapshot request carries an unknown field",
+        ),
+        "analyst-snapshot" => (
+            &SNAPSHOT_FIELDS,
+            "an analyst-snapshot request carries an unknown field",
+        ),
+        "observe" => (
+            &SNAPSHOT_FIELDS,
+            "an observe request carries an unknown field",
+        ),
+        "interrupt" => (
+            &WORKER_FIELDS,
+            "an interrupt request carries an unknown field",
+        ),
+        "kill" => (&WORKER_FIELDS, "a kill request carries an unknown field"),
+        "message" => (
+            &MESSAGE_FIELDS,
+            "a message request carries an unknown field",
+        ),
+        "decision" => (
+            &DECISION_FIELDS,
+            "a decision request carries an unknown field",
+        ),
+        "cancel" => (&CANCEL_FIELDS, "a cancel request carries an unknown field"),
+        "claim" => (&CLAIM_FIELDS, "a claim request carries an unknown field"),
+        _ => return Ok(()),
+    };
+    if object.keys().any(|key| !fields.contains(&key.as_str())) {
+        return Err(message);
+    }
+    Ok(())
 }
 
 /// The refusal message for a `fleet` field that names no valid fleet.
@@ -581,8 +641,8 @@ fn action_of(object: &Map<String, Value>) -> Result<String, &'static str> {
 fn decision_of(object: &Map<String, Value>) -> Result<Decision, &'static str> {
     match object.get("decision") {
         Some(Value::String(text)) if text == "cancel" => Ok(Decision::Cancel),
-        Some(Value::Object(decision)) => match decision.get("option") {
-            Some(Value::String(option)) => Ok(Decision::Select(option.clone())),
+        Some(Value::Object(decision)) => match (decision.get("option"), decision.len()) {
+            (Some(Value::String(option)), 1) => Ok(Decision::Select(option.clone())),
             _ => Err(DECISION_MESSAGE),
         },
         _ => Err(DECISION_MESSAGE),
@@ -785,19 +845,28 @@ pub fn hello_reply_fleet_mesh(
 /// repeated too, so callers run it only after the text parsed as a
 /// `Value`.
 pub fn repeated_key(text: &str) -> bool {
-    struct Unique;
+    repeated_key_at(text, &[])
+}
 
-    impl<'de> serde::de::DeserializeSeed<'de> for Unique {
+/// Whether any object under `path` in `text` repeats a key. Duplicate
+/// fields outside the selected subtree are ignored. An empty path checks
+/// the whole tree. Malformed text counts as repeated too.
+pub fn repeated_key_at(text: &str, path: &[&str]) -> bool {
+    struct Unique<'p> {
+        path: &'p [&'p str],
+    }
+
+    impl<'de, 'p> serde::de::DeserializeSeed<'de> for Unique<'p> {
         type Value = ();
         fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
         where
             D: serde::de::Deserializer<'de>,
         {
-            deserializer.deserialize_any(Unique)
+            deserializer.deserialize_any(self)
         }
     }
 
-    impl<'de> serde::de::Visitor<'de> for Unique {
+    impl<'de, 'p> serde::de::Visitor<'de> for Unique<'p> {
         type Value = ();
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -864,12 +933,25 @@ pub fn repeated_key(text: &str) -> bool {
         where
             A: serde::de::MapAccess<'de>,
         {
-            let mut seen = BTreeSet::new();
-            while let Some(key) = access.next_key::<String>()? {
-                if !seen.insert(key) {
-                    return Err(serde::de::Error::custom("a key repeats"));
+            match self.path.split_first() {
+                None => {
+                    let mut seen = BTreeSet::new();
+                    while let Some(key) = access.next_key::<String>()? {
+                        if !seen.insert(key) {
+                            return Err(serde::de::Error::custom("a key repeats"));
+                        }
+                        access.next_value_seed(Unique { path: &[] })?;
+                    }
                 }
-                access.next_value_seed(Unique)?;
+                Some((target, rest)) => {
+                    while let Some(key) = access.next_key::<String>()? {
+                        if key == *target {
+                            access.next_value_seed(Unique { path: rest })?;
+                        } else {
+                            access.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -878,13 +960,17 @@ pub fn repeated_key(text: &str) -> bool {
         where
             A: serde::de::SeqAccess<'de>,
         {
-            while access.next_element_seed(Unique)?.is_some() {}
+            if self.path.is_empty() {
+                while access.next_element_seed(Unique { path: &[] })?.is_some() {}
+            } else {
+                while access.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            }
             Ok(())
         }
     }
 
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    serde::de::DeserializeSeed::deserialize(Unique, &mut deserializer).is_err()
+    serde::de::DeserializeSeed::deserialize(Unique { path }, &mut deserializer).is_err()
 }
 
 /// The shared fields of an operator and an analyst history request.
@@ -1155,9 +1241,9 @@ impl Request {
                     if *limit > 0 {
                         frame["limit"] = json!(limit);
                     }
-                }
-                if let Some(to) = to {
-                    frame["to"] = json!(to);
+                    if let Some(to) = to {
+                        frame["to"] = json!(to);
+                    }
                 }
                 if let Some(source) = source {
                     frame["source"] = json!(source);
@@ -1531,18 +1617,24 @@ impl FrameReader {
     }
 
     /// One `read` of the frame loop. A deadline recomputes the stream's
-    /// read timeout from the remaining time before the syscall; `None`
-    /// keeps the timeout the stream already has. Linux treats a zero
+    /// read timeout from the remaining time before every syscall; `None`
+    /// keeps the timeout the stream already has. An interrupted read
+    /// retries against the same absolute deadline. Linux treats a zero
     /// SO_RCVTIMEO as no timeout at all, so a spent cutoff ends here.
     fn read_chunk(&mut self, deadline: Option<Instant>, chunk: &mut [u8]) -> io::Result<usize> {
-        if let Some(deadline) = deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Self::timed_out());
+        loop {
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Self::timed_out());
+                }
+                self.stream.set_read_timeout(Some(left))?;
             }
-            self.stream.set_read_timeout(Some(left))?;
+            match self.stream.read(chunk) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => return result,
+            }
         }
-        self.stream.read(chunk)
     }
 
     /// Discards bytes through the next newline, so a rejected line never
@@ -1564,7 +1656,7 @@ impl FrameReader {
             }
             self.compact();
             let mut chunk = [0u8; 8192];
-            match self.stream.read(&mut chunk) {
+            match self.read_chunk(None, &mut chunk) {
                 Ok(0) => {
                     self.buffer.clear();
                     self.head = 0;
@@ -1613,28 +1705,55 @@ pub fn write_frame(stream: &UnixStream, frame: &str) -> io::Result<()> {
     stream.write_all(frame.as_bytes())
 }
 
-/// Writes one frame with its newline, bounded by `deadline`: the write
-/// timeout is recomputed from the remaining time before each `write`, so
-/// a peer that stops draining the socket cannot stretch the write past
-/// the cutoff. A spent cutoff is `ErrorKind::TimedOut`; Linux treats a
-/// zero SO_SNDTIMEO as no timeout at all, so it is checked before every
+/// Failure of a bounded write with whether any byte reached the stream.
+pub(crate) struct BoundedWriteError {
+    pub(crate) error: io::Error,
+    pub(crate) wrote_any: bool,
+}
+
+/// Writes one frame with its newline, bounded by `deadline`, and reports
+/// whether any byte was written before the failure. The write timeout is
+/// recomputed from the remaining time before each `write`, so a peer that
+/// stops draining the socket cannot stretch the write past the cutoff. An
+/// interrupted write retries with the bytes already sent against the same
+/// absolute deadline. A spent cutoff is `ErrorKind::TimedOut`; Linux treats
+/// a zero SO_SNDTIMEO as no timeout at all, so it is checked before every
 /// syscall.
-pub fn write_frame_bounded(stream: &UnixStream, frame: &str, deadline: Instant) -> io::Result<()> {
+pub(crate) fn write_frame_bounded_with_progress(
+    stream: &UnixStream,
+    frame: &str,
+    deadline: Instant,
+) -> Result<(), BoundedWriteError> {
     let bytes = frame.as_bytes();
     let mut stream = stream;
     let mut written = 0;
+    let failed = |error: io::Error, written: usize| BoundedWriteError {
+        error,
+        wrote_any: written > 0,
+    };
     while written < bytes.len() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(io::Error::from(ErrorKind::TimedOut));
+            return Err(failed(io::Error::from(ErrorKind::TimedOut), written));
         }
-        stream.set_write_timeout(Some(left))?;
-        written += match stream.write(&bytes[written..])? {
-            0 => return Err(io::Error::from(ErrorKind::WriteZero)),
-            wrote => wrote,
-        };
+        if let Err(error) = stream.set_write_timeout(Some(left)) {
+            return Err(failed(error, written));
+        }
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(failed(io::Error::from(ErrorKind::WriteZero), written));
+            }
+            Ok(wrote) => written += wrote,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(failed(error, written)),
+        }
     }
     Ok(())
+}
+
+/// Writes one frame with its newline, bounded by `deadline`.
+pub fn write_frame_bounded(stream: &UnixStream, frame: &str, deadline: Instant) -> io::Result<()> {
+    write_frame_bounded_with_progress(stream, frame, deadline).map_err(|failure| failure.error)
 }
 
 #[cfg(test)]
@@ -2057,6 +2176,49 @@ mod tests {
     }
 
     #[test]
+    fn cursor_events_frame_omits_explicit_to_and_round_trips() {
+        let request = Request::Events {
+            cwd: None,
+            workspace: Some("k".into()),
+            from: 0,
+            to: Some(99),
+            source: Some("peer".into()),
+            agent: None,
+            controller: None,
+            instance: None,
+            worker: None,
+            kind: None,
+            limit: 25,
+            cursor: Some("i-0123".into()),
+        };
+        let frame: Value = serde_json::from_str(&request.frame(36)).unwrap();
+        assert_eq!(
+            frame,
+            json!({"id":36,"op":"events","workspace":"k","source":"peer","cursor":"i-0123"})
+        );
+        assert_eq!(
+            parse(&frame),
+            Ok(Input::Request(
+                36,
+                Request::Events {
+                    cwd: None,
+                    workspace: Some("k".into()),
+                    from: 0,
+                    to: None,
+                    source: Some("peer".into()),
+                    agent: None,
+                    controller: None,
+                    instance: None,
+                    worker: None,
+                    kind: None,
+                    limit: 0,
+                    cursor: Some("i-0123".into()),
+                }
+            ))
+        );
+    }
+
+    #[test]
     fn analyst_tags_share_the_history_grammar() {
         assert_eq!(
             parse(&json!({"id":41,"op":"analyst-snapshot"})),
@@ -2182,6 +2344,46 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::TimedOut);
     }
 
+    #[test]
+    fn a_spent_write_cutoff_reports_no_progress() {
+        let (mine, _theirs) = UnixStream::pair().expect("a socket pair opens");
+        let failure =
+            write_frame_bounded_with_progress(&mine, "{\"op\":\"hello\"}\n", Instant::now())
+                .expect_err("the cutoff is already spent");
+        assert_eq!(failure.error.kind(), ErrorKind::TimedOut);
+        assert!(!failure.wrote_any);
+    }
+
+    #[test]
+    fn a_partial_write_reports_progress() {
+        use std::os::fd::AsRawFd;
+        let (mine, _theirs) = UnixStream::pair().expect("a socket pair opens");
+        let size: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                mine.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "the small send buffer is set");
+        let frame = "x".repeat(64 * 1024);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let failure = write_frame_bounded_with_progress(&mine, &frame, deadline)
+            .expect_err("the peer never drains");
+        assert!(failure.wrote_any, "the first write sent bytes");
+        assert!(
+            matches!(
+                failure.error.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut
+            ),
+            "the write stops on the deadline: {:?}",
+            failure.error
+        );
+    }
+
     /// A partial frame with a spent cutoff: the read refuses at once
     /// with `ErrorKind::TimedOut` and keeps the partial line buffered
     /// for the next call, like an expired stream timeout does.
@@ -2205,6 +2407,196 @@ mod tests {
         );
     }
 
+    static SIGNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SIGNAL_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn count_signal(_: libc::c_int) {
+        SIGNAL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    struct SignalGuard {
+        signal: libc::c_int,
+        previous: libc::sigaction,
+    }
+
+    impl SignalGuard {
+        fn install(signal: libc::c_int) -> Self {
+            SIGNAL_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = count_signal as *const () as usize;
+                action.sa_flags = 0;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(signal, &action, &mut previous), 0);
+                Self { signal, previous }
+            }
+        }
+    }
+
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            unsafe {
+                assert_eq!(
+                    libc::sigaction(self.signal, &self.previous, std::ptr::null_mut()),
+                    0
+                );
+            }
+        }
+    }
+
+    fn thread_id() -> libc::pid_t {
+        unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    }
+
+    fn wait_until_blocked(tid: libc::pid_t, syscalls: &[libc::c_long]) {
+        let path = format!("/proc/self/task/{tid}/syscall");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let active = std::fs::read_to_string(&path).ok().and_then(|text| {
+                text.split_whitespace()
+                    .next()
+                    .and_then(|number| number.parse::<libc::c_long>().ok())
+            });
+            if active.is_some_and(|number| syscalls.contains(&number)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the thread blocks in one of {syscalls:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn interrupt_thread(tid: libc::pid_t, signal: libc::c_int) {
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, signal) };
+        assert_eq!(sent, 0, "the signal is delivered");
+    }
+
+    #[test]
+    fn interrupted_bounded_read_retries_until_the_frame_arrives() {
+        let _lock = SIGNAL_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _guard = SignalGuard::install(libc::SIGUSR1);
+        let (mine, mut theirs) = UnixStream::pair().expect("a socket pair opens");
+        let mut reader = FrameReader::new(&mine).expect("the reader opens");
+        let tid = thread_id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let writer = thread::spawn(move || {
+            wait_until_blocked(
+                tid,
+                &[
+                    libc::SYS_read as libc::c_long,
+                    libc::SYS_recvfrom as libc::c_long,
+                ],
+            );
+            interrupt_thread(tid, libc::SIGUSR1);
+            thread::sleep(Duration::from_millis(20));
+            theirs
+                .write_all(b"{\"id\":1}\n")
+                .expect("the frame goes out");
+        });
+        let frame = reader.read_frame_bounded(deadline);
+        writer.join().expect("the writer finishes");
+        assert_eq!(
+            frame.expect("the read retries"),
+            Some("{\"id\":1}".to_string())
+        );
+        assert!(SIGNAL_COUNT.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(Instant::now() < deadline);
+    }
+
+    #[test]
+    fn interrupted_skip_line_retries_the_unbounded_read() {
+        let _lock = SIGNAL_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _guard = SignalGuard::install(libc::SIGUSR1);
+        let (mine, mut theirs) = UnixStream::pair().expect("a socket pair opens");
+        mine.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("the read is bounded");
+        let mut reader = FrameReader::new(&mine).expect("the reader opens");
+        let tid = thread_id();
+        let writer = thread::spawn(move || {
+            wait_until_blocked(
+                tid,
+                &[
+                    libc::SYS_read as libc::c_long,
+                    libc::SYS_recvfrom as libc::c_long,
+                ],
+            );
+            interrupt_thread(tid, libc::SIGUSR1);
+            thread::sleep(Duration::from_millis(20));
+            theirs
+                .write_all(b"garbage\n{\"id\":2}\n")
+                .expect("the bytes go out");
+        });
+        let skipped = reader.skip_line();
+        let frame = reader.read_frame();
+        writer.join().expect("the writer finishes");
+        skipped.expect("the skip retries");
+        assert_eq!(
+            frame.expect("the next frame arrives"),
+            Some("{\"id\":2}".to_string())
+        );
+        assert!(SIGNAL_COUNT.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn interrupted_bounded_write_retries_without_dropping_bytes() {
+        use std::os::fd::AsRawFd;
+        let _lock = SIGNAL_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _guard = SignalGuard::install(libc::SIGUSR1);
+        let (mine, mut theirs) = UnixStream::pair().expect("a socket pair opens");
+        let size: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                mine.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "the small send buffer is set");
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("the drain is bounded");
+        let frame = "x".repeat(256 * 1024);
+        let expected_len = frame.len();
+        let tid = thread_id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reader = thread::spawn(move || {
+            wait_until_blocked(
+                tid,
+                &[
+                    libc::SYS_write as libc::c_long,
+                    libc::SYS_sendto as libc::c_long,
+                ],
+            );
+            interrupt_thread(tid, libc::SIGUSR1);
+            thread::sleep(Duration::from_millis(20));
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while received.len() < expected_len {
+                let read = theirs.read(&mut chunk).expect("the drain reads");
+                assert_ne!(read, 0, "the writer sends every byte");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            received
+        });
+        let written = write_frame_bounded(&mine, &frame, deadline);
+        let received = reader.join().expect("the reader finishes");
+        written.expect("the write retries");
+        assert_eq!(received, frame.as_bytes());
+        assert!(SIGNAL_COUNT.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(Instant::now() < deadline);
+    }
+
     fn parsed(frame: &str) -> Value {
         serde_json::from_str(frame).expect("frames are JSON")
     }
@@ -2216,7 +2608,7 @@ mod tests {
             Ok(Input::Hello { versions: vec![1] })
         );
         assert_eq!(
-            parse(&json!({"op":"hello","versions":[2,3],"x":true})),
+            parse(&json!({"op":"hello","versions":[2,3]})),
             Ok(Input::Hello {
                 versions: vec![2, 3]
             })
@@ -2407,8 +2799,102 @@ mod tests {
             json!({"id":1,"op":"decision","action":"ab","decision":{}}),
             json!({"id":1,"op":"decision","action":"ab","decision":{"choice":"allow"}}),
             json!({"id":1,"op":"decision","action":"ab","decision":{"option":7}}),
+            json!({"id":1,"op":"decision","action":"ab","decision":{"option":"allow","extra":true}}),
         ] {
             assert_eq!(parse(&frame), Err(DECISION_MESSAGE), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn known_operations_reject_one_unknown_field() {
+        let cases = [
+            (
+                json!({"op":"hello","versions":[1]}),
+                "a hello request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"status","cwd":"/ws"}),
+                "a status request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"spawn","cwd":"/ws","source":"peer","prompt":"hi"}),
+                "a spawn request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"send","cwd":"/ws","handle":"h","prompt":"hi"}),
+                "a send request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"close","cwd":"/ws","handle":"h"}),
+                "a close request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"agents"}),
+                "an agents request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"snapshot"}),
+                "a snapshot request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"analyst-snapshot"}),
+                "an analyst-snapshot request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"observe"}),
+                "an observe request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"interrupt","worker":1}),
+                "an interrupt request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"kill","worker":1}),
+                "a kill request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"message","worker":1,"prompt":"hi"}),
+                "a message request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"decision","action":"ab","decision":{"option":"allow"}}),
+                "a decision request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"cancel"}),
+                "a cancel request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"claim","cwd":"/ws","handle":"h"}),
+                "a claim request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"history"}),
+                "a history request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"analyst-history"}),
+                "a history request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"events","from":0}),
+                "an events request carries an unknown field",
+            ),
+            (json!({"id":1,"op":"reload"}), "reload accepts no arguments"),
+            (
+                json!({"id":1,"op":"peers"}),
+                "a peers request carries an unknown field",
+            ),
+            (
+                json!({"id":1,"op":"peer-send","peer":"p","prompt":"hi"}),
+                "a peer-send request carries an unknown field",
+            ),
+        ];
+        for (frame, message) in cases {
+            assert!(parse(&frame).is_ok(), "valid frame rejected: {frame}");
+            let mut bad = frame;
+            bad["extra"] = json!(true);
+            assert_eq!(parse(&bad), Err(message), "frame {bad}");
         }
     }
 
@@ -2669,6 +3155,16 @@ mod tests {
             r#"{"id":1,"op":"spawn","so\u0075rce":"peer","prompt":"p"}"#
         ));
         assert!(repeated_key(r#"{"op":"spawn","\u006fp":"agents"}"#));
+    }
+
+    #[test]
+    fn repeated_key_at_scopes_to_selected_subtree() {
+        let nested = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"\u0061rguments":{"nested":[{"\u0061":1,"a":2}]}}}"#;
+        assert!(repeated_key_at(nested, &["params", "arguments"]));
+
+        let metadata = r#"{"jsonrpc":"2.0","jsonrpc":"2.0","id":1,"id":2,"params":{"name":"acp_spawn","name":"mesh_send","arguments":{"prompt":"x","nested":[{"a":1},{"a":2}]}}}"#;
+        assert!(!repeated_key_at(metadata, &["params", "arguments"]));
+        assert!(repeated_key(metadata));
     }
 
     #[test]

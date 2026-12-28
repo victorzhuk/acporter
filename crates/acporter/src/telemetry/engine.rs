@@ -508,6 +508,7 @@ impl Engine {
                 Ok(())
             });
         }
+        session::manager::restore_daemon_control_signals(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {

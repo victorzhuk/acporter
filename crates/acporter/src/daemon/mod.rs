@@ -13,15 +13,15 @@ use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use session::peer;
-use session::registry::{Binding, ControllerConfig, Fleet, MeshScope, Pick, Registry};
-use session::supervisor::Limits;
+use session::registry::{Binding, ControllerConfig, Export, Fleet, MeshScope, Pick, Registry};
+use session::supervisor::{Fault, Limits};
 
 use crate::endpoint::{Endpoint, current_uid};
 use crate::ipc;
@@ -46,6 +46,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let fleet_mesh = build_fleet_mesh(&registry);
     let controllers = registry.controllers().cloned();
     let telemetry_settings = registry.telemetry().clone();
+    let startup_export = telemetry_settings.export;
+    let startup_endpoint = telemetry_settings.endpoint.clone();
     let known_sources: BTreeSet<String> = registry.names().map(str::to_owned).collect();
     let history_dir = std::env::var_os("XDG_STATE_HOME")
         .filter(|value| Path::new(value).is_absolute())
@@ -58,6 +60,14 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     let journal_dir = history_dir.as_ref().map(|dir| dir.join("journal"));
     let endpoint =
         Endpoint::bind(|name| std::env::var_os(name)).map_err(|error| (1, error.to_string()))?;
+    endpoint
+        .listener
+        .set_nonblocking(true)
+        .map_err(|error| (1, format!("cannot set the listener non-blocking: {error}")))?;
+    let signal_mask = SignalMask::block()
+        .map_err(|error| (1, format!("cannot block the managed signals: {error}")))?;
+    let signal_pipe = SignalPipe::install()
+        .map_err(|error| (1, format!("cannot install the signal handlers: {error}")))?;
     let history = history::History::spawn(history_dir, uid);
     let approval = session::supervisor::IdentityApproval::from_registry(&registry);
     let collector = Collector::start(
@@ -87,12 +97,29 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         uid,
     )?;
     let limits = backends.acp.limits();
+    let thought_flusher = match ThoughtFlusher::start() {
+        Ok(flusher) => flusher,
+        Err(error) => {
+            drop(endpoint.listener);
+            let stopped = backends.stop(Instant::now() + SHUTDOWN);
+            collector.stop();
+            let _ = std::fs::remove_file(&endpoint.socket);
+            drop(signal_pipe);
+            return Err(startup_failure(
+                format!("cannot start the thought flusher: {error}"),
+                stopped,
+            ));
+        }
+    };
     let shared = Arc::new(Shared {
         uid,
         base_limits,
+        startup_export,
+        startup_endpoint,
         backends,
         reload_lock: Mutex::new(()),
         publish_gate: RwLock::new(()),
+        stopping: AtomicBool::new(false),
         live: RwLock::new(Arc::new(LiveConfig {
             limits,
             catalog: unscoped,
@@ -103,42 +130,73 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             peer_messaging,
         })),
         collector,
-        thought_flusher: ThoughtFlusher::start(),
+        thought_flusher,
         connections: Arc::new(AtomicUsize::new(0)),
         mesh_slots: AtomicUsize::new(0),
         next_connection: AtomicU64::new(1),
     });
+    let mut readers: Vec<Reader> = Vec::new();
+    let mut reload_worker = match ReloadWorker::start({
+        let shared = Arc::clone(&shared);
+        move || shared.reload()
+    }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            drop(endpoint.listener);
+            let cleanup = shutdown(&endpoint.socket, &shared, &mut readers, None, None);
+            drop(signal_pipe);
+            return Err(startup_failure(
+                format!("cannot start the reload worker: {error}"),
+                cleanup,
+            ));
+        }
+    };
     let sweeper = Arc::clone(&shared);
     let sweeper_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let sweeper_stop_thread = Arc::clone(&sweeper_stop);
-    let sweeper_handle = thread::spawn(move || {
-        let (mutex, cv) = &*sweeper_stop_thread;
-        let mut stopped = lock(mutex);
-        while !*stopped {
-            let (next, _) = cv
-                .wait_timeout(stopped, Duration::from_secs(1))
-                .unwrap_or_else(PoisonError::into_inner);
-            stopped = next;
-            if *stopped || sweeper.backends.is_stopping() {
-                break;
+    let sweeper_handle = match thread::Builder::new()
+        .name("acporter-sweeper".to_owned())
+        .spawn(move || {
+            let (mutex, cv) = &*sweeper_stop_thread;
+            let mut stopped = lock(mutex);
+            while !*stopped {
+                let (next, _) = cv
+                    .wait_timeout(stopped, Duration::from_secs(1))
+                    .unwrap_or_else(PoisonError::into_inner);
+                stopped = next;
+                if *stopped || sweeper.backends.is_stopping() {
+                    break;
+                }
+                drop(stopped);
+                sweeper.backends.acp.expire_unclaimed();
+                sweeper.backends.acp.reap();
+                sweeper.backends.tick_mesh();
+                let now = SystemTime::now();
+                sweeper.collector.collect_engine_findings();
+                let samples = sweeper.backends.sample();
+                sweeper.collector.sample(samples, now);
+                stopped = lock(mutex);
             }
-            drop(stopped);
-            sweeper.backends.acp.expire_unclaimed();
-            sweeper.backends.acp.reap();
-            sweeper.backends.tick_mesh();
-            let now = SystemTime::now();
-            sweeper.collector.collect_engine_findings();
-            let samples = sweeper.backends.sample();
-            sweeper.collector.sample(samples, now);
-            stopped = lock(mutex);
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            drop(endpoint.listener);
+            let cleanup = shutdown(
+                &endpoint.socket,
+                &shared,
+                &mut readers,
+                Some(&mut reload_worker),
+                None,
+            );
+            drop(signal_pipe);
+            return Err(startup_failure(
+                format!("cannot start the sweeper: {error}"),
+                cleanup,
+            ));
         }
-    });
+    };
 
     eprintln!("acporter: listening on {}", endpoint.socket.display());
-    let (signal_read, signal_write) = match install_signal_pipe() {
-        Ok(ends) => ends,
-        Err(error) => return Err((1, format!("cannot install the signal handlers: {error}"))),
-    };
     let mut polls = [
         libc::pollfd {
             fd: endpoint.listener.as_raw_fd(),
@@ -146,13 +204,21 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             revents: 0,
         },
         libc::pollfd {
-            fd: signal_read.as_raw_fd(),
+            fd: signal_pipe.read_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
     ];
+    let ppoll_mask = signal_mask.ppoll_mask();
     loop {
-        let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, -1) };
+        let ready = unsafe {
+            libc::ppoll(
+                polls.as_mut_ptr(),
+                polls.len() as libc::nfds_t,
+                std::ptr::null(),
+                ppoll_mask,
+            )
+        };
         if ready < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -181,12 +247,7 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
                 break;
             }
             if reload {
-                match shared.reload() {
-                    Ok(summary) => eprintln!("acporter: reloaded registry ({summary})"),
-                    Err(error) => {
-                        eprintln!("acporter: reload rejected (kept live config): {error}")
-                    }
-                }
+                reload_worker.request();
             }
             continue;
         }
@@ -196,9 +257,22 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         if polls[0].revents & libc::POLLIN == 0 {
             continue;
         }
-        let Ok((stream, _)) = endpoint.listener.accept() else {
-            continue;
+        let (stream, _) = match endpoint.listener.accept() {
+            Ok(accepted) => accepted,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                eprintln!("acporter: accepting on the socket failed: {error}");
+                break;
+            }
         };
+        reap_readers(&mut readers);
         if !endpoint.admits(&stream) {
             continue;
         }
@@ -216,6 +290,10 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         let controller = credentials.as_ref().and_then(|credentials| {
             peer::controller_name_with(credentials.pid, live.controllers.as_ref())
         });
+        if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(10))) {
+            eprintln!("acporter: cannot bound the connection write: {error}");
+            continue;
+        }
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= live.limits.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             shared.collector.rejection(Rejection::Connections);
@@ -224,7 +302,6 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             continue;
         }
         let _ = stream.set_read_timeout(Some(live.limits.connection_idle_ttl));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let Ok(writer) = stream.try_clone() else {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             continue;
@@ -239,21 +316,99 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             controller,
             caller_pid,
         );
-        thread::spawn(move || connection.serve());
+        let weak = Arc::downgrade(&connection);
+        let reader = Arc::clone(&connection);
+        match thread::Builder::new()
+            .name("acporter-conn".to_owned())
+            .spawn(move || reader.serve())
+        {
+            Ok(handle) => readers.push((weak, handle)),
+            Err(error) => {
+                eprintln!("acporter: cannot start a connection reader: {error}");
+                let _ = connection.write(
+                    &ipc::error(None, "busy", "the daemon cannot start a connection reader"),
+                    connection::Class::Unclassified,
+                );
+                connection.kill();
+            }
+        }
     }
     drop(endpoint.listener);
+    let stopped = shutdown(
+        &endpoint.socket,
+        &shared,
+        &mut readers,
+        Some(&mut reload_worker),
+        Some((sweeper_stop.as_ref(), sweeper_handle)),
+    );
+    drop(signal_pipe);
+    stopped.map_err(|error| (1, format!("worker cleanup during shutdown failed: {error}")))
+}
+
+type Reader = (Weak<Connection>, thread::JoinHandle<()>);
+type Sweeper<'a> = (&'a (Mutex<bool>, Condvar), thread::JoinHandle<()>);
+
+fn reap_readers(readers: &mut Vec<Reader>) {
+    let mut index = 0;
+    while index < readers.len() {
+        if readers[index].1.is_finished() {
+            let (_, handle) = readers.swap_remove(index);
+            let _ = handle.join();
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn shutdown(
+    socket: &Path,
+    shared: &Shared,
+    readers: &mut Vec<Reader>,
+    reload_worker: Option<&mut ReloadWorker>,
+    sweeper: Option<Sweeper<'_>>,
+) -> Result<(), Fault> {
     {
-        let (mutex, cv) = &*sweeper_stop;
+        let _gate = shared
+            .publish_gate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        shared.stopping.store(true, Ordering::Release);
+    }
+    if let Some(worker) = reload_worker.as_deref() {
+        worker.request_stop();
+    }
+    for (connection, _) in readers.iter() {
+        if let Some(connection) = connection.upgrade() {
+            connection.kill();
+        }
+    }
+    for (_, handle) in readers.drain(..) {
+        let _ = handle.join();
+    }
+    if let Some((stop, handle)) = sweeper {
+        let (mutex, cv) = stop;
         *lock(mutex) = true;
         cv.notify_all();
+        let _ = handle.join();
     }
-    let _ = sweeper_handle.join();
-    shared.thought_flusher.stop();
     let stopped = shared.backends.stop(Instant::now() + SHUTDOWN);
+    if let Some(worker) = reload_worker {
+        worker.join();
+    }
+    shared.thought_flusher.stop();
     shared.collector.stop();
-    restore_signal_pipe();
-    drop(signal_write);
-    stopped.map_err(|error| (1, format!("worker cleanup during shutdown failed: {error}")))
+    let _ = std::fs::remove_file(socket);
+    stopped
+}
+
+fn startup_failure(message: String, cleanup: Result<(), Fault>) -> (i32, String) {
+    match cleanup {
+        Ok(()) => (1, message),
+        Err(error) => (
+            1,
+            format!("{message}; worker cleanup during shutdown failed: {error}"),
+        ),
+    }
 }
 
 /// The one operator knobs: `--memory-max-mib <MiB>` clamps every worker's
@@ -353,9 +508,12 @@ fn build_fleet_mesh(registry: &Registry) -> BTreeMap<String, Option<MeshScope>> 
 struct Shared {
     uid: u32,
     base_limits: Limits,
+    startup_export: Export,
+    startup_endpoint: Option<String>,
     backends: Backends,
     reload_lock: Mutex<()>,
     publish_gate: RwLock<()>,
+    stopping: AtomicBool,
     live: RwLock<Arc<LiveConfig>>,
     collector: Arc<Collector>,
     thought_flusher: ThoughtFlusher,
@@ -392,6 +550,9 @@ impl Shared {
     /// untouched.
     fn reload(&self) -> Result<Value, String> {
         let reloading = lock(&self.reload_lock);
+        if self.stopping.load(Ordering::Acquire) {
+            return Err("the daemon is stopping".to_owned());
+        }
         let registry = Registry::load_user(|name| std::env::var_os(name), self.uid)
             .map_err(|error| error.to_string())?;
         let unscoped = validated_catalog(&registry)?;
@@ -406,6 +567,8 @@ impl Shared {
         let source_count = known_sources.len();
         let fleet_count = fleets.len();
         let peer_messaging = registry.backends().omp_mesh.enabled;
+        let reloaded_export = registry.telemetry().export;
+        let reloaded_endpoint = registry.telemetry().endpoint.clone();
         let next = Arc::new(LiveConfig {
             limits: limits.clone(),
             catalog: unscoped,
@@ -420,7 +583,7 @@ impl Shared {
                 .publish_gate
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            if self.backends.is_stopping() {
+            if self.stopping.load(Ordering::Acquire) || self.backends.is_stopping() {
                 return Err("the daemon is stopping".to_owned());
             }
             self.collector
@@ -430,6 +593,11 @@ impl Shared {
             retired
         };
         drop(reloading);
+        if reloaded_export != self.startup_export || reloaded_endpoint != self.startup_endpoint {
+            eprintln!(
+                "acporter: telemetry export settings changed; restart required to apply them"
+            );
+        }
         if let Some(old) = retired {
             old.close(CloseReason::Disabled);
         }
@@ -902,12 +1070,146 @@ mod tests {
     }
 }
 
+enum ReloadState {
+    Idle,
+    Pending,
+    Stopping,
+}
+
+/// Runs registry reloads off the poll thread, collapsing kicks received while
+/// one reload runs into a single queued reload.
+struct ReloadWorker {
+    state: Arc<(Mutex<ReloadState>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ReloadWorker {
+    fn start<F>(reload: F) -> io::Result<Self>
+    where
+        F: Fn() -> Result<Value, String> + Send + 'static,
+    {
+        let state = Arc::new((Mutex::new(ReloadState::Idle), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("acporter-reload".to_owned())
+            .spawn(move || {
+                let (mutex, cv) = &*worker_state;
+                let mut state = lock(mutex);
+                loop {
+                    match *state {
+                        ReloadState::Idle => {
+                            state = cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        ReloadState::Pending => {
+                            *state = ReloadState::Idle;
+                            drop(state);
+                            match reload() {
+                                Ok(summary) => {
+                                    eprintln!("acporter: reloaded registry ({summary})")
+                                }
+                                Err(error) => eprintln!(
+                                    "acporter: reload rejected (kept live config): {error}"
+                                ),
+                            }
+                            state = lock(mutex);
+                        }
+                        ReloadState::Stopping => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            state,
+            handle: Some(handle),
+        })
+    }
+
+    fn request(&self) {
+        let (mutex, cv) = &*self.state;
+        let mut state = lock(mutex);
+        if let ReloadState::Idle = *state {
+            *state = ReloadState::Pending;
+            cv.notify_one();
+        }
+    }
+
+    fn request_stop(&self) {
+        let (mutex, cv) = &*self.state;
+        *lock(mutex) = ReloadState::Stopping;
+        cv.notify_all();
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.request_stop();
+        self.join();
+    }
+}
+
+impl Drop for ReloadWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// The self-pipe that records SIGTERM, SIGINT, and SIGHUP for the listener loop.
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 const SIGNAL_TERM: u8 = b'T';
 const SIGNAL_HUP: u8 = b'H';
+const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// Blocks the managed signals on the calling thread and restores the previous
+/// mask when dropped. Threads spawned while the guard lives inherit the blocked
+/// mask, so only the listener's temporary `ppoll` mask can receive them.
+struct SignalMask {
+    previous: libc::sigset_t,
+    ppoll: libc::sigset_t,
+}
+
+impl SignalMask {
+    fn block() -> io::Result<Self> {
+        let mut set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            for signal in SIGNALS {
+                libc::sigaddset(&mut set, signal);
+            }
+        }
+        let mut previous = unsafe { std::mem::zeroed() };
+        let error = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        let mut ppoll = previous;
+        unsafe {
+            for signal in SIGNALS {
+                libc::sigdelset(&mut ppoll, signal);
+            }
+        }
+        Ok(Self { previous, ppoll })
+    }
+
+    fn ppoll_mask(&self) -> &libc::sigset_t {
+        &self.ppoll
+    }
+}
+
+impl Drop for SignalMask {
+    fn drop(&mut self) {
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut()) };
+    }
+}
+
+unsafe extern "C" {
+    fn __errno_location() -> *mut libc::c_int;
+}
 
 extern "C" fn record_signal(signum: libc::c_int) {
+    let saved_errno = unsafe { *__errno_location() };
     let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
     if fd >= 0 {
         let byte = if signum == libc::SIGHUP {
@@ -919,81 +1221,361 @@ extern "C" fn record_signal(signum: libc::c_int) {
             libc::write(fd, std::ptr::addr_of!(byte).cast(), 1);
         }
     }
+    unsafe { *__errno_location() = saved_errno };
 }
 
-/// Installs the SIGTERM, SIGINT, and SIGHUP self-pipe before the listener loop. The
-/// handler is async-signal-safe (one byte into a nonblocking pipe), and both
-/// ends are closed on exec, so no child inherits them. Returns the read and
-/// write ends.
-fn install_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    SIGNAL_PIPE.store(write_fd, Ordering::SeqCst);
-    let handler_fn: extern "C" fn(libc::c_int) = record_signal;
-    let handler = libc::sigaction {
-        sa_sigaction: handler_fn as usize,
-        sa_mask: unsafe { std::mem::zeroed() },
-        sa_flags: libc::SA_RESTART,
-        sa_restorer: None,
-    };
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        if unsafe { libc::sigaction(signal, &handler, std::ptr::null_mut()) } != 0 {
-            let error = io::Error::last_os_error();
-            SIGNAL_PIPE.store(-1, Ordering::SeqCst);
-            unsafe {
-                libc::close(write_fd);
-                libc::close(read_fd);
-            }
-            return Err(error);
+/// Owns the SIGTERM, SIGINT, and SIGHUP self-pipe and the dispositions it
+/// replaced. The handler is async-signal-safe (one byte into a nonblocking
+/// pipe), and both ends are closed on exec, so no child inherits them.
+struct SignalPipe {
+    read: Option<OwnedFd>,
+    write: Option<OwnedFd>,
+    previous: [Option<(libc::c_int, libc::sigaction)>; 3],
+}
+
+impl SignalPipe {
+    fn install() -> io::Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
         }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+        let write = unsafe { OwnedFd::from_raw_fd(write_fd) };
+        SIGNAL_PIPE.store(write_fd, Ordering::SeqCst);
+        let handler_fn: extern "C" fn(libc::c_int) = record_signal;
+        let handler = libc::sigaction {
+            sa_sigaction: handler_fn as usize,
+            sa_mask: unsafe { std::mem::zeroed() },
+            sa_flags: libc::SA_RESTART,
+            sa_restorer: None,
+        };
+        let mut pipe = Self {
+            read: Some(read),
+            write: Some(write),
+            previous: [None, None, None],
+        };
+        for (index, signal) in SIGNALS.into_iter().enumerate() {
+            let mut previous = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(signal, &handler, &mut previous) } != 0 {
+                let error = io::Error::last_os_error();
+                return Err(error);
+            }
+            pipe.previous[index] = Some((signal, previous));
+        }
+        Ok(pipe)
     }
-    Ok(unsafe {
-        (
-            OwnedFd::from_raw_fd(read_fd),
-            OwnedFd::from_raw_fd(write_fd),
-        )
-    })
+
+    fn read_fd(&self) -> libc::c_int {
+        self.read.as_ref().map_or(-1, |fd| fd.as_raw_fd())
+    }
 }
 
-/// Restores the default disposition, so a fork of a later run is never bound
-/// to a handler whose pipe is gone.
-fn restore_signal_pipe() {
-    let default = libc::sigaction {
-        sa_sigaction: libc::SIG_DFL,
-        sa_mask: unsafe { std::mem::zeroed() },
-        sa_flags: 0,
-        sa_restorer: None,
-    };
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        unsafe { libc::sigaction(signal, &default, std::ptr::null_mut()) };
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        for (signal, previous) in self.previous.iter().flatten() {
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+        SIGNAL_PIPE.store(-1, Ordering::SeqCst);
+        drop(self.write.take());
+        drop(self.read.take());
     }
-    SIGNAL_PIPE.store(-1, Ordering::SeqCst);
 }
 
 #[cfg(test)]
 mod signal_tests {
+    use std::io;
     use std::os::fd::AsRawFd;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use super::SIGNALS;
+
+    // Signal dispositions are process-wide, so tests that install handlers run
+    // one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn disposition(signal: libc::c_int) -> libc::sigaction {
+        let mut action = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+            0,
+            "read the current disposition"
+        );
+        action
+    }
+
+    fn current_mask() -> libc::sigset_t {
+        let mut mask = unsafe { std::mem::zeroed() };
+        let error =
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask) };
+        assert_eq!(error, 0, "read the thread signal mask");
+        mask
+    }
+
+    fn restore_mask(mask: &libc::sigset_t) {
+        let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) };
+        assert_eq!(error, 0, "restore the thread signal mask");
+    }
+
+    fn is_blocked(mask: &libc::sigset_t, signal: libc::c_int) -> bool {
+        unsafe { libc::sigismember(mask, signal) == 1 }
+    }
+
+    /// The mask guard blocks the managed signals in the calling thread and in
+    /// threads it spawns, preserves unrelated bits, and restores the previous
+    /// mask when dropped.
+    #[test]
+    fn the_signal_mask_blocks_spawned_threads_and_restores() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = super::lock(&SERIAL);
+        let original = current_mask();
+        let mut unrelated = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::sigemptyset(&mut unrelated) }, 0);
+        assert_eq!(unsafe { libc::sigaddset(&mut unrelated, libc::SIGUSR1) }, 0);
+        let error =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &unrelated, std::ptr::null_mut()) };
+        assert_eq!(error, 0, "block an unrelated signal");
+
+        let guard = super::SignalMask::block().expect("the signal mask");
+        let active = current_mask();
+        for signal in SIGNALS {
+            assert!(is_blocked(&active, signal), "signal {signal} is blocked");
+        }
+        assert!(
+            is_blocked(&active, libc::SIGUSR1),
+            "unrelated bit stays blocked"
+        );
+        let ppoll = guard.ppoll_mask();
+        for signal in SIGNALS {
+            assert!(!is_blocked(ppoll, signal), "ppoll unblocks signal {signal}");
+        }
+        assert!(
+            is_blocked(ppoll, libc::SIGUSR1),
+            "ppoll keeps unrelated bits"
+        );
+
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mask = current_mask();
+            let blocked = SIGNALS.map(|signal| is_blocked(&mask, signal));
+            let _ = sender.send((blocked, is_blocked(&mask, libc::SIGUSR1)));
+        });
+        let (blocked, unrelated_blocked) = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker reports its signal mask");
+        assert_eq!(blocked, [true; 3], "workers inherit the blocked signals");
+        assert!(unrelated_blocked, "workers inherit unrelated bits");
+        worker.join().expect("the worker exits");
+
+        drop(guard);
+        let restored = current_mask();
+        for signal in SIGNALS {
+            assert!(
+                !is_blocked(&restored, signal),
+                "signal {signal} is restored"
+            );
+        }
+        assert!(
+            is_blocked(&restored, libc::SIGUSR1),
+            "unrelated bit survives"
+        );
+        restore_mask(&original);
+    }
+
+    /// A managed signal blocked by the guard stays pending until `ppoll` asks
+    /// for the temporary mask, then interrupts the wait with EINTR and reaches
+    /// the self-pipe handler.
+    #[test]
+    fn ppoll_delivers_blocked_signals_to_the_waiter() {
+        let _serial = super::lock(&SERIAL);
+        let guard = super::SignalMask::block().expect("the signal mask");
+        let pipe = super::SignalPipe::install().expect("the self-pipe");
+        let read_fd = pipe.read_fd();
+        let error = unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTERM) };
+        assert_eq!(error, 0, "queue a managed signal on the waiting thread");
+        let mut polls = [libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let timeout = libc::timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        let ready = unsafe { libc::ppoll(polls.as_mut_ptr(), 1, &timeout, guard.ppoll_mask()) };
+        assert_eq!(ready, -1, "the signal interrupts ppoll");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINTR),
+            "ppoll reports EINTR"
+        );
+        let mut byte = [0u8; 1];
+        let count = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(count, 1, "the handler writes the self-pipe");
+        assert_eq!(byte[0], super::SIGNAL_TERM);
+        drop(pipe);
+        drop(guard);
+    }
 
     /// The process signal path stays a daemon concern: SIGTERM and SIGINT
-    /// land on the self-pipe the poll loop watches.
+    /// land on the self-pipe the poll loop watches. Dropping the pipe restores
+    /// the replaced dispositions, clears the recorded fd, and closes both ends.
     #[test]
     fn the_self_pipe_records_a_terminating_signal() {
-        let (read, write) = super::install_signal_pipe().expect("the self-pipe");
+        let _serial = super::lock(&SERIAL);
+        let before: Vec<_> = SIGNALS
+            .iter()
+            .map(|&signal| (signal, disposition(signal)))
+            .collect();
+        let pipe = super::SignalPipe::install().expect("the self-pipe");
+        let read_fd = pipe.read_fd();
+        let write_fd = pipe.write.as_ref().expect("the write end").as_raw_fd();
+        assert_eq!(super::SIGNAL_PIPE.load(Ordering::SeqCst), write_fd);
         let _ = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
         let mut polls = [libc::pollfd {
-            fd: read.as_raw_fd(),
+            fd: read_fd,
             events: libc::POLLIN,
             revents: 0,
         }];
         let ready = unsafe { libc::poll(polls.as_mut_ptr(), 1, 5_000) };
         assert_eq!(ready, 1, "the signal reaches the self-pipe");
         let mut byte = [0u8; 1];
-        let count = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        let count = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
         assert_eq!(count, 1);
-        drop(write);
-        super::restore_signal_pipe();
+        drop(pipe);
+        assert_eq!(super::SIGNAL_PIPE.load(Ordering::SeqCst), -1);
+        for (signal, action) in before {
+            let after = disposition(signal);
+            assert_eq!(after.sa_sigaction, action.sa_sigaction);
+        }
+        for fd in [read_fd, write_fd] {
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+        }
+    }
+
+    /// A signal handler must leave the interrupted thread's errno intact, even
+    /// when its nonblocking write fails.
+    #[test]
+    fn the_signal_handler_preserves_errno() {
+        let _serial = super::lock(&SERIAL);
+        let pipe = super::SignalPipe::install().expect("the self-pipe");
+        let write_fd = pipe.write.as_ref().expect("the write end").as_raw_fd();
+        let chunk = [0u8; 4096];
+        loop {
+            let written = unsafe { libc::write(write_fd, chunk.as_ptr().cast(), chunk.len()) };
+            if written < 0 {
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EAGAIN)
+                );
+                break;
+            }
+        }
+        let sentinel = libc::E2BIG;
+        unsafe { *super::__errno_location() = sentinel };
+        super::record_signal(libc::SIGTERM);
+        assert_eq!(unsafe { *super::__errno_location() }, sentinel);
+        drop(pipe);
+    }
+
+    /// Reload kicks received while a reload runs collapse into one queued
+    /// reload, and stopping joins the worker.
+    #[test]
+    fn the_reload_worker_coalesces_kicks_and_stops() {
+        use std::sync::{Arc, Condvar};
+        use std::time::{Duration, Instant};
+
+        // (entered, finished, permits)
+        let probe = Arc::new((Mutex::new((0usize, 0usize, 0usize)), Condvar::new()));
+        let worker_probe = Arc::clone(&probe);
+        let mut worker = super::ReloadWorker::start(move || {
+            let (mutex, cv) = &*worker_probe;
+            let mut state = super::lock(mutex);
+            state.0 += 1;
+            cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.2 == 0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("timed out waiting for a reload permit".to_owned());
+                }
+                state = cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .0;
+            }
+            state.2 -= 1;
+            state.1 += 1;
+            cv.notify_all();
+            Ok(serde_json::Value::Null)
+        })
+        .expect("the reload worker");
+
+        let wait_entered = |target: usize| {
+            let (mutex, cv) = &*probe;
+            let mut state = super::lock(mutex);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.0 < target {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for reload {target}"
+                );
+                state = cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .0;
+            }
+        };
+        let wait_finished = |target: usize| {
+            let (mutex, cv) = &*probe;
+            let mut state = super::lock(mutex);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.1 < target {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for reload {target}"
+                );
+                state = cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .0;
+            }
+        };
+        let release = |permits: usize| {
+            let (mutex, cv) = &*probe;
+            super::lock(mutex).2 += permits;
+            cv.notify_all();
+        };
+
+        worker.request();
+        wait_entered(1);
+        for _ in 0..8 {
+            worker.request();
+        }
+        release(1);
+        wait_entered(2);
+        assert_eq!(super::lock(&probe.0).1, 1, "one queued reload runs");
+        release(1);
+        wait_finished(2);
+        {
+            let (mutex, cv) = &*probe;
+            let state = super::lock(mutex);
+            let (state, _) = cv
+                .wait_timeout(state, Duration::from_millis(250))
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert_eq!(state.0, 2, "kicks coalesced into one queued reload");
+        }
+        worker.request();
+        wait_entered(3);
+        assert_eq!(super::lock(&probe.0).1, 2, "the later kick runs next");
+        release(1);
+        wait_finished(3);
+        worker.stop();
     }
 }

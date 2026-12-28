@@ -2491,6 +2491,8 @@ fn discovery_recovery_serves_fresh_entries() {
 
 #[test]
 fn unread_stdout_cannot_hold_the_bridge_open() {
+    use std::os::fd::AsRawFd as _;
+
     let runtime = private_dir();
     let mut child = Command::new(support::tested_exe())
         .arg("stdio-bridge")
@@ -2500,8 +2502,22 @@ fn unread_stdout_cannot_hold_the_bridge_open() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    let request = json!({"jsonrpc": "2.0", "id": "p".repeat(512 * 1024), "method": "ping"});
-    writeln!(stdin, "{request}").unwrap();
+    let stdout = child.stdout.as_ref().unwrap();
+    let pipe_size = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    assert!(pipe_size > 0, "F_GETPIPE_SZ failed: {pipe_size}");
+    let id = "p".repeat(384);
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+    let count = pipe_size as usize / id.len() + 4;
+    for _ in 0..count {
+        if let Err(error) = writeln!(stdin, "{request}") {
+            assert_eq!(
+                error.kind(),
+                ErrorKind::BrokenPipe,
+                "stdin write failed: {error}"
+            );
+            break;
+        }
+    }
     drop(stdin);
     if !wait_until(Duration::from_secs(15), || {
         child.try_wait().unwrap().is_some()
@@ -2832,7 +2848,7 @@ fn a_fleet_bridge_offline_or_legacy_lists_base_tools_only() {
     );
     assert_eq!(spawned["result"]["isError"], true, "{spawned}");
     let refused = &spawned["result"]["structuredContent"];
-    assert_eq!(refused["code"], "role_unsupported", "{spawned}");
+    assert_eq!(refused["code"], "fleets_unsupported", "{spawned}");
     assert!(
         refused["message"]
             .as_str()

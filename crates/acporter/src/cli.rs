@@ -81,7 +81,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                         rest = tail;
                     }
                     ["--source", value, tail @ ..] => {
-                        if pin.is_some() || agent.is_none() || value.is_empty() {
+                        if pin.is_some() || value.is_empty() {
                             return Err((2, help::usage_error(command)));
                         }
                         pin = Some((*value).to_owned());
@@ -90,7 +90,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                     _ => break,
                 }
             }
-            if agent.is_some() && role.is_some() {
+            if (agent.is_some() && role.is_some()) || (pin.is_some() && agent.is_none()) {
                 return Err((2, help::usage_error(command)));
             }
             (fleet, role, agent, pin, false, None, rest)
@@ -172,26 +172,30 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
         | ("reload", [], _) => {}
         _ => return Err((2, help::usage_error(command))),
     }
-    let workspace = if matches!(command, "peers" | "peer-send") {
-        if all {
-            None
-        } else {
-            let cwd = env::current_dir().map_err(|error| {
-                (
-                    1,
-                    format!("invalid_workspace: cannot read the working directory: {error}"),
-                )
-            })?;
-            Some(
-                cwd.to_str()
-                    .ok_or_else(|| (1, format!("invalid_workspace: {CWD_UTF8_ERROR}")))?
-                    .to_owned(),
+    let workspace = if matches!(command, "agents" | "reload")
+        || (matches!(command, "peers" | "peer-send") && all)
+    {
+        None
+    } else if matches!(command, "peers" | "peer-send") {
+        let cwd = env::current_dir().map_err(|error| {
+            (
+                1,
+                format!("invalid_workspace: cannot read the working directory: {error}"),
             )
-        }
+        })?;
+        Some(
+            cwd.to_str()
+                .ok_or_else(|| (1, format!("invalid_workspace: {CWD_UTF8_ERROR}")))?
+                .to_owned(),
+        )
     } else {
         let cwd = env::current_dir()
             .map_err(|error| (1, format!("cannot read the working directory: {error}")))?;
-        Some(cwd.to_string_lossy().into_owned())
+        Some(
+            cwd.to_str()
+                .ok_or_else(|| (1, CWD_UTF8_ERROR.to_owned()))?
+                .to_owned(),
+        )
     };
     let socket =
         endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
@@ -360,11 +364,25 @@ fn emit_turn(
         Output::Json => json_line(value),
         Output::Human => turn_text(value),
     };
-    print_result(&line)?;
-    if claim && let Some(handle) = value.get("handle").and_then(Value::as_str) {
+    let handle = claim
+        .then(|| value.get("handle").and_then(Value::as_str))
+        .flatten();
+    if let Some(handle) = handle {
         client
             .claim(workspace, handle)
             .map_err(|error| (1, format!("cannot claim the session: {error}")))?;
+    }
+    if let Err(error) = print_result(&line) {
+        if let Some(handle) = handle {
+            let _ = client.call(
+                Request::Close {
+                    cwd: workspace.to_owned(),
+                    handle: handle.to_owned(),
+                },
+                CALL,
+            );
+        }
+        return Err(error);
     }
     Ok(())
 }

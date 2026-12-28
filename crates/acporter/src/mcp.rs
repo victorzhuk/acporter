@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -57,9 +57,21 @@ pub(crate) const SPAWN_BASE: &str = "Start a session in the current workspace an
 /// without a tracked continuation.
 const PENDING_CAP: usize = 256;
 
+/// The largest encoded JSON-RPC id accepted and echoed, inside the
+/// fixed IPC page reserve so a bounded error still fits one frame.
+const ID_LIMIT: usize = ipc::PAGE_RESERVE;
+
 /// Bound of consumed and expired request-state tombstones, evicting the
 /// oldest first.
 const TOMBSTONE_CAP: usize = 1024;
+
+/// Bound of published, unreferenced handles tracked for what the host
+/// may name; past this the oldest record is dropped without closing it.
+const PROVISIONAL_CAP: usize = 256;
+
+/// Retention of a published, unreferenced handle. Past this the record is
+/// dropped; the daemon idle cleanup remains the fallback.
+const PROVISIONAL_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Budget of the stdin sweep that cancels and closes on disconnect.
 const SWEEP: Duration = Duration::from_secs(30);
@@ -183,7 +195,7 @@ fn mesh_send_tool_entry() -> Value {
             "properties": {
                 "peer": {"type": "string"},
                 "prompt": {"type": "string"},
-                "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 1800},
+                "waitSeconds": {"type": ["integer", "null"], "minimum": 0, "maximum": 1800},
             },
             "required": ["peer", "prompt"],
             "additionalProperties": false,
@@ -427,13 +439,22 @@ pub(crate) enum Parsed {
     },
 }
 
+/// Whether a JSON-RPC id is a string or an integral signed/unsigned number.
+fn is_valid_id(value: &Value) -> bool {
+    match value {
+        Value::String(_) => true,
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => false,
+    }
+}
+
 /// Pure envelope classification: era and state are decided later.
 pub(crate) fn classify(message: &Value) -> Parsed {
     let Some(object) = message.as_object() else {
         return Parsed::Invalid { id: Value::Null };
     };
     let id = match object.get("id") {
-        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        Some(id) if is_valid_id(id) => id.clone(),
         _ => Value::Null,
     };
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -448,11 +469,8 @@ pub(crate) fn classify(message: &Value) -> Parsed {
     let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
     let method = object.get("method").and_then(Value::as_str);
     let id_key = object.contains_key("id");
-    let valid_id = matches!(
-        object.get("id"),
-        Some(Value::String(_)) | Some(Value::Number(_))
-    );
-    match (method, valid_id) {
+    let has_valid_id = object.get("id").is_some_and(is_valid_id);
+    match (method, has_valid_id) {
         (Some(method), true) => Parsed::Request {
             id: object["id"].clone(),
             method: method.to_owned(),
@@ -464,7 +482,7 @@ pub(crate) fn classify(message: &Value) -> Parsed {
         },
         (_, true)
             if method.is_none()
-                && (object.contains_key("result") || object.contains_key("error")) =>
+                && object.contains_key("result") != object.contains_key("error") =>
         {
             Parsed::Response {
                 id,
@@ -565,7 +583,7 @@ struct Gate {
 
 impl Gate {
     fn decide(&self, op: &Op, action: &str, decision: &Decision) -> Result<(), Failure> {
-        let _writer = self.writer.lock().unwrap();
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -591,21 +609,21 @@ struct Pending {
 /// cannot grow it without end.
 #[derive(Default)]
 struct Tombstones {
-    set: HashSet<String>,
-    order: VecDeque<String>,
+    set: HashSet<Arc<str>>,
+    order: VecDeque<Arc<str>>,
 }
 
 impl Tombstones {
-    fn insert(&mut self, state: String) {
-        if self.set.contains(&state) {
+    fn insert(&mut self, state: Arc<str>) {
+        if self.set.contains(&*state) {
             return;
         }
         if self.set.len() >= TOMBSTONE_CAP
             && let Some(oldest) = self.order.pop_front()
         {
-            self.set.remove(&oldest);
+            self.set.remove(&*oldest);
         }
-        self.set.insert(state.clone());
+        self.set.insert(Arc::clone(&state));
         self.order.push_back(state);
     }
 
@@ -617,10 +635,114 @@ impl Tombstones {
         if !self.set.remove(state) {
             return false;
         }
-        if let Some(index) = self.order.iter().position(|entry| entry == state) {
+        if let Some(index) = self.order.iter().position(|entry| &**entry == state) {
             self.order.remove(index);
         }
         true
+    }
+}
+
+/// One spawned handle the bridge still tracks until the host names it or
+/// the retention ends.
+struct ProvisionalEntry {
+    workspace: PathBuf,
+    /// When the published reply reached stdout; `None` while the claim
+    /// or announcement is still in progress.
+    published: Option<Instant>,
+}
+
+impl ProvisionalEntry {
+    fn expires(&self) -> Option<Instant> {
+        self.published.map(|at| at + PROVISIONAL_TTL)
+    }
+}
+
+/// Spawned handles the host has not named yet. An in-progress claim stays
+/// until its announcement succeeds or disconnect cleanup drains it; those
+/// records are bounded by the `MAX_INFLIGHT` workers. Published records
+/// are capped and expire without closing their sessions.
+#[derive(Default)]
+struct Provisional {
+    entries: HashMap<String, ProvisionalEntry>,
+    /// Published handles in publication order, for oldest-first eviction.
+    order: VecDeque<String>,
+}
+
+impl Provisional {
+    fn register(&mut self, handle: String, workspace: PathBuf) {
+        let replaced = self.entries.insert(
+            handle.clone(),
+            ProvisionalEntry {
+                workspace,
+                published: None,
+            },
+        );
+        if replaced.is_some()
+            && let Some(index) = self.order.iter().position(|entry| entry == &handle)
+        {
+            self.order.remove(index);
+        }
+    }
+
+    fn remove(&mut self, handle: &str) -> Option<ProvisionalEntry> {
+        let entry = self.entries.remove(handle)?;
+        if entry.published.is_some()
+            && let Some(index) = self.order.iter().position(|entry| entry == handle)
+        {
+            self.order.remove(index);
+        }
+        Some(entry)
+    }
+
+    /// Marks a claimed handle published at `now` and drops the oldest
+    /// published record past the cap. Dropping a record never closes its
+    /// session; the daemon idle cleanup remains the fallback.
+    fn publish(&mut self, handle: &str, now: Instant) -> bool {
+        let Some(entry) = self.entries.get_mut(handle) else {
+            return false;
+        };
+        if entry.published.is_some() {
+            return false;
+        }
+        entry.published = Some(now);
+        self.order.push_back(handle.to_owned());
+        while self.order.len() > PROVISIONAL_CAP {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            let _ = self.entries.remove(&oldest);
+        }
+        true
+    }
+
+    /// Drops published records whose retention ended at `now` and returns
+    /// the earliest remaining deadline for the sweeper.
+    fn sweep(&mut self, now: Instant) -> Option<Instant> {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.expires().is_some_and(|at| now >= at))
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        for handle in expired {
+            let _ = self.remove(&handle);
+        }
+        self.entries
+            .values()
+            .filter_map(ProvisionalEntry::expires)
+            .min()
+    }
+
+    /// Takes every record shutdown should close: in-progress claims and
+    /// unexpired published handles. Expired published records are dropped
+    /// without closing them.
+    fn drain(&mut self, now: Instant) -> Vec<(String, PathBuf)> {
+        let _ = self.sweep(now);
+        self.order.clear();
+        self.entries
+            .drain()
+            .map(|(handle, entry)| (handle, entry.workspace))
+            .collect()
     }
 }
 
@@ -669,7 +791,7 @@ fn retry_outcome(
     };
     if now >= pending.expires {
         drop(continuations.pending.remove(state));
-        continuations.expired.insert(state.to_owned());
+        continuations.expired.insert(Arc::from(state));
         return Retry::Expired;
     }
     if pending.fingerprint != fingerprint {
@@ -679,7 +801,7 @@ fn retry_outcome(
         .pending
         .remove(state)
         .expect("the state is still pending");
-    continuations.consumed.insert(state.to_owned());
+    continuations.consumed.insert(Arc::from(state));
     Retry::Take {
         op: pending.op,
         client: pending.client,
@@ -699,7 +821,7 @@ fn sweep_expired(continuations: &mut Continuations, now: Instant) {
     for state in expired {
         if let Some(pending) = continuations.pending.remove(&state) {
             drop(pending);
-            continuations.expired.insert(state);
+            continuations.expired.insert(state.into());
         }
     }
 }
@@ -731,8 +853,21 @@ struct ConnectGuard<'a> {
 
 impl Drop for ConnectGuard<'_> {
     fn drop(&mut self) {
-        self.slot.lock().unwrap().connecting = false;
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connecting = false;
         self.cv.notify_all();
+    }
+}
+
+/// Releases one reserved inflight slot when its worker ends, unwinds,
+/// or fails to start.
+struct InflightGuard(Arc<Server>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -747,6 +882,7 @@ struct Server {
     client: Mutex<ClientSlot>,
     client_cv: Condvar,
     out: mpsc::SyncSender<Output>,
+    cancel: mpsc::Sender<CancelJob>,
     inflight: AtomicUsize,
     next_live: AtomicU64,
     next_elicitation: AtomicU64,
@@ -758,7 +894,9 @@ struct Server {
     /// by the compact JSON of the id; bounded and evicted like
     /// tombstones, so a late registration still loses its reply.
     cancelled: Mutex<Tombstones>,
-    provisional: Mutex<HashMap<String, PathBuf>>,
+    /// Spawned handles the host has not named yet: in-progress claims and
+    /// published handles under their retained cap and retention.
+    provisional: Mutex<Provisional>,
     legacy: Mutex<Legacy>,
     elicitations: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     disconnected: AtomicBool,
@@ -792,6 +930,10 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     };
     let socket =
         endpoint::socket_path(|name| env::var_os(name)).map_err(|error| (1, error.to_string()))?;
+    let out =
+        stdout_writer().map_err(|error| (1, format!("cannot start the stdout writer: {error}")))?;
+    let cancel = spawn_cancel_worker()
+        .map_err(|error| (1, format!("cannot start the cancel worker: {error}")))?;
     let server = Arc::new(Server {
         workspace,
         socket,
@@ -799,7 +941,8 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         identity: IDENTITY,
         client: Mutex::new(ClientSlot::default()),
         client_cv: Condvar::new(),
-        out: stdout_writer(),
+        out,
+        cancel,
         inflight: AtomicUsize::new(0),
         next_live: AtomicU64::new(0),
         next_elicitation: AtomicU64::new(0),
@@ -808,12 +951,13 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         continuations_cv: Condvar::new(),
         sweeper: Mutex::new(None),
         cancelled: Mutex::new(Tombstones::default()),
-        provisional: Mutex::new(HashMap::new()),
+        provisional: Mutex::new(Provisional::default()),
         legacy: Mutex::new(Legacy::default()),
         elicitations: Mutex::new(HashMap::new()),
         disconnected: AtomicBool::new(false),
     });
-    spawn_sweeper(&server);
+    spawn_sweeper(&server)
+        .map_err(|error| (1, format!("cannot start the continuation sweeper: {error}")))?;
     serve(&server)
 }
 
@@ -844,6 +988,7 @@ pub(crate) fn read_line(reader: &mut impl BufRead) -> Inbound {
             let chunk = match reader.fill_buf() {
                 Ok([]) => break,
                 Ok(chunk) => chunk,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Inbound::Eof,
             };
             match chunk.iter().position(|byte| *byte == b'\n') {
@@ -883,8 +1028,10 @@ fn skip_line(reader: &mut impl BufRead) {
     loop {
         let (consumed, complete) = {
             let chunk = match reader.fill_buf() {
-                Ok([]) | Err(_) => return,
+                Ok([]) => return,
                 Ok(chunk) => chunk,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
             };
             match chunk.iter().position(|byte| *byte == b'\n') {
                 Some(newline) => (newline + 1, true),
@@ -946,20 +1093,20 @@ fn handle_text(server: &Arc<Server>, text: &str) {
         reply(server, &error.reply(&Value::Null));
         return;
     };
-    if spawn_arguments_repeat(&message, text) {
-        let id = message.get("id").cloned().unwrap_or(Value::Null);
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("acp_spawn");
-        tool_failure(
-            server,
-            &id,
-            is_modern(&params),
-            "invalid_arguments",
-            &format!("{name}: an argument repeats"),
-        );
+    if let Some(id) = message.get("id")
+        && matches!(id, Value::String(_) | Value::Number(_))
+        && oversized(id)
+    {
+        let response = message.get("method").and_then(Value::as_str).is_none()
+            && (message.get("result").is_some() || message.get("error").is_some());
+        if !response {
+            let error = McpError {
+                code: -32600,
+                message: "Invalid Request: the id exceeds the size limit".to_owned(),
+                data: None,
+            };
+            reply(server, &error.reply(&Value::Null));
+        }
         return;
     }
     match classify(&message) {
@@ -971,23 +1118,35 @@ fn handle_text(server: &Arc<Server>, text: &str) {
             };
             reply(server, &error.reply(&id));
         }
-        Parsed::Request { id, method, params } => route_request(server, id, &method, &params),
+        Parsed::Request { id, method, params } => route_request(server, id, &method, &params, text),
         Parsed::Notification { method, params } => handle_notification(server, &method, &params),
         Parsed::Response { id, message } => route_response(server, &id, message),
     }
 }
 
-/// Whether a `tools/call` for `acp_spawn` repeats a key in its raw
-/// text. The check runs before the request routes: the daemon closes a
+/// Whether an id exceeds the encoded size budget. A string's raw byte
+/// length is checked before serialization, so a hostile id never
+/// allocates a second huge string.
+fn oversized(id: &Value) -> bool {
+    match id {
+        Value::String(text) => {
+            if text.len() > ID_LIMIT {
+                return true;
+            }
+            serde_json::to_string(text).is_ok_and(|encoded| encoded.len() > ID_LIMIT)
+        }
+        Value::Number(number) => number.to_string().len() > ID_LIMIT,
+        _ => false,
+    }
+}
+
+/// Whether a `tools/call` for `acp_spawn` or `mesh_send` repeats a key
+/// under `params.arguments` in its raw text. The daemon closes a
 /// connection on such a frame, so the caller needs the refusal here.
-fn spawn_arguments_repeat(message: &Value, text: &str) -> bool {
-    let tool = message
-        .get("params")
-        .and_then(|params| params.get("name"))
-        .and_then(Value::as_str);
-    message.get("method").and_then(Value::as_str) == Some("tools/call")
-        && matches!(tool, Some("acp_spawn" | "mesh_send"))
-        && ipc::repeated_key(text)
+fn spawn_arguments_repeat(params: &Value, text: &str) -> bool {
+    let tool = params.get("name").and_then(Value::as_str);
+    matches!(tool, Some("acp_spawn" | "mesh_send"))
+        && ipc::repeated_key_at(text, &["params", "arguments"])
 }
 
 /// One JSON-RPC result or error, or a reply the tool-call thread owns.
@@ -1005,12 +1164,12 @@ pub(crate) fn is_modern(params: &Value) -> bool {
         .is_some_and(|meta| meta.contains_key(MODERN_META))
 }
 
-fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value) {
+fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value, text: &str) {
     let modern = is_modern(params);
     let outcome = if modern {
-        modern_request(server, &id, method, params)
+        modern_request(server, &id, method, params, text)
     } else {
-        legacy_request(server, &id, method, params)
+        legacy_request(server, &id, method, params, text)
     };
     match outcome {
         Outcome::Result(result) => reply(
@@ -1022,7 +1181,13 @@ fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value) 
     }
 }
 
-fn modern_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value) -> Outcome {
+fn modern_request(
+    server: &Arc<Server>,
+    id: &Value,
+    method: &str,
+    params: &Value,
+    text: &str,
+) -> Outcome {
     if let Err(error) = modern_guard(params) {
         return Outcome::Error(error);
     }
@@ -1035,17 +1200,23 @@ fn modern_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
             }
             start_discovery(server, id.clone(), true)
         }
-        "tools/call" => start_tool_call(server, id.clone(), params.clone()),
+        "tools/call" => tool_call_request(server, id, params, true, text),
         other => Outcome::Error(McpError::method_not_found(format!(
             "Method not found: {other}; this server supports {MODERN} without a handshake"
         ))),
     }
 }
 
-fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value) -> Outcome {
+fn legacy_request(
+    server: &Arc<Server>,
+    id: &Value,
+    method: &str,
+    params: &Value,
+    text: &str,
+) -> Outcome {
     match method {
         "initialize" => {
-            let mut legacy = server.legacy.lock().unwrap();
+            let mut legacy = server.legacy.lock().unwrap_or_else(PoisonError::into_inner);
             let capabilities = params
                 .get("capabilities")
                 .cloned()
@@ -1060,13 +1231,16 @@ fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
             if !ready(server) {
                 return Outcome::Error(not_initialized());
             }
+            if params.get("cursor").is_some() {
+                return Outcome::Error(McpError::invalid_params("cursor is not supported"));
+            }
             start_discovery(server, id.clone(), false)
         }
         "tools/call" => {
             if !ready(server) {
                 return Outcome::Error(not_initialized());
             }
-            start_tool_call(server, id.clone(), params.clone())
+            tool_call_request(server, id, params, false, text)
         }
         other => Outcome::Error(McpError::method_not_found(format!(
             "Method not found: {other}"
@@ -1074,8 +1248,40 @@ fn legacy_request(server: &Arc<Server>, id: &Value, method: &str, params: &Value
     }
 }
 
+/// The shared `tools/call` branch, reached after the envelope check and
+/// the modern guard or legacy readiness. A repeated argument refuses
+/// the call with the correlated tool failure shape.
+fn tool_call_request(
+    server: &Arc<Server>,
+    id: &Value,
+    params: &Value,
+    modern: bool,
+    text: &str,
+) -> Outcome {
+    if spawn_arguments_repeat(params, text) {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("acp_spawn");
+        tool_failure(
+            server,
+            id,
+            modern,
+            "invalid_arguments",
+            &format!("{name}: an argument repeats"),
+        );
+        return Outcome::Deferred;
+    }
+    start_tool_call(server, id.clone(), params.clone())
+}
+
 fn ready(server: &Server) -> bool {
-    server.legacy.lock().unwrap().state == LegacyState::Ready
+    server
+        .legacy
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .state
+        == LegacyState::Ready
 }
 
 fn not_initialized() -> McpError {
@@ -1089,7 +1295,7 @@ fn not_initialized() -> McpError {
 fn handle_notification(server: &Arc<Server>, method: &str, params: &Value) {
     match method {
         "notifications/initialized" => {
-            let mut legacy = server.legacy.lock().unwrap();
+            let mut legacy = server.legacy.lock().unwrap_or_else(PoisonError::into_inner);
             if legacy.state == LegacyState::Initializing {
                 legacy.state = LegacyState::Ready;
             }
@@ -1098,79 +1304,117 @@ fn handle_notification(server: &Arc<Server>, method: &str, params: &Value) {
             let Some(request_id) = params.get("requestId") else {
                 return;
             };
+            if !is_valid_id(request_id) || oversized(request_id) {
+                return;
+            }
             let stopped = {
-                let live = server.live.lock().unwrap();
+                let live = server.live.lock().unwrap_or_else(PoisonError::into_inner);
                 server
                     .cancelled
                     .lock()
-                    .unwrap()
-                    .insert(request_id.to_string());
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(request_id.to_string().into());
                 live.values()
                     .find(|live| live.mcp_id.as_ref() == Some(request_id))
                     .filter(|live| !live.gate.cancelled.swap(true, Ordering::AcqRel))
-                    .map(|live| (Arc::clone(&live.op), Arc::clone(&live.gate)))
+                    .map(|live| {
+                        let reservation = charge_inflight(server);
+                        (Arc::clone(&live.op), Arc::clone(&live.gate), reservation)
+                    })
             };
-            if let Some((op, gate)) = stopped {
-                stop_turn(server, &op, &gate);
-            }
+            let Some((op, gate, reservation)) = stopped else {
+                return;
+            };
+            let retired = retire_continuations(server, &op);
+            offload_cancel(server, op, gate, reservation, retired);
         }
         _ => {}
     }
 }
 
 fn route_response(server: &Arc<Server>, id: &Value, message: Value) {
-    let Some(elicitation_id) = id.as_str().map(str::to_owned) else {
+    let Some(elicitation_id) = id.as_str() else {
         return;
     };
-    let sender = server.elicitations.lock().unwrap().remove(&elicitation_id);
+    if oversized(id) {
+        return;
+    }
+    let sender = server
+        .elicitations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(elicitation_id);
     if let Some(sender) = sender {
         let _ = sender.send(message);
+    }
+}
+
+/// Charges one inflight slot without refusing at the admission bound: a
+/// cancellation that already targeted a live worker is admitted past
+/// `MAX_INFLIGHT` so no cancel is dropped, and each live worker adds at
+/// most one such charge.
+fn charge_inflight(server: &Arc<Server>) -> InflightGuard {
+    server.inflight.fetch_add(1, Ordering::AcqRel);
+    InflightGuard(Arc::clone(server))
+}
+
+/// Reserves one inflight slot or refuses with the capacity error.
+fn reserve_inflight(server: &Arc<Server>) -> Result<InflightGuard, McpError> {
+    if server.inflight.load(Ordering::Acquire) >= MAX_INFLIGHT {
+        return Err(McpError {
+            code: 100,
+            message: "too many in-flight requests".to_owned(),
+            data: None,
+        });
+    }
+    Ok(charge_inflight(server))
+}
+
+/// Runs one bounded worker; the reservation releases the slot when the
+/// worker ends, unwinds, or cannot start.
+fn spawn_bounded<F>(server: &Arc<Server>, work: F) -> Outcome
+where
+    F: FnOnce(Arc<Server>) + Send + 'static,
+{
+    let reservation = match reserve_inflight(server) {
+        Ok(reservation) => reservation,
+        Err(error) => return Outcome::Error(error),
+    };
+    let worker = Arc::clone(server);
+    match thread::Builder::new().spawn(move || {
+        let _reservation = reservation;
+        work(worker);
+    }) {
+        Ok(_) => Outcome::Deferred,
+        Err(error) => Outcome::Error(McpError {
+            code: -32603,
+            message: format!("cannot start a worker thread: {error}"),
+            data: None,
+        }),
     }
 }
 
 /// Bounds concurrent tool calls and hands each one its own thread; the
 /// thread owns the JSON-RPC reply.
 fn start_tool_call(server: &Arc<Server>, id: Value, params: Value) -> Outcome {
-    if server.inflight.load(Ordering::Acquire) >= MAX_INFLIGHT {
-        return Outcome::Error(McpError {
-            code: 100,
-            message: "too many in-flight requests".to_owned(),
-            data: None,
-        });
-    }
-    server.inflight.fetch_add(1, Ordering::AcqRel);
-    let server = Arc::clone(server);
-    thread::spawn(move || {
-        tool_call(&server, &id, &params);
-        server.inflight.fetch_sub(1, Ordering::AcqRel);
-    });
-    Outcome::Deferred
+    spawn_bounded(server, move |worker| {
+        tool_call(&worker, &id, &params);
+    })
 }
 
 /// Runs `tools/list` on its own thread under the same inflight bound as
 /// the tool calls; the thread owns the JSON-RPC reply.
 fn start_discovery(server: &Arc<Server>, id: Value, modern: bool) -> Outcome {
-    if server.inflight.load(Ordering::Acquire) >= MAX_INFLIGHT {
-        return Outcome::Error(McpError {
-            code: 100,
-            message: "too many in-flight requests".to_owned(),
-            data: None,
-        });
-    }
-    server.inflight.fetch_add(1, Ordering::AcqRel);
-    let server = Arc::clone(server);
-    thread::spawn(move || {
-        let message = match discovered_tools(&server) {
+    spawn_bounded(server, move |worker| {
+        let message = match discovered_tools(&worker) {
             Ok(tools) => json!({
                 "jsonrpc": "2.0", "id": id,
                 "result": tools_list_result(modern, &tools),
             }),
             Err(error) => error.reply(&id),
         };
-        reply(&server, &message);
-        server.inflight.fetch_sub(1, Ordering::AcqRel);
-    });
-    Outcome::Deferred
+        reply(&worker, &message);
+    })
 }
 
 /// The `tools/list` envelope. The listing follows the agent catalog, so
@@ -1328,24 +1572,17 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
     }
     let site = match &server.workspace {
         Ok(dir) => {
-            let text = if matches!(tool.name, "mesh_peers" | "mesh_send") {
-                match dir.to_str() {
-                    Some(text) => text.to_owned(),
-                    None => {
-                        return tool_failure(
-                            server,
-                            id,
-                            modern,
-                            "invalid_workspace",
-                            crate::cli::CWD_UTF8_ERROR,
-                        );
-                    }
-                }
-            } else {
-                dir.to_string_lossy().into_owned()
+            let Some(text) = dir.to_str() else {
+                return tool_failure(
+                    server,
+                    id,
+                    modern,
+                    "invalid_workspace",
+                    crate::cli::CWD_UTF8_ERROR,
+                );
             };
             Site {
-                text,
+                text: text.to_owned(),
                 path: dir.clone(),
             }
         }
@@ -1356,7 +1593,11 @@ fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
     // A handle the host names now is the host's responsibility, even if
     // this call fails: the bridge never closes it behind the host's back.
     if let Some(handle) = arguments.get("handle").and_then(Value::as_str) {
-        server.provisional.lock().unwrap().remove(handle);
+        let _ = server
+            .provisional
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(handle);
     }
     let context = CallContext {
         modern,
@@ -1468,7 +1709,9 @@ fn validate_arguments(tool: &Tool, arguments: &Map<String, Value>) -> Result<(),
                 }
             }
         }
-        if let Some(wait) = arguments.get("waitSeconds") {
+        if let Some(wait) = arguments.get("waitSeconds")
+            && !wait.is_null()
+        {
             let valid = wait
                 .as_u64()
                 .is_some_and(|secs| secs <= crate::daemon::omp_mesh::MAX_WAIT_SECS);
@@ -1538,7 +1781,11 @@ fn elicitation_capable(server: &Arc<Server>, params: &Value, modern: bool) -> bo
             .and_then(|caps| caps.get("elicitation"))
             .is_some_and(form_elicitation);
     }
-    server.legacy.lock().unwrap().elicitation
+    server
+        .legacy
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .elicitation
 }
 
 fn tool_error(server: &Arc<Server>, id: &Value, error: &McpError) {
@@ -1606,13 +1853,13 @@ fn mesh_send_call(
     ) {
         Ok(op) => Arc::new(op),
         Err(failure) => {
-            let code = match &failure {
-                Failure::Io(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-                    "mesh_unavailable"
-                }
-                _ => "daemon_unavailable",
-            };
-            return tool_failure(server, id, modern, code, &daemon_message(&failure));
+            return tool_failure(
+                server,
+                id,
+                modern,
+                &daemon_code(&failure),
+                &daemon_message(&failure),
+            );
         }
     };
     let (key, gate) = register_live(server, &op, id);
@@ -1645,15 +1892,19 @@ fn mesh_send_call(
         }
     };
     let cancelled = finish_live(server, key);
-    server.cancelled.lock().unwrap().remove(&id.to_string());
+    server
+        .cancelled
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&id.to_string());
     if cancelled || gate.cancelled.load(Ordering::Acquire) {
         return;
     }
     match outcome {
         Drive::Ok(value) => {
-            let is_error = matches!(
+            let is_error = !matches!(
                 value.get("outcome").and_then(Value::as_str),
-                Some("rejected" | "unconfirmed")
+                Some("replied" | "no_reply")
             );
             reply(
                 server,
@@ -1672,7 +1923,6 @@ fn simple_call(
     request: Request,
     shape: Option<fn(&Value) -> Option<Value>>,
 ) {
-    let mesh_request = matches!(&request, Request::Peers { .. } | Request::PeerSend { .. });
     let client = match connected(server) {
         Ok(client) => client,
         Err(message) => return tool_failure(server, id, modern, "daemon_unavailable", &message),
@@ -1708,12 +1958,7 @@ fn simple_call(
             tool_failure(server, id, modern, "daemon_unavailable", CLOSED_MESSAGE)
         }
         Err(CallError::Io(error)) => {
-            let code = if mesh_request && error.kind() == std::io::ErrorKind::Unsupported {
-                "mesh_unavailable"
-            } else {
-                "daemon_unavailable"
-            };
-            tool_failure(server, id, modern, code, &error.to_string())
+            tool_failure(server, id, modern, io_code(&error), &error.to_string())
         }
     }
 }
@@ -1795,9 +2040,21 @@ fn retry_call(
     context: CallContext,
     site: &Site,
 ) {
+    if !context.modern || !context.elicitation {
+        return tool_failure(
+            server,
+            id,
+            context.modern,
+            "elicitation_unsupported",
+            "requestState requires a modern client with form elicitation",
+        );
+    }
     let fingerprint_value = fingerprint(tool.name, arguments);
     let taken = {
-        let mut continuations = server.continuations.lock().unwrap();
+        let mut continuations = server
+            .continuations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         retry_outcome(
             &mut continuations,
             state,
@@ -1848,17 +2105,9 @@ fn retry_call(
             );
         }
     };
-    // A retry only ever presents a choice to a modern client that
-    // negotiated form elicitation; every other context gets the
-    // non-permissive fallback, so an ineligible host cannot select an
-    // option. Registration precedes the decision, and the gate keeps
-    // the decision frame behind any cancellation the bridge records.
-    let decision = retry_decision(
-        context.modern && context.elicitation,
-        context.answers.as_ref(),
-        &choices,
-        &fallback,
-    );
+    // Registration precedes the decision, and the gate keeps the
+    // decision frame behind any cancellation the bridge records.
+    let decision = retry_decision(context.answers.as_ref(), &choices, &fallback);
     let (key, gate) = register_live(server, &op, id);
     let submitted = gate
         .decide(&op, &action, &decision)
@@ -1872,18 +2121,13 @@ fn retry_call(
     conclude(server, id, key, tool, outcome, &context, site, client);
 }
 
-/// The decision a retry submits. Only a modern call that negotiated
-/// form elicitation may present a choice; any other context keeps the
-/// non-permissive fallback.
+/// The decision a retry submits. Anything other than a listed choice
+/// keeps the non-permissive fallback.
 fn retry_decision(
-    eligible: bool,
     answers: Option<&Value>,
     choices: &[(String, String)],
     fallback: &Decision,
 ) -> Decision {
-    if !eligible {
-        return fallback.clone();
-    }
     match answers.and_then(|answers| answers.get("permission")) {
         Some(answer) => decision_from_answer(answer, choices, fallback),
         None => fallback.clone(),
@@ -1894,8 +2138,12 @@ fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Ga
     let key = server.next_live.fetch_add(1, Ordering::Relaxed) + 1;
     let gate = Arc::new(Gate::default());
     let cancelled = {
-        let mut live = server.live.lock().unwrap();
-        let cancelled = server.cancelled.lock().unwrap().remove(&id.to_string());
+        let mut live = server.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let cancelled = server
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id.to_string());
         gate.cancelled.store(cancelled, Ordering::Release);
         live.insert(
             key,
@@ -1918,10 +2166,115 @@ fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Ga
 /// Removes the live entry and reports whether the host cancelled the
 /// JSON-RPC request; a cancelled call loses its reply.
 fn finish_live(server: &Arc<Server>, key: u64) -> bool {
-    match server.live.lock().unwrap().remove(&key) {
+    match server
+        .live
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key)
+    {
         Some(live) => live.gate.cancelled.load(Ordering::Acquire),
         None => false,
     }
+}
+
+/// Writes the cancel frame under the gate so a decision submitted after
+/// this call observes the cancellation.
+fn write_cancel(op: &Arc<Op>, gate: &Gate) {
+    let _writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(failure) = cancel_frame(|deadline| op.cancel_bounded(deadline)) {
+        eprintln!("acporter: cancel frame not delivered: {failure}");
+    }
+}
+
+/// Writes the cancel frame with half the write budget, then retries once
+/// under the original deadline only when the first attempt timed out
+/// without touching the socket.
+fn cancel_frame<F>(mut write: F) -> Result<(), Failure>
+where
+    F: FnMut(Instant) -> Result<(), Failure>,
+{
+    let full = Instant::now() + WRITE;
+    match write(full - WRITE / 2) {
+        Ok(()) => Ok(()),
+        Err(Failure::Io(error)) if error.kind() == io::ErrorKind::TimedOut => write(full),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// Retires every continuation record that would still drive `op`: a
+/// stopped request neither keeps live state nor grants a decision after
+/// the fact. The removed records are returned so their drops can happen
+/// outside the table lock.
+fn retire_continuations(server: &Arc<Server>, op: &Arc<Op>) -> Vec<Pending> {
+    let mut continuations = server
+        .continuations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let stopped: Vec<String> = continuations
+        .pending
+        .iter()
+        .filter(|(_, pending)| Arc::ptr_eq(&pending.op, op))
+        .map(|(state, _)| state.clone())
+        .collect();
+    let mut retired = Vec::with_capacity(stopped.len());
+    for state in stopped {
+        if let Some(pending) = continuations.pending.remove(&state) {
+            retired.push(pending);
+            continuations.consumed.insert(state.into());
+        }
+    }
+    retired
+}
+
+struct CancelJob {
+    op: Arc<Op>,
+    gate: Arc<Gate>,
+    reservation: InflightGuard,
+    retired: Vec<Pending>,
+}
+
+/// Starts the worker that performs the blocking part of every
+/// cancellation off the stdin reader: waits for any decision in
+/// progress, writes the cancel frame, and drops the retired continuation
+/// records, which may hold the last client. The channel is logically
+/// bounded by the inflight charge invariant: tool admission stops at
+/// `MAX_INFLIGHT`, and each deduplicated live worker adds at most one
+/// cancellation charge, so no more than twice that many jobs are ever
+/// outstanding.
+fn spawn_cancel_worker() -> io::Result<mpsc::Sender<CancelJob>> {
+    let (sender, receiver) = mpsc::channel::<CancelJob>();
+    thread::Builder::new().spawn(move || {
+        for job in receiver {
+            let CancelJob {
+                op,
+                gate,
+                reservation,
+                retired,
+            } = job;
+            let _reservation = reservation;
+            write_cancel(&op, &gate);
+            drop(retired);
+        }
+    })?;
+    Ok(sender)
+}
+
+/// Queues one owned cancellation job for the worker. The caller already
+/// retired the continuation records and charged the inflight slot, so
+/// this never blocks or touches the wire on the stdin reader.
+fn offload_cancel(
+    server: &Server,
+    op: Arc<Op>,
+    gate: Arc<Gate>,
+    reservation: InflightGuard,
+    retired: Vec<Pending>,
+) {
+    let _ = server.cancel.send(CancelJob {
+        op,
+        gate,
+        reservation,
+        retired,
+    });
 }
 
 /// Cancels the turn on the daemon and retires every continuation record
@@ -1930,23 +2283,8 @@ fn finish_live(server: &Arc<Server>, key: u64) -> bool {
 /// out under the gate, so a decision submitted after this call observes
 /// the cancellation.
 fn stop_turn(server: &Arc<Server>, op: &Arc<Op>, gate: &Gate) {
-    {
-        let _writer = gate.writer.lock().unwrap();
-        let _ = op.cancel_bounded(Instant::now() + WRITE);
-    }
-    let mut continuations = server.continuations.lock().unwrap();
-    let stopped: Vec<String> = continuations
-        .pending
-        .iter()
-        .filter(|(_, pending)| Arc::ptr_eq(&pending.op, op))
-        .map(|(state, _)| state.clone())
-        .collect();
-    for state in stopped {
-        if let Some(pending) = continuations.pending.remove(&state) {
-            drop(pending);
-            continuations.consumed.insert(state);
-        }
-    }
+    write_cancel(op, gate);
+    drop(retire_continuations(server, op));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1961,7 +2299,11 @@ fn conclude(
     client: Arc<Client>,
 ) {
     let cancelled = finish_live(server, key);
-    server.cancelled.lock().unwrap().remove(&id.to_string());
+    server
+        .cancelled
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&id.to_string());
     if cancelled {
         // The host cancelled this request; it gets no reply and no
         // continuation record survives to grant anything later.
@@ -2010,17 +2352,12 @@ fn claim_spawn(
     server
         .provisional
         .lock()
-        .unwrap()
-        .insert(handle.clone(), site.path.clone());
-    if client.claim(&site.text, &handle).is_err() {
-        let _ = client.call(
-            Request::Close {
-                cwd: site.text.clone(),
-                handle: handle.clone(),
-            },
-            client::CALL,
-        );
-        fail_disconnect(server, 1);
+        .unwrap_or_else(PoisonError::into_inner)
+        .register(handle.clone(), site.path.clone());
+    if let Err(error) = client.claim(&site.text, &handle) {
+        close_failed_claim(server, &site.text, &handle, &client);
+        tool_failure(server, id, modern, "claim_failed", &error.to_string());
+        return;
     }
     if server.disconnected.load(Ordering::Acquire) {
         // Disconnect cleanup ran while the claim was in flight and may
@@ -2035,6 +2372,85 @@ fn claim_spawn(
         fail_disconnect(server, 1);
     }
     tool_success(server, id, modern, value);
+    // The handle reached the host only when `tool_success` returns; a
+    // failed stdout write already handed the record to disconnect cleanup.
+    let published = server
+        .provisional
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish(&handle, Instant::now());
+    if published {
+        notify_sweeper(server);
+    }
+}
+
+/// Closes a handle whose claim failed while its record stays
+/// registered. The record is removed only when the daemon confirms the
+/// close or reports `unknown_handle`; otherwise it is retained under
+/// the published cap and retention so a failing cleanup stays bounded.
+fn close_failed_claim(server: &Server, workspace: &str, handle: &str, original: &Arc<Client>) {
+    let end = Instant::now() + client::CALL;
+    if close_claimed(server, workspace, handle, original, end) {
+        let _ = server
+            .provisional
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(handle);
+        return;
+    }
+    let published = server
+        .provisional
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish(handle, Instant::now());
+    if published {
+        notify_sweeper(server);
+    }
+}
+
+/// One bounded close for a handle whose claim failed. It reuses the
+/// original connection while alive, opens a fresh one through
+/// `connected_until` otherwise, and allows one reconnect when the close
+/// itself loses the connection.
+fn close_claimed(
+    server: &Server,
+    workspace: &str,
+    handle: &str,
+    original: &Arc<Client>,
+    end: Instant,
+) -> bool {
+    let mut client = if original.is_alive() {
+        Arc::clone(original)
+    } else {
+        let Ok(client) = connected_until(server, end) else {
+            return false;
+        };
+        client
+    };
+    let mut reconnected = false;
+    loop {
+        match client.call_bounded(
+            Request::Close {
+                cwd: workspace.to_owned(),
+                handle: handle.to_owned(),
+            },
+            end,
+        ) {
+            Ok(_) => return true,
+            Err(CallError::Fault { code, .. }) => return code == "unknown_handle",
+            Err(CallError::Timeout) => return false,
+            Err(CallError::Closed | CallError::Io(_)) => {
+                if reconnected || Instant::now() >= end {
+                    return false;
+                }
+                reconnected = true;
+                match connected_until(server, end) {
+                    Ok(fresh) => client = fresh,
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
 }
 
 enum Drive {
@@ -2106,12 +2522,13 @@ fn drive(
                         },
                     }
                 } else if context.modern {
-                    let _writer = gate.writer.lock().unwrap();
+                    let _writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
                     if gate.cancelled.load(Ordering::Acquire) {
                         continue;
                     }
                     input_required(
-                        server, op, client, &action, tool_name, arguments, &request, expires_in,
+                        server, op, client, gate, &action, tool_name, arguments, &request,
+                        expires_in,
                     )
                 } else {
                     legacy_elicitation(server, op, &action, &request, expires_in, &mut inbox, gate)
@@ -2158,6 +2575,7 @@ fn input_required(
     server: &Arc<Server>,
     op: &Arc<Op>,
     client: &Arc<Client>,
+    gate: &Gate,
     action: &str,
     tool_name: &'static str,
     arguments: &Map<String, Value>,
@@ -2174,7 +2592,13 @@ fn input_required(
         .zip(request.options.iter().map(|option| option.id.clone()))
         .collect();
     {
-        let mut continuations = server.continuations.lock().unwrap();
+        let mut continuations = server
+            .continuations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gate.cancelled.load(Ordering::Acquire) {
+            return PermissionStep::Continue;
+        }
         sweep_expired(&mut continuations, Instant::now());
         if continuations.pending.len() >= PENDING_CAP {
             drop(continuations);
@@ -2238,7 +2662,7 @@ fn legacy_elicitation(
     server
         .elicitations
         .lock()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .insert(elicitation_id.clone(), sender);
     let message = json!({
         "jsonrpc": "2.0",
@@ -2250,7 +2674,11 @@ fn legacy_elicitation(
         },
     });
     if !emit(server, &message) {
-        server.elicitations.lock().unwrap().remove(&elicitation_id);
+        server
+            .elicitations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&elicitation_id);
         fail_disconnect(server, 1);
     }
     enum Waited {
@@ -2279,7 +2707,11 @@ fn legacy_elicitation(
             break Waited::Decision(fallback.clone());
         }
     };
-    server.elicitations.lock().unwrap().remove(&elicitation_id);
+    server
+        .elicitations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&elicitation_id);
     match waited {
         Waited::Decision(decision) => {
             if let Err(failure) = gate.decide(op, action, &decision) {
@@ -2418,13 +2850,31 @@ fn emit_progress(server: &Arc<Server>, context: &CallContext, progress: u64, upd
     }
 }
 
+fn capability_code(capability: client::UnsupportedCapability) -> &'static str {
+    match capability {
+        client::UnsupportedCapability::SpawnRole => "role_unsupported",
+        client::UnsupportedCapability::SpawnAgent => "agent_unsupported",
+        client::UnsupportedCapability::Fleets => "fleets_unsupported",
+        client::UnsupportedCapability::WorkerControl => "worker_control_unsupported",
+        client::UnsupportedCapability::PeerMessaging | client::UnsupportedCapability::FleetMesh => {
+            "mesh_unavailable"
+        }
+    }
+}
+
+fn io_code(error: &io::Error) -> &'static str {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<client::UnsupportedCapability>())
+        .map_or("daemon_unavailable", |capability| {
+            capability_code(*capability)
+        })
+}
+
 fn daemon_code(failure: &Failure) -> String {
     match failure {
         Failure::Closed => "daemon_unavailable".to_owned(),
-        Failure::Io(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-            "role_unsupported".to_owned()
-        }
-        Failure::Io(_) => "daemon_unavailable".to_owned(),
+        Failure::Io(error) => io_code(error).to_owned(),
     }
 }
 
@@ -2444,10 +2894,7 @@ fn connected(server: &Server) -> Result<Arc<Client>, String> {
 /// A concurrent handshake may supply this connection. Waiting for it
 /// consumes the same deadline as opening a connection ourselves.
 fn connected_until(server: &Server, deadline: Instant) -> Result<Arc<Client>, String> {
-    let mut slot = server
-        .client
-        .lock()
-        .map_err(|_| CLOSED_MESSAGE.to_owned())?;
+    let mut slot = server.client.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if let Some(client) = slot.client.as_ref().filter(|client| client.is_alive()) {
             return Ok(Arc::clone(client));
@@ -2463,7 +2910,7 @@ fn connected_until(server: &Server, deadline: Instant) -> Result<Arc<Client>, St
         slot = server
             .client_cv
             .wait_timeout(slot, remaining)
-            .map_err(|_| CLOSED_MESSAGE.to_owned())?
+            .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
     drop(slot);
@@ -2477,7 +2924,7 @@ fn connected_until(server: &Server, deadline: Instant) -> Result<Arc<Client>, St
     server
         .client
         .lock()
-        .map_err(|_| CLOSED_MESSAGE.to_owned())?
+        .unwrap_or_else(PoisonError::into_inner)
         .client = Some(Arc::clone(&client));
     Ok(client)
 }
@@ -2489,9 +2936,9 @@ struct Output {
 
 // A host can keep the pipe open without reading. Only the writer may
 // block in stdout, so disconnect cleanup can still finish.
-fn stdout_writer() -> mpsc::SyncSender<Output> {
+fn stdout_writer() -> Result<mpsc::SyncSender<Output>, io::Error> {
     let (sender, receiver) = mpsc::sync_channel::<Output>(MAX_INFLIGHT + 1);
-    thread::spawn(move || {
+    thread::Builder::new().spawn(move || {
         for output in receiver {
             let mut out = io::stdout().lock();
             let written = out
@@ -2502,8 +2949,8 @@ fn stdout_writer() -> mpsc::SyncSender<Output> {
                 break;
             }
         }
-    });
-    sender
+    })?;
+    Ok(sender)
 }
 
 fn emit(server: &Server, message: &Value) -> bool {
@@ -2525,9 +2972,10 @@ fn reply(server: &Server, message: &Value) {
 
 /// Tears the bridge down after stdin EOF or a failed stdout write: marks
 /// the server disconnected, cancels every live and continuation
-/// operation and closes handles the host never claimed, all inside one
-/// `SWEEP` budget, then exits. Claimed handles left after the cutoff
-/// remain subject to the daemon's idle timeout.
+/// operation and closes tracked handles the host never named (in-progress
+/// claims and unexpired published handles), all inside one `SWEEP` budget,
+/// then exits. Handles dropped by eviction, retention, or the cutoff remain
+/// subject to the daemon's idle timeout.
 fn fail_disconnect(server: &Server, code: i32) -> ! {
     if server.disconnected.swap(true, Ordering::AcqRel) {
         // The first arriving failure performs the cleanup and exits.
@@ -2539,7 +2987,7 @@ fn fail_disconnect(server: &Server, code: i32) -> ! {
     let mut ops: Vec<Arc<Op>> = server
         .live
         .lock()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .values()
         .map(|live| Arc::clone(&live.op))
         .collect();
@@ -2547,7 +2995,7 @@ fn fail_disconnect(server: &Server, code: i32) -> ! {
         server
             .continuations
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .pending
             .values()
             .map(|pending| Arc::clone(&pending.op)),
@@ -2566,18 +3014,29 @@ fn fail_disconnect(server: &Server, code: i32) -> ! {
 
 fn shutdown_sweeper(server: &Server) {
     {
-        let mut continuations = server.continuations.lock().unwrap();
+        let mut continuations = server
+            .continuations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         continuations.stopped = true;
         server.continuations_cv.notify_all();
     }
-    let handle = server.sweeper.lock().unwrap().take();
+    let handle = server
+        .sweeper
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(handle) = handle {
         let _ = handle.join();
     }
 }
 
 fn close_provisional(server: &Server, end: Instant) {
-    let handles: Vec<(String, PathBuf)> = server.provisional.lock().unwrap().drain().collect();
+    let handles: Vec<(String, PathBuf)> = server
+        .provisional
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain(Instant::now());
     for (handle, workspace) in handles {
         if Instant::now() >= end {
             break;
@@ -2595,27 +3054,61 @@ fn close_provisional(server: &Server, end: Instant) {
     }
 }
 
-/// Retires expired continuation records while the bridge is idle: parks
-/// indefinitely when no continuations are pending and wakes on insertion
-/// (including earlier deadlines) or explicit shutdown.
-fn spawn_sweeper(server: &Arc<Server>) {
-    let handle = thread::spawn({
+/// Wakes the sweeper after a new provisional deadline is recorded. The
+/// continuations lock is taken so a publish racing the sweeper's deadline
+/// read cannot lose its wakeup, and only after the provisional lock is
+/// released.
+fn notify_sweeper(server: &Server) {
+    let _guard = server
+        .continuations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    server.continuations_cv.notify_one();
+}
+
+/// Retires expired continuation and provisional records while the bridge
+/// is idle: parks indefinitely when neither table has a pending deadline
+/// and wakes on insertion (including earlier deadlines) or explicit
+/// shutdown.
+fn spawn_sweeper(server: &Arc<Server>) -> io::Result<()> {
+    let handle = thread::Builder::new().spawn({
         let server = Arc::clone(server);
         move || {
-            let mut continuations = server.continuations.lock().unwrap();
+            let mut continuations = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             loop {
                 if continuations.stopped {
                     return;
                 }
                 let now = Instant::now();
                 sweep_expired(&mut continuations, now);
-                let earliest = continuations
+                let continuation_deadline = continuations
                     .pending
                     .values()
                     .map(|pending| pending.expires)
                     .min();
+                // The provisional lock is taken under the continuations
+                // lock; publishers release it before taking the
+                // continuations lock in `notify_sweeper`, so no cycle
+                // exists and no wakeup is lost.
+                let provisional_deadline = {
+                    let mut provisional = server
+                        .provisional
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    provisional.sweep(now)
+                };
+                let earliest = match (continuation_deadline, provisional_deadline) {
+                    (Some(left), Some(right)) => Some(left.min(right)),
+                    (left, right) => left.or(right),
+                };
                 continuations = match earliest {
-                    None => server.continuations_cv.wait(continuations).unwrap(),
+                    None => server
+                        .continuations_cv
+                        .wait(continuations)
+                        .unwrap_or_else(PoisonError::into_inner),
                     Some(at) => {
                         let wait = at.saturating_duration_since(Instant::now());
                         if wait.is_zero() {
@@ -2624,15 +3117,19 @@ fn spawn_sweeper(server: &Arc<Server>) {
                             server
                                 .continuations_cv
                                 .wait_timeout(continuations, wait)
-                                .unwrap()
+                                .unwrap_or_else(PoisonError::into_inner)
                                 .0
                         }
                     }
                 };
             }
         }
-    });
-    *server.sweeper.lock().unwrap() = Some(handle);
+    })?;
+    *server
+        .sweeper
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2640,7 +3137,7 @@ mod tests {
     use super::*;
     use std::io::{BufReader, Cursor, Read as _};
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": "r", "method": method, "params": params})
@@ -2726,6 +3223,25 @@ mod tests {
             panic!("an error reply is classified as a response");
         };
 
+        for numeric in [json!(-1), json!(0), json!(u64::MAX)] {
+            let Parsed::Request { id, .. } =
+                classify(&json!({"jsonrpc": "2.0", "id": numeric, "method": "ping"}))
+            else {
+                panic!("an integral id {numeric} is classified as a request");
+            };
+            assert_eq!(id, numeric);
+        }
+
+        let Parsed::Invalid { id } = classify(&json!({
+            "jsonrpc": "2.0",
+            "id": "r",
+            "result": {},
+            "error": {"code": -1, "message": "x"},
+        })) else {
+            panic!("a response with both result and error is invalid");
+        };
+        assert_eq!(id, json!("r"));
+
         for (message, expected_id) in [
             (json!([1]), Value::Null),
             (json!({"method": "ping"}), Value::Null),
@@ -2743,6 +3259,14 @@ mod tests {
             ),
             (
                 json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+                Value::Null,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+                Value::Null,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1.5, "result": {}}),
                 Value::Null,
             ),
             (json!({"jsonrpc": "2.0", "id": "r"}), json!("r")),
@@ -2786,7 +3310,7 @@ mod tests {
         let server = test_server();
         let meta = json!({"_meta": {MODERN_META: MODERN, CLIENT_CAPABILITIES: {}}});
         let Outcome::Result(discover) =
-            modern_request(&server, &json!("d"), "server/discover", &meta)
+            modern_request(&server, &json!("d"), "server/discover", &meta, "")
         else {
             panic!("discovery answers");
         };
@@ -2815,12 +3339,12 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
 
-        let Outcome::Result(ping) = modern_request(&server, &json!("p"), "ping", &meta) else {
+        let Outcome::Result(ping) = modern_request(&server, &json!("p"), "ping", &meta, "") else {
             panic!("ping answers");
         };
         assert_eq!(ping, json!({"resultType": "complete"}));
 
-        let Outcome::Error(error) = modern_request(&server, &json!("i"), "initialize", &meta)
+        let Outcome::Error(error) = modern_request(&server, &json!("i"), "initialize", &meta, "")
         else {
             panic!("modern initialize is refused");
         };
@@ -2831,7 +3355,7 @@ mod tests {
             error.message
         );
 
-        let Outcome::Error(error) = modern_request(&server, &json!("x"), "nope/method", &meta)
+        let Outcome::Error(error) = modern_request(&server, &json!("x"), "nope/method", &meta, "")
         else {
             panic!("unknown methods are refused");
         };
@@ -2845,6 +3369,7 @@ mod tests {
                 "_meta": {MODERN_META: MODERN, CLIENT_CAPABILITIES: {}},
                 "cursor": "more",
             }),
+            "",
         ) else {
             panic!("cursors are refused");
         };
@@ -2945,15 +3470,21 @@ mod tests {
 
     #[test]
     fn legacy_gates_requests_on_the_handshake() {
-        let server = test_server();
-        let Outcome::Error(error) = legacy_request(&server, &json!("l"), "tools/list", &json!({}))
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-legacy-gate.sock"),
+            None,
+            Ok(PathBuf::from("/tmp")),
+        );
+        let Outcome::Error(error) =
+            legacy_request(&server, &json!("l"), "tools/list", &json!({}), "")
         else {
             panic!("tools/list is refused before initialize");
         };
         assert_eq!(error.code, -32000);
         assert_eq!(error.message, "Server not initialized");
 
-        let Outcome::Result(_) = legacy_request(&server, &json!("p"), "ping", &json!({})) else {
+        let Outcome::Result(_) = legacy_request(&server, &json!("p"), "ping", &json!({}), "")
+        else {
             panic!("ping answers at any time");
         };
 
@@ -2962,6 +3493,7 @@ mod tests {
             &json!("i"),
             "initialize",
             &json!({"protocolVersion": PROTOCOL}),
+            "",
         );
         let Outcome::Error(error) = legacy_request(
             &server,
@@ -2970,12 +3502,29 @@ mod tests {
             &json!({
                 "name": "acp_status", "arguments": {}
             }),
+            "",
         ) else {
             panic!("tools/call waits for notifications/initialized");
         };
         assert_eq!(error.code, -32000);
 
         handle_notification(&server, "notifications/initialized", &json!({}));
+        let Outcome::Error(error) = legacy_request(
+            &server,
+            &json!("c"),
+            "tools/list",
+            &json!({"cursor": "more"}),
+            "",
+        ) else {
+            panic!("legacy tools/list refuses a cursor");
+        };
+        assert_eq!(error.code, -32602);
+        assert_eq!(error.message, "cursor is not supported");
+
+        let Outcome::Deferred = legacy_request(&server, &json!("ok"), "tools/list", &json!({}), "")
+        else {
+            panic!("legacy tools/list without a cursor starts discovery");
+        };
         let listed = tools_list_result(false, &discovered_tools(&server).expect("the listing"));
         assert_eq!(
             listed["tools"].as_array().expect("tools").len(),
@@ -2983,11 +3532,23 @@ mod tests {
         );
 
         let Outcome::Error(error) =
-            legacy_request(&server, &json!("b"), "bogus/method", &json!({}))
+            legacy_request(&server, &json!("b"), "bogus/method", &json!({}), "")
         else {
             panic!("unknown methods are refused");
         };
         assert_eq!(error.code, -32601);
+
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], json!("ok"));
+        assert_eq!(
+            replies[0]["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .len(),
+            TOOLS.len()
+        );
     }
 
     #[test]
@@ -3283,7 +3844,7 @@ mod tests {
             .provisional
             .lock()
             .unwrap()
-            .insert("pending".into(), dir.path().into());
+            .register("pending".into(), dir.path().into());
         let peer = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             thread::sleep(Duration::from_millis(400));
@@ -3306,6 +3867,260 @@ mod tests {
         drop(server);
         peer.join().unwrap();
         assert!(elapsed < Duration::from_millis(950), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_poisoned_client_slot_still_connects() {
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply(ipc::REVISION, false, false, false, false, false),
+            Vec::new(),
+        );
+        let server = test_server_at(socket, None);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = server.client.lock().expect("the client slot");
+            panic!("poison the client slot");
+        }));
+        assert!(poisoned.is_err(), "the client slot is poisoned");
+        let client = connected_until(&server, Instant::now() + client::CALL)
+            .expect("the poisoned slot still opens a connection");
+        assert!(client.is_alive(), "the recovered connection is live");
+        let slot = server.client.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(slot.client.is_some(), "the slot holds the connection");
+        assert!(!slot.connecting, "the connect guard released the slot");
+        drop(slot);
+        drop(client);
+        drop(server);
+        drop(dir);
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn a_failed_claim_closes_the_handle_and_reports_claim_failed() {
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply(ipc::REVISION, false, false, false, false, false),
+            vec![
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "claim");
+                    assert_eq!(frame["cwd"], json!("/tmp"));
+                    assert_eq!(frame["handle"], json!("h-1"));
+                    let id = frame["id"].as_u64().expect("the claim id");
+                    ipc::error(Some(id), "claim_refused", "the daemon refused the claim")
+                }),
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "close");
+                    assert_eq!(frame["cwd"], json!("/tmp"));
+                    assert_eq!(frame["handle"], json!("h-1"));
+                    let id = frame["id"].as_u64().expect("the close id");
+                    ipc::ok(id, json!({}))
+                }),
+            ],
+        );
+        let (server, replies) = capture_server_at(socket, None, Ok(PathBuf::from("/tmp")));
+        let client =
+            Arc::new(Client::connect(&server.socket, client::CALL).expect("the client connects"));
+        let site = Site {
+            path: PathBuf::from("/tmp"),
+            text: "/tmp".to_owned(),
+        };
+        claim_spawn(
+            &server,
+            &json!("c"),
+            Arc::clone(&client),
+            &json!({"handle": "h-1"}),
+            &site,
+            true,
+        );
+        assert!(
+            server
+                .provisional
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .is_empty(),
+            "the failed claim leaves no provisional entry"
+        );
+        drop(client);
+        drop(server);
+        drop(dir);
+        let replies = replies.join().expect("the capture thread");
+        peer.join().expect("the peer thread");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        let content = &replies[0]["result"]["structuredContent"];
+        assert_eq!(content["code"], json!("claim_failed"));
+        assert_eq!(content["message"], json!("the daemon refused the claim"));
+    }
+
+    #[test]
+    fn a_dropped_claim_reply_closes_the_handle_on_a_fresh_connection_before_the_error_reply() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        fn read_frame(stream: &UnixStream) -> Value {
+            let mut line = Vec::new();
+            BufReader::new(stream)
+                .read_until(b'\n', &mut line)
+                .expect("a frame arrives");
+            serde_json::from_slice(&line).expect("the frame parses")
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let peer_closed = Arc::clone(&closed);
+        let peer = thread::spawn(move || {
+            let hello = ipc::hello_reply(ipc::REVISION, false, false, false, false, false);
+            {
+                let (mut stream, _) = listener.accept().expect("the first connection");
+                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+                assert_eq!(read_frame(&stream)["op"], "hello");
+                stream.write_all(hello.as_bytes()).unwrap();
+                let claim = read_frame(&stream);
+                assert_eq!(claim["op"], "claim");
+                assert_eq!(claim["cwd"], json!("/tmp"));
+                assert_eq!(claim["handle"], json!("h-drop"));
+            }
+            let (mut stream, _) = listener.accept().expect("the second connection");
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+            assert_eq!(read_frame(&stream)["op"], "hello");
+            stream.write_all(hello.as_bytes()).unwrap();
+            let close = read_frame(&stream);
+            assert_eq!(close["op"], "close");
+            assert_eq!(close["cwd"], json!("/tmp"));
+            assert_eq!(close["handle"], json!("h-drop"));
+            let id = close["id"].as_u64().expect("the close id");
+            peer_closed.store(true, Ordering::Release);
+            stream.write_all(ipc::ok(id, json!({})).as_bytes()).unwrap();
+            let mut junk = [0u8; 1024];
+            loop {
+                match (&stream).read(&mut junk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let (server, replies) = capture_server_at(socket, None, Ok(PathBuf::from("/tmp")));
+        let client =
+            Arc::new(Client::connect(&server.socket, client::CALL).expect("the client connects"));
+        let site = Site {
+            path: PathBuf::from("/tmp"),
+            text: "/tmp".to_owned(),
+        };
+        claim_spawn(
+            &server,
+            &json!("c"),
+            Arc::clone(&client),
+            &json!({"handle": "h-drop"}),
+            &site,
+            true,
+        );
+        assert!(
+            closed.load(Ordering::Acquire),
+            "the close reached the fresh connection before the error reply"
+        );
+        assert!(
+            server
+                .provisional
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .is_empty(),
+            "the confirmed close removes the provisional entry"
+        );
+        drop(client);
+        drop(server);
+        drop(dir);
+        let replies = replies.join().expect("the capture thread");
+        peer.join().expect("the peer thread");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        let content = &replies[0]["result"]["structuredContent"];
+        assert_eq!(content["code"], json!("claim_failed"));
+    }
+
+    #[test]
+    fn provisional_capacity_and_retention_drop_records_without_closing_handles() {
+        let base = Instant::now();
+        let mut provisional = Provisional::default();
+
+        // Positive control: an in-progress claim has no published
+        // deadline and is not evicted by the published cap.
+        provisional.register("active".into(), PathBuf::from("/tmp/active"));
+        assert_eq!(provisional.sweep(base), None);
+
+        for index in 0..PROVISIONAL_CAP {
+            let handle = format!("h-{index}");
+            provisional.register(handle.clone(), PathBuf::from("/tmp"));
+            assert!(provisional.publish(&handle, base + Duration::from_millis(index as u64)));
+        }
+        assert_eq!(provisional.order.len(), PROVISIONAL_CAP);
+        assert!(
+            provisional.entries.contains_key("h-0"),
+            "the oldest published handle stays under the cap"
+        );
+        assert_eq!(
+            provisional.sweep(base + Duration::from_secs(1)),
+            Some(base + PROVISIONAL_TTL)
+        );
+
+        // One more publication evicts the oldest published record and
+        // leaves the in-progress claim untouched.
+        let published_at = base + Duration::from_secs(1);
+        provisional.register("h-new".into(), PathBuf::from("/tmp"));
+        assert!(provisional.publish("h-new", published_at));
+        assert_eq!(provisional.order.len(), PROVISIONAL_CAP);
+        assert!(!provisional.entries.contains_key("h-0"));
+        assert!(provisional.entries.contains_key("h-1"));
+        assert!(provisional.entries.contains_key("h-new"));
+        assert!(provisional.entries.contains_key("active"));
+
+        // Host adoption removes the published record before expiry.
+        let mut adopted = Provisional::default();
+        adopted.register("h-host".into(), PathBuf::from("/tmp"));
+        assert!(adopted.publish("h-host", base));
+        assert!(adopted.remove("h-host").is_some());
+        assert!(adopted.entries.is_empty());
+        assert!(adopted.order.is_empty());
+
+        // Positive control just before retention: the oldest record is
+        // held; at its deadline only the published record expires.
+        let first_deadline = base + Duration::from_millis(1) + PROVISIONAL_TTL;
+        assert_eq!(
+            provisional.sweep(first_deadline - Duration::from_nanos(1)),
+            Some(first_deadline)
+        );
+        assert!(provisional.entries.contains_key("h-1"));
+        assert_eq!(
+            provisional.sweep(first_deadline),
+            Some(base + Duration::from_millis(2) + PROVISIONAL_TTL)
+        );
+        assert!(!provisional.entries.contains_key("h-1"));
+        assert!(provisional.entries.contains_key("active"));
+
+        let new_deadline = published_at + PROVISIONAL_TTL;
+        assert_eq!(
+            provisional.sweep(new_deadline - Duration::from_nanos(1)),
+            Some(new_deadline)
+        );
+        assert!(provisional.entries.contains_key("h-new"));
+        assert_eq!(provisional.sweep(new_deadline), None);
+        assert!(!provisional.entries.contains_key("h-new"));
+        assert!(provisional.entries.contains_key("active"));
+
+        // Shutdown drains in-progress claims and unexpired published
+        // records, but drops an expired published handle without closing.
+        let mut closing = Provisional::default();
+        let later = base + 2 * PROVISIONAL_TTL;
+        closing.register("active".into(), PathBuf::from("/tmp/active"));
+        closing.register("stale".into(), PathBuf::from("/tmp/stale"));
+        assert!(closing.publish("stale", base));
+        closing.register("live".into(), PathBuf::from("/tmp/live"));
+        assert!(closing.publish("live", later));
+        let drained = closing.drain(later + Duration::from_secs(1));
+        assert!(!drained.iter().any(|(handle, _)| handle == "stale"));
+        assert!(drained.iter().any(|(handle, _)| handle == "live"));
+        assert!(drained.iter().any(|(handle, _)| handle == "active"));
+        assert!(closing.entries.is_empty());
     }
 
     #[test]
@@ -3652,9 +4467,38 @@ mod tests {
                 "arguments": {"peer": "p-1", "prompt": "hi"},
             }),
         );
+        tool_call(
+            &server,
+            &json!("spawn"),
+            &json!({
+                "name": "acp_spawn",
+                "arguments": {"source": "codex", "prompt": "hi"},
+            }),
+        );
+        tool_call(
+            &server,
+            &json!("send"),
+            &json!({
+                "name": "acp_send",
+                "arguments": {"handle": "h-1", "prompt": "hi"},
+            }),
+        );
+        tool_call(
+            &server,
+            &json!("close"),
+            &json!({
+                "name": "acp_close",
+                "arguments": {"handle": "h-1"},
+            }),
+        );
+        tool_call(
+            &server,
+            &json!("status"),
+            &json!({"name": "acp_status", "arguments": {}}),
+        );
         drop(server);
         let replies = replies.join().expect("the capture thread");
-        assert_eq!(replies.len(), 2);
+        assert_eq!(replies.len(), 6);
         for reply in &replies {
             assert_eq!(reply["result"]["isError"], json!(true));
             let content = &reply["result"]["structuredContent"];
@@ -3696,6 +4540,133 @@ mod tests {
             );
         }
         drop(dir);
+    }
+
+    #[test]
+    fn mesh_send_accepts_null_wait_and_flags_outcomes() {
+        let schema = mesh_send_tool_entry();
+        assert_eq!(
+            schema["inputSchema"]["properties"]["waitSeconds"]["type"],
+            json!(["integer", "null"])
+        );
+        let mesh_send = find_tool("mesh_send").expect("the mesh send tool exists");
+        let arguments = |value: Value| value.as_object().expect("object").clone();
+        validate_arguments(
+            mesh_send,
+            &arguments(json!({"peer": "p", "prompt": "hi", "waitSeconds": null})),
+        )
+        .expect("explicit null is omitted");
+        validate_arguments(
+            mesh_send,
+            &arguments(json!({"peer": "p", "prompt": "hi", "waitSeconds": 0})),
+        )
+        .expect("the zero limit validates");
+        validate_arguments(
+            mesh_send,
+            &arguments(json!({"peer": "p", "prompt": "hi", "waitSeconds": 1800})),
+        )
+        .expect("the upper limit validates");
+        for bad in [json!(-1), json!(1801), json!("5"), json!(true)] {
+            validate_arguments(
+                mesh_send,
+                &arguments(json!({"peer": "p", "prompt": "hi", "waitSeconds": bad})),
+            )
+            .expect_err("out of range or non-integer waits fail");
+        }
+
+        let cases = [
+            (
+                json!({"peer": "p-1", "prompt": "hi", "waitSeconds": null}),
+                None,
+                json!({"outcome": "replied", "reply": "ok", "truncated": false}),
+                false,
+            ),
+            (
+                json!({"peer": "p-2", "prompt": "hi", "waitSeconds": 0}),
+                Some(0),
+                json!({"outcome": "no_reply", "reason": "admitted"}),
+                false,
+            ),
+            (
+                json!({"peer": "p-3", "prompt": "hi"}),
+                None,
+                json!({"outcome": "rejected", "reason": "forbidden", "detail": "no"}),
+                true,
+            ),
+            (
+                json!({"peer": "p-4", "prompt": "hi"}),
+                None,
+                json!({"outcome": "unconfirmed", "reason": "closed", "warning": "w"}),
+                true,
+            ),
+            (
+                json!({"peer": "p-5", "prompt": "hi"}),
+                None,
+                json!({}),
+                true,
+            ),
+            (
+                json!({"peer": "p-6", "prompt": "hi"}),
+                None,
+                json!({"outcome": 5}),
+                true,
+            ),
+            (
+                json!({"peer": "p-7", "prompt": "hi"}),
+                None,
+                json!({"outcome": "future_kind"}),
+                true,
+            ),
+        ];
+        let mut answers: Vec<Box<dyn FnOnce(Value) -> String + Send>> = Vec::new();
+        for (_, wait, outcome, _) in &cases {
+            let outcome = outcome.clone();
+            let wait = *wait;
+            answers.push(Box::new(move |frame| {
+                assert_eq!(frame["op"], "peer-send");
+                match wait {
+                    Some(secs) => assert_eq!(frame["waitSeconds"], json!(secs)),
+                    None => assert!(
+                        frame.get("waitSeconds").is_none(),
+                        "an omitted wait is not on the wire: {frame}"
+                    ),
+                }
+                crate::ipc::ok(frame["id"].as_u64().expect("id"), outcome)
+            }));
+        }
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply_capabilities(
+                ipc::REVISION,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            ),
+            answers,
+        );
+        let (server, replies) = capture_server_at(socket, None, Ok(PathBuf::from("/tmp")));
+        for (index, (arguments, _, _, _)) in cases.iter().enumerate() {
+            tool_call(
+                &server,
+                &json!(index),
+                &json!({"name": "mesh_send", "arguments": arguments}),
+            );
+        }
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), cases.len());
+        for (reply, (_, _, outcome, is_error)) in replies.iter().zip(&cases) {
+            assert_eq!(reply["result"]["isError"], json!(*is_error), "{reply}");
+            assert_eq!(
+                reply["result"]["structuredContent"], *outcome,
+                "the returned value is preserved: {reply}"
+            );
+        }
+        drop(dir);
+        peer.join().expect("the peer thread");
     }
 
     #[test]
@@ -3908,6 +4879,133 @@ mod tests {
             ]
         );
         drop((server, dir));
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn legacy_hello_capability_refusals_map_to_mcp_codes() {
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply(ipc::REVISION, false, false, false, false, false),
+            vec![],
+        );
+        let (server, replies) =
+            capture_server_at(socket, Some("review".to_owned()), Ok(PathBuf::from("/tmp")));
+        let calls = [
+            (
+                json!({
+                    "name": "acp_spawn",
+                    "arguments": {"source": "peer", "role": "r", "prompt": "hi"},
+                }),
+                "role_unsupported",
+                "the connected daemon does not support role selection; upgrade the daemon to spawn with a role",
+            ),
+            (
+                json!({
+                    "name": "acp_spawn",
+                    "arguments": {"agent": "review", "prompt": "hi"},
+                }),
+                "agent_unsupported",
+                "the connected daemon does not support the agent catalog; upgrade the daemon to use agents",
+            ),
+            (
+                json!({
+                    "name": "acp_spawn",
+                    "arguments": {"source": "peer", "prompt": "hi"},
+                }),
+                "fleets_unsupported",
+                "the connected daemon does not support fleets; upgrade the daemon to use --fleet",
+            ),
+            (
+                json!({"name": "mesh_peers", "arguments": {}}),
+                "mesh_unavailable",
+                "the connected daemon does not support peer messaging; enable [backends.omp-mesh] or upgrade the daemon",
+            ),
+            (
+                json!({
+                    "name": "mesh_send",
+                    "arguments": {"peer": "p-1", "prompt": "hi"},
+                }),
+                "mesh_unavailable",
+                "the connected daemon does not support peer messaging; enable [backends.omp-mesh] or upgrade the daemon",
+            ),
+        ];
+        for (index, (params, _, _)) in calls.iter().enumerate() {
+            tool_call(&server, &json!(index), params);
+        }
+        simple_call(
+            &server,
+            &json!("worker"),
+            false,
+            Request::Interrupt {
+                cwd: Some("/tmp".to_owned()),
+                worker: 7,
+            },
+            None,
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), calls.len() + 1);
+        for (reply, (params, code, message)) in replies.iter().zip(calls) {
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "{params} -> {reply}"
+            );
+            let content = &reply["result"]["structuredContent"];
+            assert_eq!(content["code"], json!(code), "{params} -> {reply}");
+            assert_eq!(content["message"], json!(message), "{params} -> {reply}");
+        }
+        let worker = replies.last().expect("the worker refusal");
+        assert_eq!(worker["result"]["isError"], json!(true), "{worker}");
+        let content = &worker["result"]["structuredContent"];
+        assert_eq!(
+            content["code"],
+            json!("worker_control_unsupported"),
+            "{worker}"
+        );
+        assert_eq!(
+            content["message"],
+            json!(
+                "the connected daemon does not support worker control; upgrade the daemon to control workers"
+            ),
+            "{worker}"
+        );
+        drop(dir);
+        peer.join().expect("the peer thread");
+
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply_capabilities(
+                ipc::REVISION,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            ),
+            vec![],
+        );
+        let (server, replies) =
+            capture_server_at(socket, Some("review".to_owned()), Ok(PathBuf::from("/tmp")));
+        tool_call(
+            &server,
+            &json!("f"),
+            &json!({"name": "mesh_peers", "arguments": {}}),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        let content = &replies[0]["result"]["structuredContent"];
+        assert_eq!(content["code"], json!("mesh_unavailable"));
+        assert_eq!(
+            content["message"],
+            json!(
+                "the connected daemon does not support fleet-scoped mesh peer operations; upgrade the daemon to use --fleet with mesh"
+            )
+        );
+        drop(dir);
         peer.join().expect("the peer thread");
     }
 
@@ -4184,7 +5282,7 @@ mod tests {
 
         let mut continuations = Continuations::default();
         for index in 0..=TOMBSTONE_CAP {
-            continuations.consumed.insert(format!("{index:04}"));
+            continuations.consumed.insert(format!("{index:04}").into());
         }
         assert_eq!(continuations.consumed.set.len(), TOMBSTONE_CAP);
         assert!(
@@ -4285,12 +5383,65 @@ mod tests {
         }
     }
 
+    /// A `BufRead` that fails chosen `fill_buf` calls with `Interrupted`,
+    /// leaving the underlying cursor untouched.
+    struct Interrupting<'a> {
+        inner: Chunked<'a>,
+        calls: usize,
+        at: [usize; 2],
+    }
+
+    impl<'a> Interrupting<'a> {
+        fn new(inner: Chunked<'a>, at: [usize; 2]) -> Self {
+            Self {
+                inner,
+                calls: 0,
+                at,
+            }
+        }
+    }
+
+    impl std::io::Read for Interrupting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl std::io::BufRead for Interrupting<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.calls += 1;
+            if self.at.contains(&self.calls) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.inner.consume(amount);
+        }
+    }
+
     #[test]
     fn oversized_line_resyncs_to_the_next_message() {
         let mut data = vec![b'x'; MAX_LINE + 5];
         data.push(b'\n');
         data.extend_from_slice(b"{\"jsonrpc\": \"2.0\"}\n");
         let mut reader = Chunked::new(&data, 4096);
+        assert_eq!(read_line(&mut reader), Inbound::Rejected);
+        assert_eq!(
+            read_line(&mut reader),
+            Inbound::Text("{\"jsonrpc\": \"2.0\"}".to_owned())
+        );
+        assert_eq!(read_line(&mut reader), Inbound::Eof);
+
+        // One `Interrupted` before the first read and one while discarding
+        // the overflow must keep chunk alignment intact.
+        let cap = 4096;
+        let mut data = vec![b'x'; MAX_LINE + cap];
+        data.push(b'\n');
+        data.extend_from_slice(b"{\"jsonrpc\": \"2.0\"}\n");
+        let discard_call = 2 + MAX_LINE / cap + 1;
+        let mut reader = Interrupting::new(Chunked::new(&data, cap), [1, discard_call]);
         assert_eq!(read_line(&mut reader), Inbound::Rejected);
         assert_eq!(
             read_line(&mut reader),
@@ -4322,25 +5473,33 @@ mod tests {
     #[test]
     fn idle_expiry_retires_pending_records() {
         let server = test_server();
-        spawn_sweeper(&server);
+        spawn_sweeper(&server).unwrap();
         let (client, op) = test_op();
         let client = Arc::new(client);
-        server.continuations.lock().unwrap().pending.insert(
-            "idlestate".to_owned(),
-            Pending {
-                op,
-                client: Arc::clone(&client),
-                action: "abc123".to_owned(),
-                fingerprint: "f".to_owned(),
-                expires: Instant::now() + Duration::from_millis(300),
-                choices: Vec::new(),
-                fallback: Decision::Cancel,
-            },
-        );
+        server
+            .continuations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .insert(
+                "idlestate".to_owned(),
+                Pending {
+                    op,
+                    client: Arc::clone(&client),
+                    action: "abc123".to_owned(),
+                    fingerprint: "f".to_owned(),
+                    expires: Instant::now() + Duration::from_millis(300),
+                    choices: Vec::new(),
+                    fallback: Decision::Cancel,
+                },
+            );
         server.continuations_cv.notify_one();
         let end = Instant::now() + Duration::from_secs(10);
         loop {
-            let continuations = server.continuations.lock().unwrap();
+            let continuations = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if continuations.pending.is_empty() && continuations.expired.contains("idlestate") {
                 break;
             }
@@ -4357,11 +5516,14 @@ mod tests {
     #[test]
     fn sweeper_wakes_on_earlier_deadline_and_shuts_down_cleanly() {
         let server = test_server();
-        spawn_sweeper(&server);
+        spawn_sweeper(&server).unwrap();
         let (client, op) = test_op();
         let client = Arc::new(client);
         {
-            let mut cont = server.continuations.lock().unwrap();
+            let mut cont = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             cont.pending.insert(
                 "late".to_owned(),
                 Pending {
@@ -4378,7 +5540,10 @@ mod tests {
         }
         thread::sleep(Duration::from_millis(20));
         {
-            let mut cont = server.continuations.lock().unwrap();
+            let mut cont = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             cont.pending.insert(
                 "soon".to_owned(),
                 Pending {
@@ -4395,7 +5560,10 @@ mod tests {
         }
         let end = Instant::now() + Duration::from_secs(2);
         loop {
-            let cont = server.continuations.lock().unwrap();
+            let cont = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if cont.expired.contains("soon") {
                 assert!(cont.pending.contains_key("late"));
                 break;
@@ -4409,7 +5577,10 @@ mod tests {
         }
         // Resolving "late" prevents a second decision at expiry.
         {
-            let mut cont = server.continuations.lock().unwrap();
+            let mut cont = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             assert!(matches!(
                 retry_outcome(&mut cont, "late", "f", Instant::now()),
                 Retry::Take { .. }
@@ -4435,11 +5606,101 @@ mod tests {
     }
 
     #[test]
+    fn oversized_ids_are_neither_echoed_nor_stored() {
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-oversized-id.sock"),
+            None,
+            Ok(PathBuf::from("/tmp")),
+        );
+        let large = "x".repeat(ID_LIMIT + 1);
+        handle_text(
+            &server,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": large.as_str(),
+                "method": "ping",
+            })
+            .to_string(),
+        );
+        handle_notification(
+            &server,
+            "notifications/cancelled",
+            &json!({"requestId": large.as_str()}),
+        );
+        for request_id in [
+            json!(null),
+            json!(true),
+            json!(1.5),
+            json!([]),
+            json!({"id": 1}),
+        ] {
+            handle_notification(
+                &server,
+                "notifications/cancelled",
+                &json!({"requestId": request_id}),
+            );
+        }
+        handle_text(
+            &server,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": large.as_str(),
+                "result": {},
+            })
+            .to_string(),
+        );
+        assert!(
+            server
+                .cancelled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set
+                .is_empty(),
+            "oversized or non-id cancellations leave no state"
+        );
+        let boundary = "x".repeat(ID_LIMIT - 2);
+        handle_text(
+            &server,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": boundary.as_str(),
+                "method": "ping",
+            })
+            .to_string(),
+        );
+        handle_notification(
+            &server,
+            "notifications/cancelled",
+            &json!({"requestId": boundary.as_str()}),
+        );
+        {
+            let cancelled = server
+                .cancelled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                cancelled.set.len(),
+                1,
+                "the in-bound cancellation is stored"
+            );
+            assert!(cancelled.contains(&format!("\"{boundary}\"")));
+        }
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], Value::Null);
+        assert_eq!(replies[0]["error"]["code"], json!(-32600));
+        assert_eq!(replies[1]["id"].as_str(), Some(boundary.as_str()));
+        assert_eq!(replies[1]["result"], json!({}));
+    }
+
+    #[test]
     fn a_blocked_decision_does_not_hold_the_live_registry_during_cancellation() {
         let server = test_server();
         let (_client, op) = test_op();
         let (key, gate) = register_live(&server, &op, &json!("request"));
-        let writer = gate.writer.lock().unwrap();
+        let writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let (returned, cancel_returned) = mpsc::channel();
         let cancel = thread::spawn({
             let server = Arc::clone(&server);
             move || {
@@ -4448,19 +5709,33 @@ mod tests {
                     "notifications/cancelled",
                     &json!({"requestId": "request"}),
                 );
+                let _ = returned.send(());
             }
         });
-        let end = Instant::now() + Duration::from_secs(2);
-        while !gate.cancelled.load(Ordering::Acquire) || server.live.try_lock().is_err() {
-            assert!(
-                Instant::now() < end,
-                "cancellation blocked the live registry"
-            );
-            thread::yield_now();
-        }
+        cancel_returned
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancellation returned while the gate was held");
+        cancel.join().expect("the cancellation thread");
+        assert!(
+            gate.cancelled.load(Ordering::Acquire),
+            "the live gate is cancelled"
+        );
+        assert!(
+            server.live.try_lock().is_ok(),
+            "the live registry stays free during cancellation"
+        );
+        assert_eq!(
+            server.inflight.load(Ordering::Acquire),
+            1,
+            "the blocked cancel worker holds its admission charge"
+        );
         assert!(finish_live(&server, key));
         drop(writer);
-        cancel.join().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while server.inflight.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < end, "the cancel worker did not finish");
+            thread::yield_now();
+        }
     }
 
     #[test]
@@ -4469,39 +5744,48 @@ mod tests {
         let (client, op) = test_op();
         let client = Arc::new(client);
         let suspend = |state: &str| {
-            server.continuations.lock().unwrap().pending.insert(
-                state.to_owned(),
-                Pending {
-                    op: Arc::clone(&op),
-                    client: Arc::clone(&client),
-                    action: "abc123".to_owned(),
-                    fingerprint: "f".to_owned(),
-                    expires: Instant::now() + Duration::from_secs(60),
-                    choices: Vec::new(),
-                    fallback: Decision::Cancel,
-                },
-            );
+            server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .insert(
+                    state.to_owned(),
+                    Pending {
+                        op: Arc::clone(&op),
+                        client: Arc::clone(&client),
+                        action: "abc123".to_owned(),
+                        fingerprint: "f".to_owned(),
+                        expires: Instant::now() + Duration::from_secs(60),
+                        choices: Vec::new(),
+                        fallback: Decision::Cancel,
+                    },
+                );
         };
 
         suspend("live-stop");
-        let (key, _) = register_live(&server, &op, &json!("t9"));
+        let (key, gate) = register_live(&server, &op, &json!("t9"));
+        let writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
         handle_notification(
             &server,
             "notifications/cancelled",
             &json!({"requestId": "t9"}),
         );
         assert!(
-            server.live.lock().unwrap()[&key]
+            server.live.lock().unwrap_or_else(PoisonError::into_inner)[&key]
                 .gate
                 .cancelled
                 .load(Ordering::Acquire),
             "the live entry is cancelled"
         );
         {
-            let continuations = server.continuations.lock().unwrap();
+            let continuations = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             assert!(
                 continuations.pending.is_empty(),
-                "the stopped record is retired"
+                "the stopped record is retired before the cancel worker runs"
             );
             assert!(
                 continuations.consumed.contains("live-stop"),
@@ -4510,13 +5794,17 @@ mod tests {
         }
         assert!(matches!(
             retry_outcome(
-                &mut server.continuations.lock().unwrap(),
+                &mut server
+                    .continuations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
                 "live-stop",
                 "f",
                 Instant::now()
             ),
             Retry::Consumed
         ));
+        drop(writer);
 
         suspend("pre-reg");
         handle_notification(
@@ -4526,18 +5814,111 @@ mod tests {
         );
         let (key, _) = register_live(&server, &op, &json!("t10"));
         assert!(
-            server.live.lock().unwrap()[&key]
+            server.live.lock().unwrap_or_else(PoisonError::into_inner)[&key]
                 .gate
                 .cancelled
                 .load(Ordering::Acquire),
             "a cancellation before registration still lands"
         );
-        let continuations = server.continuations.lock().unwrap();
+        let continuations = server
+            .continuations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         assert!(
             continuations.pending.is_empty(),
             "the pre-registration record is retired"
         );
         assert!(continuations.consumed.contains("pre-reg"));
+    }
+
+    #[test]
+    fn cancellation_writes_the_cancel_frame_off_the_reader_thread() {
+        let (frame_tx, frame_rx) = mpsc::channel();
+        let (socket, dir, peer) = scripted_peer(
+            ipc::hello_reply(ipc::REVISION, false, false, false, false, false),
+            vec![
+                Box::new(|frame| {
+                    assert_eq!(frame["op"], "status", "the turn is submitted first");
+                    String::new()
+                }),
+                Box::new(move |frame| {
+                    let _ = frame_tx.send(frame);
+                    String::new()
+                }),
+            ],
+        );
+        let server = test_server_at(socket, None);
+        let client = Client::connect(&server.socket, client::CALL).expect("the client connects");
+        let op = Arc::new(
+            client
+                .request(Request::Status {
+                    cwd: "/".to_owned(),
+                    handle: None,
+                })
+                .expect("the status request goes out"),
+        );
+        let op_id = op.id();
+        let (key, gate) = register_live(&server, &op, &json!("cancel-me"));
+        handle_notification(
+            &server,
+            "notifications/cancelled",
+            &json!({"requestId": "cancel-me"}),
+        );
+        assert!(gate.cancelled.load(Ordering::Acquire));
+        assert!(finish_live(&server, key));
+        let frame = frame_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the cancel frame reaches the daemon");
+        assert_eq!(frame["op"], json!("cancel"));
+        assert_eq!(frame["id"], json!(op_id));
+        drop(client);
+        drop(server);
+        drop(dir);
+        peer.join().expect("the peer thread");
+    }
+
+    #[test]
+    fn a_cancel_timeout_retries_once_under_the_full_deadline() {
+        let mut deadlines = Vec::new();
+        let outcome = cancel_frame(|deadline| {
+            deadlines.push(deadline);
+            if deadlines.len() == 1 {
+                Err(Failure::Io(io::Error::from(io::ErrorKind::TimedOut)))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(outcome.is_ok());
+        assert_eq!(deadlines.len(), 2);
+        assert_eq!(deadlines[1] - deadlines[0], WRITE / 2);
+    }
+
+    #[test]
+    fn a_cancel_retry_after_a_severed_partial_write_reports_closed() {
+        let mut attempts = 0;
+        let outcome = cancel_frame(|_| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Failure::Io(io::Error::from(io::ErrorKind::TimedOut)))
+            } else {
+                Err(Failure::Closed)
+            }
+        });
+        assert!(matches!(outcome, Err(Failure::Closed)));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn a_cancel_does_not_retry_a_non_timeout_failure() {
+        let mut attempts = 0;
+        let outcome = cancel_frame(|_| {
+            attempts += 1;
+            Err(Failure::Io(io::Error::from(io::ErrorKind::BrokenPipe)))
+        });
+        assert!(
+            matches!(outcome, Err(Failure::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(attempts, 1);
     }
 
     #[test]
@@ -4550,29 +5931,16 @@ mod tests {
         let fallback = Decision::Cancel;
 
         assert_eq!(
-            retry_decision(true, Some(&accept), &choices, &fallback),
+            retry_decision(Some(&accept), &choices, &fallback),
             Decision::Select("allow".to_owned())
         );
-        // Without the negotiation the host keeps no vote: the fallback
-        // closes the action, never a listed option.
+        assert_eq!(retry_decision(None, &choices, &fallback), fallback);
         assert_eq!(
-            retry_decision(false, Some(&accept), &choices, &fallback),
-            fallback
-        );
-        assert_eq!(retry_decision(false, None, &choices, &fallback), fallback);
-        assert_eq!(retry_decision(true, None, &choices, &fallback), fallback);
-        assert_eq!(
-            retry_decision(
-                true,
-                Some(&json!({"action": "decline"})),
-                &choices,
-                &fallback
-            ),
+            retry_decision(Some(&json!({"action": "decline"})), &choices, &fallback),
             fallback
         );
         assert_eq!(
             retry_decision(
-                true,
                 Some(&json!({"action": "accept", "content": {"choice": "Maybe"}})),
                 &choices,
                 &fallback
@@ -4580,13 +5948,156 @@ mod tests {
             fallback
         );
         assert_eq!(
-            retry_decision(
-                true,
-                Some(&json!({"action": "cancel"})),
-                &choices,
-                &fallback
-            ),
+            retry_decision(Some(&json!({"action": "cancel"})), &choices, &fallback),
             Decision::Cancel
+        );
+
+        let (client, op) = test_op();
+        let client = Arc::new(client);
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-retry-eligibility.sock"),
+            None,
+            Ok(PathBuf::from("/tmp")),
+        );
+        let tool = spawn_tool();
+        let arguments = json!({"source": "peer", "prompt": "permission"})
+            .as_object()
+            .expect("object")
+            .clone();
+        let state = "deadbeef";
+        let pending = Pending {
+            op,
+            client: Arc::clone(&client),
+            action: "abc123".to_owned(),
+            fingerprint: fingerprint(tool.name, &arguments),
+            expires: Instant::now() + Duration::from_secs(60),
+            choices: choices.clone(),
+            fallback: fallback.clone(),
+        };
+        server
+            .continuations
+            .lock()
+            .unwrap()
+            .pending
+            .insert(state.to_owned(), pending);
+        let site = Site {
+            path: PathBuf::from("/tmp"),
+            text: "/tmp".to_owned(),
+        };
+        let context = |modern: bool, elicitation: bool, answers: Option<Value>| CallContext {
+            modern,
+            elicitation,
+            progress_token: None,
+            answers,
+        };
+        retry_call(
+            &server,
+            &json!("legacy"),
+            tool,
+            &arguments,
+            state,
+            context(false, false, None),
+            &site,
+        );
+        retry_call(
+            &server,
+            &json!("no-elicitation"),
+            tool,
+            &arguments,
+            state,
+            context(true, false, Some(accept.clone())),
+            &site,
+        );
+        assert!(
+            server
+                .continuations
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key(state),
+            "an ineligible retry keeps the continuation"
+        );
+        retry_call(
+            &server,
+            &json!("eligible"),
+            tool,
+            &arguments,
+            state,
+            context(true, true, Some(accept)),
+            &site,
+        );
+        {
+            let continuations = server
+                .continuations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(!continuations.pending.contains_key(state));
+            assert!(continuations.consumed.contains(state));
+        }
+        drop(client);
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], json!("legacy"));
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        assert_eq!(
+            replies[0]["result"]["structuredContent"]["code"],
+            json!("elicitation_unsupported")
+        );
+        assert!(replies[0]["result"].get("resultType").is_none());
+        assert_eq!(replies[1]["id"], json!("no-elicitation"));
+        assert_eq!(replies[1]["result"]["isError"], json!(true));
+        assert_eq!(
+            replies[1]["result"]["structuredContent"]["code"],
+            json!("elicitation_unsupported")
+        );
+        assert_eq!(replies[1]["result"]["resultType"], json!("complete"));
+    }
+
+    #[test]
+    fn a_poisoned_continuation_table_still_answers_retries() {
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-poisoned-continuations.sock"),
+            None,
+            Ok(PathBuf::from("/tmp")),
+        );
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = server.continuations.lock().expect("the continuation table");
+            panic!("poison the continuation table");
+        }));
+        assert!(poisoned.is_err(), "the continuation table is poisoned");
+        spawn_sweeper(&server).expect("the sweeper starts on a poisoned table");
+        let tool = spawn_tool();
+        let arguments = json!({"source": "peer", "prompt": "permission"})
+            .as_object()
+            .expect("object")
+            .clone();
+        let site = Site {
+            path: PathBuf::from("/tmp"),
+            text: "/tmp".to_owned(),
+        };
+        retry_call(
+            &server,
+            &json!("r"),
+            tool,
+            &arguments,
+            "unknown-state",
+            CallContext {
+                modern: true,
+                elicitation: true,
+                progress_token: None,
+                answers: None,
+            },
+            &site,
+        );
+        shutdown_sweeper(&server);
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], json!("r"));
+        assert_eq!(
+            replies[0]["result"]["structuredContent"]["code"],
+            json!("unknown_decision")
         );
     }
 
@@ -4802,7 +6313,12 @@ mod tests {
     /// A server aimed at an arbitrary socket with an arbitrary launch
     /// fleet; the caller scripts the peer.
     fn test_server_at(socket: PathBuf, fleet: Option<String>) -> Arc<Server> {
-        test_server_with(socket, fleet, Ok(PathBuf::from("/tmp")), stdout_writer())
+        test_server_with(
+            socket,
+            fleet,
+            Ok(PathBuf::from("/tmp")),
+            stdout_writer().unwrap(),
+        )
     }
 
     fn capture_server_at(
@@ -4837,6 +6353,7 @@ mod tests {
             client: Mutex::new(ClientSlot::default()),
             client_cv: Condvar::new(),
             out,
+            cancel: spawn_cancel_worker().expect("the cancel worker starts"),
             inflight: AtomicUsize::new(0),
             next_live: AtomicU64::new(0),
             next_elicitation: AtomicU64::new(0),
@@ -4845,7 +6362,7 @@ mod tests {
             continuations_cv: Condvar::new(),
             sweeper: Mutex::new(None),
             cancelled: Mutex::new(Tombstones::default()),
-            provisional: Mutex::new(HashMap::new()),
+            provisional: Mutex::new(Provisional::default()),
             legacy: Mutex::new(Legacy::default()),
             elicitations: Mutex::new(HashMap::new()),
             disconnected: AtomicBool::new(false),
@@ -4853,13 +6370,152 @@ mod tests {
     }
 
     #[test]
+    fn a_captured_inflight_reservation_releases_when_the_worker_never_runs() {
+        let server = test_server_at(PathBuf::from("/tmp/acporter-test.sock"), None);
+        let reservation = reserve_inflight(&server).expect("a slot is free");
+        assert_eq!(server.inflight.load(Ordering::Acquire), 1);
+        let worker = move || {
+            let _reservation = reservation;
+        };
+        drop(worker);
+        assert_eq!(server.inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn spawn_arguments_repeat_catches_escaped_names_and_nested_duplicates() {
         let escaped = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acp_\u0073pawn","arguments":{"meta":{"a":1,"\u0061":2}}}}"#;
         let msg: Value = serde_json::from_str(escaped).unwrap();
-        assert!(spawn_arguments_repeat(&msg, escaped));
+        assert!(spawn_arguments_repeat(&msg["params"], escaped));
 
-        let unrelated = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"acp_send","arguments":{"prompt":"acp_spawn","a":1,"a":2}}}"#;
+        let mesh = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mesh_send","arguments":{"peer":"p","peer":"q"}}}"#;
+        let mesh_msg: Value = serde_json::from_str(mesh).unwrap();
+        assert!(spawn_arguments_repeat(&mesh_msg["params"], mesh));
+
+        let unrelated = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"acp_send","arguments":{"prompt":"acp_spawn","a":1,"a":2}}}"#;
         let unrelated_msg: Value = serde_json::from_str(unrelated).unwrap();
-        assert!(!spawn_arguments_repeat(&unrelated_msg, unrelated));
+        assert!(!spawn_arguments_repeat(&unrelated_msg["params"], unrelated));
+
+        let metadata = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":{"a":1,"a":2},"name":"acp_spawn","arguments":{"prompt":"p"}}}"#;
+        let metadata_msg: Value = serde_json::from_str(metadata).unwrap();
+        assert!(!spawn_arguments_repeat(&metadata_msg["params"], metadata));
+    }
+
+    #[test]
+    fn repeated_arguments_wait_for_envelope_guards_and_readiness() {
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-repeated-arguments.sock"),
+            None,
+            Ok(PathBuf::from("/tmp")),
+        );
+        handle_text(
+            &server,
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"acp_spawn","arguments":{"prompt":"p","prompt":"q"}}}"#,
+        );
+        handle_text(
+            &server,
+            r#"{"jsonrpc":"1.0","id":"bad","method":"tools/call","params":{"name":"acp_spawn","arguments":{"prompt":"p","prompt":"q"}}}"#,
+        );
+        handle_text(
+            &server,
+            r#"{"jsonrpc":"2.0","id":"legacy","method":"tools/call","params":{"name":"acp_spawn","arguments":{"prompt":"p","prompt":"q"}}}"#,
+        );
+        handle_text(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":"modern-missing","method":"tools/call","params":{{"_meta":{{"{MODERN_META}":"{MODERN}"}},"name":"acp_spawn","arguments":{{"prompt":"p","prompt":"q"}}}}}}"#
+            ),
+        );
+        handle_text(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":"modern","method":"tools/call","params":{{"_meta":{{"{MODERN_META}":"1999-01-01","{CLIENT_CAPABILITIES}":{{}}}},"name":"acp_spawn","arguments":{{"prompt":"p","prompt":"q"}}}}}}"#
+            ),
+        );
+        handle_text(
+            &server,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "init",
+                "method": "initialize",
+                "params": {"protocolVersion": PROTOCOL},
+            })
+            .to_string(),
+        );
+        handle_text(
+            &server,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+        );
+        handle_text(
+            &server,
+            r#"{"jsonrpc":"2.0","id":"ready","method":"tools/call","params":{"name":"acp_spawn","arguments":{"prompt":"p","prompt":"q"}}}"#,
+        );
+        handle_text(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":"modern-ready","method":"tools/call","params":{{"_meta":{{"{MODERN_META}":"{MODERN}","{CLIENT_CAPABILITIES}":{{}}}},"name":"mesh_send","arguments":{{"peer":"p","peer":"q"}}}}}}"#
+            ),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 7, "the two notifications give no reply");
+        assert_eq!(replies[0]["id"], json!("bad"));
+        assert_eq!(replies[0]["error"]["code"], json!(-32600));
+        assert_eq!(replies[1]["id"], json!("legacy"));
+        assert_eq!(replies[1]["error"]["code"], json!(-32000));
+        assert_eq!(replies[2]["id"], json!("modern-missing"));
+        assert_eq!(replies[2]["error"]["code"], json!(-32602));
+        assert_eq!(replies[3]["id"], json!("modern"));
+        assert_eq!(replies[3]["error"]["code"], json!(-32022));
+        assert_eq!(replies[4]["id"], json!("init"));
+        assert!(replies[4]["result"].is_object());
+        for (reply, id, message, modern) in [
+            (
+                &replies[5],
+                "ready",
+                "acp_spawn: an argument repeats",
+                false,
+            ),
+            (
+                &replies[6],
+                "modern-ready",
+                "mesh_send: an argument repeats",
+                true,
+            ),
+        ] {
+            assert_eq!(reply["id"], json!(id));
+            assert_eq!(reply["result"]["isError"], json!(true));
+            assert_eq!(
+                reply["result"]["structuredContent"],
+                json!({"code": "invalid_arguments", "message": message})
+            );
+            assert_eq!(reply["result"].get("resultType").is_some(), modern);
+        }
+    }
+
+    #[test]
+    fn repeated_arguments_ignore_unrelated_metadata_duplicates() {
+        let (server, replies) = capture_server_at(
+            PathBuf::from("/tmp/acporter-repeated-metadata.sock"),
+            None,
+            Ok(PathBuf::from("/tmp")),
+        );
+        handle_text(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":"meta","method":"tools/call","params":{{"_meta":{{"{MODERN_META}":"{MODERN}","{CLIENT_CAPABILITIES}":{{}},"progressToken":1,"progressToken":2}},"name":"acp_spawn","arguments":{{"prompt":"p"}}}}}}"#
+            ),
+        );
+        drop(server);
+        let replies = replies.join().expect("the capture thread");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], json!("meta"));
+        assert_eq!(replies[0]["result"]["isError"], json!(true));
+        assert_eq!(
+            replies[0]["result"]["structuredContent"],
+            json!({
+                "code": "invalid_arguments",
+                "message": "acp_spawn: `source` or `agent` is required",
+            })
+        );
     }
 }
