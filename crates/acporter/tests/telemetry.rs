@@ -496,10 +496,9 @@ fn settled_row(client: &mut Client, suffix: &str, condition: impl Fn(&Value) -> 
                         .is_some_and(|key| key.ends_with(suffix))
                 })
                 .cloned()
-        }) {
-            if condition(&row) {
-                return row;
-            }
+        }) && condition(&row)
+        {
+            return row;
         }
         assert!(Instant::now() < end, "the {suffix} row never settled");
         thread::sleep(Duration::from_millis(50));
@@ -731,13 +730,28 @@ fn otlp_turn_telemetry_hits(body: &[u8]) -> Vec<&'static str> {
 /// bounded label.
 fn native_workspace_labels(value: &Value) -> Vec<&Value> {
     let mut entries: Vec<Option<&Value>> = vec![value.get("scope"), value.get("workspace")];
-    for worker in value.get("workers").and_then(Value::as_array).into_iter().flatten() {
+    for worker in value
+        .get("workers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         entries.push(Some(worker));
     }
-    for workspace in value.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
+    for workspace in value
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         entries.push(Some(workspace));
     }
-    for finding in value.get("findings").and_then(Value::as_array).into_iter().flatten() {
+    for finding in value
+        .get("findings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         entries.push(Some(finding));
     }
     entries
@@ -800,15 +814,32 @@ fn analyst_label_offenders(value: &Value) -> Vec<String> {
         None => !label.is_null(),
     };
     let mut offenders = Vec::new();
-    let mut entries: Vec<(&str, Option<&Value>)> =
-        vec![("scope", value.get("scope")), ("workspace", value.get("workspace"))];
-    for worker in value.get("workers").and_then(Value::as_array).into_iter().flatten() {
+    let mut entries: Vec<(&str, Option<&Value>)> = vec![
+        ("scope", value.get("scope")),
+        ("workspace", value.get("workspace")),
+    ];
+    for worker in value
+        .get("workers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         entries.push(("workers", Some(worker)));
     }
-    for workspace in value.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
+    for workspace in value
+        .get("workspaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         entries.push(("workspaces", Some(workspace)));
     }
-    for finding in value.get("findings").and_then(Value::as_array).into_iter().flatten() {
+    for finding in value
+        .get("findings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         entries.push(("findings", Some(finding)));
     }
     for (what, entry) in entries {
@@ -1683,11 +1714,16 @@ fn model_publication_follows_the_local_allowlist() {
         );
         let uptime = row["uptimeMs"].as_u64().expect("a measured uptime");
         assert!(uptime < 120_000, "the uptime is measured millis: {row}");
-        assert_eq!(row["turns"], json!(1), "the completed turn is counted: {row}");
-        let last = row["lastTurnMs"]
-            .as_u64()
-            .expect("a measured last turn");
-        assert!(last < 30_000, "the last turn keeps its elapsed millis: {row}");
+        assert_eq!(
+            row["turns"],
+            json!(1),
+            "the completed turn is counted: {row}"
+        );
+        let last = row["lastTurnMs"].as_u64().expect("a measured last turn");
+        assert!(
+            last < 30_000,
+            "the last turn keeps its elapsed millis: {row}"
+        );
         assert!(
             row["readOnly"].is_boolean(),
             "the measured read-only flag publishes: {row}"
@@ -1945,7 +1981,11 @@ fn one_worker_tracks_starting_readiness_fault_and_success() {
     let controls = r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}]"#;
     let runtime = private_dir();
     let mut daemon = Daemon::launch_with_config(
-        &["ACP_PEER_START_DELAY_MS", "ACP_PEER_PROMPT_ERROR", "ACP_PEER_CONTROLS"],
+        &[
+            "ACP_PEER_START_DELAY_MS",
+            "ACP_PEER_PROMPT_ERROR",
+            "ACP_PEER_CONTROLS",
+        ],
         &[
             ("ACP_PEER_START_DELAY_MS", "4000"),
             ("ACP_PEER_PROMPT_ERROR", "-32000"),
@@ -1975,7 +2015,11 @@ fn one_worker_tracks_starting_readiness_fault_and_success() {
     for slot in ["role", "provider", "effort", "mode"] {
         assert!(map.contains_key(slot), "the {slot} key is present: {row}");
     }
-    assert_eq!(row["turns"], json!(1), "the spawn prompt is one turn: {row}");
+    assert_eq!(
+        row["turns"],
+        json!(1),
+        "the spawn prompt is one turn: {row}"
+    );
 
     // The verified read-only agent holds its initialize, so the row is
     // observable between starting and readiness.
@@ -1995,11 +2039,10 @@ fn one_worker_tracks_starting_readiness_fault_and_success() {
                         .is_some_and(|key| key.ends_with("ws-sealed"))
                 })
                 .cloned()
-        }) {
-            if row["state"] == json!("starting") {
-                starting = Some(row);
-                break;
-            }
+        }) && row["state"] == json!("starting")
+        {
+            starting = Some(row);
+            break;
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -2026,7 +2069,11 @@ fn one_worker_tracks_starting_readiness_fault_and_success() {
         Value::Null,
         "a starting worker is not yet read-only: {row}"
     );
-    assert_eq!(row["turns"], json!(0), "no turn ends before readiness: {row}");
+    assert_eq!(
+        row["turns"],
+        json!(0),
+        "no turn ends before readiness: {row}"
+    );
     assert_eq!(
         row["lastTurnMs"],
         Value::Null,
@@ -2908,9 +2955,7 @@ fn history_cursor_expires_after_retention_prunes_its_page() {
 
     // Fill the retention budget so the smallest hour (H-2) is pruned.
     let s_h1 = hour_bytes(&root, h - 1);
-    let sparse_len = RETENTION_BYTES
-        .saturating_sub(s_h1)
-        .saturating_sub(16384);
+    let sparse_len = RETENTION_BYTES.saturating_sub(s_h1).saturating_sub(16384);
     assert!(
         sparse_len > 16384,
         "the sparse segment would be too small: {sparse_len}"
@@ -3589,9 +3634,10 @@ fn payload_markers_never_reach_telemetry() {
     // state, so every later absence check has something real to miss.
     let mut runtime_files = Vec::new();
     walk_files(runtime.path(), &mut runtime_files);
-    let echo_path = runtime_files
-        .iter()
-        .find(|path| path.file_name().is_some_and(|name| name == "privacy-echo.txt"));
+    let echo_path = runtime_files.iter().find(|path| {
+        path.file_name()
+            .is_some_and(|name| name == "privacy-echo.txt")
+    });
     assert!(
         echo_path.is_some(),
         "the peer echo control file never appeared under the runtime"
@@ -3604,9 +3650,10 @@ fn payload_markers_never_reach_telemetry() {
             "the positive control lost {marker}: {echo_text}"
         );
     }
-    let credential_path = runtime_files
-        .iter()
-        .find(|path| path.file_name().is_some_and(|name| name == "privacy-credential.txt"));
+    let credential_path = runtime_files.iter().find(|path| {
+        path.file_name()
+            .is_some_and(|name| name == "privacy-credential.txt")
+    });
     assert!(
         credential_path.is_some(),
         "the peer credential control file never appeared under the runtime"
@@ -3626,8 +3673,13 @@ fn payload_markers_never_reach_telemetry() {
     );
     let marked_partition = partition_dir_name(Some(&expected_key(&marked)));
     assert!(
-        wait_minute_record(&root, &marked_partition, workload_minute, Duration::from_secs(90))
-            .is_some(),
+        wait_minute_record(
+            &root,
+            &marked_partition,
+            workload_minute,
+            Duration::from_secs(90)
+        )
+        .is_some(),
         "no marked workspace minute record appeared"
     );
     let observations = observer.stop();
@@ -3776,9 +3828,7 @@ fn payload_markers_never_reach_telemetry() {
         .filter(|row| row["state"] == json!("data"))
         .collect::<Vec<_>>();
     let sum_of = |rows: &[&Value], key: &str| -> u64 {
-        rows.iter()
-            .map(|row| row[key].as_u64().unwrap_or(0))
-            .sum()
+        rows.iter().map(|row| row[key].as_u64().unwrap_or(0)).sum()
     };
     let tool_total: u64 = data_rows
         .iter()
@@ -3863,7 +3913,8 @@ fn payload_markers_never_reach_telemetry() {
         "the journal retained no bytes: {journal_health}"
     );
     assert_eq!(
-        journal_health["dropped"], json!(0),
+        journal_health["dropped"],
+        json!(0),
         "the journal dropped lines: {journal_health}"
     );
     let mut journal_files = Vec::new();
@@ -3979,8 +4030,14 @@ fn payload_markers_never_reach_telemetry() {
     }
     for (what, output) in &cli_outputs {
         for stream in [
-            ("stdout", String::from_utf8_lossy(&output.stdout).into_owned()),
-            ("stderr", String::from_utf8_lossy(&output.stderr).into_owned()),
+            (
+                "stdout",
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ),
+            (
+                "stderr",
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ),
         ] {
             for needle in needle_hits(&stream.1, &needles) {
                 offenders.push(format!("cli {what} {}: {needle}", stream.0));
@@ -4013,7 +4070,9 @@ fn payload_markers_never_reach_telemetry() {
         "the json telemetry output lacks its scope members: {cli_json_telemetry}"
     );
     let cli_json_history = cli_value("json history");
-    let cli_history_rows = cli_json_history["rows"].as_array().expect("cli history rows");
+    let cli_history_rows = cli_json_history["rows"]
+        .as_array()
+        .expect("cli history rows");
     assert!(
         cli_history_rows
             .iter()
@@ -4024,7 +4083,9 @@ fn payload_markers_never_reach_telemetry() {
         "the cli history lost the probe turn: {cli_json_history}"
     );
     let cli_json_events = cli_value("json events");
-    let cli_event_rows = cli_json_events["events"].as_array().expect("cli event rows");
+    let cli_event_rows = cli_json_events["events"]
+        .as_array()
+        .expect("cli event rows");
     assert!(
         cli_event_rows
             .iter()
@@ -4104,7 +4165,10 @@ fn payload_markers_never_reach_telemetry() {
             "the {command} error run lacks the static code: {stderr}"
         );
         for (stream, text) in [
-            ("stdout", String::from_utf8_lossy(&output.stdout).into_owned()),
+            (
+                "stdout",
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ),
             ("stderr", stderr),
         ] {
             for needle in needle_hits(&text, &needles) {
@@ -4114,7 +4178,9 @@ fn payload_markers_never_reach_telemetry() {
                 offenders.push(format!("cli {command} error {stream}: {needle}"));
             }
             if has_hex64(&text) {
-                offenders.push(format!("cli {command} error {stream}: a 64-character hex run"));
+                offenders.push(format!(
+                    "cli {command} error {stream}: a 64-character hex run"
+                ));
             }
         }
     }
@@ -4125,8 +4191,14 @@ fn payload_markers_never_reach_telemetry() {
     let usage = refusing.output().expect("the usage error run runs");
     assert_eq!(usage.status.code(), Some(2), "the usage error exit code");
     for (stream, text) in [
-        ("stdout", String::from_utf8_lossy(&usage.stdout).into_owned()),
-        ("stderr", String::from_utf8_lossy(&usage.stderr).into_owned()),
+        (
+            "stdout",
+            String::from_utf8_lossy(&usage.stdout).into_owned(),
+        ),
+        (
+            "stderr",
+            String::from_utf8_lossy(&usage.stderr).into_owned(),
+        ),
     ] {
         for needle in needle_hits(&text, &needles) {
             offenders.push(format!("cli usage error {stream}: {needle}"));
@@ -4209,13 +4281,21 @@ fn payload_markers_never_reach_telemetry() {
             "invalid_arguments",
             &bridge_unknown,
         ),
-        ("acp_events mistyped from", "invalid_arguments", &bridge_mistyped),
+        (
+            "acp_events mistyped from",
+            "invalid_arguments",
+            &bridge_mistyped,
+        ),
         (
             "acp_events worker without instance",
             "invalid_arguments",
             &bridge_worker,
         ),
-        ("acp_telemetry missing scope", "invalid_workspace", &bridge_missing),
+        (
+            "acp_telemetry missing scope",
+            "invalid_workspace",
+            &bridge_missing,
+        ),
     ] {
         assert_eq!(
             reply["error"]["data"]["code"],
@@ -4294,10 +4374,7 @@ fn payload_markers_never_reach_telemetry() {
         "the exporter never posted to the marked endpoint: {heads:?}"
     );
     let bodies = collector.bodies.lock().expect("the bodies lock").clone();
-    assert!(
-        !bodies.is_empty(),
-        "the collector saw no OTLP batches"
-    );
+    assert!(!bodies.is_empty(), "the collector saw no OTLP batches");
     for (index, body) in bodies.iter().enumerate() {
         let text = String::from_utf8_lossy(body);
         for needle in needle_hits(&text, &needles) {
@@ -4310,7 +4387,9 @@ fn payload_markers_never_reach_telemetry() {
             offenders.push(format!("collector body {index}: a 64-character hex run"));
         }
         for key in otlp_identity_attribute_hits(body) {
-            offenders.push(format!("collector body {index}: an identity attribute {key}"));
+            offenders.push(format!(
+                "collector body {index}: an identity attribute {key}"
+            ));
         }
     }
     assert!(
@@ -4341,7 +4420,10 @@ fn analyst_reads_never_register_unknown_workspaces() {
     let index = || fs::read_to_string(root.join("workspaces.json")).unwrap_or_default();
     let before = index();
 
-    let _ = ok_of(client.call(json!({ "id": 1, "op": "analyst-snapshot", "cwd": cwd }), CALL));
+    let _ = ok_of(client.call(
+        json!({ "id": 1, "op": "analyst-snapshot", "cwd": cwd }),
+        CALL,
+    ));
     let _ = ok_of(client.call(
         json!({
             "id": 2,
@@ -5105,7 +5187,11 @@ const JOURNAL_MARK: &str = "JMARK_4c1d";
 
 /// Doubles one 16-hex stem into a canonical 32-hex instance id.
 fn hex_instance(stem: &str) -> String {
-    assert_eq!(stem.len(), 16, "one stem repeats into a canonical 32-hex id");
+    assert_eq!(
+        stem.len(),
+        16,
+        "one stem repeats into a canonical 32-hex id"
+    );
     format!("{stem}{stem}")
 }
 
@@ -5266,7 +5352,8 @@ fn event_rows(page: &Value) -> &[Value] {
     page["events"].as_array().unwrap_or_else(|| {
         panic!(
             "the page carries the events array; keys {:?}, cursor {:?}",
-            page.as_object().map(|fields| fields.keys().collect::<Vec<_>>()),
+            page.as_object()
+                .map(|fields| fields.keys().collect::<Vec<_>>()),
             page.get("cursor"),
         )
     })
@@ -5333,7 +5420,8 @@ impl TelemetryBridgeProc {
 
     /// One modern `tools/call`; the returned length is the raw byte
     /// length of the complete encoded reply line.
-    fn call(&mut self, id: u64, tool: &str, arguments: Value) -> (usize, Value) {
+    fn call(&mut self, id: impl Into<Value>, tool: &str, arguments: Value) -> (usize, Value) {
+        let id: Value = id.into();
         let mut guard = self.stdin.take().expect("the bridge stdin is open");
         let params = json!({
             "name": tool,
@@ -5343,7 +5431,8 @@ impl TelemetryBridgeProc {
                 MCP_CLIENT_CAPABILITIES_META: {},
             },
         });
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        let request =
+            json!({"jsonrpc": "2.0", "id": &id, "method": "tools/call", "params": params});
         guard
             .write_all(format!("{request}\n").as_bytes())
             .and_then(|()| guard.flush())
@@ -5361,7 +5450,7 @@ impl TelemetryBridgeProc {
                     if value.get("method").is_some() {
                         continue;
                     }
-                    if value.get("id").and_then(Value::as_u64) == Some(id) {
+                    if value["id"] == id {
                         return (line.len(), value);
                     }
                 }
@@ -5398,9 +5487,33 @@ fn events_pages_walk_every_seeded_row_once_under_the_default_limit() {
     let turn = json!({});
     let instance = seed_instance();
     let old_lines = vec![
-        journal_event(1, t0, &instance, Some(&key), "turn_started", "peer", turn.clone()),
-        journal_event(2, t0 + 1000, &instance, Some(&key), "turn_started", "peer", turn.clone()),
-        journal_event(3, t0 + 2000, &instance, Some(&key), "turn_started", "peer", turn.clone()),
+        journal_event(
+            1,
+            t0,
+            &instance,
+            Some(&key),
+            "turn_started",
+            "peer",
+            turn.clone(),
+        ),
+        journal_event(
+            2,
+            t0 + 1000,
+            &instance,
+            Some(&key),
+            "turn_started",
+            "peer",
+            turn.clone(),
+        ),
+        journal_event(
+            3,
+            t0 + 2000,
+            &instance,
+            Some(&key),
+            "turn_started",
+            "peer",
+            turn.clone(),
+        ),
         journal_gap(t0 + 3000, 3, 4),
     ];
     let new_segment = t0 + HOUR * 1000;
@@ -5427,7 +5540,17 @@ fn events_pages_walk_every_seeded_row_once_under_the_default_limit() {
     // omitted end is the request time, which sits above every seed.
     let first = events_of(
         &mut client,
-        keyed_events(Some(cwd), None, Some(t0), None, None, None, None, None, None),
+        keyed_events(
+            Some(cwd),
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
     )
     .expect("the first page answers");
     let rows = event_rows(&first);
@@ -5474,7 +5597,17 @@ fn events_pages_walk_every_seeded_row_once_under_the_default_limit() {
     loop {
         let page = events_of(
             &mut client,
-            keyed_events(Some(cwd), None, None, None, None, None, None, None, Some(&cursor)),
+            keyed_events(
+                Some(cwd),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&cursor),
+            ),
         )
         .expect("the next page answers");
         pages += 1;
@@ -5499,7 +5632,17 @@ fn events_pages_walk_every_seeded_row_once_under_the_default_limit() {
     // global envelope, while the scoped walk above still counted it.
     let wide = events_of(
         &mut client,
-        keyed_events(None, None, Some(t0), None, None, None, None, Some(2000), None),
+        keyed_events(
+            None,
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            Some(2000),
+            None,
+        ),
     )
     .expect("the daemon-wide walk answers");
     let wide_rows = event_rows(&wide);
@@ -5513,7 +5656,11 @@ fn events_pages_walk_every_seeded_row_once_under_the_default_limit() {
     assert_eq!(gap["instance"], json!(instance));
     assert_eq!(gap["measure"]["afterSeq"], json!(3));
     assert_eq!(gap["measure"]["lost"], json!(4));
-    assert_eq!(wide_rows.len(), 509, "the wide walk adds exactly the gap row");
+    assert_eq!(
+        wide_rows.len(),
+        509,
+        "the wide walk adds exactly the gap row"
+    );
 
     // The window is half-open: `from` is included, `to` is excluded.
     let at_from = events_of(
@@ -5696,7 +5843,10 @@ fn events_cursor_rejects_other_bindings_while_the_original_survives() {
         json!("omp"),
         "the known host controller survives the projection"
     );
-    let cursor = first["cursor"].as_str().expect("the page continues").to_owned();
+    let cursor = first["cursor"]
+        .as_str()
+        .expect("the page continues")
+        .to_owned();
 
     // A changed filter, another workspace and another operation all refuse
     // the token as foreign, and the token survives every refusal.
@@ -5731,7 +5881,10 @@ fn events_cursor_rejects_other_bindings_while_the_original_survives() {
         ),
     )
     .expect_err("another workspace is foreign");
-    assert_eq!(other_scope.0, "foreign_cursor", "other workspace: {other_scope:?}");
+    assert_eq!(
+        other_scope.0, "foreign_cursor",
+        "other workspace: {other_scope:?}"
+    );
     let other_operation = client.call(
         json!({"id": 0, "op": "history", "workspace": &key_a, "cursor": &cursor}),
         CALL,
@@ -5872,7 +6025,11 @@ fn events_scope_normalization_reads_one_workspace() {
         )
         .unwrap_or_else(|error| panic!("the spelling {spelling} answers: {error:?}"));
         let rows = event_rows(&page);
-        assert_eq!(seqs_of(rows), vec![2, 1], "the spelling {spelling} reads one workspace");
+        assert_eq!(
+            seqs_of(rows),
+            vec![2, 1],
+            "the spelling {spelling} reads one workspace"
+        );
         assert!(
             rows.iter().all(|row| row["workspace"] == json!(key_a)),
             "the spelling {spelling} never crosses into another workspace"
@@ -5920,7 +6077,15 @@ fn two_daemon_runs_share_the_journal_and_reuse_worker_one() {
         t0 - HOUR * 1000,
         &[
             journal_event(1, t0, &prior, Some(&key), "turn_started", "peer", json!({})),
-            journal_event(2, t0 + 1000, &prior, Some(&key), "turn_started", "peer", json!({})),
+            journal_event(
+                2,
+                t0 + 1000,
+                &prior,
+                Some(&key),
+                "turn_started",
+                "peer",
+                json!({}),
+            ),
         ],
     );
     let state_env = [(
@@ -5968,12 +6133,32 @@ fn two_daemon_runs_share_the_journal_and_reuse_worker_one() {
     assert_ne!(instance_a, prior);
     let (line, _) = measured_events_frame(
         &first,
-        &keyed_events(Some(cwd), None, Some(t0), None, None, None, None, Some(1), None),
+        &keyed_events(
+            Some(cwd),
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+        ),
     );
     assert!(line.len() <= MAX_FRAME, "the run a page fits one frame");
     let paged = events_of(
         &mut client,
-        keyed_events(Some(cwd), None, Some(t0), None, None, None, None, Some(1), None),
+        keyed_events(
+            Some(cwd),
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+        ),
     )
     .expect("the run a page answers");
     let cursor_a = paged["cursor"]
@@ -6047,7 +6232,8 @@ fn two_daemon_runs_share_the_journal_and_reuse_worker_one() {
         let rows = event_rows(&page);
         assert!(!rows.is_empty(), "the {label} run lists worker 1 turns");
         assert!(
-            rows.iter().all(|row| row["instance"] == json!(instance) && row["worker"] == json!(1)),
+            rows.iter()
+                .all(|row| row["instance"] == json!(instance) && row["worker"] == json!(1)),
             "the {label} filter keeps only its own worker 1 rows"
         );
     }
@@ -6055,7 +6241,17 @@ fn two_daemon_runs_share_the_journal_and_reuse_worker_one() {
     // A cursor minted by run a is foreign to run b: another daemon instance.
     let foreign = events_of(
         &mut client,
-        keyed_events(Some(cwd), None, None, None, None, None, None, None, Some(&cursor_a)),
+        keyed_events(
+            Some(cwd),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&cursor_a),
+        ),
     )
     .expect_err("a cursor of another run is foreign");
     assert_eq!(foreign.0, "foreign_cursor", "run b: {foreign:?}");
@@ -6063,7 +6259,17 @@ fn two_daemon_runs_share_the_journal_and_reuse_worker_one() {
     // One daemon-wide walk holds every run: the prior seed, run a and run b.
     let all = events_of(
         &mut client,
-        keyed_events(None, None, Some(t0), None, None, None, None, Some(2000), None),
+        keyed_events(
+            None,
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            Some(2000),
+            None,
+        ),
     )
     .expect("the daemon-wide walk answers");
     let instances: std::collections::BTreeSet<String> = event_rows(&all)
@@ -6120,7 +6326,8 @@ fn two_thousand_large_events_traverse_under_both_framing_limits() {
         lines.push(row);
     }
     seed_journal_segment(&root, segment, &lines);
-    let mut daemon = Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &extra_toml);
+    let mut daemon =
+        Daemon::launch_with_config(&[], &[], &[], &[], Some(runtime.path()), &extra_toml);
     daemon.await_ready();
 
     // The raw IPC walk: the events array respects its page budget, so the
@@ -6166,7 +6373,17 @@ fn two_thousand_large_events_traverse_under_both_framing_limits() {
         .to_owned();
     let (second_line, second_page) = measured_events_frame(
         &daemon,
-        &keyed_events(Some(cwd), None, None, None, None, None, None, None, Some(&cursor)),
+        &keyed_events(
+            Some(cwd),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&cursor),
+        ),
     );
     let rest = event_rows(&second_page);
     visited += rest.len();
@@ -6187,9 +6404,17 @@ fn two_thousand_large_events_traverse_under_both_framing_limits() {
     let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let mut measured_max = 0usize;
     let mut counted = 0usize;
+    let mut long_source_emitted = false;
     let mut arguments = json!({"cwd": cwd, "from": t0, "to": window, "limit": 700});
     loop {
-        let id = 20 + counted as u64;
+        let id = format!("{:0>510}", 20 + counted);
+        assert_eq!(
+            serde_json::to_string(&id)
+                .expect("the bridge id encodes")
+                .len(),
+            512,
+            "the encoded string id is 512 bytes"
+        );
         let (measured, reply) = bridge.call(id, "acp_events", arguments);
         assert!(
             reply.get("error").is_none(),
@@ -6202,6 +6427,9 @@ fn two_thousand_large_events_traverse_under_both_framing_limits() {
         let rows = event_rows(page);
         counted += rows.len();
         seen.extend(seqs_of(rows));
+        long_source_emitted |= rows
+            .iter()
+            .any(|row| row["source"].as_str() == Some(long_source.as_str()));
         measured_max = measured_max.max(measured);
         match page["cursor"].as_str() {
             Some(token) => arguments = json!({"cwd": cwd, "cursor": token}),
@@ -6212,11 +6440,15 @@ fn two_thousand_large_events_traverse_under_both_framing_limits() {
     assert_eq!(counted, 2000, "the MCP walk lists exactly 2000 rows");
     assert_eq!(seen, expected, "the MCP walk covers every row exactly once");
     assert!(
+        long_source_emitted,
+        "at least one emitted row keeps the long source label"
+    );
+    assert!(
         measured_max > 200_000,
         "the measured MCP lines are genuinely large: {measured_max} bytes"
     );
     assert!(
-        measured_max + 1 <= MAX_FRAME,
+        measured_max < MAX_FRAME,
         "the complete encoded MCP line fits the framing bound: {} bytes",
         measured_max
     );
@@ -6235,10 +6467,25 @@ fn events_projection_drops_unlisted_fields() {
     let t0 = now_millis() - 2 * HOUR * 1000;
     let instance = seed_instance();
     let segment = t0 + HOUR * 1000;
-    let mut event = journal_event(1, t0, &instance, Some(&key), "turn_started", "peer", json!({}));
+    let mut event = journal_event(
+        1,
+        t0,
+        &instance,
+        Some(&key),
+        "turn_started",
+        "peer",
+        json!({}),
+    );
     event["note"] = json!(JOURNAL_MARK);
-    let mut second =
-        journal_event(2, t0 + 1000, &instance, Some(&key), "turn_started", "peer", json!({}));
+    let mut second = journal_event(
+        2,
+        t0 + 1000,
+        &instance,
+        Some(&key),
+        "turn_started",
+        "peer",
+        json!({}),
+    );
     second["note"] = json!(JOURNAL_MARK);
     let closed = journal_event(
         3,
@@ -6260,9 +6507,8 @@ fn events_projection_drops_unlisted_fields() {
 
     // Positive control: the marker sits in the accepted segment, so the
     // read below proves the projection, not an empty journal.
-    let seeded =
-        fs::read_to_string(root.join("journal").join(format!("seg-{segment}.jsonl")))
-            .expect("the seeded segment reads");
+    let seeded = fs::read_to_string(root.join("journal").join(format!("seg-{segment}.jsonl")))
+        .expect("the seeded segment reads");
     assert!(
         seeded.contains(JOURNAL_MARK),
         "the seeded marker is in the journal bytes"
@@ -6272,7 +6518,17 @@ fn events_projection_drops_unlisted_fields() {
     // envelope, while the coverage still counts the gap's loss.
     let page = events_of(
         &mut client,
-        keyed_events(Some(cwd), None, Some(t0), None, None, None, None, Some(2000), None),
+        keyed_events(
+            Some(cwd),
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            Some(2000),
+            None,
+        ),
     )
     .expect("the events page answers");
     let rows = event_rows(&page);
@@ -6300,7 +6556,17 @@ fn events_projection_drops_unlisted_fields() {
     // envelope, which itself carries no unlisted field.
     let wide = events_of(
         &mut client,
-        keyed_events(None, None, Some(t0), None, None, None, None, Some(2000), None),
+        keyed_events(
+            None,
+            None,
+            Some(t0),
+            None,
+            None,
+            None,
+            None,
+            Some(2000),
+            None,
+        ),
     )
     .expect("the daemon-wide walk answers");
     let wide_rows = event_rows(&wide);
@@ -6319,5 +6585,136 @@ fn events_projection_drops_unlisted_fields() {
         !wide_text.contains(JOURNAL_MARK),
         "the gap walk never forwards unlisted fields: {wide_text}"
     );
+    daemon.stop();
+}
+
+/// An agent whose first binding rejects session creation falls over to the
+/// healthy peer binding and replays exactly one fallback event.
+#[ignore]
+#[test]
+fn a_start_failure_falls_back_to_the_healthy_source_and_replays() {
+    require_prerequisites();
+    let ws = private_dir();
+    let runtime = private_dir();
+    let cwd = ws.path().to_str().expect("the workspace path is utf-8");
+
+    // Only the first source whitelists the session rejection; the peer
+    // binding stays healthy. Both advertise the mode option their bind sets.
+    let controls = r#"[{"id": "mode", "options": [{"name": "Read-only", "value": "read-only"}]}]"#;
+    let peer = peer_command();
+    let comm = fs::read_to_string("/proc/self/comm")
+        .expect("the test process comm reads")
+        .trim()
+        .to_lowercase();
+    let alias = json!(comm).to_string();
+    let extra_toml = format!(
+        "[sources.first]\ncommand = {peer:?}\nargs = [{PEER_ARG:?}]\nstate_env = \"ACP_PEER_HOME\"\nenv = [\"ACP_PEER_TOKEN\", \"ACP_PEER_CONTROLS\", \"ACP_PEER_SESSION_ERROR\"]\n\n\
+         [[agent]]\nname = \"flaky\"\ndescription = \"Fails over past a rejected start\"\nfallback_on = [\"start_failed\"]\n\n\
+         [[agent.bind]]\nsource = \"first\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n\n\
+         [[agent.bind]]\nsource = \"peer\"\nset = [{{ id = \"mode\", name = \"Read-only\" }}]\n\n\
+         [controllers.aliases]\n{alias} = \"omp\"\n",
+    );
+    let mut daemon = Daemon::launch_with_config(
+        &["ACP_PEER_CONTROLS"],
+        &[
+            ("ACP_PEER_CONTROLS", controls),
+            ("ACP_PEER_SESSION_ERROR", "-32602"),
+        ],
+        &[],
+        &[],
+        Some(runtime.path()),
+        &extra_toml,
+    );
+    daemon.await_ready();
+    let mut client = daemon.client();
+
+    let from = now_millis().saturating_sub(1000);
+    let spawned = ok_of(client.call(spawn_agent(ws.path(), "flaky", None, "notify"), CALL));
+    assert_eq!(spawned["stopReason"], json!("end_turn"), "{spawned}");
+    let snap = snapshot_of(&mut client, Some(ws.path()));
+    assert!(
+        snap["workers"].as_array().is_some_and(|workers| workers
+            .iter()
+            .any(|worker| worker["source"] == json!("peer"))),
+        "the healthy peer binding did not host the turn: {snap}"
+    );
+
+    let mut rows = Vec::new();
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            let page = events_of(
+                &mut client,
+                keyed_events(
+                    Some(cwd),
+                    None,
+                    Some(from),
+                    None,
+                    None,
+                    None,
+                    Some("fallback"),
+                    Some(2000),
+                    None,
+                ),
+            )
+            .expect("the fallback replay answers");
+            rows = event_rows(&page).to_vec();
+            !rows.is_empty()
+        }),
+        "the fallback event never reached the replay"
+    );
+    assert_eq!(rows.len(), 1, "exactly one fallback row: {rows:?}");
+    let row = &rows[0];
+    assert_eq!(row["kind"], json!("fallback"), "{row}");
+    assert_eq!(row["fromSource"], json!("first"), "{row}");
+    assert_eq!(row["toSource"], json!("peer"), "{row}");
+    assert_eq!(row["agent"], json!("flaky"), "{row}");
+    assert_eq!(row["controller"], json!("omp"), "{row}");
+    assert_eq!(row["outcome"], json!("start_failed"), "{row}");
+
+    let mut cli = daemon.command(&["--json", "events", "--all", "--kind", "fallback"]);
+    let output = cli.output().expect("the events command runs");
+    assert!(
+        output.status.success(),
+        "the analyst events run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli_page = serde_json::from_slice::<Value>(&output.stdout)
+        .expect("the events command writes one JSON page");
+    let cli_rows = event_rows(&cli_page);
+    assert_eq!(
+        cli_rows.len(),
+        1,
+        "one fallback row from the CLI: {cli_rows:?}"
+    );
+
+    let mut bridge = TelemetryBridgeProc::start(&daemon);
+    let (_, reply) = bridge.call(1, "acp_events", json!({"kind": "fallback"}));
+    assert!(
+        reply.get("error").is_none(),
+        "acp_events answers without error: {reply}"
+    );
+    let bridge_page = &reply["result"]["structuredContent"];
+    let bridge_rows = event_rows(bridge_page);
+    assert_eq!(
+        bridge_rows.len(),
+        1,
+        "one fallback row from the bridge: {bridge_rows:?}"
+    );
+    drop(bridge);
+    for analyst in [&cli_rows[0], &bridge_rows[0]] {
+        for field in [
+            "kind",
+            "fromSource",
+            "toSource",
+            "agent",
+            "controller",
+            "outcome",
+        ] {
+            assert_eq!(
+                analyst[field], row[field],
+                "{field} differs from the native row: {analyst}"
+            );
+        }
+    }
     daemon.stop();
 }

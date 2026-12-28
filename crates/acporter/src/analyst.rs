@@ -216,6 +216,9 @@ fn history_request(args: &[&str]) -> Result<Request, (i32, String)> {
     if cursor.is_some() && (from.is_some() || to.is_some() || limit.is_some()) {
         return Err((2, help::usage_error("history")));
     }
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        return Err((2, help::usage_error("history")));
+    }
     Ok(Request::AnalystHistory {
         cwd: selector(all, workspace)?,
         workspace: None,
@@ -366,6 +369,7 @@ pub(crate) fn read_code(code: &str) -> &str {
             | "unsupported_version"
             | "invalid_request"
             | "invalid_workspace"
+            | "unknown_workspace"
             | "foreign_cursor"
             | "expired_cursor"
             | "history_unavailable"
@@ -420,7 +424,7 @@ fn pairs(value: Option<&Value>) -> String {
         return "-".to_owned();
     }
     map.iter()
-        .map(|(key, value)| format!("{key}:{}", number(value)))
+        .map(|(key, value)| format!("{}:{}", clean(key), number(value)))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -751,6 +755,12 @@ mod tests {
         refused("history", &["--source", ""]);
         refused("history", &["--source", "--json"]);
         refused("history", &["--agent"]);
+        refused("history", &["--from", "6", "--to", "5"]);
+        let equal = request_of("history", &["--all", "--from", "5", "--to", "5"]);
+        let Request::AnalystHistory { from, to, .. } = equal else {
+            panic!("history expected");
+        };
+        assert_eq!((from, to), (Some(5), Some(5)));
     }
 
     #[test]
@@ -858,6 +868,12 @@ mod tests {
     }
 
     #[test]
+    fn pairs_clean_hostile_map_keys() {
+        let value = json!({"ok\u{7}\u{202E}": 2});
+        assert_eq!(pairs(Some(&value)), "ok\u{FFFD}\u{FFFD}:2");
+    }
+
+    #[test]
     fn history_text_renders_rows_findings_and_cursor() {
         let value = json!({
             "rows": [
@@ -926,6 +942,7 @@ mod tests {
             "unsupported_version",
             "invalid_request",
             "invalid_workspace",
+            "unknown_workspace",
             "foreign_cursor",
             "expired_cursor",
             "history_unavailable",
@@ -960,6 +977,14 @@ mod tests {
                 message: String::new(),
             }),
             "daemon_error"
+        );
+        assert_eq!(
+            connect_code(&ConnectError::Refused {
+                code: "unknown_workspace".to_owned(),
+                message: "MARK_CONNECT_WORDS".to_owned(),
+            }),
+            "unknown_workspace",
+            "the allowed handshake refusal keeps its static code without detail"
         );
         assert_eq!(
             connect_code(&ConnectError::Refused {

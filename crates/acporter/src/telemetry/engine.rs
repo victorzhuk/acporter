@@ -7,7 +7,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -32,11 +32,14 @@ const FINDING_WINDOW: Duration = Duration::from_secs(60);
 /// Validated findings waiting for the collector.
 pub(crate) const FINDING_QUEUE: usize = 256;
 const STDERR_TAIL: usize = 4096;
+const STDERR_DRAIN_CHUNKS: usize = 32;
 const LAST_ERROR_CAP: usize = 200;
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(5);
 const PONG_WITHIN: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
+/// Time an input-ended run drains already-written stdout frames.
+const INPUT_DRAIN_WITHIN: Duration = Duration::from_millis(500);
 /// Ready time after which the restart streak resets.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const BACKOFF: [Duration; 6] = [
@@ -58,6 +61,27 @@ struct FrameQueue {
 struct Slots {
     frames: VecDeque<Value>,
     closed: bool,
+}
+
+/// Observations and carried loss left in unsent frames at teardown.
+#[derive(Default)]
+struct Unsent {
+    observations: u64,
+    lost: u64,
+}
+
+impl Unsent {
+    fn account(&mut self, frame: &Value) {
+        match frame["type"].as_str() {
+            Some("observation") => self.observations += 1,
+            Some("gap") => self.lost += frame["lost"].as_u64().unwrap_or(0),
+            _ => {}
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.observations == 0 && self.lost == 0
+    }
 }
 
 impl FrameQueue {
@@ -96,6 +120,14 @@ impl FrameQueue {
     #[cfg(test)]
     fn try_pop(&self) -> Option<Value> {
         lock(&self.slots).frames.pop_front()
+    }
+
+    /// Drains every queued frame without releasing the queue lock.
+    fn drain_with(&self, mut sink: impl FnMut(Value)) {
+        let mut slots = lock(&self.slots);
+        while let Some(frame) = slots.frames.pop_front() {
+            sink(frame);
+        }
     }
 
     /// Pops the next frame; `None` once the queue closed and drained.
@@ -238,6 +270,15 @@ struct EngineState {
     next_nonce: u64,
 }
 
+impl EngineState {
+    /// Moves undrained observations to dropped and restores carried gap loss.
+    fn settle_unsent(&mut self, unsent: Unsent) {
+        self.delivered -= unsent.observations;
+        self.dropped += unsent.observations;
+        self.pending_lost += unsent.observations + unsent.lost;
+    }
+}
+
 /// How a reader frame ends a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -260,6 +301,7 @@ enum FrameOutcome {
 enum RunEvent {
     Ready,
     Ended,
+    Input(&'static str),
     Unsupported,
 }
 
@@ -336,6 +378,24 @@ impl Engine {
         }
         state.delivered += 1;
         state.last_sent = seq;
+    }
+
+    /// Settles one popped frame that could not enter the pipe.
+    fn abandon_frame(&self, frame: &Value) {
+        let mut unsent = Unsent::default();
+        unsent.account(frame);
+        if !unsent.is_empty() {
+            lock(&self.state).settle_unsent(unsent);
+        }
+    }
+
+    /// Settles every frame still queued when the run tears down.
+    fn settle_queue(&self, queue: &FrameQueue) {
+        let mut unsent = Unsent::default();
+        queue.drain_with(|frame| unsent.account(&frame));
+        if !unsent.is_empty() {
+            lock(&self.state).settle_unsent(unsent);
+        }
     }
 
     /// Registers the reference an observation frame earns when its final
@@ -424,6 +484,73 @@ impl Engine {
     /// been torn down.
     fn delivery_alive(&self, epoch: u64) -> bool {
         self.epoch.load(Ordering::Relaxed) == epoch
+    }
+
+    /// Closes publication and queue intake for an input-ended run. The
+    /// epoch and heartbeat nonce stay valid so already-written stdout
+    /// frames, including a buffered pong, can still be validated while the
+    /// group terminates.
+    fn close_input(&self, queue: &FrameQueue) {
+        let mut state = lock(&self.state);
+        state.queue = None;
+        drop(state);
+        queue.close();
+    }
+
+    /// Ends the current run under the state lock: no later frame of this
+    /// run is admitted, and the phase and heartbeat wait are finalized in
+    /// the same critical section. An unsupported version already admitted
+    /// by this run keeps its phase and diagnostic. Optionally closes the
+    /// input queue. Answers the resolved end.
+    fn cutoff(&self, queue: Option<&FrameQueue>, end: End) -> End {
+        let mut state = lock(&self.state);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        let end = if end == End::Unsupported || state.phase == Phase::Unsupported {
+            state.phase = Phase::Unsupported;
+            End::Unsupported
+        } else {
+            state.phase = Phase::Backoff;
+            end
+        };
+        state.queue = None;
+        state.pending_pong = None;
+        drop(state);
+        if let Some(queue) = queue {
+            queue.close();
+        }
+        end
+    }
+
+    /// Consumes run events after an input end until stdout `Ended` or the
+    /// monotonic `deadline`. Intervening events go to `handle` and never
+    /// extend the deadline. Invalidates the epoch under the state lock
+    /// before the final joins, so an open output sender cannot hold them
+    /// open and its stale frames are rejected after any admitted frame
+    /// completes.
+    fn drain_after_input(
+        &self,
+        events: &Receiver<RunEvent>,
+        deadline: Instant,
+        end: &mut End,
+        mut handle: impl FnMut(RunEvent),
+    ) -> bool {
+        let ended = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            match events.recv_timeout(deadline.saturating_duration_since(now)) {
+                Ok(RunEvent::Ended) => break true,
+                Ok(RunEvent::Unsupported) => {
+                    *end = End::Unsupported;
+                    handle(RunEvent::Unsupported);
+                }
+                Ok(event) => handle(event),
+                Err(_) => break false,
+            }
+        };
+        *end = self.cutoff(None, *end);
+        ended
     }
 
     /// Waits until the pipe takes writes or the run ends, without holding
@@ -528,6 +655,7 @@ impl Engine {
             state.pending_pong = None;
             state.last_ping = None;
             state.next_nonce = 0;
+            state.last_sent = 0;
             state.refs.clear();
             state.cited.clear();
             queue.push(vec![json!({ "type": "hello", "version": 1 })], false);
@@ -536,29 +664,33 @@ impl Engine {
         let stdout = child.stdout.take().expect("the engine stdout is piped");
         let stdin = child.stdin.take().expect("the engine stdin is piped");
         let ring: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let stderr_ring = Arc::clone(&ring);
-        let stderr_thread = thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut chunk = [0u8; 2048];
-            loop {
-                match stderr.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        let mut tail = lock(&*stderr_ring);
-                        tail.extend_from_slice(&chunk[..read]);
-                        if tail.len() > STDERR_TAIL {
-                            let excess = tail.len() - STDERR_TAIL;
-                            tail.drain(..excess);
-                        }
+        let stderr_thread = {
+            let engine = Arc::clone(self);
+            let stderr_ring = Arc::clone(&ring);
+            thread::spawn(move || {
+                let fd = stderr.as_raw_fd();
+                let alive = || engine.delivery_alive(epoch);
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match read_interruptible(fd, &mut chunk, &alive) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => append_stderr(&stderr_ring, &chunk[..read]),
                     }
                 }
-            }
-        });
-        {
+                if !alive() {
+                    drain_stderr(fd, &stderr_ring, &mut chunk);
+                }
+            })
+        };
+        let stdout_thread = {
             let engine = Arc::clone(self);
             let events = events.clone();
             thread::spawn(move || {
-                let mut stdout = BufReader::new(stdout);
+                let alive = || engine.delivery_alive(epoch);
+                let mut stdout = BufReader::new(Interruptible {
+                    inner: stdout,
+                    alive,
+                });
                 pump(&mut stdout, &mut |line: Option<&[u8]>| {
                     let outcome = match line {
                         Some(line) => engine.frame(epoch, &String::from_utf8_lossy(line)),
@@ -578,25 +710,35 @@ impl Engine {
                     }
                 });
                 let _ = events.send(RunEvent::Ended);
-            });
-        }
-        {
+            })
+        };
+        let stdin_thread = {
             let engine = Arc::clone(self);
+            let events = events.clone();
             let queue = Arc::clone(&queue);
             thread::spawn(move || {
                 let fd = stdin.as_raw_fd();
                 if !set_nonblocking(fd) {
+                    let _ = events.send(RunEvent::Input("cannot prepare its input"));
                     return;
                 }
                 while let Some(frame) = queue.recv() {
+                    if !engine.delivery_alive(epoch) {
+                        engine.abandon_frame(&frame);
+                        break;
+                    }
                     let mut line = frame.to_string();
                     line.push('\n');
                     if !engine.write_frame(epoch, fd, &frame, line.as_bytes()) {
+                        engine.abandon_frame(&frame);
+                        if engine.delivery_alive(epoch) {
+                            let _ = events.send(RunEvent::Input("closed its input"));
+                        }
                         break;
                     }
                 }
-            });
-        }
+            })
+        };
         drop(events);
         let spawned = Instant::now();
         let mut ready_at: Option<Instant> = None;
@@ -613,6 +755,11 @@ impl Engine {
                     break;
                 }
                 Ok(RunEvent::Ended) => break,
+                Ok(RunEvent::Input(reason)) => {
+                    end = End::Input;
+                    cause = Some(reason.to_owned());
+                    break;
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     end = End::Input;
                     cause = Some("closed its input".to_owned());
@@ -659,19 +806,14 @@ impl Engine {
                 }
             }
         }
-        // Stale frames of this run must not write into the next one.
-        {
-            let mut state = lock(&self.state);
-            self.epoch.fetch_add(1, Ordering::Relaxed);
-            state.phase = if end == End::Unsupported {
-                Phase::Unsupported
-            } else {
-                Phase::Backoff
-            };
-            state.queue = None;
-            state.pending_pong = None;
+        let input_ended = end == End::Input;
+        let input_deadline = input_ended.then(|| Instant::now() + INPUT_DRAIN_WITHIN);
+        if input_ended {
+            self.close_input(&queue);
+        } else {
+            // Stale frames of this run must not write into the next one.
+            end = self.cutoff(Some(&queue), end);
         }
-        queue.close();
         // Kill the whole group before reaping its leader, so a recycled pid
         // is never mistaken for the engine.
         // SAFETY: the pid belongs to the engine child this run spawned.
@@ -679,7 +821,31 @@ impl Engine {
             libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
         }
         let status = child.wait().ok();
+        if let Some(deadline) = input_deadline {
+            // Already-written stdout frames stay valid until this bounded
+            // drain ends or stdout closes; intervening events never extend
+            // the deadline.
+            let _ = self.drain_after_input(&event_rx, deadline, &mut end, |event| match event {
+                RunEvent::Ready => {
+                    ready_at = Some(Instant::now());
+                    lock(&self.state).last_ping = Some(Instant::now());
+                }
+                RunEvent::Unsupported | RunEvent::Ended | RunEvent::Input(_) => {}
+            });
+        }
         let _ = stderr_thread.join();
+        let _ = stdout_thread.join();
+        let _ = stdin_thread.join();
+        if end == End::Input
+            && cause.as_deref() == Some("closed its input")
+            && status
+                .as_ref()
+                .is_some_and(|status| status.code().is_some())
+        {
+            end = End::Exited;
+            cause = None;
+        }
+        self.settle_queue(&queue);
         let tail = printable_tail(&lock(&*ring));
         if end != End::Unsupported {
             let mut text = cause.unwrap_or_else(|| {
@@ -811,14 +977,14 @@ impl Engine {
             return Err("duplicate finding");
         }
         let now = Instant::now();
-        state
+        let live = state
             .finding_times
-            .retain(|at| now.duration_since(*at) <= FINDING_WINDOW);
-        if state.finding_times.len() >= FINDINGS_PER_MINUTE {
+            .iter()
+            .filter(|at| now.duration_since(**at) <= FINDING_WINDOW)
+            .count();
+        if live >= FINDINGS_PER_MINUTE {
             return Err("throttled");
         }
-        state.finding_times.push_back(now);
-        state.cited.insert((seq, rule.clone()));
         let finding = EngineFinding {
             detector: self.name.clone(),
             rule: rule.clone(),
@@ -831,10 +997,13 @@ impl Engine {
             evidence,
             at: SystemTime::now(),
         };
+        self.findings.try_send(finding).map_err(|_| "throttled")?;
+        state
+            .finding_times
+            .retain(|at| now.duration_since(*at) <= FINDING_WINDOW);
+        state.finding_times.push_back(now);
+        state.cited.insert((seq, rule.clone()));
         state.findings += 1;
-        if self.findings.try_send(finding).is_err() {
-            state.throttled += 1;
-        }
         Ok(())
     }
 
@@ -849,7 +1018,9 @@ impl Engine {
 
     fn reject_locked(state: &mut EngineState, reason: &'static str) {
         state.rejected += 1;
-        state.last_error = Some(cap(reason.to_owned()));
+        if state.phase != Phase::Unsupported {
+            state.last_error = Some(cap(reason.to_owned()));
+        }
     }
 }
 
@@ -869,8 +1040,8 @@ fn set_nonblocking(fd: RawFd) -> bool {
 
 /// Waits up to one tick for the pipe to take writes: `Some(true)` when it
 /// is writable or gone (the next write reports which), `Some(false)` when
-/// the poll itself failed, `None` when the tick passed without readiness,
-/// so the caller can recheck the run and wait again.
+/// the poll itself failed, `None` when the tick passed without readiness or
+/// the poll was interrupted, so the caller can recheck the run and wait again.
 fn poll_writable(fd: RawFd) -> Option<bool> {
     let mut fds = [libc::pollfd {
         fd,
@@ -881,8 +1052,11 @@ fn poll_writable(fd: RawFd) -> Option<bool> {
     // thread; `poll` only waits on its readiness.
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, TICK.as_millis() as i32) };
     if ready < 0 {
-        let interrupted = std::io::Error::last_os_error().kind() == ErrorKind::Interrupted;
-        return Some(!interrupted);
+        return if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            None
+        } else {
+            Some(false)
+        };
     }
     if ready == 0 {
         return None;
@@ -959,6 +1133,103 @@ fn printable_tail(raw: &[u8]) -> String {
     printable.trim().to_owned()
 }
 
+fn append_stderr(ring: &Mutex<Vec<u8>>, bytes: &[u8]) {
+    let mut tail = lock(ring);
+    tail.extend_from_slice(bytes);
+    if tail.len() > STDERR_TAIL {
+        let excess = tail.len() - STDERR_TAIL;
+        tail.drain(..excess);
+    }
+}
+
+/// Drains bytes already buffered in a closing stderr pipe without waiting.
+fn drain_stderr(fd: RawFd, ring: &Mutex<Vec<u8>>, chunk: &mut [u8]) {
+    for _ in 0..STDERR_DRAIN_CHUNKS {
+        let mut fds = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: `fd` is the engine stderr pipe owned by the calling
+        // reader; `poll` only inspects its readiness.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
+        if ready <= 0 {
+            break;
+        }
+        // SAFETY: `fd` is readable or closed, and `chunk` is valid for
+        // writes.
+        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if read <= 0 {
+            break;
+        }
+        append_stderr(ring, &chunk[..read as usize]);
+    }
+}
+
+/// A pipe reader that checks the run before every bounded read and polls in
+/// `TICK` slices, so teardown interrupts it even while the pipe stays open.
+struct Interruptible<R, F> {
+    inner: R,
+    alive: F,
+}
+
+impl<R: AsRawFd, F: Fn() -> bool> Read for Interruptible<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        read_interruptible(self.inner.as_raw_fd(), buf, &self.alive)
+    }
+}
+
+fn read_interruptible<F: Fn() -> bool>(
+    fd: RawFd,
+    buf: &mut [u8],
+    alive: &F,
+) -> std::io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        if !alive() || !wait_readable(fd, alive) || !alive() {
+            return Ok(0);
+        }
+        // SAFETY: `fd` is a pipe descriptor owned by the caller's reader,
+        // and `buf` is valid for writes.
+        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if read >= 0 {
+            return Ok(read as usize);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            ErrorKind::Interrupted | ErrorKind::WouldBlock => continue,
+            _ => return Err(error),
+        }
+    }
+}
+
+fn wait_readable<F: Fn() -> bool>(fd: RawFd, alive: &F) -> bool {
+    loop {
+        if !alive() {
+            return false;
+        }
+        let mut fds = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // SAFETY: `fd` is a pipe descriptor owned by the caller's reader;
+        // `poll` only waits on its readiness.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 1, TICK.as_millis() as i32) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if ready > 0 {
+            return true;
+        }
+    }
+}
+
 /// Splits an engine's stdout into lines without the newline. A line longer
 /// than `FRAME_CAP` is skipped through its newline and reported once as
 /// `None`; end of file flushes a trailing partial line.
@@ -1017,7 +1288,12 @@ fn pump(input: &mut impl BufRead, sink: &mut dyn FnMut(Option<&[u8]>)) {
 mod tests {
     use super::super::observation_base;
     use super::*;
-    use std::sync::mpsc::{Receiver, channel, sync_channel};
+    use std::sync::mpsc::{channel, sync_channel};
+
+    // Linux libc exposes the thread-local errno through this symbol.
+    unsafe extern "C" {
+        fn __errno_location() -> *mut libc::c_int;
+    }
 
     fn engine_with_findings() -> (Arc<Engine>, Receiver<EngineFinding>) {
         let detector = Detector {
@@ -1042,11 +1318,12 @@ mod tests {
         value
     }
 
-    /// Readies a fresh process: a new queue and empty references.
+    /// Readies a fresh process: a new queue, empty references, sequence zero.
     fn ready(engine: &Engine) -> Arc<FrameQueue> {
         let mut state = lock(&engine.state);
         state.phase = Phase::Ready;
         state.queue = Some(Arc::new(FrameQueue::new()));
+        state.last_sent = 0;
         state.refs.clear();
         state.cited.clear();
         state
@@ -1306,26 +1583,84 @@ mod tests {
 
     #[test]
     fn finding_rate_is_bounded() {
-        let (engine, _collected) = engine_with_findings();
+        let (engine, collected) = engine_with_findings();
         ready(&engine);
         for seq in 1..=FINDINGS_PER_MINUTE as u64 {
             deliver(&engine, seq, None);
-        }
-        let mut state = lock(&engine.state);
-        for seq in 1..=FINDINGS_PER_MINUTE as u64 {
+            let mut state = lock(&engine.state);
             assert_eq!(
                 engine.accept(&mut state, &frame_map(&finding_line(seq, "x"))),
                 Ok(()),
                 "finding {seq}"
             );
+            drop(state);
+            let finding = collected
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the accepted finding arrives");
+            assert_eq!(finding.rule, "x");
         }
+        let mut state = lock(&engine.state);
         assert_eq!(state.findings, FINDINGS_PER_MINUTE as u64);
         assert_eq!(state.rejected, 0);
+        assert_eq!(state.throttled, 0);
         assert_eq!(
             engine.accept(&mut state, &frame_map(&finding_line(1, "y"))),
             Err("throttled")
         );
         assert_eq!(state.rejected, 0);
+        assert_eq!(state.findings, FINDINGS_PER_MINUTE as u64);
+    }
+
+    #[test]
+    fn a_full_finding_queue_throttles_without_advancing_state() {
+        let (engine, collected) = engine_with_findings();
+        ready(&engine);
+        for seq in 1..=5 {
+            deliver(&engine, seq, Some("ws"));
+        }
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        for seq in 1..=4 {
+            engine.frame(epoch, &finding_line(seq, &format!("r{seq}")));
+        }
+        {
+            let state = lock(&engine.state);
+            assert_eq!(state.findings, 4);
+            assert_eq!(state.throttled, 0);
+            assert_eq!(state.rejected, 0);
+            assert_eq!(state.finding_times.len(), 4);
+            assert_eq!(state.cited.len(), 4);
+        }
+
+        engine.frame(epoch, &finding_line(5, "r5"));
+        {
+            let state = lock(&engine.state);
+            assert_eq!(state.findings, 4, "a queue refusal advances no finding");
+            assert_eq!(state.throttled, 1, "the refusal counts throttled once");
+            assert_eq!(state.rejected, 0);
+            assert_eq!(state.finding_times.len(), 4);
+            assert_eq!(state.cited.len(), 4);
+            assert!(!state.cited.contains(&(5, "r5".to_owned())));
+        }
+
+        let first = collected
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first accepted finding arrives");
+        assert_eq!(first.rule, "r1");
+        engine.frame(epoch, &finding_line(5, "r5"));
+        {
+            let state = lock(&engine.state);
+            assert_eq!(state.findings, 5);
+            assert_eq!(state.throttled, 1);
+            assert_eq!(state.rejected, 0);
+            assert_eq!(state.finding_times.len(), 5);
+            assert!(state.cited.contains(&(5, "r5".to_owned())));
+        }
+        for rule in ["r2", "r3", "r4", "r5"] {
+            let finding = collected
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the queued finding arrives");
+            assert_eq!(finding.rule, rule);
+        }
     }
 
     #[test]
@@ -1373,6 +1708,69 @@ mod tests {
         assert_eq!(state.delivered, 257);
         assert_eq!(state.gaps, 2);
         assert_eq!(state.last_sent, 258);
+    }
+
+    #[test]
+    fn teardown_restores_loss_and_restart_resets_last_sent() {
+        let (engine, _collected) = engine_with_findings();
+        engine.publish(&observation(1, None));
+        engine.publish(&observation(2, None));
+        let queue = ready(&engine);
+        queue.push(
+            vec![
+                json!({ "type": "hello", "version": 1 }),
+                json!({ "type": "ping", "nonce": 1 }),
+            ],
+            false,
+        );
+        engine.publish(&observation(3, Some("ws")));
+        engine.publish(&observation(4, Some("ws")));
+        {
+            let state = lock(&engine.state);
+            assert_eq!(state.delivered, 2);
+            assert_eq!(state.dropped, 2);
+            assert_eq!(state.pending_lost, 0);
+            assert_eq!(state.last_sent, 4);
+        }
+        queue.close();
+        engine.settle_queue(&queue);
+        {
+            let state = lock(&engine.state);
+            assert_eq!(
+                state.delivered, 0,
+                "queued observations leave delivered once"
+            );
+            assert_eq!(state.dropped, 4, "each queued observation is dropped once");
+            assert_eq!(
+                state.pending_lost, 4,
+                "queued observations and the unsent gap carry loss once"
+            );
+        }
+        let next = ready(&engine);
+        assert_eq!(
+            lock(&engine.state).last_sent,
+            0,
+            "a fresh run resets afterSeq"
+        );
+        engine.publish(&observation(5, Some("ws")));
+        assert_eq!(
+            next.recv().expect("the restarted run's first gap arrives"),
+            json!({ "type": "gap", "afterSeq": 0, "lost": 4 })
+        );
+        assert_eq!(
+            next.recv().expect("the observation after the gap arrives")["seq"],
+            json!(5)
+        );
+        let state = lock(&engine.state);
+        assert_eq!(state.delivered, 1);
+        assert_eq!(state.dropped, 4);
+        assert_eq!(state.pending_lost, 0);
+        assert_eq!(state.last_sent, 5);
+        assert_eq!(
+            state.delivered + state.dropped,
+            5,
+            "delivered plus dropped equals published observations"
+        );
     }
 
     #[test]
@@ -1545,5 +1943,338 @@ mod tests {
         );
         assert!(lock(&engine.state).refs.is_empty());
         pipe.drain();
+    }
+
+    const SIGHUP_FIXTURE_ENV: &str = "ACP_TEST_ENGINE_SIGHUP_FIXTURE";
+    const SIGHUP_FIXTURE_NAME: &str =
+        "telemetry::engine::tests::sighup_interrupts_poll_without_killing_the_writer";
+    const SIGHUP_FIXTURE_DONE: &str = "ACP_TEST_ENGINE_SIGHUP_FIXTURE_DONE";
+
+    extern "C" fn ignore_sighup(_: libc::c_int) {}
+
+    fn sighup_fixture() {
+        // The child alone owns this handler and unblocks SIGHUP.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore_sighup as *const () as usize;
+            action.sa_flags = 0;
+            assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
+            assert_eq!(
+                libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut()),
+                0
+            );
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut set), 0);
+            assert_eq!(libc::sigaddset(&mut set, libc::SIGHUP), 0);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()),
+                0
+            );
+        }
+        let pipe = Pipe::nonblocking();
+        pipe.fill();
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let poller = unsafe { libc::pthread_self() };
+        let (outcome, errno) = thread::scope(|scope| {
+            let stop = &stop;
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let sent = unsafe { libc::pthread_kill(poller, libc::SIGHUP) };
+                    assert_eq!(sent, 0, "SIGHUP reaches only the polling thread");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let result = loop {
+                unsafe { *__errno_location() = 0 };
+                let outcome = poll_writable(pipe.write);
+                let errno = unsafe { *__errno_location() };
+                if outcome.is_some() || errno != 0 || Instant::now() >= deadline {
+                    break (outcome, errno);
+                }
+            };
+            stop.store(true, Ordering::Relaxed);
+            result
+        });
+        assert_eq!(outcome, None, "the interrupted poll reports retry");
+        assert_eq!(errno, libc::EINTR, "poll failed with EINTR");
+        // The sender has joined; block SIGHUP so a late delivery cannot
+        // interrupt the final writable check.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut set), 0);
+            assert_eq!(libc::sigaddset(&mut set, libc::SIGHUP), 0);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                0
+            );
+        }
+        pipe.drain();
+        assert_eq!(
+            poll_writable(pipe.write),
+            Some(true),
+            "the same descriptor stays writable after the retry"
+        );
+        println!("{SIGHUP_FIXTURE_DONE}");
+    }
+
+    #[test]
+    fn sighup_interrupts_poll_without_killing_the_writer() {
+        if std::env::var_os(SIGHUP_FIXTURE_ENV).is_some() {
+            sighup_fixture();
+            return;
+        }
+        let exe = std::env::current_exe().expect("the test binary is located");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                SIGHUP_FIXTURE_NAME,
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(SIGHUP_FIXTURE_ENV, "1")
+            .output()
+            .expect("the fixture child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the fixture child failed: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains(SIGHUP_FIXTURE_DONE),
+            "the child completed the fixture: {stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn input_close_stops_publication_and_intake_but_keeps_the_epoch() {
+        let (engine, _collected) = engine_with_findings();
+        let queue = ready(&engine);
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        engine.publish(&observation(1, Some("ws")));
+        assert_eq!(lock(&engine.state).delivered, 1);
+        engine.close_input(&queue);
+        assert_eq!(engine.epoch.load(Ordering::Relaxed), epoch);
+        assert!(!queue.push(vec![json!({ "type": "ping" })], true));
+        engine.publish(&observation(2, Some("ws")));
+        {
+            let state = lock(&engine.state);
+            assert_eq!(state.delivered, 1);
+            assert_eq!(state.dropped, 1);
+            assert_eq!(state.pending_lost, 1);
+            assert!(state.queue.is_none());
+        }
+        engine.settle_queue(&queue);
+        let state = lock(&engine.state);
+        assert_eq!(state.delivered, 0);
+        assert_eq!(state.dropped, 2);
+        assert_eq!(state.pending_lost, 2);
+    }
+
+    #[test]
+    fn input_drain_accepts_a_current_epoch_buffered_finding() {
+        let (engine, collected) = engine_with_findings();
+        let queue = ready(&engine);
+        deliver(&engine, 1, Some("ws"));
+        {
+            let mut state = lock(&engine.state);
+            state.next_nonce = 7;
+            state.pending_pong = Some((7, Instant::now()));
+        }
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        engine.close_input(&queue);
+        assert_eq!(
+            lock(&engine.state).pending_pong.map(|(nonce, _)| nonce),
+            Some(7),
+            "the input cutoff keeps the heartbeat nonce for buffered replies"
+        );
+        let (events, rx) = channel::<RunEvent>();
+        let _ = events.send(RunEvent::Ready);
+        let _ = events.send(RunEvent::Ended);
+        let line = finding_line(1, "saw_buffered");
+        let pong = r#"{"type":"pong","nonce":7}"#;
+        let mut handled = false;
+        let mut end = End::Input;
+        let ended = engine.drain_after_input(
+            &rx,
+            Instant::now() + Duration::from_secs(5),
+            &mut end,
+            |event| {
+                assert!(matches!(event, RunEvent::Ready));
+                // Frames from already-written stdout while the drain runs.
+                engine.frame(epoch, pong);
+                engine.frame(epoch, &line);
+                handled = true;
+            },
+        );
+        assert!(ended, "stdout Ended ends the drain");
+        assert!(handled, "the intervening event is consumed");
+        let finding = collected
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the current-epoch finding reaches the collector");
+        assert_eq!(finding.rule, "saw_buffered");
+        assert_eq!(finding.key.as_deref(), Some("ws"));
+        {
+            let state = lock(&engine.state);
+            assert_eq!(state.findings, 1);
+            assert_eq!(state.rejected, 0, "the buffered pong stays valid");
+            assert_eq!(state.throttled, 0);
+            assert!(state.last_error.is_none());
+            assert!(state.pending_pong.is_none());
+            assert_eq!(state.phase, Phase::Backoff);
+        }
+        assert_ne!(engine.epoch.load(Ordering::Relaxed), epoch);
+    }
+
+    #[test]
+    fn admitted_unsupported_survives_an_expired_input_drain() {
+        let (engine, _collected) = engine_with_findings();
+        let queue = Arc::new(FrameQueue::new());
+        {
+            let mut state = lock(&engine.state);
+            state.phase = Phase::Starting;
+            state.queue = Some(Arc::clone(&queue));
+        }
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        assert_eq!(
+            engine.frame(epoch, r#"{"type":"ready","version":2}"#),
+            FrameOutcome::Unsupported
+        );
+        assert_eq!(
+            engine.frame(epoch, r#"{"type":"ready","version":1}"#),
+            FrameOutcome::None,
+            "a second ready is rejected"
+        );
+        engine.close_input(&queue);
+        let (_events, rx) = channel::<RunEvent>();
+        let mut end = End::Input;
+        let ended = engine.drain_after_input(
+            &rx,
+            Instant::now() + Duration::from_millis(20),
+            &mut end,
+            |_| {},
+        );
+        assert!(!ended, "the drain expires without the output sender's end");
+        assert_eq!(end, End::Unsupported);
+        let state = lock(&engine.state);
+        assert_eq!(state.phase, Phase::Unsupported);
+        assert_eq!(state.rejected, 1);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("unsupported version 2"),
+            "the admitted diagnostic is kept"
+        );
+        drop(state);
+
+        let queue = Arc::new(FrameQueue::new());
+        {
+            let mut state = lock(&engine.state);
+            state.phase = Phase::Starting;
+            state.queue = Some(Arc::clone(&queue));
+        }
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        assert_eq!(
+            engine.frame(epoch, r#"{"type":"ready","version":2}"#),
+            FrameOutcome::Unsupported
+        );
+        assert_eq!(
+            engine.frame(epoch, r#"{"type":"ready","version":1}"#),
+            FrameOutcome::None,
+            "a second ready is rejected"
+        );
+        assert_eq!(
+            engine.cutoff(Some(&queue), End::Exited),
+            End::Unsupported,
+            "the unsupported end overrides the immediate cutoff"
+        );
+        let state = lock(&engine.state);
+        assert_eq!(state.phase, Phase::Unsupported);
+        assert_eq!(state.rejected, 2);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("unsupported version 2"),
+            "the admitted diagnostic survives the immediate cutoff"
+        );
+    }
+
+    #[test]
+    fn input_drain_times_out_with_an_open_sender_and_rejects_stale_frames() {
+        let (engine, collected) = engine_with_findings();
+        ready(&engine);
+        deliver(&engine, 1, Some("ws"));
+        {
+            let mut state = lock(&engine.state);
+            state.next_nonce = 3;
+            state.pending_pong = Some((3, Instant::now()));
+        }
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        let (events, rx) = channel::<RunEvent>();
+        let mut end = End::Input;
+        let ended = engine.drain_after_input(
+            &rx,
+            Instant::now() + Duration::from_millis(20),
+            &mut end,
+            |_| {},
+        );
+        assert!(!ended, "an open output sender cannot hold the drain open");
+        assert_ne!(engine.epoch.load(Ordering::Relaxed), epoch);
+        engine.frame(epoch, &finding_line(1, "stale"));
+        let state = lock(&engine.state);
+        assert_eq!(state.findings, 0);
+        assert_eq!(state.rejected, 0);
+        assert!(state.last_error.is_none());
+        assert!(state.pending_pong.is_none());
+        assert_eq!(state.phase, Phase::Backoff);
+        drop(state);
+        assert!(collected.try_recv().is_err());
+        assert!(
+            events.send(RunEvent::Ended).is_ok(),
+            "the synthetic output sender stays open past the deadline"
+        );
+    }
+
+    #[test]
+    fn cutoff_waits_for_a_held_admission_lock_before_invalidating() {
+        let (engine, _collected) = engine_with_findings();
+        ready(&engine);
+        {
+            let mut state = lock(&engine.state);
+            state.next_nonce = 9;
+            state.pending_pong = Some((9, Instant::now()));
+        }
+        let epoch = engine.epoch.load(Ordering::Relaxed);
+        let admission = lock(&engine.state);
+        let (started, started_rx) = channel();
+        let (done, done_rx) = channel();
+        let worker = Arc::clone(&engine);
+        let thread = thread::spawn(move || {
+            started.send(()).expect("the worker signals start");
+            worker.cutoff(None, End::Input);
+            done.send(()).expect("the worker signals cutoff");
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the cutoff worker starts");
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout),
+            "the cutoff waits while the admission lock is held"
+        );
+        assert_eq!(
+            engine.epoch.load(Ordering::Relaxed),
+            epoch,
+            "no epoch invalidation before the admission lock releases"
+        );
+        drop(admission);
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the cutoff completes after the admission lock releases");
+        thread.join().expect("the cutoff worker joins");
+        let state = lock(&engine.state);
+        assert_ne!(engine.epoch.load(Ordering::Relaxed), epoch);
+        assert_eq!(state.phase, Phase::Backoff);
+        assert!(state.queue.is_none());
+        assert!(state.pending_pong.is_none());
     }
 }

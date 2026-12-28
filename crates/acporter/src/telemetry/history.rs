@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use session::random_hex;
 
+use super::journal::{safe_agent, safe_controller};
 use super::json_de::{self, MapOutcome, Scalar};
-use super::{Collector, LossRange, safe_source};
+use super::{HISTORY_LOST_RULE, LossRange, safe_source};
 
 pub(crate) const RETENTION_DAYS: u64 = 14;
 pub(crate) const RETENTION_BYTES: u64 = 64 << 20;
@@ -33,6 +34,7 @@ pub(crate) const BOUNDS: [f64; 15] = [
 const WRITER_QUEUE: usize = 256;
 const CURSOR_CAP: usize = 256;
 const WORKSPACE_CAP: usize = 1024;
+const MAX_WORKSPACES_JSON: usize = 1 << 20;
 const VERSION: u64 = 1;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const PRUNE_WATERMARK: u64 = 1 << 20;
@@ -41,7 +43,52 @@ const RECENT_FINDING_CAP: usize = 2048;
 const MAX_HISTORY_LINE: usize = 1 << 20;
 const REPAIR_RESERVE_BYTES: u64 = 96;
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(3600);
+const EXPIRY_BACKOFF_WAIT: Duration = Duration::from_secs(1);
 const GAP_REASONS: [&str; 4] = ["offline", "storage", "truncated", "uncovered"];
+const OUTCOMES: [&str; 8] = [
+    "end_turn",
+    "cancelled",
+    "other",
+    "timeout",
+    "output_limit",
+    "worker_error",
+    "protocol",
+    "failed",
+];
+const TOOL_KINDS: [&str; 5] = ["read", "edit", "execute", "other", "unknown"];
+const TOOL_STATUSES: [&str; 4] = ["pending", "completed", "failed", "other"];
+
+pub(super) fn safe_detector(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && name.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+pub(super) fn safe_rule(rule: &str) -> bool {
+    let mut chars = rule.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && rule.len() <= 64
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+pub(super) fn safe_evidence_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && key.len() <= 32
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(super) fn safe_outcome(key: &str) -> bool {
+    OUTCOMES.contains(&key)
+}
+
+pub(super) fn safe_tool(key: &str) -> bool {
+    let Some((kind, status)) = key.split_once('.') else {
+        return false;
+    };
+    TOOL_KINDS.contains(&kind) && TOOL_STATUSES.contains(&status)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Partition {
@@ -665,6 +712,7 @@ pub(crate) struct Health {
 
 enum Command {
     Submit(Record),
+    Loss(LossRange),
     #[allow(dead_code)]
     Prune,
     Register {
@@ -721,6 +769,7 @@ impl History {
             written_since_prune: 0,
             last_pruned_hour: None,
             oldest_retained_hour: None,
+            expiry_backoff: false,
             #[cfg(test)]
             prune_sweeps: 0,
         };
@@ -746,17 +795,53 @@ impl History {
         self.send(Command::Submit(record))
     }
 
+    /// Queues a whole collector loss report without blocking. A refused
+    /// report returns to the collector with its original ownership.
+    pub(super) fn submit_loss(&self, mut loss: LossRange) -> Result<(), LossRange> {
+        if !self.available.load(Ordering::Relaxed) {
+            return Err(loss);
+        }
+        let previous = loss.reported_at;
+        if loss.reported_at.is_none() {
+            loss.reported_at = Some(SystemTime::now());
+        }
+        match self.commands.try_send(Command::Loss(loss)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(command)) | Err(TrySendError::Disconnected(command)) => {
+                let Command::Loss(mut loss) = command else {
+                    unreachable!("a loss command is sent");
+                };
+                loss.reported_at = previous;
+                Err(loss)
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn prune(&self) {
         let _ = self.send(Command::Prune);
     }
 
     pub(crate) fn register(&self, key: &str, path: &Path, label: &str) {
-        let _ = self.send(Command::Register {
-            key: key.to_owned(),
-            path: path.to_owned(),
-            label: label.to_owned(),
-        });
+        if !self.available.load(Ordering::Relaxed) {
+            return;
+        }
+        let queued = self
+            .commands
+            .try_send(Command::Register {
+                key: key.to_owned(),
+                path: path.to_owned(),
+                label: label.to_owned(),
+            })
+            .is_ok();
+        if queued {
+            return;
+        }
+        let mut health = self.health.lock().expect("history health");
+        if health.state != "unavailable" {
+            health.state = "degraded";
+            health.last_error = Some("history workspace registration was not queued".to_owned());
+        }
     }
 
     pub(crate) fn query(&self, query: Query) -> Result<Page, HistoryError> {
@@ -839,6 +924,7 @@ struct Writer {
     written_since_prune: u64,
     last_pruned_hour: Option<u64>,
     oldest_retained_hour: Option<u64>,
+    expiry_backoff: bool,
     #[cfg(test)]
     prune_sweeps: u64,
 }
@@ -1027,20 +1113,27 @@ struct PartitionData {
 }
 
 impl Writer {
+    fn oldest_expires_at(&self) -> Option<u64> {
+        self.oldest_retained_hour.map(|hour| {
+            hour.saturating_add(1)
+                .saturating_mul(3600)
+                .saturating_add(RETENTION_DAYS * 86400)
+        })
+    }
+
     fn next_expiry_wait(&self) -> Duration {
-        let Some(hour) = self.oldest_retained_hour else {
+        let Some(expires_at) = self.oldest_expires_at() else {
             return MAX_IDLE_WAIT;
         };
-        let expires_at = hour
-            .saturating_add(1)
-            .saturating_mul(3600)
-            .saturating_add(RETENTION_DAYS * 86400);
         let now = now_unix_secs();
         if expires_at <= now {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_secs((expires_at - now).min(MAX_IDLE_WAIT.as_secs()))
+            return if self.expiry_backoff {
+                EXPIRY_BACKOFF_WAIT
+            } else {
+                Duration::from_millis(1)
+            };
         }
+        Duration::from_secs((expires_at - now).min(MAX_IDLE_WAIT.as_secs()))
     }
 
     fn serve(mut self, incoming: Receiver<Command>) {
@@ -1048,6 +1141,10 @@ impl Writer {
             let timeout = self.next_expiry_wait();
             match incoming.recv_timeout(timeout) {
                 Ok(Command::Submit(record)) => self.write_record(record),
+                Ok(Command::Loss(loss)) => {
+                    self.note_loss_range(loss);
+                    self.flush_lost();
+                }
                 Ok(Command::Prune) => self.prune_with_reserve(0),
                 Ok(Command::Register { key, path, label }) => self.register(key, path, label),
                 Ok(Command::Query { query, reply }) => {
@@ -1085,6 +1182,7 @@ impl Writer {
             self.mark_unavailable(&error.to_string());
             return;
         }
+        self.expiry_backoff = false;
         self.load_workspaces(&root);
         self.gaps.clear();
         self.latest_start_minute = None;
@@ -1096,26 +1194,21 @@ impl Writer {
         let mut daemon_latest = None;
         let mut cache_ok = true;
         for partition in list_partitions(&root) {
-            if !partition_accepted(&root.join(partition_name(&partition)), self.uid) {
+            let dir = root.join(partition_name(&partition));
+            if !partition_accepted(&dir, self.uid) {
                 continue;
             }
-            for hour in segment_hours(&root.join(partition_name(&partition))) {
-                let path = root
-                    .join(partition_name(&partition))
-                    .join(segment_name(hour));
-                if let Ok(meta) = fs::symlink_metadata(&path)
-                    && meta.is_file()
-                {
-                    self.retained_bytes = self.retained_bytes.saturating_add(meta.len());
-                    self.oldest_retained_hour = Some(
-                        self.oldest_retained_hour
-                            .map_or(hour, |seen| seen.min(hour)),
-                    );
-                }
+            for segment in accepted_segments(&dir, self.uid) {
+                self.retained_bytes = self.retained_bytes.saturating_add(segment.len);
+                self.oldest_retained_hour = Some(
+                    self.oldest_retained_hour
+                        .map_or(segment.hour, |seen| seen.min(segment.hour)),
+                );
             }
             let (latest, max_rev, ok) = scan_partition(
                 &root,
                 &partition,
+                self.uid,
                 cache_floor,
                 Some(&mut truncations),
                 &mut self.latest_start_minute,
@@ -1143,15 +1236,17 @@ impl Writer {
                 reason: "truncated",
             });
         }
-        if let Some(latest) = daemon_latest
-            && latest + 1 < now
-        {
-            self.write_record(Record::Gap {
-                from: latest + 1,
-                to: now,
-                partition: Partition::Daemon,
-                reason: "offline",
-            });
+        if let Some(latest) = daemon_latest {
+            let floor = now.saturating_sub(RETENTION_DAYS.saturating_mul(24 * 60));
+            let from = latest.saturating_add(1).max(floor);
+            if from < now {
+                self.write_record(Record::Gap {
+                    from,
+                    to: now,
+                    partition: Partition::Daemon,
+                    reason: "offline",
+                });
+            }
         }
         self.prune_with_reserve(0);
         self.write_record(Record::Start {
@@ -1163,6 +1258,9 @@ impl Writer {
         let Some(root) = self.root.clone() else {
             return;
         };
+        if check_private_root(&root, self.uid).is_err() {
+            return;
+        }
         self.gaps.clear();
         self.latest_start_minute = None;
         self.clear_cache();
@@ -1176,6 +1274,7 @@ impl Writer {
             let (_, max_rev, ok) = scan_partition(
                 &root,
                 &partition,
+                self.uid,
                 cache_floor,
                 None,
                 &mut self.latest_start_minute,
@@ -1202,7 +1301,10 @@ impl Writer {
         if entry.at / 60 < floor {
             return;
         }
-        findings_slot_mut(&mut self.recent_findings, partition).push(entry);
+        insert_finding_by_hour(
+            findings_slot_mut(&mut self.recent_findings, partition),
+            entry,
+        );
         self.recent_findings_count += 1;
         self.trim_recent_findings(now_min);
     }
@@ -1287,10 +1389,7 @@ impl Writer {
         };
         let (partition, hour, line) = record_wire(&record, rev);
         match self.append(&partition, hour, &line) {
-            Ok((_written, repaired_gap)) => {
-                if let Some((from, to)) = repaired_gap {
-                    self.gaps.push((partition.clone(), from, to, "truncated"));
-                }
+            Ok(_written) => {
                 match record {
                     Record::Start { at } => {
                         let start_min = unix_minute(at);
@@ -1345,35 +1444,29 @@ impl Writer {
             }
         }
         self.flush_lost();
+        if self.lost.is_empty() {
+            self.health.lock().expect("history health").state = "ok";
+        }
     }
 
     fn note_loss(&mut self, partition: Partition, minute: u64) {
-        if let Some(range) = self
-            .lost
-            .iter_mut()
-            .find(|range| range.partition == partition && (range.from..range.to).contains(&minute))
-        {
-            range.records += 1;
-            return;
-        }
-        let mut pending = LossRange {
-            partition: partition.clone(),
+        self.note_loss_range(LossRange {
+            partition,
             from: minute,
             to: minute + 1,
             records: 1,
             gap_written: false,
-        };
-        self.lost.retain(|range| {
-            if range.partition != partition || range.to < minute || range.from > minute + 1 {
-                return true;
-            }
-            pending.from = pending.from.min(range.from);
-            pending.to = pending.to.max(range.to);
-            pending.records += range.records;
-            false
+            reported_at: None,
         });
-        self.lost.push(pending);
-        Collector::bound_loss(&mut self.lost, &partition);
+    }
+
+    fn note_loss_range(&mut self, loss: LossRange) {
+        if self.unavailable {
+            return;
+        }
+        let partition = loss.partition.clone();
+        LossRange::merge(&mut self.lost, loss);
+        LossRange::bound(&mut self.lost, &partition);
     }
 
     fn flush_lost(&mut self) {
@@ -1390,11 +1483,7 @@ impl Writer {
                     range.from, range.to
                 );
                 match self.append(&range.partition, range.from / 60, &line) {
-                    Ok((_, repaired_gap)) => {
-                        if let Some((from, to)) = repaired_gap {
-                            self.gaps
-                                .push((range.partition.clone(), from, to, "truncated"));
-                        }
+                    Ok(_) => {
                         self.gaps
                             .push((range.partition.clone(), range.from, range.to, "storage"));
                         range.gap_written = true;
@@ -1408,7 +1497,7 @@ impl Writer {
             }
             let finding = Finding {
                 detector: "collector".into(),
-                rule: "history_lost".into(),
+                rule: HISTORY_LOST_RULE.into(),
                 severity: "warning",
                 source: None,
                 agent: None,
@@ -1419,7 +1508,9 @@ impl Writer {
                 ]),
                 worker_ref: None,
             };
-            let at = UNIX_EPOCH + Duration::from_secs(range.from * 60);
+            let at = range
+                .reported_at
+                .unwrap_or_else(|| UNIX_EPOCH + Duration::from_secs(range.from.saturating_mul(60)));
             let rev = self.next_finding_revision();
             let record = Record::Finding {
                 at,
@@ -1428,10 +1519,7 @@ impl Writer {
             };
             let (partition, hour, line) = record_wire(&record, rev);
             match self.append(&partition, hour, &line) {
-                Ok((_, repaired_gap)) => {
-                    if let Some((from, to)) = repaired_gap {
-                        self.gaps.push((partition.clone(), from, to, "truncated"));
-                    }
+                Ok(_) => {
                     self.record_finding_cached(
                         &partition,
                         FindingEntry {
@@ -1454,18 +1542,14 @@ impl Writer {
         self.lost = remaining;
     }
 
-    fn append(
-        &mut self,
-        partition: &Partition,
-        hour: u64,
-        line: &str,
-    ) -> io::Result<(u64, Option<(u64, u64)>)> {
+    fn append(&mut self, partition: &Partition, hour: u64, line: &str) -> io::Result<u64> {
         let Some(root) = self.root.clone() else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 "history storage is disabled",
             ));
         };
+        check_private_root(&root, self.uid)?;
         let projected = (line.len() as u64)
             .saturating_add(1)
             .saturating_add(REPAIR_RESERVE_BYTES);
@@ -1482,42 +1566,39 @@ impl Writer {
         for attempt in 0..2 {
             match fs::symlink_metadata(&dir) {
                 Ok(metadata) => check_private_dir(&metadata, self.uid)?,
-                Err(_) => {
-                    DirBuilder::new().mode(0o700).create(&dir)?;
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    match DirBuilder::new().mode(0o700).create(&dir) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                    let metadata = fs::symlink_metadata(&dir)?;
+                    check_private_dir(&metadata, self.uid)?;
                 }
+                Err(error) => return Err(error),
             }
-            let mut file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(dir.join(segment_name(hour)))?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.uid() != self.uid {
+            let (mut file, metadata) =
+                open_append_segment(&dir.join(segment_name(hour)), self.uid)?;
+            let before_len = metadata.len();
+            let over_cap = before_len > self.retained_bytes
+                || before_len.saturating_add(projected) > RETENTION_BYTES;
+            if over_cap {
+                drop(file);
+                if attempt == 0 {
+                    self.prune_with_reserve(projected);
+                    if self.retained_bytes.saturating_add(projected) <= RETENTION_BYTES {
+                        continue;
+                    }
+                }
                 return Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "unsafe history segment",
+                    ErrorKind::StorageFull,
+                    "history retention cap reached",
                 ));
             }
-            enforce_owner_mode(&file)?;
-            let before_len = metadata.len();
-            if attempt == 0
-                && (before_len > self.retained_bytes
-                    || before_len.saturating_add(projected) > RETENTION_BYTES)
-            {
-                drop(file);
-                self.prune_with_reserve(projected);
-                if self.retained_bytes.saturating_add(projected) > RETENTION_BYTES {
-                    return Err(io::Error::new(
-                        ErrorKind::StorageFull,
-                        "history retention cap reached",
-                    ));
-                }
-                continue;
-            }
             let repaired_gap = repair_tail_before_append(&mut file, before_len, hour)?;
+            if let Some((from, to)) = repaired_gap {
+                self.gaps.push((partition.clone(), from, to, "truncated"));
+            }
             let write_result = writeln!(file, "{line}");
             let after_len = file.metadata().map(|meta| meta.len()).unwrap_or(before_len);
             let delta = after_len.saturating_sub(before_len);
@@ -1530,7 +1611,7 @@ impl Writer {
             }
             self.health.lock().expect("history health").retained_bytes = self.retained_bytes;
             write_result?;
-            return Ok((delta, repaired_gap));
+            return Ok(delta);
         }
         Err(io::Error::new(
             ErrorKind::StorageFull,
@@ -1551,54 +1632,67 @@ impl Writer {
         let Some(root) = self.root.clone() else {
             return;
         };
+        if check_private_root(&root, self.uid).is_err() {
+            if self.oldest_retained_hour.is_some() {
+                self.expiry_backoff = true;
+            }
+            return;
+        }
         #[cfg(test)]
         {
             self.prune_sweeps = self.prune_sweeps.saturating_add(1);
         }
         let now_secs = now_unix_secs();
         let cutoff = now_secs.saturating_sub(RETENTION_DAYS * 86400);
-        let mut retained: Vec<(u64, PathBuf, u64)> = Vec::new();
+        let mut retained: Vec<Segment> = Vec::new();
         let mut removed_any = false;
+        let mut expired_remaining = false;
         for partition in list_partitions(&root) {
             let dir = root.join(partition_name(&partition));
             if !partition_accepted(&dir, self.uid) {
                 continue;
             }
-            for hour in segment_hours(&dir) {
-                let path = dir.join(segment_name(hour));
-                let Ok(metadata) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if !metadata.is_file() {
-                    continue;
-                }
-                if hour.saturating_add(1).saturating_mul(3600) <= cutoff {
-                    if fs::remove_file(&path).is_ok() {
-                        removed_any = true;
-                    } else {
-                        retained.push((hour, path, metadata.len()));
+            for mut segment in accepted_segments(&dir, self.uid) {
+                if segment.hour.saturating_add(1).saturating_mul(3600) <= cutoff {
+                    match remove_enumerated_segment(&segment, self.uid) {
+                        Ok(()) => removed_any = true,
+                        Err(observed) => {
+                            segment.len = observed;
+                            expired_remaining = true;
+                            retained.push(segment);
+                        }
                     }
                 } else {
-                    retained.push((hour, path, metadata.len()));
+                    retained.push(segment);
                 }
             }
         }
-        let mut total: u64 = retained.iter().map(|(_, _, len)| len).sum();
+        self.expiry_backoff = expired_remaining;
+        let mut total: u64 = retained.iter().map(|segment| segment.len).sum();
         let mut unremovable = 0usize;
         while total.saturating_add(incoming) > RETENTION_BYTES && retained.len() > unremovable {
             let index = oldest_index_skipping(&retained, unremovable);
-            let (_, path, len) = retained[index].clone();
-            if fs::remove_file(&path).is_ok() {
-                retained.remove(index);
-                total = total.saturating_sub(len);
-                removed_any = true;
-            } else {
-                retained.swap(index, unremovable);
-                unremovable += 1;
+            match remove_enumerated_segment(&retained[index], self.uid) {
+                Ok(()) => {
+                    total = total.saturating_sub(retained[index].len);
+                    retained.remove(index);
+                    removed_any = true;
+                }
+                Err(observed) => {
+                    total = total
+                        .saturating_sub(retained[index].len)
+                        .saturating_add(observed);
+                    retained[index].len = observed;
+                    retained.swap(index, unremovable);
+                    unremovable += 1;
+                }
             }
         }
         for partition in list_partitions(&root) {
             let dir = root.join(partition_name(&partition));
+            if !partition_accepted(&dir, self.uid) {
+                continue;
+            }
             if is_dir_empty(&dir) {
                 let _ = fs::remove_dir(&dir);
             }
@@ -1606,7 +1700,7 @@ impl Writer {
         self.retained_bytes = total;
         self.written_since_prune = 0;
         self.last_pruned_hour = Some(now_secs / 3600);
-        self.oldest_retained_hour = retained.iter().map(|(hour, _, _)| *hour).min();
+        self.oldest_retained_hour = retained.iter().map(|segment| segment.hour).min();
         self.health.lock().expect("history health").retained_bytes = total;
         if removed_any {
             self.rebuild_metadata();
@@ -1617,54 +1711,75 @@ impl Writer {
         if self.unavailable {
             return;
         }
-        {
-            let mut workspaces = self.workspaces.lock().expect("history workspaces");
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let body = {
+            let workspaces = self.workspaces.lock().expect("history workspaces");
             if workspaces.contains_key(&key) || workspaces.len() >= WORKSPACE_CAP {
                 return;
             }
-            workspaces.insert(key, (path, label));
-            let body = workspaces_json(&workspaces);
-            drop(workspaces);
-            let Some(root) = self.root.as_ref() else {
+            let body = workspaces_json(&workspaces, Some((&key, &path, &label)));
+            if body.len() > MAX_WORKSPACES_JSON {
                 return;
-            };
-            let file = root.join("workspaces.json");
-            let temp = root.join("workspaces.json.new");
-            let written = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)
-                .and_then(|mut file| {
-                    enforce_owner_mode(&file)?;
-                    file.write_all(body.as_bytes())
-                });
-            if written.and_then(|()| fs::rename(&temp, &file)).is_err() {
-                self.degrade("writing workspaces.json failed");
             }
+            body
+        };
+        let written = check_private_root(&root, self.uid)
+            .and_then(|()| write_workspaces_index(&root, self.uid, body.as_bytes()));
+        if written.is_err() {
+            self.degrade("writing workspaces.json failed");
+            return;
         }
+        self.workspaces
+            .lock()
+            .expect("history workspaces")
+            .insert(key, (path, label));
     }
 
     fn load_workspaces(&mut self, root: &Path) {
-        let Ok(text) = fs::read_to_string(root.join("workspaces.json")) else {
+        if check_private_root(root, self.uid).is_err() {
+            return;
+        }
+        let path = root.join("workspaces.json");
+        let Ok(mut file) = open_private_file(&path, self.uid, false) else {
             return;
         };
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
+        if metadata.len() > MAX_WORKSPACES_JSON as u64 {
+            return;
+        }
+        let mut text = String::new();
+        if Read::take(&mut file, MAX_WORKSPACES_JSON as u64 + 1)
+            .read_to_string(&mut text)
+            .is_err()
+        {
+            return;
+        }
+        if text.len() > MAX_WORKSPACES_JSON {
+            return;
+        }
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             return;
         };
         let Some(object) = value.as_object() else {
             return;
         };
-        let mut workspaces = self.workspaces.lock().expect("history workspaces");
-        workspaces.clear();
+        let mut loaded = BTreeMap::new();
         for (key, entry) in object {
+            if loaded.len() >= WORKSPACE_CAP {
+                break;
+            }
             let path = entry.get("path").and_then(Value::as_str);
             let label = entry.get("label").and_then(Value::as_str);
             if let (Some(path), Some(label)) = (path, label) {
-                workspaces.insert(key.clone(), (PathBuf::from(path), label.to_owned()));
+                loaded.insert(key.clone(), (PathBuf::from(path), label.to_owned()));
             }
         }
+        let mut workspaces = self.workspaces.lock().expect("history workspaces");
+        *workspaces = loaded;
     }
 
     fn run_query(&mut self, query: Query) -> Result<Page, HistoryError> {
@@ -1680,7 +1795,7 @@ impl Writer {
                 from,
                 to,
                 limit,
-            } => self.page_first(partition, source, agent, controller, from, to, limit),
+            } => self.page_first(partition, source, agent, controller, (from, to), limit),
             Query::Next {
                 cursor,
                 cwd_key,
@@ -1705,10 +1820,10 @@ impl Writer {
         source: Option<String>,
         agent: Option<String>,
         controller: Option<String>,
-        from: Option<u64>,
-        to: Option<u64>,
+        window: (Option<u64>, Option<u64>),
         limit: Option<u64>,
     ) -> Result<Page, HistoryError> {
+        let (from, to) = window;
         let limit = limit.unwrap_or(60).clamp(1, 360);
         let to_limit = to.unwrap_or_else(now_minute);
         let floor = from.unwrap_or(to_limit.saturating_sub(limit));
@@ -1817,7 +1932,7 @@ impl Writer {
             Some(key) => Partition::Workspace(key.clone()),
             None => Partition::Daemon,
         };
-        let oldest = oldest_segment_hour(&root, &partition);
+        let oldest = oldest_segment_hour(&root, &Partition::Daemon, self.uid);
         if oldest.is_none_or(|hour| resume.minute / 60 < hour) {
             return Err(HistoryError::ExpiredCursor);
         }
@@ -1929,7 +2044,8 @@ impl Writer {
         let filtered = source.is_some() || agent.is_some() || controller.is_some();
         let daemon_scope = matches!(partition, Partition::Daemon);
         let hour_range = (stop / 60, resume.minute / 60);
-        let daemon_ok = partition_accepted(&root.join("daemon"), self.uid);
+        let daemon_ok = check_private_root(&root, self.uid).is_ok()
+            && partition_accepted(&root.join("daemon"), self.uid);
         if !daemon_ok && self.cache_complete_from.is_some() {
             self.clear_cache();
         }
@@ -2119,7 +2235,7 @@ impl Writer {
                     minute = current.checked_sub(1);
                     continue;
                 }
-                if rows.is_empty() && total > budget {
+                if rows.is_empty() {
                     let eligible_count = minute_idxs.len() as u64;
                     let (chunk, with_row, consumed) =
                         dense_chunk_indices(budget, used, cost, minute_idxs, &mut finding_cost);
@@ -2428,6 +2544,12 @@ fn findings_slot_mut<'a>(
     }
 }
 
+fn insert_finding_by_hour(entries: &mut Vec<FindingEntry>, entry: FindingEntry) {
+    let hour = entry.at / 3600;
+    let idx = entries.partition_point(|existing| existing.at / 3600 <= hour);
+    entries.insert(idx, entry);
+}
+
 fn collect_cached_findings(
     cache: &[(Partition, Vec<FindingEntry>)],
     source: Option<&str>,
@@ -2509,17 +2631,18 @@ fn dense_chunk_indices(
     remaining: &[usize],
     cost: &mut dyn FnMut(usize) -> usize,
 ) -> (Vec<usize>, bool, u64) {
+    let available = budget.saturating_sub(used);
     let mut chunk_used = used.saturating_add(row_cost);
     let mut emitted: Vec<usize> = Vec::new();
     let mut with_row = true;
     let mut consumed = 0u64;
     for &idx in remaining {
         let entry_cost = cost(idx);
-        if chunk_used + entry_cost <= budget {
+        if chunk_used.saturating_add(entry_cost) <= budget {
             chunk_used += entry_cost;
             emitted.push(idx);
         } else if emitted.is_empty() {
-            if entry_cost > budget {
+            if entry_cost > available {
                 consumed += 1;
                 continue;
             }
@@ -2593,19 +2716,16 @@ fn gap_at(data: &PartitionData, minute: u64) -> Option<&'static str> {
     gap_in(&data.gaps, minute)
 }
 
-fn stream_complete_lines(path: &Path, on_line: &mut dyn FnMut(&[u8])) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+fn stream_complete_lines(path: &Path, uid: u32, on_line: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+    let (file, metadata) = open_verified_segment(path, uid, SegmentAccess::Read)?;
+    let limit = metadata.len();
+    if limit > RETENTION_BYTES {
         return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "unsafe history segment",
+            ErrorKind::InvalidData,
+            "history segment exceeds the retention size cap",
         ));
     }
-    let mut reader = BufReader::with_capacity(64 << 10, file);
+    let mut reader = BufReader::with_capacity(64 << 10, Read::take(file, limit));
     let mut buf = Vec::with_capacity(1024);
     loop {
         buf.clear();
@@ -2652,18 +2772,15 @@ fn load_partition_range(
 ) -> PartitionData {
     let mut data = PartitionData::default();
     let dir = root.join(partition_name(partition));
-    if !partition_accepted(&dir, uid) {
+    if check_private_root(root, uid).is_err() || !partition_accepted(&dir, uid) {
         return data;
     }
     for hour in hour_range.0..=hour_range.1 {
         let path = dir.join(segment_name(hour));
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() {
+        if !segment_accepted(&path, uid) {
             continue;
         }
-        let _ = stream_complete_lines(&path, &mut |raw| {
+        let _ = stream_complete_lines(&path, uid, &mut |raw| {
             if findings_only && !raw.starts_with(b"f ") {
                 return;
             }
@@ -2679,23 +2796,28 @@ fn load_partition_range(
                     let Some((parsed, counters)) = parse_minute_body_str(body) else {
                         return;
                     };
-                    let source = parsed.source.clone();
-                    if source.is_none() {
-                        data.heartbeats.insert(first);
-                    }
                     let bucket = (
-                        source,
+                        parsed.source.clone(),
                         parsed.agent.clone(),
                         parsed.controller.clone(),
                         parsed.overflow,
                     );
-                    data.minutes.entry(first).or_default().insert(
-                        bucket,
-                        MinuteEntry {
-                            body: parsed,
-                            counters,
-                        },
-                    );
+                    if bucket == (None, None, None, false) {
+                        data.heartbeats.insert(first);
+                    }
+                    let records = data.minutes.entry(first).or_default();
+                    match records.entry(bucket) {
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().body.merge(&parsed);
+                            entry.get_mut().counters &= counters;
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(MinuteEntry {
+                                body: parsed,
+                                counters,
+                            });
+                        }
+                    }
                 }
                 "s" => {
                     if !matches!(parse_meta_str(body), Some((VERSION, _))) {
@@ -2732,6 +2854,7 @@ fn load_partition_range(
 fn scan_partition(
     root: &Path,
     partition: &Partition,
+    uid: u32,
     cache_floor: u64,
     mut truncations: Option<&mut Vec<(Partition, u64, u64)>>,
     latest_start_minute: &mut Option<u64>,
@@ -2743,33 +2866,26 @@ fn scan_partition(
     let mut latest = None;
     let mut max_rev = 0;
     let mut cache_ok = true;
-    for hour in segment_hours(&dir) {
-        let path = dir.join(segment_name(hour));
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        if let Some(ref mut out) = truncations {
+    if check_private_root(root, uid).is_err() || !partition_accepted(&dir, uid) {
+        return (None, 0, false);
+    }
+    for segment in accepted_segments(&dir, uid) {
+        if let Some(out) = truncations.as_deref_mut()
+            && let Ok((mut file, metadata)) =
+                open_verified_segment(&segment.path, uid, SegmentAccess::ReadWrite)
+        {
             let len = metadata.len();
-            if let Ok(mut file) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                && let Some((complete, nonzero, tail_prefix)) = inspect_tail(&mut file, len)
+            if let Some((complete, nonzero, tail_prefix)) = inspect_tail(&mut file, len)
                 && complete < len
                 && nonzero
+                && file.set_len(complete).is_ok()
             {
-                if let Ok(handle) = OpenOptions::new().write(true).open(&path) {
-                    let _ = handle.set_len(complete);
-                }
-                let (from, to) = truncated_range(&tail_prefix, hour);
+                let (from, to) = truncated_range(&tail_prefix, segment.hour);
                 out.push((partition.clone(), from, to));
             }
         }
         let check_m = truncations.is_some();
-        let res = stream_complete_lines(&path, &mut |raw| {
+        let res = stream_complete_lines(&segment.path, uid, &mut |raw| {
             let line = String::from_utf8_lossy(raw);
             let Some((kind, numbers, body)) = parse_line(&line) else {
                 return;
@@ -2784,11 +2900,14 @@ fn scan_partition(
                             max_rev = max_rev.max(r);
                         }
                         if first / 60 >= cache_floor {
-                            findings_slot_mut(recent_findings, partition).push(FindingEntry {
-                                at: first,
-                                finding,
-                                rev,
-                            });
+                            insert_finding_by_hour(
+                                findings_slot_mut(recent_findings, partition),
+                                FindingEntry {
+                                    at: first,
+                                    finding,
+                                    rev,
+                                },
+                            );
                             *recent_findings_count += 1;
                         }
                     }
@@ -2826,6 +2945,9 @@ fn scan_partition(
 }
 
 fn inspect_tail(file: &mut fs::File, len: u64) -> Option<(u64, bool, Vec<u8>)> {
+    if len > RETENTION_BYTES {
+        return None;
+    }
     if len == 0 {
         return Some((0, false, Vec::new()));
     }
@@ -3012,11 +3134,269 @@ fn partition_accepted(dir: &Path, uid: u32) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn enforce_owner_mode(file: &fs::File) -> io::Result<()> {
-    if file.metadata()?.mode() & 0o077 != 0 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+fn check_private_segment(metadata: &fs::Metadata, uid: u32) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "history segment is not a regular file",
+        ));
+    }
+    if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history segment must be a private file owned by this user",
+        ));
     }
     Ok(())
+}
+
+fn check_segment_links(metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history segment must not have multiple hard links",
+        ));
+    }
+    Ok(())
+}
+
+fn segment_accepted(path: &Path, uid: u32) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| check_private_segment(&metadata, uid).is_ok())
+        .unwrap_or(false)
+}
+
+struct Segment {
+    hour: u64,
+    path: PathBuf,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
+
+fn accepted_segments(dir: &Path, uid: u32) -> Vec<Segment> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut segments = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(hour) = parse_segment_name(&name.to_string_lossy()) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if check_private_segment(&metadata, uid).is_err() {
+            continue;
+        }
+        segments.push(Segment {
+            hour,
+            path,
+            len: metadata.len(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        });
+    }
+    segments.sort_unstable_by_key(|segment| segment.hour);
+    segments
+}
+
+fn remove_enumerated_segment(segment: &Segment, uid: u32) -> Result<(), u64> {
+    let metadata = match fs::symlink_metadata(&segment.path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(segment.len),
+    };
+    if check_private_segment(&metadata, uid).is_err()
+        || metadata.dev() != segment.dev
+        || metadata.ino() != segment.ino
+    {
+        return Err(metadata.len());
+    }
+    match fs::remove_file(&segment.path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(metadata.len()),
+    }
+}
+
+fn check_private_root(root: &Path, uid: u32) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    check_private_dir(&metadata, uid)
+}
+
+fn check_private_file(metadata: &fs::Metadata, uid: u32) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "history index is not a regular file",
+        ));
+    }
+    if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history index must be a private file owned by this user",
+        ));
+    }
+    Ok(())
+}
+
+fn open_private_file(path: &Path, uid: u32, write: bool) -> io::Result<fs::File> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(metadata) = &existing {
+        check_private_file(metadata, uid)?;
+    }
+    let mut options = OpenOptions::new();
+    options
+        .write(write)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    if !write {
+        options.read(true);
+    } else if existing.is_none() {
+        options.create_new(true);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    check_private_file(&metadata, uid)?;
+    if write && metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history index must not have multiple hard links",
+        ));
+    }
+    if let Some(before) = existing
+        && (before.dev() != metadata.dev() || before.ino() != metadata.ino())
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history index changed while opening",
+        ));
+    }
+    Ok(file)
+}
+
+#[derive(Clone, Copy)]
+enum SegmentAccess {
+    Read,
+    ReadWrite,
+    Append,
+}
+
+fn open_verified_segment(
+    path: &Path,
+    uid: u32,
+    access: SegmentAccess,
+) -> io::Result<(fs::File, fs::Metadata)> {
+    let before = fs::symlink_metadata(path)?;
+    check_private_segment(&before, uid)?;
+    if !matches!(access, SegmentAccess::Read) {
+        check_segment_links(&before)?;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    match access {
+        SegmentAccess::Read => {}
+        SegmentAccess::ReadWrite => {
+            options.write(true);
+        }
+        SegmentAccess::Append => {
+            options.append(true);
+        }
+    }
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    check_private_segment(&metadata, uid)?;
+    if !matches!(access, SegmentAccess::Read) {
+        check_segment_links(&metadata)?;
+    }
+    if before.dev() != metadata.dev() || before.ino() != metadata.ino() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history segment changed while opening",
+        ));
+    }
+    Ok((file, metadata))
+}
+
+fn open_append_segment(path: &Path, uid: u32) -> io::Result<(fs::File, fs::Metadata)> {
+    for _ in 0..2 {
+        match open_verified_segment(path, uid, SegmentAccess::Append) {
+            Ok(opened) => return Ok(opened),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let mut options = OpenOptions::new();
+                options
+                    .read(true)
+                    .append(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+                match options.open(path) {
+                    Ok(file) => {
+                        let mut metadata = file.metadata()?;
+                        check_private_segment(&metadata, uid)?;
+                        check_segment_links(&metadata)?;
+                        if metadata.mode() & 0o777 != 0o600 {
+                            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                            metadata = file.metadata()?;
+                            check_private_segment(&metadata, uid)?;
+                            check_segment_links(&metadata)?;
+                        }
+                        let current = fs::symlink_metadata(path)?;
+                        check_private_segment(&current, uid)?;
+                        check_segment_links(&current)?;
+                        if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+                            return Err(io::Error::new(
+                                ErrorKind::PermissionDenied,
+                                "history segment changed while creating",
+                            ));
+                        }
+                        return Ok((file, metadata));
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "history segment changed while opening",
+    ))
+}
+
+fn write_workspaces_index(root: &Path, uid: u32, body: &[u8]) -> io::Result<()> {
+    if body.len() > MAX_WORKSPACES_JSON {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "workspaces.json exceeds the size limit",
+        ));
+    }
+    let target = root.join("workspaces.json");
+    let temp = root.join("workspaces.json.new");
+    let mut file = open_private_file(&temp, uid, true)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    file.write_all(body)?;
+    let written = file.metadata()?;
+    check_private_file(&written, uid)?;
+    let current = fs::symlink_metadata(&temp)?;
+    check_private_file(&current, uid)?;
+    if current.dev() != written.dev() || current.ino() != written.ino() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "history index path changed while writing",
+        ));
+    }
+    fs::rename(&temp, &target)
 }
 
 fn partition_name(partition: &Partition) -> String {
@@ -3045,20 +3425,6 @@ fn list_partitions(root: &Path) -> Vec<Partition> {
     out
 }
 
-fn segment_hours(dir: &Path) -> Vec<u64> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut hours = Vec::new();
-    for entry in entries.flatten() {
-        if let Some(hour) = parse_segment_name(&entry.file_name().to_string_lossy()) {
-            hours.push(hour);
-        }
-    }
-    hours.sort_unstable();
-    hours
-}
-
 fn segment_name(hour: u64) -> String {
     format!("seg-{hour}.jsonl")
 }
@@ -3071,10 +3437,17 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn oldest_segment_hour(root: &Path, partition: &Partition) -> Option<u64> {
-    segment_hours(&root.join(partition_name(partition)))
-        .into_iter()
-        .next()
+fn oldest_segment_hour(root: &Path, partition: &Partition, uid: u32) -> Option<u64> {
+    if check_private_root(root, uid).is_err() {
+        return None;
+    }
+    let dir = root.join(partition_name(partition));
+    if !partition_accepted(&dir, uid) {
+        return None;
+    }
+    accepted_segments(&dir, uid)
+        .first()
+        .map(|segment| segment.hour)
 }
 
 fn compact_dir(dir: Dir) -> Option<Value> {
@@ -3113,10 +3486,10 @@ fn compact_named_counts(keys: &[&str], values: &[u64]) -> Option<Value> {
     (!map.is_empty()).then_some(Value::Object(map))
 }
 
-fn oldest_index_skipping(segments: &[(u64, PathBuf, u64)], start: usize) -> usize {
+fn oldest_index_skipping(segments: &[Segment], start: usize) -> usize {
     let mut best = start;
-    for (index, (hour, _, _)) in segments.iter().enumerate().skip(start) {
-        if *hour < segments[best].0 {
+    for (index, segment) in segments.iter().enumerate().skip(start) {
+        if segment.hour < segments[best].hour {
             best = index;
         }
     }
@@ -3188,9 +3561,14 @@ fn parse_hist(r: &mut dyn json_de::FieldReader) -> Result<Hist, ()> {
 fn parse_counts_map(
     r: &mut dyn json_de::FieldReader,
     ok: &mut bool,
+    allowed: fn(&str) -> bool,
 ) -> Result<BTreeMap<String, u64>, ()> {
     let mut out = BTreeMap::new();
     let outcome = r.map(&mut |k, inner| {
+        if !allowed(k) {
+            inner.ignore()?;
+            return Ok(());
+        }
         match inner.scalar()?.as_u64() {
             Some(v) => {
                 out.insert(k.to_owned(), v);
@@ -3255,15 +3633,27 @@ fn parse_minute_body_str(text: &str) -> Option<(MinuteBody, bool)> {
     let parsed = json_de::parse_object(text, &mut |key, r| {
         match key {
             "v" => version = r.scalar()?.as_u64(),
-            "source" => body.source = r.scalar()?.into_str(),
-            "agent" => body.agent = r.scalar()?.into_str(),
-            "controller" => body.controller = r.scalar()?.into_str(),
+            "source" => match r.scalar()? {
+                Scalar::Null => {}
+                Scalar::Str(text) => body.source = Some(text),
+                _ => ok = false,
+            },
+            "agent" => match r.scalar()? {
+                Scalar::Null => {}
+                Scalar::Str(name) => body.agent = Some(name),
+                _ => ok = false,
+            },
+            "controller" => match r.scalar()? {
+                Scalar::Null => {}
+                Scalar::Str(name) => body.controller = Some(name),
+                _ => ok = false,
+            },
             "overflow" => {
                 has_overflow = true;
                 body.overflow = r.scalar()?.as_bool().unwrap_or(false);
             }
             "turns" => body.turns = r.scalar()?.as_u64().unwrap_or(0),
-            "outcomes" => body.outcomes = parse_counts_map(r, &mut ok)?,
+            "outcomes" => body.outcomes = parse_counts_map(r, &mut ok, safe_outcome)?,
             "traffic" => {
                 let outcome = r.map(&mut |k, inner| {
                     match k {
@@ -3287,7 +3677,7 @@ fn parse_minute_body_str(text: &str) -> Option<(MinuteBody, bool)> {
                 &mut body.rejections,
             )?,
             "backpressure" => parse_fixed_counts(r, &["ipc", "acp"], &mut body.backpressure)?,
-            "tools" => body.tools = parse_counts_map(r, &mut ok)?,
+            "tools" => body.tools = parse_counts_map(r, &mut ok, safe_tool)?,
             "decisions" => parse_fixed_counts(
                 r,
                 &["allow", "reject", "expiry", "cancel", "other"],
@@ -3307,7 +3697,18 @@ fn parse_minute_body_str(text: &str) -> Option<(MinuteBody, bool)> {
         }
         Ok(())
     });
-    (parsed && ok && version == Some(VERSION)).then_some((body, has_overflow))
+    if !parsed || !ok || version != Some(VERSION) {
+        return None;
+    }
+    if body.agent.as_deref().is_some_and(|name| !safe_agent(name))
+        || body
+            .controller
+            .as_deref()
+            .is_some_and(|name| !safe_controller(name))
+    {
+        return None;
+    }
+    Some((body, has_overflow))
 }
 
 fn parse_finding_str(text: &str) -> Option<(Finding, Option<u64>)> {
@@ -3334,6 +3735,10 @@ fn parse_finding_str(text: &str) -> Option<(Finding, Option<u64>)> {
             "controller" => controller = r.scalar()?.into_str(),
             "evidence" => {
                 let outcome = r.map(&mut |ek, inner| {
+                    if !safe_evidence_key(ek) {
+                        inner.ignore()?;
+                        return Ok(());
+                    }
                     match inner.scalar()?.as_i64() {
                         Some(v) => {
                             evidence.insert(ek.to_owned(), v);
@@ -3388,6 +3793,11 @@ fn parse_finding_str(text: &str) -> Option<(Finding, Option<u64>)> {
     let (Some(detector), Some(rule)) = (detector, rule) else {
         return None;
     };
+    if !safe_detector(&detector) || !safe_rule(&rule) {
+        return None;
+    }
+    let agent = agent.filter(|name| safe_agent(name));
+    let controller = controller.filter(|name| safe_controller(name));
     Some((
         Finding {
             detector,
@@ -3406,16 +3816,32 @@ fn parse_finding_str(text: &str) -> Option<(Finding, Option<u64>)> {
 fn is_dir_empty(dir: &Path) -> bool {
     fs::read_dir(dir)
         .map(|mut entries| entries.next().is_none())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
-fn workspaces_json(workspaces: &BTreeMap<String, (PathBuf, String)>) -> String {
+fn workspaces_json(
+    workspaces: &BTreeMap<String, (PathBuf, String)>,
+    candidate: Option<(&str, &Path, &str)>,
+) -> String {
     let mut out = Map::new();
-    for (key, (path, label)) in workspaces {
+    let mut pending = candidate;
+    let mut add = |key: &str, path: &Path, label: &str| {
         out.insert(
-            key.clone(),
+            key.to_owned(),
             json!({ "path": path.display().to_string(), "label": label }),
         );
+    };
+    for (key, (path, label)) in workspaces {
+        if let Some((candidate_key, candidate_path, candidate_label)) = pending
+            && candidate_key < key.as_str()
+        {
+            add(candidate_key, candidate_path, candidate_label);
+            pending = None;
+        }
+        add(key, path, label);
+    }
+    if let Some((candidate_key, candidate_path, candidate_label)) = pending {
+        add(candidate_key, candidate_path, candidate_label);
     }
     Value::Object(out).to_string()
 }
@@ -3497,6 +3923,175 @@ mod tests {
                 limit: None,
             })
             .ok();
+    }
+
+    pub(super) fn private_root() -> (tempfile::TempDir, PathBuf, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = uid_of(dir.path());
+        let root = dir.path().join("telemetry");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, root, uid)
+    }
+
+    fn write_index(path: &Path, body: &str, mode: u32) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    pub(crate) fn create_private_file(path: &Path) -> File {
+        let file = File::create(path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn workspace_index_load_rejects_unsafe_metadata() {
+        let body = r#"{"old":{"path":"/old","label":"old"}}"#;
+        {
+            let (dir, root, uid) = private_root();
+            let outside = dir.path().join("outside.json");
+            write_index(&outside, body, 0o600);
+            symlink(&outside, root.join("workspaces.json")).unwrap();
+            let history = History::spawn(Some(root), uid);
+            assert!(history.workspaces().lock().unwrap().is_empty());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), body);
+        }
+        {
+            let (_dir, root, uid) = private_root();
+            write_index(&root.join("workspaces.json"), body, 0o644);
+            let history = History::spawn(Some(root), uid);
+            assert!(
+                history.workspaces().lock().unwrap().is_empty(),
+                "a permissive index is rejected"
+            );
+        }
+        {
+            let (_dir, root, uid) = private_root();
+            fs::create_dir(root.join("workspaces.json")).unwrap();
+            let history = History::spawn(Some(root), uid);
+            assert!(
+                history.workspaces().lock().unwrap().is_empty(),
+                "a directory index is rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_index_registration_rejects_unsafe_temp_without_truncating() {
+        let (dir, root, uid) = private_root();
+        let index = root.join("workspaces.json");
+        let old = r#"{"old":{"path":"/old","label":"old"}}"#;
+        write_index(&index, old, 0o600);
+        let history = History::spawn(Some(root.clone()), uid);
+        assert!(history.workspaces().lock().unwrap().contains_key("old"));
+
+        let sentinel = dir.path().join("sentinel");
+        write_index(&sentinel, "keep", 0o600);
+        let temp = root.join("workspaces.json.new");
+        symlink(&sentinel, &temp).unwrap();
+        history.register("wkey", &dir.path().join("work"), "work");
+        drain(&history);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&index).unwrap(), old);
+        assert_eq!(history.health().state, "degraded");
+        assert!(!history.workspaces().lock().unwrap().contains_key("wkey"));
+
+        fs::remove_file(&temp).unwrap();
+        write_index(&temp, "keep2", 0o644);
+        history.register("wkey2", &dir.path().join("work2"), "work2");
+        drain(&history);
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "keep2");
+        assert_eq!(fs::read_to_string(&index).unwrap(), old);
+        assert!(!history.workspaces().lock().unwrap().contains_key("wkey2"));
+
+        fs::remove_file(&temp).unwrap();
+        write_index(&temp, "keep3", 0o600);
+        let linked = dir.path().join("temp-link");
+        fs::hard_link(&temp, &linked).unwrap();
+        history.register("wkey3", &dir.path().join("work3"), "work3");
+        drain(&history);
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "keep3");
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "keep3");
+        assert_eq!(fs::read_to_string(&index).unwrap(), old);
+        assert!(!history.workspaces().lock().unwrap().contains_key("wkey3"));
+        fs::remove_file(&linked).unwrap();
+
+        fs::remove_file(&temp).unwrap();
+        history.register("wkey3", &dir.path().join("work3"), "work3");
+        drain(&history);
+        let metadata = fs::symlink_metadata(&index).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert!(history.workspaces().lock().unwrap().contains_key("wkey3"));
+        assert!(fs::read_to_string(&index).unwrap().contains("wkey3"));
+
+        drop(history);
+        let restarted = History::spawn(Some(root), uid);
+        assert_eq!(
+            restarted.workspaces().lock().unwrap().get("wkey3"),
+            Some(&(dir.path().join("work3"), "work3".to_owned()))
+        );
+    }
+
+    #[test]
+    fn workspace_index_registration_drops_oversized_entry_and_keeps_later_ones() {
+        let (dir, root, uid) = private_root();
+        let history = History::spawn(Some(root.clone()), uid);
+        let huge = "a".repeat(MAX_WORKSPACES_JSON);
+        history.register("huge", &dir.path().join("huge"), &huge);
+        drain(&history);
+        assert!(!history.workspaces().lock().unwrap().contains_key("huge"));
+        assert_eq!(history.health().state, "ok");
+
+        let work = dir.path().join("work");
+        history.register("valid", &work, "work");
+        drain(&history);
+        assert!(history.workspaces().lock().unwrap().contains_key("valid"));
+        let index = fs::read_to_string(root.join("workspaces.json")).unwrap();
+        assert!(index.contains("valid"));
+        assert!(!index.contains("huge"));
+    }
+
+    #[test]
+    fn workspace_index_load_is_bounded_and_capped() {
+        {
+            let (_dir, root, uid) = private_root();
+            let huge = format!(
+                r#"{{"big":{{"path":"/tmp","label":"{}"}}}}"#,
+                "a".repeat(MAX_WORKSPACES_JSON)
+            );
+            write_index(&root.join("workspaces.json"), &huge, 0o600);
+            let history = History::spawn(Some(root), uid);
+            assert!(
+                history.workspaces().lock().unwrap().is_empty(),
+                "an oversized index is rejected"
+            );
+        }
+        {
+            let (_dir, root, uid) = private_root();
+            let mut entries = BTreeMap::new();
+            for index in 0..WORKSPACE_CAP + 8 {
+                entries.insert(
+                    format!("w{index:04}"),
+                    (PathBuf::from(format!("/tmp/w{index}")), "label".to_owned()),
+                );
+            }
+            let body = workspaces_json(&entries, None);
+            write_index(&root.join("workspaces.json"), &body, 0o600);
+            let history = History::spawn(Some(root), uid);
+            let workspaces = history.workspaces();
+            let loaded = workspaces.lock().unwrap();
+            assert_eq!(loaded.len(), WORKSPACE_CAP);
+            assert!(loaded.contains_key("w0000"));
+            assert!(!loaded.contains_key(&format!("w{:04}", WORKSPACE_CAP + 7)));
+        }
     }
 
     fn cursor(operation: Operation, key: Option<&str>, agent: Option<&str>) -> Cursor {
@@ -3868,7 +4463,7 @@ mod tests {
         let bytes = fs::read(&segment).unwrap();
         assert_eq!(bytes.last(), Some(&b'\n'));
         drop(history);
-        fs::write(&segment, &bytes[..bytes.len() - 10]).unwrap();
+        write_private_file(&segment, &bytes[..bytes.len() - 10]);
         let history = History::spawn(Some(dir.path().join("telemetry")), uid_of(dir.path()));
         let page = history
             .query(Query::First {
@@ -3922,8 +4517,7 @@ mod tests {
             let root = dir.path().join("telemetry");
             let segment = root.join("daemon").join(segment_name(base / 60));
             drop(history);
-            fs::write(&segment, &tail).unwrap();
-            fs::set_permissions(&segment, fs::Permissions::from_mode(0o600)).unwrap();
+            write_private_file(&segment, tail.as_bytes());
             let history = History::spawn(Some(root), uid_of(dir.path()));
             let page = history
                 .query(Query::First {
@@ -3967,20 +4561,18 @@ mod tests {
                 .create(root.join(name))
                 .unwrap();
         }
-        fs::write(
-            root.join("daemon").join(segment_name(old)),
-            "s 1 {\"v\":1}\n",
-        )
-        .unwrap();
-        let file = File::create(root.join("w-a").join(segment_name(first))).unwrap();
+        write_private_file(
+            &root.join("daemon").join(segment_name(old)),
+            b"s 1 {\"v\":1}\n",
+        );
+        let file = create_private_file(&root.join("w-a").join(segment_name(first)));
         file.set_len(33 << 20).unwrap();
-        let file = File::create(root.join("w-b").join(segment_name(second))).unwrap();
+        let file = create_private_file(&root.join("w-b").join(segment_name(second)));
         file.set_len(33 << 20).unwrap();
-        fs::write(
-            root.join("w-c").join(segment_name(fresh)),
-            "m 1 {\"v\":1}\n",
-        )
-        .unwrap();
+        write_private_file(
+            &root.join("w-c").join(segment_name(fresh)),
+            b"m 1 {\"v\":1}\n",
+        );
         let history = History::spawn(Some(root.clone()), uid_of(dir.path()));
         drain(&history);
         assert!(!root.join("daemon").join(segment_name(old)).exists());
@@ -4117,6 +4709,7 @@ mod tests {
         assert!(page.findings[0].finding.evidence["records"] >= 2);
         assert_eq!(page.findings[0].finding.severity, "warning");
         assert_eq!(page.findings[0].workspace.as_deref(), Some("w1"));
+        assert_eq!(page.findings[0].at, unix_seconds(minute_time(base + 1)));
     }
 
     #[test]
@@ -4189,6 +4782,203 @@ mod tests {
         assert!(
             matches!(page.rows.first(), Some(Row::Data { minute, .. }) if *minute == base + 59)
         );
+    }
+
+    #[test]
+    fn collector_loss_report_writes_gap_before_finding_and_survives_a_blocked_segment() {
+        let (dir, history) = temp_history();
+        let root = dir.path().join("telemetry");
+        let base = (now_minute() / 60 - 1) * 60;
+        let partition = Partition::Workspace("w1".into());
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: partition.clone(),
+            body: Box::default(),
+        }));
+        drain(&history);
+        let segment = root.join("w-w1").join(segment_name(base / 60));
+        fs::remove_file(&segment).unwrap();
+        fs::create_dir(&segment).unwrap();
+
+        let reported_at = SystemTime::now();
+        let records = 9;
+        assert!(
+            history
+                .submit_loss(LossRange {
+                    partition: partition.clone(),
+                    from: base + 1,
+                    to: base + 3,
+                    records,
+                    gap_written: false,
+                    reported_at: Some(reported_at),
+                })
+                .is_ok()
+        );
+        drain(&history);
+        assert_eq!(history.health().state, "degraded");
+        let blocked = history
+            .query(Query::First {
+                partition: partition.clone(),
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(now_minute() + 1),
+                limit: Some(360),
+            })
+            .unwrap();
+        assert!(
+            blocked
+                .findings
+                .iter()
+                .all(|entry| entry.finding.rule != "history_lost"),
+            "no loss finding precedes its gap: {:?}",
+            blocked.findings
+        );
+
+        fs::remove_dir(&segment).unwrap();
+        assert!(history.submit(Record::Minute {
+            minute: base + 3,
+            partition: partition.clone(),
+            body: Box::default(),
+        }));
+        drain(&history);
+        assert_eq!(history.health().state, "ok");
+
+        let uid = uid_of(dir.path());
+        drop(history);
+        let reopened = History::spawn(Some(root), uid);
+        let page = reopened
+            .query(Query::First {
+                partition,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(now_minute() + 1),
+                limit: Some(360),
+            })
+            .unwrap();
+        let storage_gaps: Vec<u64> = page
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Gap {
+                    minute,
+                    reason: "storage",
+                } if *minute > base && *minute < base + 3 => Some(*minute),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(storage_gaps, vec![base + 2, base + 1]);
+        let loss_findings: Vec<_> = page
+            .findings
+            .iter()
+            .filter(|entry| entry.finding.rule == "history_lost")
+            .collect();
+        assert_eq!(loss_findings.len(), 1);
+        assert_eq!(loss_findings[0].finding.evidence["records"], records as i64);
+        assert_eq!(loss_findings[0].finding.severity, "warning");
+        assert_eq!(loss_findings[0].at, unix_seconds(reported_at));
+        let persisted = fs::read_to_string(&segment).unwrap();
+        assert_eq!(
+            persisted
+                .lines()
+                .filter(|line| line.starts_with("g "))
+                .count(),
+            1,
+            "one persisted gap record covers the lost range"
+        );
+    }
+
+    #[test]
+    fn late_same_extent_loss_keeps_a_durable_gap_written_marker() {
+        let (dir, history) = temp_history();
+        let root = dir.path().join("telemetry");
+        let base = (now_minute() / 60 - 1) * 60;
+        let partition = Partition::Workspace("w1".into());
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: partition.clone(),
+            body: Box::default(),
+        }));
+        drain(&history);
+        let gap_segment = root.join("w-w1").join(segment_name(base / 60));
+        let finding_segment = root.join("w-w1").join(segment_name(now_minute() / 60));
+        fs::create_dir(&finding_segment).unwrap();
+        let gap_lines = || {
+            fs::read_to_string(&gap_segment)
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("g "))
+                .count()
+        };
+        let report = |records| LossRange {
+            partition: partition.clone(),
+            from: base + 1,
+            to: base + 3,
+            records,
+            gap_written: false,
+            reported_at: None,
+        };
+
+        assert!(history.submit_loss(report(4)).is_ok());
+        drain(&history);
+        assert_eq!(history.health().state, "degraded");
+        assert_eq!(gap_lines(), 1);
+
+        assert!(history.submit_loss(report(5)).is_ok());
+        drain(&history);
+        assert_eq!(history.health().state, "degraded");
+        assert_eq!(
+            gap_lines(),
+            1,
+            "a late same-extent loss does not rewrite the gap"
+        );
+
+        assert!(
+            history
+                .submit_loss(LossRange {
+                    partition: partition.clone(),
+                    from: base + 3,
+                    to: base + 5,
+                    records: 2,
+                    gap_written: false,
+                    reported_at: None,
+                })
+                .is_ok()
+        );
+        drain(&history);
+        assert_eq!(history.health().state, "degraded");
+        assert_eq!(gap_lines(), 2, "an extent growth rewrites the gap");
+
+        fs::remove_dir(&finding_segment).unwrap();
+        assert!(history.submit(Record::Minute {
+            minute: base + 3,
+            partition: partition.clone(),
+            body: Box::default(),
+        }));
+        drain(&history);
+        assert_eq!(history.health().state, "ok");
+        assert_eq!(gap_lines(), 2);
+        let page = history
+            .query(Query::First {
+                partition: partition.clone(),
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(now_minute() + 1),
+                limit: Some(360),
+            })
+            .unwrap();
+        let loss: Vec<_> = page
+            .findings
+            .iter()
+            .filter(|entry| entry.finding.rule == "history_lost")
+            .collect();
+        assert_eq!(loss.len(), 1);
+        assert_eq!(loss[0].finding.evidence["records"], 11);
     }
 
     #[test]
@@ -4487,7 +5277,10 @@ mod tests {
         let health = history.health();
         assert_eq!(health.state, "degraded");
         let message = health.last_error.expect("error expected");
-        assert!(message.contains("Is a directory"), "last_error: {message}");
+        assert!(
+            message.contains("not a regular file"),
+            "last_error: {message}"
+        );
         assert!(history.submit(Record::Minute {
             minute: base + 60,
             partition: partition.clone(),
@@ -4507,6 +5300,32 @@ mod tests {
         }));
         drain(&history);
         assert_eq!(history.health().state, "ok");
+
+        // A failed Start records no pending loss; the next success still recovers.
+        let daemon_segment = dir
+            .path()
+            .join("telemetry/daemon")
+            .join(segment_name(now_unix_secs() / 3600));
+        fs::remove_file(&daemon_segment).unwrap();
+        fs::create_dir(&daemon_segment).unwrap();
+        assert!(history.submit(Record::Start {
+            at: SystemTime::now()
+        }));
+        drain(&history);
+        let failed = history.health();
+        assert_eq!(failed.state, "degraded");
+        let previous_error = failed.last_error.expect("error expected");
+        fs::remove_dir(&daemon_segment).unwrap();
+        assert!(history.submit(Record::Start {
+            at: SystemTime::now()
+        }));
+        drain(&history);
+        let recovered = history.health();
+        assert_eq!(recovered.state, "ok");
+        assert_eq!(
+            recovered.last_error.as_deref(),
+            Some(previous_error.as_str())
+        );
     }
 
     #[test]
@@ -4553,9 +5372,21 @@ mod tests {
             good.join(segment_name(hour)),
         )
         .unwrap();
+        let unsafe_file = root.join("w-unsafe-file");
+        DirBuilder::new().mode(0o700).create(&unsafe_file).unwrap();
+        let unsafe_segment = unsafe_file.join(segment_name(hour));
+        let unsafe_bytes = format!("m {minute} {{\"v\":1,\"sour");
+        write_private_file(&unsafe_segment, unsafe_bytes.as_bytes());
+        fs::set_permissions(&unsafe_segment, fs::Permissions::from_mode(0o644)).unwrap();
+        let empty_unaccepted = root.join("w-empty-unaccepted");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&empty_unaccepted)
+            .unwrap();
+        fs::set_permissions(&empty_unaccepted, fs::Permissions::from_mode(0o755)).unwrap();
         let history = History::spawn(Some(root.clone()), uid_of(dir.path()));
         drain(&history);
-        for key in ["loose", "linked", "good"] {
+        for key in ["loose", "linked", "good", "unsafe-file", "empty-unaccepted"] {
             let page = history
                 .query(Query::First {
                     partition: Partition::Workspace(key.into()),
@@ -4580,6 +5411,28 @@ mod tests {
             );
         }
         assert!(loose.join(segment_name(hour)).exists());
+        assert_eq!(fs::read(&unsafe_segment).unwrap(), unsafe_bytes.as_bytes());
+        assert_eq!(
+            fs::symlink_metadata(&unsafe_segment).unwrap().mode() & 0o777,
+            0o644,
+            "an unsafe regular segment is refused without chmod or truncation"
+        );
+        history.prune();
+        drain(&history);
+        assert!(unsafe_segment.exists(), "prune keeps an unsafe segment");
+        assert_eq!(fs::read(&unsafe_segment).unwrap(), unsafe_bytes.as_bytes());
+        assert_eq!(
+            fs::symlink_metadata(&unsafe_segment).unwrap().mode() & 0o777,
+            0o644
+        );
+        assert!(
+            empty_unaccepted.is_dir(),
+            "prune keeps an empty unaccepted partition"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&empty_unaccepted).unwrap().mode() & 0o777,
+            0o755
+        );
     }
 
     #[test]
@@ -4594,7 +5447,7 @@ mod tests {
             .recursive(true)
             .create(&daemon)
             .unwrap();
-        let mut segment = File::create(daemon.join(segment_name(hour))).unwrap();
+        let mut segment = create_private_file(&daemon.join(segment_name(hour)));
         write!(segment, "m {minute} {{\"v\":1,\"sour").unwrap();
         drop(segment);
         let sparse_dir = root.join("w-sparse");
@@ -4604,7 +5457,7 @@ mod tests {
             .create(&sparse_dir)
             .unwrap();
         let sparse = sparse_dir.join(segment_name(hour));
-        File::create(&sparse).unwrap().set_len(8192).unwrap();
+        create_private_file(&sparse).set_len(8192).unwrap();
         let history = History::spawn(Some(root.clone()), uid_of(dir.path()));
         drain(&history);
         assert_eq!(fs::read(&sparse).unwrap().len(), 8192);
@@ -4674,15 +5527,12 @@ mod tests {
             .to_record_json()
             .to_string()
             .replace("\"v\":1", "\"v\":2");
-        fs::write(
-            daemon.join(segment_name(hour)),
-            format!(
-                "m {minute} {stale}\ns {secs} {{\"v\":2}}\ng {} {} {{\"v\":2,\"reason\":\"storage\"}}\nf {secs} {stale_finding}\n",
-                minute - 5,
-                minute - 3
-            ),
-        )
-        .unwrap();
+        let stale_segment = format!(
+            "m {minute} {stale}\ns {secs} {{\"v\":2}}\ng {} {} {{\"v\":2,\"reason\":\"storage\"}}\nf {secs} {stale_finding}\n",
+            minute - 5,
+            minute - 3
+        );
+        write_private_file(&daemon.join(segment_name(hour)), stale_segment.as_bytes());
         let history = History::spawn(Some(root.clone()), uid_of(dir.path()));
         drain(&history);
         let page = history
@@ -4997,7 +5847,10 @@ mod tests {
 
 #[cfg(test)]
 mod properties {
-    use super::tests::{drain, minute_record, minute_time, temp_history, uid_of};
+    use super::tests::{
+        create_private_file, drain, minute_record, minute_time, private_root, temp_history, uid_of,
+        write_private_file,
+    };
     use super::*;
     use ephyra::{Config, Source, check};
     use std::collections::{BTreeMap, BTreeSet};
@@ -5095,7 +5948,7 @@ mod properties {
             partition,
             finding: Finding {
                 detector: "collector".into(),
-                rule: format!("dense-{tag}-{}", "x".repeat(size)),
+                rule: format!("dense_{tag}_{}", "x".repeat(size)),
                 severity: "warning",
                 source: None,
                 agent: None,
@@ -5145,7 +5998,7 @@ mod properties {
     #[test]
     fn dense_minute_splits_into_finding_chunks_that_repeat_only_its_row() {
         let (_dir, history) = temp_history();
-        let base = now_minute() - 120;
+        let base = now_minute() - 30;
         for tag in 0..6usize {
             assert!(history.submit(dense_finding(base, Partition::Daemon, tag, 90_000)));
         }
@@ -5203,9 +6056,324 @@ mod properties {
     }
 
     #[test]
+    fn dense_first_minute_after_fixed_wrapper_accounting_continues() {
+        let (_dir, history) = temp_history();
+        let base = now_minute() - 30;
+        assert!(history.submit(heartbeat_record(base, 1)));
+        drain(&history);
+        let row_page = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let row_cost =
+            crate::ipc::page_bytes(&super::super::row_json(&row_page.rows[0]).to_string());
+        let used =
+            super::super::history_fixed_bytes(None, None, base, base + 1, history.instance());
+        let budget = crate::ipc::page_budget();
+        assert!(used + row_cost < budget);
+        let findings_total = budget - 1 - row_cost;
+        let first_cost = findings_total / 2;
+        let second_cost = findings_total - first_cost;
+        let probe = match dense_finding(base, Partition::Daemon, 1, 0) {
+            Record::Finding {
+                at, mut finding, ..
+            } => {
+                finding.evidence.insert("hits".into(), 1);
+                let entry = PageFinding {
+                    finding,
+                    at: unix_seconds(at),
+                    workspace: None,
+                };
+                crate::ipc::page_bytes(&super::super::finding_json(&entry, None).to_string())
+            }
+            _ => unreachable!("dense_finding returns a finding"),
+        };
+        assert!(probe < first_cost && probe < second_cost);
+        assert!(history.submit(dense_finding(
+            base,
+            Partition::Daemon,
+            1,
+            first_cost - probe
+        )));
+        assert!(history.submit(dense_finding(
+            base,
+            Partition::Daemon,
+            2,
+            second_cost - probe
+        )));
+        drain(&history);
+        let first = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(first.rows.len(), 1, "the dense minute keeps its row");
+        assert!(!first.findings.is_empty(), "dense mode emits progress");
+        let mut seen: Vec<i64> = first
+            .findings
+            .iter()
+            .map(|entry| entry.finding.evidence["hits"])
+            .collect();
+        assert!(accounted(&first) <= budget);
+        assert!(first.cursor.is_some(), "the dense minute continues");
+        let mut token = first.cursor;
+        let mut pages = 1;
+        while let Some(cursor) = token {
+            let page = next_page(&history, cursor);
+            assert!(accounted(&page) <= budget);
+            if !page.findings.is_empty() {
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(minute_of(&page, 0), base);
+            }
+            seen.extend(
+                page.findings
+                    .iter()
+                    .map(|entry| entry.finding.evidence["hits"]),
+            );
+            pages += 1;
+            token = page.cursor;
+        }
+        seen.sort();
+        assert_eq!(seen, vec![1, 2]);
+        assert!(pages >= 2, "the near-budget minute spanned {pages} pages");
+    }
+
+    #[test]
+    fn dense_chunk_skips_unfit_findings_without_exceeding_budget_or_stranding() {
+        let costs = [60usize, 15, 5];
+        let mut cost = |idx: usize| costs[idx];
+        let (chunk, with_row, consumed) = dense_chunk_indices(100, 70, 20, &[0, 1, 2], &mut cost);
+        assert_eq!(chunk, vec![1]);
+        assert!(!with_row);
+        assert_eq!(consumed, 2, "the skipped and emitted findings both advance");
+        assert!(70 + costs[chunk[0]] <= 100);
+        let unfit = [60usize, 70];
+        let mut cost = |idx: usize| unfit[idx];
+        let (chunk, with_row, consumed) = dense_chunk_indices(100, 70, 20, &[0, 1], &mut cost);
+        assert!(chunk.is_empty());
+        assert!(with_row);
+        assert_eq!(consumed, 2, "unfit findings advance the continuation");
+    }
+
+    #[test]
+    fn workspace_continuation_validates_daemon_retention_without_workspace_segment() {
+        let (dir, history) = temp_history();
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        history.register("wkey", &work, "own/acporter");
+        drain(&history);
+        let base = (now_unix_secs() / 3600 - 5) * 60;
+        for offset in 0..90u64 {
+            assert!(history.submit(Record::Minute {
+                minute: base + offset,
+                partition: Partition::Daemon,
+                body: Box::new(MinuteBody::default()),
+            }));
+        }
+        drain(&history);
+        assert!(
+            !dir.path().join("telemetry/w-wkey").exists(),
+            "the sparse workspace has no segment directory"
+        );
+        let first = history
+            .query(Query::First {
+                partition: Partition::Workspace("wkey".into()),
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 90),
+                limit: Some(30),
+            })
+            .unwrap();
+        assert_eq!(first.from, base + 60);
+        let token = first.cursor.clone().expect("cursor expected");
+        assert_eq!(
+            history.query(Query::Next {
+                cursor: token.clone(),
+                cwd_key: Some("other".into()),
+                source: None,
+                agent: None,
+                controller: None,
+            }),
+            Err(HistoryError::ForeignCursor)
+        );
+        let second = history
+            .query(Query::Next {
+                cursor: token,
+                cwd_key: Some("wkey".into()),
+                source: None,
+                agent: None,
+                controller: None,
+            })
+            .unwrap();
+        assert_eq!(second.from, base + 30);
+        assert_eq!(second.rows.len(), 30);
+    }
+
+    #[test]
+    fn duplicate_disk_records_merge_bucket_and_skip_non_heartbeat_unlabeled() {
+        let (dir, history) = temp_history();
+        let base = (now_minute() / 60 - 1) * 60;
+        let workspace = Partition::Workspace("w1".into());
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody {
+                agent: Some("z-review-general".into()),
+                turns: 2,
+                ..MinuteBody::default()
+            }),
+        }));
+        assert!(history.submit(Record::Minute {
+            minute: base,
+            partition: workspace.clone(),
+            body: Box::new(MinuteBody {
+                overflow: true,
+                turns: 2,
+                coverage_labels: 1,
+                ..MinuteBody::default()
+            }),
+        }));
+        assert!(history.submit(Record::Minute {
+            minute: base + 1,
+            partition: Partition::Daemon,
+            body: Box::new(MinuteBody {
+                overflow: true,
+                turns: 4,
+                ..MinuteBody::default()
+            }),
+        }));
+        drain(&history);
+        let segment = dir
+            .path()
+            .join("telemetry/daemon")
+            .join(segment_name(base / 60));
+        let legacy = format!(
+            "m {} {{\"v\":1,\"agent\":\"z-review-general\",\"turns\":3}}\n\
+             m {} {{\"v\":1,\"overflow\":true,\"turns\":5}}\n",
+            base,
+            base + 1
+        );
+        let mut file = OpenOptions::new().append(true).open(&segment).unwrap();
+        file.write_all(legacy.as_bytes()).unwrap();
+        drop(file);
+        let workspace_legacy = format!(
+            "m {} {}\n",
+            base,
+            MinuteBody {
+                overflow: true,
+                turns: 3,
+                coverage_labels: 2,
+                ..MinuteBody::default()
+            }
+            .to_record_json()
+        );
+        let workspace_segment = dir
+            .path()
+            .join("telemetry/w-w1")
+            .join(segment_name(base / 60));
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&workspace_segment)
+            .unwrap();
+        file.write_all(workspace_legacy.as_bytes()).unwrap();
+        drop(file);
+        let unfiltered = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                &unfiltered.rows[0],
+                Row::Gap {
+                    reason: "uncovered",
+                    ..
+                }
+            ),
+            "a source-less labeled bucket is not a heartbeat: {:?}",
+            unfiltered.rows
+        );
+        let overflow_heartbeat = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base + 1),
+                to: Some(base + 2),
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                &overflow_heartbeat.rows[0],
+                Row::Gap {
+                    reason: "uncovered",
+                    ..
+                }
+            ),
+            "an unlabeled overflow bucket is not a heartbeat: {:?}",
+            overflow_heartbeat.rows
+        );
+        let filtered = history
+            .query(Query::First {
+                partition: Partition::Daemon,
+                source: None,
+                agent: Some("z-review-general".into()),
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let Row::Data { body, counters, .. } = &filtered.rows[0] else {
+            panic!("data row expected")
+        };
+        assert_eq!(body.turns, 5, "duplicate bucket bodies merge");
+        assert!(!*counters, "a legacy duplicate clears analyst counters");
+        let overflow_row = history
+            .query(Query::First {
+                partition: workspace,
+                source: None,
+                agent: None,
+                controller: None,
+                from: Some(base),
+                to: Some(base + 1),
+                limit: None,
+            })
+            .unwrap();
+        let Row::Data { body, .. } = &overflow_row.rows[0] else {
+            panic!("data row expected")
+        };
+        assert_eq!(body.turns, 5, "duplicate overflow buckets merge");
+        assert_eq!(body.coverage_labels, 3);
+    }
+
+    #[test]
     fn ordinary_minutes_shrink_at_complete_minute_boundaries() {
         let (_dir, history) = temp_history();
-        let base = now_minute() - 240;
+        let base = now_minute() - 30;
         for offset in 0..5u64 {
             for half in 0..2u64 {
                 let tag = (offset * 2 + half) as usize;
@@ -5367,7 +6535,7 @@ mod properties {
     #[test]
     fn continuation_freezes_visibility_against_late_appends() {
         let (_dir, history) = temp_history();
-        let base = now_minute() - 120;
+        let base = now_minute() - 30;
         for tag in 0..6usize {
             assert!(history.submit(dense_finding(base, Partition::Daemon, tag, 90_000)));
         }
@@ -5423,13 +6591,14 @@ mod properties {
         drop(history);
         let segment_dir = dir.path().join("telemetry/daemon");
         fs::create_dir_all(&segment_dir).unwrap();
+        fs::set_permissions(&segment_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let hour = now_minute() / 60;
         let minute = hour * 60;
         let finding = format!(
             "f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"legacy\",\"severity\":\"info\",\"source\":null,\"agent\":null,\"controller\":null,\"evidence\":{{}}}}\n",
             minute * 60 + 30
         );
-        fs::write(segment_dir.join(segment_name(hour)), finding).unwrap();
+        write_private_file(&segment_dir.join(segment_name(hour)), finding.as_bytes());
         let history = History::spawn(Some(dir.path().join("telemetry")), uid_of(dir.path()));
         let page = history
             .query(Query::First {
@@ -5447,11 +6616,81 @@ mod properties {
     }
 
     #[test]
+    fn disk_records_allowlist_identity_maps_and_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let minute = (now_minute() - 30) / 60 * 60;
+        let hour = minute / 60;
+        let daemon = root.join("daemon");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&daemon)
+            .unwrap();
+        let lines = format!(
+            "m {minute} {{\"v\":{VERSION},\"agent\":\"Bad Agent\",\"turns\":7}}\n\
+             m {} {{\"v\":{VERSION},\"controller\":\"bad/controller\",\"turns\":8}}\n\
+             m {} {{\"v\":{VERSION},\"agent\":\"z-review-general\",\"controller\":\"main\",\"overflow\":false,\"turns\":2,\"outcomes\":{{\"end_turn\":2,\"bogus\":5}},\"tools\":{{\"read.completed\":1,\"evil.tool\":4}}}}\n\
+             f {} {{\"v\":{VERSION},\"detector\":\"Bad Detector\",\"rule\":\"valid_rule\",\"severity\":\"info\",\"evidence\":{{}}}}\n\
+             f {} {{\"v\":{VERSION},\"detector\":\"runtime\",\"rule\":\"bad-rule\",\"severity\":\"info\",\"evidence\":{{}}}}\n\
+             f {} {{\"v\":{VERSION},\"detector\":\"custom-detector\",\"rule\":\"custom_rule\",\"severity\":\"warning\",\"source\":\"peer\",\"agent\":\"Bad Agent\",\"controller\":\"bad/controller\",\"evidence\":{{\"hits\":3,\"bad-key\":9}},\"r\":1}}\n",
+            minute + 1,
+            minute + 2,
+            minute * 60 + 31,
+            minute * 60 + 32,
+            minute * 60 + 33,
+        );
+        write_private_file(&daemon.join(segment_name(hour)), lines.as_bytes());
+        let data = load_partition_range(&root, &Partition::Daemon, uid, (hour, hour), false);
+        assert_eq!(
+            data.minutes.keys().copied().collect::<Vec<_>>(),
+            vec![minute + 2],
+            "malformed identity records never populate a minute"
+        );
+        assert!(
+            data.heartbeats.is_empty(),
+            "malformed identity records never populate a heartbeat"
+        );
+        let records = &data.minutes[&(minute + 2)];
+        assert_eq!(records.len(), 1, "one valid bucket survives");
+        let (bucket, entry) = records.iter().next().unwrap();
+        assert_eq!(bucket.0, None);
+        assert_eq!(bucket.1.as_deref(), Some("z-review-general"));
+        assert_eq!(bucket.2.as_deref(), Some("main"));
+        assert!(!bucket.3);
+        assert!(entry.counters);
+        assert_eq!(entry.body.turns, 2);
+        assert_eq!(
+            entry.body.outcomes,
+            BTreeMap::from([("end_turn".to_owned(), 2)])
+        );
+        assert_eq!(
+            entry.body.tools,
+            BTreeMap::from([("read.completed".to_owned(), 1)])
+        );
+        assert_eq!(data.findings.len(), 1, "findings: {:?}", data.findings);
+        let retained = &data.findings[0];
+        assert_eq!(retained.at, minute * 60 + 33);
+        assert_eq!(retained.rev, Some(1));
+        let finding = &retained.finding;
+        assert_eq!(finding.detector, "custom-detector");
+        assert_eq!(finding.rule, "custom_rule");
+        assert_eq!(finding.severity, "warning");
+        assert_eq!(finding.source.as_deref(), Some("peer"));
+        assert_eq!(finding.agent, None);
+        assert_eq!(finding.controller, None);
+        assert_eq!(finding.worker_ref, None);
+        assert_eq!(finding.evidence, BTreeMap::from([("hits".to_owned(), 3)]));
+    }
+
+    #[test]
     fn restart_restores_the_persisted_finding_watermark() {
         let (dir, history) = temp_history();
         drop(history);
         let segment_dir = dir.path().join("telemetry/daemon");
         fs::create_dir_all(&segment_dir).unwrap();
+        fs::set_permissions(&segment_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let hour = now_minute() / 60;
         let minute = hour * 60;
         let findings = format!(
@@ -5460,7 +6699,7 @@ mod properties {
             minute * 60 + 30,
             minute * 60 + 31,
         );
-        fs::write(segment_dir.join(segment_name(hour)), findings).unwrap();
+        write_private_file(&segment_dir.join(segment_name(hour)), findings.as_bytes());
         let history = History::spawn(Some(dir.path().join("telemetry")), uid_of(dir.path()));
         let page = history
             .query(Query::First {
@@ -5770,6 +7009,7 @@ mod properties {
             written_since_prune: 0,
             last_pruned_hour: None,
             oldest_retained_hour: None,
+            expiry_backoff: false,
             prune_sweeps: 0,
         }
     }
@@ -5894,8 +7134,7 @@ mod properties {
                 None,
                 None,
                 None,
-                Some(now_min - 20),
-                Some(now_min - 15),
+                (Some(now_min - 20), Some(now_min - 15)),
                 None,
             )
             .expect("page loads");
@@ -5957,22 +7196,18 @@ mod properties {
         fs::set_permissions(&ws_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let old_hour = (now_min / 60).saturating_sub(48);
         let old_seg = ws_dir.join(segment_name(old_hour));
-        fs::write(
-            &old_seg,
-            format!(
-                "f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"hist\",\"severity\":\"info\",\"evidence\":{{}}}}\n",
-                old_hour * 3600 + 10
-            ),
-        )
-        .unwrap();
+        let old_finding = format!(
+            "f {} {{\"v\":1,\"detector\":\"old\",\"rule\":\"hist\",\"severity\":\"info\",\"evidence\":{{}}}}\n",
+            old_hour * 3600 + 10
+        );
+        write_private_file(&old_seg, old_finding.as_bytes());
         let hist_page = writer
             .page_first(
                 Partition::Daemon,
                 None,
                 None,
                 None,
-                Some(now_min - 20),
-                Some(now_min - 5),
+                (Some(now_min - 20), Some(now_min - 5)),
                 None,
             )
             .expect("in-window page");
@@ -5980,6 +7215,214 @@ mod properties {
             hist_page.findings.iter().all(|f| f.finding.rule != "hist"),
             "out-of-window findings must not enter page"
         );
+    }
+
+    #[test]
+    fn expiry_removal_failure_and_invalid_root_back_off_the_idle_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let mut writer = test_writer(root.clone(), uid);
+        writer.recover();
+        let now_hour = now_unix_secs() / 3600;
+        let expired_hour = now_hour.saturating_sub(RETENTION_DAYS * 24 + 1);
+        let partition = root.join("daemon");
+        let expired_path = partition.join(segment_name(expired_hour));
+        write_private_file(&expired_path, b"m 0 {\"v\":1}\n");
+        writer.oldest_retained_hour = Some(expired_hour);
+        fs::set_permissions(&partition, fs::Permissions::from_mode(0o500)).unwrap();
+        writer.prune();
+        assert!(expired_path.exists(), "the expired segment stays on disk");
+        assert!(
+            writer.expiry_backoff,
+            "a failed expiry removal backs off retries"
+        );
+        assert_eq!(writer.next_expiry_wait(), EXPIRY_BACKOFF_WAIT);
+        fs::set_permissions(&partition, fs::Permissions::from_mode(0o700)).unwrap();
+        writer.prune();
+        assert!(!expired_path.exists(), "the restored root removes it");
+        assert!(
+            !writer.expiry_backoff,
+            "a successful prune clears the backoff"
+        );
+        assert_eq!(writer.next_expiry_wait(), MAX_IDLE_WAIT);
+
+        write_private_file(&expired_path, b"m 0 {\"v\":1}\n");
+        writer.oldest_retained_hour = Some(expired_hour);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        writer.prune();
+        assert!(
+            writer.expiry_backoff,
+            "an invalid root with expiry work backs off retries"
+        );
+        assert_eq!(writer.next_expiry_wait(), EXPIRY_BACKOFF_WAIT);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        writer.recover();
+        assert!(
+            !writer.expiry_backoff,
+            "successful recovery clears the backoff"
+        );
+    }
+
+    #[test]
+    fn oversized_sparse_segment_is_rejected_by_scan_and_repair_and_reclaimed_by_prune() {
+        let (_dir, root, uid) = private_root();
+        let hour = now_minute() / 60;
+        let daemon = root.join("daemon");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&daemon)
+            .unwrap();
+        let path = daemon.join(segment_name(hour));
+        let file = create_private_file(&path);
+        file.set_len(RETENTION_BYTES + 1).unwrap();
+        drop(file);
+
+        let mut truncations = Vec::new();
+        let mut latest = None;
+        let mut gaps = Vec::new();
+        let mut findings = Vec::new();
+        let mut findings_count = 0usize;
+        let (_, _, cache_ok) = scan_partition(
+            &root,
+            &Partition::Daemon,
+            uid,
+            hour * 60,
+            Some(&mut truncations),
+            &mut latest,
+            &mut gaps,
+            &mut findings,
+            &mut findings_count,
+        );
+        assert!(!cache_ok, "an oversized segment fails the scan");
+        assert!(
+            truncations.is_empty(),
+            "an oversized segment is not repaired"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), RETENTION_BYTES + 1);
+
+        let mut lines = 0usize;
+        let error = stream_complete_lines(&path, uid, &mut |_| lines += 1)
+            .expect_err("an oversized sparse segment is rejected by the reader");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(lines, 0, "no line is parsed from an oversized segment");
+
+        let (mut file, _) = open_verified_segment(&path, uid, SegmentAccess::ReadWrite).unwrap();
+        assert!(inspect_tail(&mut file, RETENTION_BYTES + 1).is_none());
+        assert_eq!(
+            repair_tail_before_append(&mut file, RETENTION_BYTES + 1, hour).unwrap(),
+            None
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), RETENTION_BYTES + 1);
+
+        let mut writer = test_writer(root.clone(), uid);
+        writer.prune();
+        assert!(!path.exists(), "the oversized sparse segment is reclaimed");
+        assert_eq!(writer.retained_bytes, 0);
+    }
+
+    #[test]
+    fn removal_guard_refuses_stale_enumerated_segment_identity() {
+        let (_dir, root, uid) = private_root();
+        let daemon = root.join("daemon");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&daemon)
+            .unwrap();
+        let path = daemon.join(segment_name(now_minute() / 60));
+        write_private_file(&path, b"m 0 {\"v\":1}\n");
+        let held = daemon.join("held-link");
+        fs::hard_link(&path, &held).unwrap();
+        let enumerated = accepted_segments(&daemon, uid);
+        assert_eq!(enumerated.len(), 1);
+
+        fs::remove_file(&path).unwrap();
+        let replacement = b"m 0 {\"v\":1,\"source\":\"peer\"}\n";
+        write_private_file(&path, replacement);
+        let observed = fs::metadata(&path).unwrap().len();
+        assert_ne!(observed, enumerated[0].len);
+        assert_eq!(
+            remove_enumerated_segment(&enumerated[0], uid),
+            Err(observed)
+        );
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert!(held.exists(), "the held original inode survives");
+
+        let refreshed = accepted_segments(&daemon, uid);
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(remove_enumerated_segment(&refreshed[0], uid), Ok(()));
+        assert!(!path.exists());
+        assert!(held.exists());
+    }
+
+    #[test]
+    fn linked_segment_is_readable_but_refused_for_append_and_truncate() {
+        let (dir, root, uid) = private_root();
+        let daemon = root.join("daemon");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&daemon)
+            .unwrap();
+        let minute = now_minute();
+        let hour = minute / 60;
+        let path = daemon.join(segment_name(hour));
+        let line = format!("m {minute} {{\"v\":{VERSION}}}\n");
+        write_private_file(&path, line.as_bytes());
+        let alias = dir.path().join("alias.jsonl");
+        fs::hard_link(&path, &alias).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+
+        let mut seen = 0usize;
+        stream_complete_lines(&path, uid, &mut |raw| {
+            assert_eq!(raw, line.trim_end().as_bytes());
+            seen += 1;
+        })
+        .expect("a linked segment stays readable");
+        assert_eq!(seen, 1);
+
+        let append = open_append_segment(&path, uid).expect_err("a linked segment refuses append");
+        assert_eq!(append.kind(), ErrorKind::PermissionDenied);
+        let truncate = open_verified_segment(&path, uid, SegmentAccess::ReadWrite)
+            .expect_err("a linked segment refuses truncate access");
+        assert_eq!(truncate.kind(), ErrorKind::PermissionDenied);
+
+        let fresh = daemon.join(segment_name(hour + 1));
+        let (_, metadata) = open_append_segment(&fresh, uid).expect("a new segment opens");
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn restart_offline_gap_starts_at_the_retention_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let mut writer = test_writer(root.clone(), uid);
+        let now = now_minute();
+        let old_minute = now.saturating_sub(RETENTION_DAYS * 24 * 60 + 120);
+        let daemon = root.join("daemon");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&daemon)
+            .unwrap();
+        let line = format!("m {old_minute} {{\"v\":{VERSION}}}\n");
+        write_private_file(&daemon.join(segment_name(old_minute / 60)), line.as_bytes());
+        writer.recover();
+        let recovered_now = writer.last_wall_minute.expect("recover records the minute");
+        let floor = recovered_now.saturating_sub(RETENTION_DAYS * 24 * 60);
+        let offline: Vec<(u64, u64)> = writer
+            .gaps
+            .iter()
+            .filter(|(partition, _, _, reason)| {
+                *partition == Partition::Daemon && *reason == "offline"
+            })
+            .map(|(_, from, to, _)| (*from, *to))
+            .collect();
+        assert_eq!(offline, vec![(floor, recovered_now)]);
     }
 
     #[test]
@@ -5992,7 +7435,7 @@ mod properties {
         let hour = now_minute() / 60;
         let seg = root.join("daemon").join(segment_name(hour));
         // Seed a torn tail so append repairs and records a truncated gap.
-        fs::write(&seg, format!("m {} {{\"v\":1", now_minute())).unwrap();
+        write_private_file(&seg, format!("m {} {{\"v\":1", now_minute()).as_bytes());
         writer.write_record(heartbeat_record(now_minute(), 1));
         assert!(
             writer
@@ -6006,8 +7449,9 @@ mod properties {
         // and records loss without blocking.
         let locked_dir = root.join("w-locked");
         fs::create_dir_all(&locked_dir).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let big_file = locked_dir.join(segment_name(hour));
-        let f = fs::File::create(&big_file).unwrap();
+        let f = create_private_file(&big_file);
         f.set_len(RETENTION_BYTES).unwrap();
         drop(f);
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
@@ -6021,6 +7465,116 @@ mod properties {
             lost_after > before_lost && degraded,
             "unfreeable cap pressure must degrade and record loss without blocking (lost={lost_after}, degraded={degraded})"
         );
+    }
+
+    #[test]
+    fn delayed_cache_insertion_keeps_hour_order_and_same_hour_insertion_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("telemetry");
+        let uid = uid_of(dir.path());
+        let mut writer = test_writer(root, uid);
+        let now_min = 60_000;
+        writer.cache_complete_from = Some(now_min - 60);
+        writer.last_wall_minute = Some(now_min);
+        let entry = |minute: u64, rule: &str, rev: u64| FindingEntry {
+            at: minute * 60,
+            finding: Finding {
+                detector: "d".into(),
+                rule: rule.into(),
+                severity: "info",
+                source: None,
+                agent: None,
+                controller: None,
+                evidence: BTreeMap::new(),
+                worker_ref: None,
+            },
+            rev: Some(rev),
+        };
+        writer.record_finding_cached(&Partition::Daemon, entry(60_010, "later-first", 1), now_min);
+        writer.record_finding_cached(
+            &Partition::Daemon,
+            entry(60_000, "later-second", 2),
+            now_min,
+        );
+        writer.record_finding_cached(
+            &Partition::Daemon,
+            entry(now_min - 50, "earlier-first", 3),
+            now_min,
+        );
+        writer.record_finding_cached(
+            &Partition::Daemon,
+            entry(now_min - 60, "earlier-second", 4),
+            now_min,
+        );
+        let daemon = writer
+            .recent_findings
+            .iter()
+            .find(|(partition, _)| *partition == Partition::Daemon)
+            .map(|(_, entries)| entries.clone())
+            .expect("daemon findings cached");
+        let rules: Vec<&str> = daemon
+            .iter()
+            .map(|entry| entry.finding.rule.as_str())
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "earlier-first",
+                "earlier-second",
+                "later-first",
+                "later-second"
+            ]
+        );
+        assert_eq!(writer.recent_findings_count, 4);
+    }
+
+    #[test]
+    fn register_reports_full_queue_in_health_without_degrading_unavailable() {
+        let build =
+            |commands: SyncSender<Command>, available: bool, health: Arc<Mutex<Health>>| History {
+                commands,
+                available: Arc::new(AtomicBool::new(available)),
+                health,
+                workspaces: Arc::new(Mutex::new(BTreeMap::new())),
+                cursors: Arc::new(Mutex::new(Cursors::new("test-instance".into()))),
+                instance: "test-instance".into(),
+            };
+
+        let (commands, incoming) = sync_channel(1);
+        commands.try_send(Command::Prune).expect("fill the queue");
+        let health = Arc::new(Mutex::new(Health {
+            state: "ok",
+            retained_bytes: 0,
+            last_error: None,
+        }));
+        let history = build(commands, true, Arc::clone(&health));
+        history.register("secret-key", Path::new("/private/work"), "secret-label");
+        {
+            let snapshot = health.lock().expect("history health");
+            assert_eq!(snapshot.state, "degraded");
+            assert_eq!(
+                snapshot.last_error.as_deref(),
+                Some("history workspace registration was not queued")
+            );
+        }
+        drop(incoming);
+
+        let (commands, incoming) = sync_channel(1);
+        commands.try_send(Command::Prune).expect("fill the queue");
+        let health = Arc::new(Mutex::new(Health {
+            state: "unavailable",
+            retained_bytes: 0,
+            last_error: Some("history storage is disabled".into()),
+        }));
+        let history = build(commands, false, Arc::clone(&health));
+        history.register("secret-key", Path::new("/private/work"), "secret-label");
+        let snapshot = health.lock().expect("history health");
+        assert_eq!(snapshot.state, "unavailable");
+        assert_eq!(
+            snapshot.last_error.as_deref(),
+            Some("history storage is disabled")
+        );
+        drop(incoming);
     }
 
     #[ignore]
@@ -6050,7 +7604,7 @@ mod properties {
                 let min = h * 60 + m;
                 d_buf.push_str(&format!("m {min} {{\"v\":1,\"overflow\":false}}\n"));
             }
-            fs::write(daemon_dir.join(segment_name(h)), d_buf).unwrap();
+            write_private_file(&daemon_dir.join(segment_name(h)), d_buf.as_bytes());
             for ws in &ws_dirs {
                 let mut w_buf = String::with_capacity(2048);
                 for m in (0..60u64).step_by(10) {
@@ -6059,7 +7613,7 @@ mod properties {
                         "m {min} {{\"v\":1,\"source\":\"peer\",\"agent\":\"coder\",\"overflow\":false,\"turns\":1}}\n"
                     ));
                 }
-                fs::write(ws.join(segment_name(h)), w_buf).unwrap();
+                write_private_file(&ws.join(segment_name(h)), w_buf.as_bytes());
             }
         }
         let mut writer = test_writer(root.clone(), uid);
@@ -6071,8 +7625,7 @@ mod properties {
                 None,
                 None,
                 None,
-                Some(now_min - 60),
-                Some(now_min),
+                (Some(now_min - 60), Some(now_min)),
                 Some(60),
             )
             .expect("60m query");

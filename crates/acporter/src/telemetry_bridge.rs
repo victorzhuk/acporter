@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::analyst::{
     EVENT_LOOKBACK_MS, EVENT_MAX_LIMIT, code_line, events_window_error, read_code,
 };
-use crate::client::{CallError, Client};
+use crate::client::{CallError, Client, ConnectError};
 use crate::endpoint;
 use crate::help;
 use crate::ipc::{self, Request};
@@ -37,10 +37,11 @@ const IDENTITY: Identity = Identity {
 const TIMEOUT_MESSAGE: &str = "the daemon did not answer in time";
 const UNAVAILABLE_MESSAGE: &str = "the daemon socket is unreachable";
 
-/// The largest encoded id a reply echoes, inside the fixed IPC page
-/// reserve: the bounded static error still fits one frame with such an
-/// id attached, whatever the daemon returned.
-const ID_LIMIT: usize = ipc::PAGE_RESERVE;
+/// The largest encoded id a reply echoes, capped at 512 bytes
+/// independently of the IPC page reserve: the bounded static error
+/// still fits one frame with such an id attached, whatever the daemon
+/// returned.
+const ID_LIMIT: usize = 512;
 
 /// The type of one tool argument.
 enum Kind {
@@ -161,10 +162,7 @@ fn arguments_error(tool: &Tool, arguments: &Map<String, Value>) -> Option<String
         return Some(format!("{}: `worker` requires `instance`", tool.name));
     }
     for (field, kind) in tool.fields {
-        if matches!(kind, Kind::Str)
-            && *field != "cwd"
-            && arguments.get(*field).and_then(Value::as_str) == Some("")
-        {
+        if matches!(kind, Kind::Str) && arguments.get(*field).and_then(Value::as_str) == Some("") {
             return Some(format!("{}: `{field}` must not be empty", tool.name));
         }
     }
@@ -177,6 +175,15 @@ fn arguments_error(tool: &Tool, arguments: &Map<String, Value>) -> Option<String
             "{}: `cursor` excludes `from`, `to` and `limit`",
             tool.name
         ));
+    }
+    if tool.name == "acp_history"
+        && let (Some(from), Some(to)) = (
+            arguments.get("from").and_then(Value::as_u64),
+            arguments.get("to").and_then(Value::as_u64),
+        )
+        && from > to
+    {
+        return Some(format!("{}: `from` must not exceed `to`", tool.name));
     }
     if tool.name == "acp_events" {
         if arguments.get("worker").and_then(Value::as_u64) == Some(0) {
@@ -198,7 +205,7 @@ fn arguments_error(tool: &Tool, arguments: &Map<String, Value>) -> Option<String
             )
         {
             return Some(format!(
-                "{}: the window must be a positive span of at most 24 hours",
+                "{}: the window must be a non-negative span of at most 24 hours",
                 tool.name
             ));
         }
@@ -323,33 +330,35 @@ fn serve(server: &mut Server) -> ! {
                     process::exit(1);
                 }
             }
-            Inbound::Text(text) => handle_text(server, &text),
+            Inbound::Text(text) => {
+                if !handle_text(server, &text) {
+                    process::exit(1);
+                }
+            }
         }
     }
 }
 
-fn handle_text(server: &mut Server, text: &str) {
+fn handle_text(server: &mut Server, text: &str) -> bool {
     let Ok(message) = serde_json::from_str::<Value>(text) else {
         let error = McpError {
             code: -32700,
             message: "Parse error".to_owned(),
             data: None,
         };
-        emit(server, &error.reply(&Value::Null));
-        return;
+        return emit(server, &error.reply(&Value::Null));
     };
     match mcp::classify(&message) {
         Parsed::Invalid { id } => {
             if oversized(&id) {
-                emit(server, &oversized_id().reply(&Value::Null));
-                return;
+                return emit(server, &oversized_id().reply(&Value::Null));
             }
             let error = McpError {
                 code: -32600,
                 message: "Invalid Request".to_owned(),
                 data: None,
             };
-            emit(server, &error.reply(&id));
+            emit(server, &error.reply(&id))
         }
         Parsed::Request { id, method, params } => route_request(server, &id, &method, &params),
         Parsed::Notification { method, .. } => {
@@ -358,15 +367,15 @@ fn handle_text(server: &mut Server, text: &str) {
             {
                 server.legacy.state = LegacyState::Ready;
             }
+            true
         }
-        Parsed::Response { .. } => {}
+        Parsed::Response { .. } => true,
     }
 }
 
-fn route_request(server: &mut Server, id: &Value, method: &str, params: &Value) {
+fn route_request(server: &mut Server, id: &Value, method: &str, params: &Value) -> bool {
     if oversized(id) {
-        emit(server, &oversized_id().reply(&Value::Null));
-        return;
+        return emit(server, &oversized_id().reply(&Value::Null));
     }
     let outcome = if mcp::is_modern(params) {
         if let Err(error) = mcp::modern_guard(params) {
@@ -381,9 +390,7 @@ fn route_request(server: &mut Server, id: &Value, method: &str, params: &Value) 
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(error) => error.reply(id),
     };
-    if !emit_bounded(server, &message, id) {
-        process::exit(1);
-    }
+    emit_bounded(server, &message, id)
 }
 
 /// Emits one reply within the client's framing bound. A complete reply
@@ -393,19 +400,19 @@ fn route_request(server: &mut Server, id: &Value, method: &str, params: &Value) 
 /// carry reports failure and the process ends.
 fn emit_bounded(server: &mut Server, message: &Value, id: &Value) -> bool {
     let line = message.to_string();
-    if line.len() + 1 <= ipc::MAX_FRAME {
-        return emit(server, &message);
+    if line.len() < ipc::MAX_FRAME {
+        return write_line(server, line);
     }
     let error = McpError {
         code: -32603,
         message: "the reply exceeds the message size limit".to_owned(),
         data: None,
     };
-    let reply = error.reply(id);
-    if reply.to_string().len() + 1 > ipc::MAX_FRAME {
+    let line = error.reply(id).to_string();
+    if line.len() >= ipc::MAX_FRAME {
         return false;
     }
-    emit(server, &reply)
+    write_line(server, line)
 }
 
 /// Whether a reply can still carry this id: its encoded form stays
@@ -509,7 +516,13 @@ fn call(server: &mut Server, params: &Value) -> Result<Value, McpError> {
             server.client = None;
             match Client::connect(&server.socket, remaining) {
                 Ok(client) => server.client = Some(client),
-                Err(_) => return Err(daemon_failure("daemon_unavailable", UNAVAILABLE_MESSAGE)),
+                Err(ConnectError::Refused { code, .. }) => {
+                    let code = read_code(&code);
+                    return Err(daemon_failure(code, daemon_message(code)));
+                }
+                Err(ConnectError::Closed) | Err(ConnectError::Io(_)) => {
+                    return Err(daemon_failure("daemon_unavailable", UNAVAILABLE_MESSAGE));
+                }
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -557,7 +570,10 @@ fn daemon_failure(code: &str, message: &str) -> McpError {
 }
 
 fn emit(server: &mut Server, message: &Value) -> bool {
-    let mut line = message.to_string();
+    write_line(server, message.to_string())
+}
+
+fn write_line(server: &mut Server, mut line: String) -> bool {
     line.push('\n');
     server
         .out
@@ -654,8 +670,29 @@ mod tests {
         );
         assert_eq!(
             call_error("acp_telemetry", json!({"cwd": ""})),
+            Some("acp_telemetry: `cwd` must not be empty".to_owned())
+        );
+        assert_eq!(
+            call_error("acp_history", json!({"cwd": ""})),
+            Some("acp_history: `cwd` must not be empty".to_owned())
+        );
+        assert_eq!(
+            call_error("acp_events", json!({"cwd": ""})),
+            Some("acp_events: `cwd` must not be empty".to_owned())
+        );
+        assert_eq!(
+            call_error("acp_telemetry", json!({})),
             None,
-            "cwd stays a path; the daemon names it an unknown workspace"
+            "an omitted cwd stays the global scope"
+        );
+        assert_eq!(
+            call_error("acp_history", json!({"from": 2000, "to": 1000})),
+            Some("acp_history: `from` must not exceed `to`".to_owned())
+        );
+        assert_eq!(
+            call_error("acp_history", json!({"from": 1000, "to": 1000})),
+            None,
+            "equal history bounds stay an empty window"
         );
         assert_eq!(
             call_error("acp_history", json!({"cursor": "t", "from": 1})),
@@ -671,7 +708,12 @@ mod tests {
     fn event_windows_limits_and_workers_follow_the_daemon_contract() {
         let now = now_ms() + 60_000;
         let old = now - 25 * 3600 * 1000;
-        let window = "acp_events: the window must be a positive span of at most 24 hours";
+        let window = "acp_events: the window must be a non-negative span of at most 24 hours";
+        assert_eq!(
+            call_error("acp_events", json!({"from": 1000, "to": 1000})),
+            None,
+            "equal event bounds stay an empty window"
+        );
         assert_eq!(
             call_error("acp_events", json!({"from": old})),
             Some(window.to_owned()),
@@ -808,6 +850,10 @@ mod tests {
             daemon_message("invalid_workspace"),
             "the workspace is not served by this daemon"
         );
+        assert_eq!(
+            daemon_message("unknown_workspace"),
+            "the workspace key is unknown to this daemon"
+        );
         assert_eq!(daemon_message("mystery"), "the daemon refused the request");
         assert_eq!(
             daemon_message("daemon_error"),
@@ -830,5 +876,28 @@ mod tests {
             "an encoded id at the reserve still echoes"
         );
         assert!(!oversized(&json!(7)), "a numeric id always echoes");
+    }
+
+    #[test]
+    fn a_maximal_modern_reply_fits_one_frame() {
+        let id = json!("x".repeat(ID_LIMIT - 2));
+        let encoded_id = id.to_string();
+        assert_eq!(encoded_id.len(), ID_LIMIT);
+        assert!(!oversized(&id));
+        let payload = json!("x".repeat(ipc::page_budget() - 5));
+        let compact = payload.to_string();
+        assert_eq!(ipc::page_bytes(&compact), ipc::page_budget());
+        let result = mcp::envelope(&IDENTITY, true, &payload, false);
+        let message = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let frame = message.to_string().len() + 1;
+        let escaped = serde_json::to_string(&compact).unwrap().len() - 2;
+        let fixed = frame - encoded_id.len() - compact.len() - escaped;
+        assert_eq!(fixed, 224 + ipc::BUILD.len());
+        assert_eq!(ipc::PAGE_RESERVE, ID_LIMIT + fixed);
+        assert!(
+            frame <= ipc::MAX_FRAME,
+            "{frame} exceeds {}",
+            ipc::MAX_FRAME
+        );
     }
 }

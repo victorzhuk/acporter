@@ -2402,6 +2402,7 @@ impl Supervisor {
                 self.core.observer.fact(Fact::Fallback {
                     workspace: workspace.clone(),
                     agent: agent_name,
+                    controller: controller.map(str::to_owned),
                     from_source: pending.from_source,
                     to_source: candidate.source.clone(),
                     reason: pending.reason,
@@ -4916,7 +4917,7 @@ set = [{{ id = "mode", name = "Read-only" }}]
                 &workspace,
                 "prompt",
                 &|| false,
-                None,
+                Some("zcode"),
             )
             .unwrap_err();
         assert!(
@@ -4930,12 +4931,14 @@ set = [{{ id = "mode", name = "Read-only" }}]
                 Fact::Fallback {
                     workspace,
                     agent,
+                    controller,
                     from_source,
                     to_source,
                     reason,
                 } => Some((
                     workspace.clone(),
                     agent.clone(),
+                    controller.clone(),
                     from_source.clone(),
                     to_source.clone(),
                     reason.clone(),
@@ -4948,6 +4951,7 @@ set = [{{ id = "mode", name = "Read-only" }}]
             vec![(
                 workspace,
                 "flaky".to_string(),
+                Some("zcode".to_string()),
                 "peer".to_string(),
                 "peer3".to_string(),
                 "start_failed".to_string()

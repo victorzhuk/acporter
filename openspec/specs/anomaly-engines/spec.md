@@ -51,12 +51,27 @@ The daemon SHALL flag five consecutive distinct same-kind failed ACP tool calls 
 
 ### Requirement: Pluggable advisory engines
 
-The daemon SHALL run explicitly configured local detector executables using a versioned, bounded JSON-lines protocol. Each engine SHALL receive only sanitized observations and may return scoped findings with a rule, severity and numeric evidence.
+The daemon SHALL run configured local detector executables using a versioned, bounded JSON-lines protocol with sanitized observations. `poll_writable` SHALL retry `EINTR` and fail on real poll errors. Finding accounting SHALL advance only after `try_send` succeeds. Restart SHALL reset `last_sent` to zero, and teardown SHALL account undrained queued frames and join owned threads cleanly.
 
 #### Scenario: Operator engine
 
 - **WHEN** a configured executable negotiates the protocol and returns a finding for an observed scope
 - **THEN** the daemon validates and retains it with engine attribution and exposes it through scoped history
+
+#### Scenario: SIGHUP does not kill engine stdin writer
+
+- **WHEN** `SIGHUP` interrupts `poll_writable` in `engine.rs`
+- **THEN** `poll_writable` returns `None` to retry instead of `Some(false)`, keeping the engine pipe alive
+
+#### Scenario: Throttled finding not double-counted or burned
+
+- **WHEN** the collector finding queue is full when an engine emits a valid finding
+- **THEN** `state.findings`, `cited`, and `finding_times` stay unchanged and only `throttled` increments
+
+#### Scenario: Restart resets last_sent and crash accounts queued frames
+
+- **WHEN** an engine crashes with undrained frames in `FrameQueue` and restarts
+- **THEN** undrained frames move to dropped/pending loss and the restarted engine's first gap reports `afterSeq: 0`
 
 #### Scenario: Invalid output
 

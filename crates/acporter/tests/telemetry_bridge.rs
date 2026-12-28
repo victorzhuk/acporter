@@ -143,8 +143,20 @@ fn serve(
             break;
         };
         if frame.get("op").and_then(Value::as_str) == Some("hello") {
-            writeln!(writer, r#"{{"ok":{{"revision":1,"build":"fixture"}}}}"#)
-                .expect("the hello reply is written");
+            let id = frame.get("id").cloned().unwrap_or(json!(0));
+            let scripted = queue
+                .lock()
+                .unwrap()
+                .get_mut("hello")
+                .and_then(VecDeque::pop_front);
+            let reply = match scripted {
+                Some(Scripted::Error(code, message)) => {
+                    json!({"id": id, "error": {"code": code, "message": message}})
+                }
+                Some(Scripted::Ok(value)) => json!({"id": id, "ok": value}),
+                None => json!({"ok": {"revision": 1, "build": "fixture"}}),
+            };
+            writeln!(writer, "{reply}").expect("the hello reply is written");
             writer.flush().expect("the hello reply is flushed");
         } else {
             requests.lock().unwrap().push(frame.clone());
@@ -515,6 +527,10 @@ fn malformed_calls_are_refused_before_any_contact() {
     let cases = [
         json!({"name": "acp_telemetry", "arguments": {"bogus": 1}}),
         json!({"name": "acp_telemetry", "arguments": {"cwd": 5}}),
+        json!({"name": "acp_telemetry", "arguments": {"cwd": ""}}),
+        json!({"name": "acp_history", "arguments": {"cwd": ""}}),
+        json!({"name": "acp_events", "arguments": {"cwd": ""}}),
+        json!({"name": "acp_history", "arguments": {"from": 2000, "to": 1000}}),
         json!({"name": "acp_history", "arguments": {"from": "5"}}),
         json!({"name": "acp_events", "arguments": {"worker": 2}}),
         json!({"name": "acp_events", "arguments": {"worker": 0, "instance": "i"}}),
@@ -645,6 +661,131 @@ fn tool_calls_map_to_one_scoped_daemon_frame() {
     );
     assert_eq!(requests[4]["to"], json!(5_000_000_000u64));
     assert_eq!(fake.connections(), 1, "one persistent connection reused");
+    drop(bridge);
+    drop(fake);
+}
+
+#[test]
+fn equal_history_bounds_and_omitted_cwd_reach_the_daemon() {
+    let history_ok = json!({"rows": [], "findings": []});
+    let snapshot_ok = json!({"scope": {"workspace": null, "label": "*"}});
+    let fake = fake_daemon(vec![
+        ("analyst-history", Scripted::Ok(history_ok.clone())),
+        ("analyst-snapshot", Scripted::Ok(snapshot_ok.clone())),
+    ]);
+    let mut bridge = start_bridge(fake._dir.path());
+
+    let history = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_history", "arguments": {"from": 5, "to": 5}}),
+    );
+    assert_eq!(history["result"]["structuredContent"], history_ok);
+    let snapshot = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
+    assert_eq!(snapshot["result"]["structuredContent"], snapshot_ok);
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "one daemon frame per tool call");
+    assert_eq!(requests[0]["op"], json!("analyst-history"));
+    assert_eq!(requests[0]["from"], json!(5));
+    assert_eq!(requests[0]["to"], json!(5));
+    assert!(
+        requests[0].get("cwd").is_none(),
+        "an omitted cwd stays the global scope"
+    );
+    assert_eq!(requests[1]["op"], json!("analyst-snapshot"));
+    assert!(
+        requests[1].get("cwd").is_none(),
+        "an omitted cwd stays the global scope"
+    );
+    assert_eq!(fake.connections(), 1);
+    drop(bridge);
+    drop(fake);
+}
+
+#[test]
+fn unknown_workspace_refusal_uses_the_static_sentence_without_detail() {
+    let fake = fake_daemon(vec![(
+        "analyst-history",
+        Scripted::Error("unknown_workspace", "MARK_WORKSPACE_DETAIL"),
+    )]);
+    let mut bridge = start_bridge(fake._dir.path());
+    let failed = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_history", "arguments": {"cwd": "/w"}}),
+    );
+    assert_eq!(failed["error"]["code"], json!(100));
+    assert_eq!(
+        failed["error"]["data"],
+        json!({"code": "unknown_workspace"})
+    );
+    assert_eq!(
+        failed["error"]["message"],
+        json!("acporter-telemetry: unknown_workspace: the workspace key is unknown to this daemon")
+    );
+    assert!(
+        !failed.to_string().contains("MARK"),
+        "daemon detail never reaches the client"
+    );
+    assert_eq!(fake.request_count(), 1);
+    drop(bridge);
+    drop(fake);
+}
+
+#[test]
+fn handshake_refusals_map_through_the_shared_read_code() {
+    let fake = fake_daemon(vec![
+        (
+            "hello",
+            Scripted::Error("unknown_workspace", "MARK_HELLO_DETAIL"),
+        ),
+        (
+            "hello",
+            Scripted::Error("MARK_HELLO_CODE", "MARK_HELLO_WORDS"),
+        ),
+    ]);
+    let mut bridge = start_bridge(fake._dir.path());
+
+    let allowed = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
+    assert_eq!(allowed["error"]["code"], json!(100));
+    assert_eq!(
+        allowed["error"]["data"],
+        json!({"code": "unknown_workspace"})
+    );
+    assert_eq!(
+        allowed["error"]["message"],
+        json!("acporter-telemetry: unknown_workspace: the workspace key is unknown to this daemon")
+    );
+    assert!(
+        !allowed.to_string().contains("MARK"),
+        "handshake detail never reaches the client"
+    );
+
+    let unknown = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
+    assert_eq!(unknown["error"]["code"], json!(100));
+    assert_eq!(unknown["error"]["data"], json!({"code": "daemon_error"}));
+    assert_eq!(
+        unknown["error"]["message"],
+        json!("acporter-telemetry: daemon_error: the daemon refused the request")
+    );
+    assert!(
+        !unknown.to_string().contains("MARK"),
+        "unknown handshake detail never reaches the client"
+    );
+    assert_eq!(
+        fake.request_count(),
+        0,
+        "a handshake refusal never sends a call frame"
+    );
+    assert_eq!(fake.connections(), 2, "each refusal is one handshake");
     drop(bridge);
     drop(fake);
 }
@@ -931,7 +1072,7 @@ fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
         compact.len()
     );
     assert!(
-        measured1 + 1 <= MAX_FRAME,
+        measured1 < MAX_FRAME,
         "the complete encoded MCP line fits the framing bound: {measured1} bytes"
     );
 
@@ -946,10 +1087,7 @@ fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
     }));
     let structured2 = second["result"]["structuredContent"].clone();
     assert_eq!(structured2["cursor"], Value::Null, "the chain ends");
-    assert!(
-        measured2 + 1 <= MAX_FRAME,
-        "page two fits: {measured2} bytes"
-    );
+    assert!(measured2 < MAX_FRAME, "page two fits: {measured2} bytes");
 
     // The continuation repeats only the cursor: the frozen window and the
     // limit travel in the token, not in the request.
@@ -965,7 +1103,11 @@ fn acp_events_pages_chain_the_cursor_within_the_framing_bound() {
         "the continuation carries no window: {:?}",
         requests[1]
     );
-    assert_eq!(fake.connections(), 1, "one persistent connection reused across pages");
+    assert_eq!(
+        fake.connections(),
+        1,
+        "one persistent connection reused across pages"
+    );
 
     // Both pages traverse without duplication.
     let mut seqs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -1137,10 +1279,16 @@ fn reconnects_once_on_cursor_free_disconnect_and_never_replays_cursor() {
     });
 
     let mut bridge = start_bridge(dir.path());
-    let ok1 = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    let ok1 = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
     assert_eq!(ok1["result"]["structuredContent"], json!({"scope": {}}));
 
-    let ok2 = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    let ok2 = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
     assert_eq!(ok2["result"]["structuredContent"], json!({"scope": {}}));
 
     let fault = bridge.modern(
@@ -1158,7 +1306,10 @@ fn reconnects_once_on_cursor_free_disconnect_and_never_replays_cursor() {
         json!("daemon_unavailable")
     );
 
-    let ok3 = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    let ok3 = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
     assert_eq!(ok3["result"]["structuredContent"], json!({"scope": {}}));
 
     drop(bridge);
@@ -1195,7 +1346,10 @@ fn second_consecutive_disconnect_fails_without_third_attempt() {
     });
 
     let mut bridge = start_bridge(dir.path());
-    let failed = bridge.modern("tools/call", &json!({"name": "acp_telemetry", "arguments": {}}));
+    let failed = bridge.modern(
+        "tools/call",
+        &json!({"name": "acp_telemetry", "arguments": {}}),
+    );
     assert_eq!(failed["error"]["data"]["code"], json!("daemon_unavailable"));
 
     drop(bridge);

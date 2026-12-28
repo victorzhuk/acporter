@@ -84,7 +84,6 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
         known_sources.clone(),
         session::supervisor::IdentityApproval::from_registry(&registry),
         limits.clone(),
-        controllers.clone(),
     );
     let peer_messaging = registry.backends().omp_mesh.enabled;
     let search_path = std::env::var_os("PATH").ok_or_else(|| (1, "PATH is not set".to_string()))?;
@@ -587,7 +586,7 @@ impl Shared {
                 return Err("the daemon is stopping".to_owned());
             }
             self.collector
-                .reload(known_sources, approval, limits.clone(), controllers);
+                .reload(known_sources, approval, limits.clone());
             let retired = self.backends.reload(registry, limits);
             *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
             retired

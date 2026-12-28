@@ -21,11 +21,10 @@ pub const REVISION: u64 = 1;
 /// The daemon build identity reported in the hello reply.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
-/// Reserve for the fixed members around one history or events page: the
-/// `{"id":N,"ok":…}` daemon reply wrapper, the JSON-RPC members and
-/// result envelope of the modern telemetry bridge, and a normal numeric
-/// JSON-RPC id.
-pub const PAGE_RESERVE: usize = 512;
+/// Reserve for the fixed members around one page: 223 bytes of JSON-RPC
+/// reply wrapper and modern telemetry envelope, the build version, a
+/// maximum 512-byte encoded JSON-RPC id, and the trailing newline.
+pub const PAGE_RESERVE: usize = 224 + BUILD.len() + 512;
 
 /// The page cost of one serialized fragment: its compact JSON bytes
 /// plus one byte per quote or backslash for the escaped MCP text copy

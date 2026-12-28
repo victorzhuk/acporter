@@ -190,8 +190,17 @@ impl Reader {
     fn new() -> Self {
         // The daemon owns the pipe; nothing else reads fd 0, so flipping the
         // whole descriptor to non-blocking cannot disturb a sibling.
+        // SAFETY: `0` is the engine stdin pipe owned by the daemon; the call
+        // reads only its status flags.
         let flags = unsafe { libc::fcntl(0, libc::F_GETFL) };
-        unsafe { libc::fcntl(0, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        if flags < 0 {
+            exit(1);
+        }
+        // SAFETY: `0` is the engine stdin pipe owned by the daemon; the call
+        // only adds `O_NONBLOCK` to its status flags.
+        if unsafe { libc::fcntl(0, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            exit(1);
+        }
         Self {
             pending: Vec::new(),
         }

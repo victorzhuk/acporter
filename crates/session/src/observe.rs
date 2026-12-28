@@ -224,6 +224,7 @@ pub enum Fact {
     Fallback {
         workspace: PathBuf,
         agent: String,
+        controller: Option<String>,
         from_source: String,
         to_source: String,
         reason: String,

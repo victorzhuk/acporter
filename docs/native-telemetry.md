@@ -44,6 +44,8 @@ An operator `history` finding can include `workerRef: {"instance": "...", "id": 
 
 The event journal is separate from minute history, under the `journal` subdirectory. It retains up to three days and 64 MiB. A snapshot reports journal health, retained bytes, the oldest retained time, drops and gaps. A gap can have an unknown loss count. Queue pressure, write errors or a truncated tail can leave event coverage incomplete. Event pages report gaps even when filters hide the gap rows.
 
+A source fallback records `kind: "fallback"`. `fromSource` names the source the daemon left, and `toSource` names the replacement. `controller` names the controller when available, and `outcome` records the reason, such as `start_failed`. Only safe, registered source labels and safe controller labels appear. Missing or disallowed labels are `null`.
+
 ## Optional export
 
 Export defaults to `noop` and opens no collector connection. Local collection and history remain active. To enable export, add this table to the daemon's `config.toml`:
@@ -55,9 +57,11 @@ endpoint = "http://127.0.0.1:4318/v1/metrics"
 interval_secs = 60
 ```
 
-The endpoint must be HTTP with a loopback IP literal and explicit port. IPv6 loopback is `[::1]`. The interval accepts 1 through 3600 seconds, default 60. The daemon sends cumulative counters and histograms and current gauges in OTLP/HTTP protobuf. Vector 0.57.0 accepts protobuf on this endpoint, not OTLP/JSON, and requires unpacked histogram bucket counts and explicit bounds. The collector owns onward transport.
+The endpoint must be HTTP with a loopback IP literal and an explicit, nonzero port. IPv6 loopback is `[::1]`. The interval accepts 1 through 3600 seconds, default 60. The daemon sends cumulative counters and histograms and current gauges in OTLP/HTTP protobuf. Vector 0.57.0 accepts protobuf on this endpoint, not OTLP/JSON, and requires unpacked histogram bucket counts and explicit bounds. The collector owns onward transport.
 
 Export attributes are limited to enumerated link, direction, operation, outcome, and reason, plus configured registry source labels. The snapshot reports `mode`, `lastSuccess`, `attempted`, `succeeded`, `failed`, `rejected`, `partial`, and `lastError`. Requests and retries are bounded. Failed batches are not replayed from disk.
+
+The exporter accepts chunked HTTP responses up to 64 KiB of decoded body and 8 KiB of chunk framing, including trailers. It reads through the final chunk and trailers without waiting for the collector to close the connection. An oversized body fails the export. A malformed or truncated chunked body on HTTP 200 fails without retry.
 
 ## Turn telemetry
 

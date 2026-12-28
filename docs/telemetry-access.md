@@ -16,14 +16,16 @@ The first three commands default to the current directory. `--workspace` selects
 ```sh
 acporter telemetry
 acporter --json history --all --from 29000000 --limit 20
-acporter events --all --kind turn_ended
+acporter --json events --all --kind fallback
 ```
 
-History bounds are Unix **minutes**, with an exclusive `--to`. The end defaults to the current minute. The default page covers 60 minutes and the limit is clamped to 1 through 360. Source, agent and controller filters match exact, non-empty labels. Rows combine matching records for each minute. Overflow records do not match an exact filter. Findings with a conflicting label are omitted; findings without that label can still appear.
+History bounds are Unix **minutes**, with an exclusive `--to`. The end defaults to the current minute. If you supply both bounds, `--from` must not exceed `--to`. Equal bounds are valid. The default page covers 60 minutes and the limit is clamped to 1 through 360. Source, agent and controller filters match exact, non-empty labels. Rows combine matching records for each minute. Overflow records do not match an exact filter. Findings with a conflicting label are omitted; findings without that label can still appear.
 
 Event bounds are Unix **milliseconds**, in a half-open interval of at most 24 hours. `--to` defaults to now and `--from` to one hour before the end. Equal bounds produce an empty window. The default limit is 500 and the allowed range is 1 through 2000. Filters match exact, non-empty values. A positive `--worker` requires `--instance`, because worker numbers can repeat after restart.
 
 Each event carries its daemon instance and sequence. Text rows show the instance as `instance=<id>`.
+
+Filter with `--kind fallback` in the CLI or `kind: "fallback"` in `acp_events`. JSON rows report the source change in `fromSource` and `toSource`, the controller in `controller`, and the reason in `outcome`. For example, a startup failure can record `fromSource: "first"`, `toSource: "peer"`, `controller: "omp"` and `outcome: "start_failed"`. These fields contain labels and a fixed reason, not paths or error details.
 
 For the next history or events page, supply the returned `--cursor` and repeat the same scope and filters. Omit `--from`, `--to` and `--limit`. A byte cap can make a page shorter than the requested limit. Cursors are single-use and cannot cross operations, scopes, filters or daemon restarts. A foreign cursor returns `foreign_cursor`; a consumed, evicted or expired cursor returns `expired_cursor`. Retention can expire a continuation. Start a new query after expiry.
 
@@ -47,7 +49,7 @@ The registration launches `acporter telemetry-bridge` over stdio as `acporter-te
 | `acp_history` | `cwd`, `source`, `agent`, `controller`, `from`, `to`, `limit`, `cursor` |
 | `acp_events` | `cwd`, `from`, `to`, `source`, `agent`, `controller`, `instance`, `worker`, `kind`, `limit`, `cursor` |
 
-Omit `cwd` for all workspaces, unlike the CLI default. A scoped failure does not retry globally. Arguments `from`, `to`, `limit` and `worker` are non-negative integers. Other arguments are strings. Filters and cursors must be non-empty. The time units, limits, worker rule and paging rules above also apply to these tools. Unknown arguments and invalid types are rejected. Successful results carry the daemon reply in structured content and text.
+Omit `cwd` for all workspaces, unlike the CLI default. If supplied, `cwd` must be a non-empty string. A scoped failure does not retry globally. An `unknown_workspace` refusal uses a fixed message and omits daemon details. Arguments `from`, `to`, `limit` and `worker` are non-negative integers. Other arguments are strings. Filters and cursors must be non-empty. The time units, limits, worker rule and paging rules above also apply to these tools. `acp_history` rejects `from > to` before contacting the daemon and accepts equal bounds. Unknown arguments and invalid types are rejected. Successful results carry the daemon reply in structured content and text.
 
 ## Privacy and coverage
 

@@ -57,9 +57,9 @@ pub(crate) const SPAWN_BASE: &str = "Start a session in the current workspace an
 /// without a tracked continuation.
 const PENDING_CAP: usize = 256;
 
-/// The largest encoded JSON-RPC id accepted and echoed, inside the
-/// fixed IPC page reserve so a bounded error still fits one frame.
-const ID_LIMIT: usize = ipc::PAGE_RESERVE;
+/// The largest encoded JSON-RPC id accepted and echoed, capped at 512
+/// bytes independently of the IPC page reserve.
+const ID_LIMIT: usize = 512;
 
 /// Bound of consumed and expired request-state tombstones, evicting the
 /// oldest first.

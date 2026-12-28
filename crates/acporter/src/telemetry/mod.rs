@@ -10,8 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -146,6 +148,10 @@ pub(crate) enum Scope {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cancelled(stop: &Receiver<()>) -> bool {
+    !matches!(stop.try_recv(), Err(TryRecvError::Empty))
 }
 
 fn outcome_name(outcome: Outcome) -> &'static str {
@@ -336,6 +342,12 @@ type Detection = (
 /// calls lose their identity.
 const TURN_TOOL_KEYS: usize = 256;
 
+/// Minute accounting for one terminal tool call of an active turn.
+enum ToolCount {
+    Tracked(String),
+    Coverage,
+}
+
 /// The slot of a permission decision: allow, reject, expiry, cancel, other.
 fn permission_index(outcome: PermissionOutcome) -> usize {
     match outcome {
@@ -511,6 +523,100 @@ struct LossRange {
     to: u64,
     records: u64,
     gap_written: bool,
+    /// Collector report time; `None` attributes a storage write failure to
+    /// the start of its lost interval.
+    reported_at: Option<SystemTime>,
+}
+
+impl LossRange {
+    fn merge_report_time(
+        left: Option<SystemTime>,
+        right: Option<SystemTime>,
+    ) -> Option<SystemTime> {
+        match (left, right) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (Some(at), None) | (None, Some(at)) => Some(at),
+            (None, None) => None,
+        }
+    }
+
+    fn merge(ranges: &mut Vec<Self>, incoming: Self) {
+        let incoming_from = incoming.from;
+        let incoming_to = incoming.to;
+        let incoming_gap = incoming.gap_written;
+        let mut merged = incoming;
+        let mut matched: Option<(u64, u64, bool)> = None;
+        let mut matched_count = 0usize;
+        ranges.retain(|range| {
+            if range.partition != merged.partition
+                || merged.to < range.from
+                || merged.from > range.to
+            {
+                return true;
+            }
+            matched_count += 1;
+            matched = Some((range.from, range.to, range.gap_written));
+            merged.from = merged.from.min(range.from);
+            merged.to = merged.to.max(range.to);
+            merged.records += range.records;
+            merged.reported_at = Self::merge_report_time(merged.reported_at, range.reported_at);
+            false
+        });
+        merged.gap_written = match (matched_count, matched) {
+            (0, _) => incoming_gap,
+            (1, Some((from, to, gap_written))) => {
+                merged.from == from
+                    && merged.to == to
+                    && (gap_written
+                        || (incoming_from == merged.from
+                            && incoming_to == merged.to
+                            && incoming_gap))
+            }
+            _ => false,
+        };
+        ranges.push(merged);
+    }
+
+    fn bound(ranges: &mut Vec<Self>, partition: &history::Partition) {
+        let count = ranges
+            .iter()
+            .filter(|range| &range.partition == partition)
+            .count();
+        if count <= LOSS_RANGE_CAP {
+            return;
+        }
+        let mut merged: Option<Self> = None;
+        ranges.retain_mut(|range| {
+            if &range.partition != partition {
+                return true;
+            }
+            match &mut merged {
+                Some(merged) => {
+                    merged.from = merged.from.min(range.from);
+                    merged.to = merged.to.max(range.to);
+                    merged.records += range.records;
+                    merged.gap_written = false;
+                    merged.reported_at =
+                        Self::merge_report_time(merged.reported_at, range.reported_at);
+                    false
+                }
+                slot @ None => {
+                    *slot = Some(Self {
+                        partition: range.partition.clone(),
+                        from: range.from,
+                        to: range.to,
+                        records: range.records,
+                        gap_written: false,
+                        reported_at: range.reported_at,
+                    });
+                    false
+                }
+            }
+        });
+        if let Some(merged) = merged {
+            ranges.push(merged);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -537,6 +643,11 @@ struct Subscriber {
     lost: u64,
 }
 
+struct Exporter {
+    stop: Sender<()>,
+    handle: thread::JoinHandle<()>,
+}
+
 #[derive(Debug, Default)]
 struct ExportHealth {
     attempted: u64,
@@ -552,8 +663,6 @@ pub(crate) struct CollectorRuntime {
     known_sources: BTreeSet<String>,
     approval: IdentityApproval,
     limits: Limits,
-    #[allow(dead_code)]
-    controllers: Option<session::registry::ControllerConfig>,
 }
 
 struct WorkerAtomics {
@@ -596,6 +705,7 @@ pub(crate) struct Collector {
     started: SystemTime,
     settings: Telemetry,
     export: Mutex<ExportHealth>,
+    exporter: Mutex<Option<Exporter>>,
     engines: Arc<engine::Engines>,
     engine_findings: Mutex<Receiver<engine::EngineFinding>>,
     runtime: RwLock<Arc<CollectorRuntime>>,
@@ -611,11 +721,11 @@ pub(crate) fn export_endpoint(settings: &Telemetry) -> Result<Option<export::End
 }
 
 impl Collector {
-    /// Starts the collector. An `Otlp` export with an unusable endpoint is
-    /// a configuration error; `Noop` starts no exporter thread. The journal
-    /// lives beside the history under `<history dir>/journal`, or stays
-    /// unavailable without a state directory. `approval` rechecks every
-    /// published identity label.
+    /// Starts the collector. An `Otlp` export with an unusable endpoint or an
+    /// exporter thread that cannot spawn is a configuration error; `Noop`
+    /// starts no exporter thread. The journal lives beside the history under
+    /// `<history dir>/journal`, or stays unavailable without a state
+    /// directory. `approval` rechecks every published identity label.
     pub(crate) fn start(
         settings: Telemetry,
         limits: Limits,
@@ -626,6 +736,7 @@ impl Collector {
         approval: IdentityApproval,
     ) -> Result<Arc<Collector>, String> {
         let endpoint = export_endpoint(&settings)?;
+        let interval = Duration::from_secs(settings.interval_secs.max(1));
         let (findings, engine_findings) = sync_channel(engine::FINDING_QUEUE);
         let engines = engine::Engines::start(&settings.detectors, findings);
         let journal = journal::Journal::start(history.instance(), journal_dir, uid);
@@ -634,7 +745,6 @@ impl Collector {
             known_sources,
             approval,
             limits,
-            controllers: None,
         });
         let collector = Arc::new(Self {
             state: Mutex::new(State::default()),
@@ -650,15 +760,25 @@ impl Collector {
             started: SystemTime::now(),
             settings,
             export: Mutex::new(ExportHealth::default()),
+            exporter: Mutex::new(None),
             engines,
             engine_findings: Mutex::new(engine_findings),
             runtime: RwLock::new(runtime),
         });
         if let Some(endpoint) = endpoint {
-            let exporter = Arc::clone(&collector);
-            let _ = thread::Builder::new()
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let worker = Arc::downgrade(&collector);
+            let handle = match thread::Builder::new()
                 .name("telemetry-export".into())
-                .spawn(move || exporter.export_loop(endpoint));
+                .spawn(move || Self::export_loop(worker, endpoint, stopped, interval))
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    collector.stop();
+                    return Err(format!("cannot start the telemetry exporter: {error}"));
+                }
+            };
+            *lock(&collector.exporter) = Some(Exporter { stop, handle });
         }
         Ok(collector)
     }
@@ -674,14 +794,12 @@ impl Collector {
         mut known_sources: BTreeSet<String>,
         approval: IdentityApproval,
         limits: Limits,
-        controllers: Option<session::registry::ControllerConfig>,
     ) {
         known_sources.retain(|source| safe_source(source));
         let next = Arc::new(CollectorRuntime {
             known_sources,
             approval,
             limits,
-            controllers,
         });
         *self.runtime.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
@@ -889,61 +1007,19 @@ impl Collector {
             return;
         }
         if let Some((partition, minute)) = target {
-            let joined = state
-                .loss
-                .iter_mut()
-                .find(|loss| loss.partition == partition && loss.to >= minute)
-                .map(|loss| {
-                    loss.from = loss.from.min(minute);
-                    if loss.to <= minute {
-                        loss.gap_written = false;
-                        loss.to = minute + 1;
-                    }
-                    loss.records += 1;
-                });
-            if joined.is_none() {
-                state.loss.push(LossRange {
+            LossRange::merge(
+                &mut state.loss,
+                LossRange {
                     partition: partition.clone(),
                     from: minute,
                     to: minute + 1,
                     records: 1,
                     gap_written: false,
-                });
-                Self::bound_loss(&mut state.loss, &partition);
-            }
+                    reported_at: None,
+                },
+            );
+            LossRange::bound(&mut state.loss, &partition);
         }
-    }
-
-    /// Keeps one validated finding through the history; the caller holds
-    /// the state lock so the loss bookkeeping stays ordered.
-    fn retain_finding(
-        &self,
-        state: &mut State,
-        key: &Option<String>,
-        source: Option<String>,
-        agent: Option<String>,
-        controller: Option<String>,
-        detection: detect::Detection,
-        worker: WorkerId,
-    ) {
-        let record = history::Record::Finding {
-            at: SystemTime::now(),
-            partition: partition_of(key),
-            finding: history::Finding {
-                detector: detection.detector.to_owned(),
-                rule: detection.rule,
-                severity: detection.severity,
-                source,
-                agent,
-                controller,
-                evidence: detection.evidence,
-                worker_ref: Some(history::WorkerRef {
-                    instance: self.instance.clone(),
-                    id: worker,
-                }),
-            },
-        };
-        self.submit_record(state, record);
     }
 
     /// Stores the findings validated engines returned since the last drain.
@@ -980,84 +1056,25 @@ impl Collector {
             return;
         }
         let mut remaining = Vec::new();
-        for mut loss in std::mem::take(&mut state.loss) {
-            let gap_ok = loss.gap_written
-                || self.history.submit(history::Record::Gap {
-                    from: loss.from,
-                    to: loss.to,
-                    partition: loss.partition.clone(),
-                    reason: "storage",
-                });
-            loss.gap_written = gap_ok;
-            let mut evidence = BTreeMap::new();
-            evidence.insert("records".to_owned(), loss.records as i64);
-            evidence.insert("minutes".to_owned(), (loss.to - loss.from) as i64);
-            let finding = history::Finding {
-                detector: "collector".to_owned(),
-                rule: HISTORY_LOST_RULE.to_owned(),
-                severity: "warning",
-                source: None,
-                agent: None,
-                controller: None,
-                evidence,
-                worker_ref: None,
-            };
-            let finding_ok = self.history.submit(history::Record::Finding {
-                at: SystemTime::now(),
-                partition: loss.partition.clone(),
-                finding,
-            });
-            if !(gap_ok && finding_ok) {
+        for loss in std::mem::take(&mut state.loss) {
+            if let Err(loss) = self.history.submit_loss(loss) {
                 remaining.push(loss);
             }
         }
         state.loss = remaining;
     }
 
-    /// Keeps the pending loss of one partition bounded: once its ranges
-    /// exceed the cap they merge into one spanning range, so the gap that
-    /// finally gets written covers every lost minute.
-    fn bound_loss(ranges: &mut Vec<LossRange>, partition: &history::Partition) {
-        let count = ranges
-            .iter()
-            .filter(|range| &range.partition == partition)
-            .count();
-        if count <= LOSS_RANGE_CAP {
-            return;
-        }
-        let mut merged: Option<LossRange> = None;
-        ranges.retain_mut(|range| {
-            if &range.partition != partition {
-                return true;
-            }
-            match &mut merged {
-                Some(merged) => {
-                    merged.from = merged.from.min(range.from);
-                    merged.to = merged.to.max(range.to);
-                    merged.records += range.records;
-                    merged.gap_written = false;
-                    false
-                }
-                merged @ None => {
-                    *merged = Some(LossRange {
-                        partition: range.partition.clone(),
-                        from: range.from,
-                        to: range.to,
-                        records: range.records,
-                        gap_written: false,
-                    });
-                    false
-                }
-            }
-        });
-        if let Some(merged) = merged {
-            ranges.push(merged);
-        }
-    }
-
-    /// Drains the journal on the daemon's signal stop path: the queue and
-    /// the pending gap reach the segments before the process exits.
+    /// Stops the exporter and drains the journal on the daemon's signal stop
+    /// path: the queue and the pending gap reach the segments before the
+    /// process exits. An in-progress bounded export post finishes before the
+    /// worker is joined outside all collector and export health locks.
     pub(crate) fn stop(&self) {
+        let exporter = lock(&self.exporter).take();
+        if let Some(Exporter { stop, handle }) = exporter {
+            let _ = stop.send(());
+            drop(stop);
+            let _ = handle.join();
+        }
         self.journal.stop();
     }
 
@@ -1489,7 +1506,11 @@ impl Collector {
                 });
                 match subscriber.sender.try_send(gap) {
                     Ok(()) => subscriber.lost = 0,
-                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Full(_)) => {
+                        subscriber.lost += 1;
+                        dropped = true;
+                        return true;
+                    }
                     Err(TrySendError::Disconnected(_)) => return false,
                 }
             }
@@ -1707,27 +1728,52 @@ impl Collector {
     }
 
     /// The exporter thread: one batch per interval, up to three attempts on
-    /// the same body, bounded retry delays.
-    fn export_loop(self: Arc<Self>, endpoint: export::Endpoint) {
-        let interval = Duration::from_secs(self.settings.interval_secs.max(1));
+    /// the same body, bounded retry delays. It upgrades the weak collector
+    /// only to sample and record, never across a wait or a post, and every
+    /// wait observes cancellation.
+    fn export_loop(
+        collector: Weak<Self>,
+        endpoint: export::Endpoint,
+        stop: Receiver<()>,
+        interval: Duration,
+    ) {
         loop {
-            thread::sleep(interval);
-            let now = SystemTime::now();
-            let batch = self.export_batch(now);
-            let body = export::encode(&batch);
+            match stop.recv_timeout(interval) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let body = {
+                let Some(collector) = collector.upgrade() else {
+                    return;
+                };
+                let batch = collector.export_batch(SystemTime::now());
+                export::encode(&batch)
+            };
             let mut attempt = 0usize;
             loop {
+                if cancelled(&stop) {
+                    return;
+                }
                 let response = export::post(
                     &endpoint,
                     &body,
                     export::EXPORT_BUDGET,
                     export::CONNECT_BUDGET,
                 );
-                self.record_export(&response);
+                let Some(collector) = collector.upgrade() else {
+                    return;
+                };
+                collector.record_export(&response);
+                drop(collector);
+                if cancelled(&stop) {
+                    return;
+                }
                 match response {
                     export::Response::Retryable { .. } if attempt < export::RETRY_DELAYS.len() => {
-                        thread::sleep(export::RETRY_DELAYS[attempt]);
-                        attempt += 1;
+                        match stop.recv_timeout(export::RETRY_DELAYS[attempt]) {
+                            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                            Err(RecvTimeoutError::Timeout) => attempt += 1,
+                        }
                     }
                     _ => break,
                 }
@@ -2118,23 +2164,61 @@ fn mask_history_for_analyst(mut page: Value) -> Value {
         mask_key(workspace, "key");
     }
     for row in members_mut(object, "rows") {
-        mask_source(row);
+        mask_labels(row);
+        mask_counts(row, "outcomes", history::safe_outcome);
+        mask_counts(row, "tools", history::safe_tool);
     }
     for finding in members_mut(object, "findings") {
         mask_key(finding, "workspace");
-        mask_source(finding);
+        mask_labels(finding);
+        mask_evidence(finding);
         finding.remove("workerRef");
     }
     page
 }
 
-/// Nulls one path-shaped source label retained before the shared
-/// source-shape rule; safe labels and absent labels stay.
-fn mask_source(object: &mut Map<String, Value>) {
-    if let Some(value) = object.get_mut("source")
-        && value.as_str().is_some_and(|source| !safe_source(source))
+/// Nulls retained labels whose shape the analyst projection cannot publish.
+/// Safe and absent labels stay.
+fn mask_labels(object: &mut Map<String, Value>) {
+    mask_label(object, "source", safe_source);
+    mask_label(object, "agent", journal::safe_agent);
+    mask_label(object, "controller", journal::safe_controller);
+    mask_label(object, "detector", history::safe_detector);
+    mask_label(object, "rule", history::safe_rule);
+}
+
+fn mask_label(object: &mut Map<String, Value>, member: &str, safe: impl Fn(&str) -> bool) {
+    if let Some(value) = object.get_mut(member)
+        && !value.as_str().is_some_and(safe)
     {
         *value = Value::Null;
+    }
+}
+
+/// Keeps only allowlisted keys with unsigned counts in a row map.
+fn mask_counts(object: &mut Map<String, Value>, member: &str, safe: impl Fn(&str) -> bool) {
+    mask_map(object, member, safe, |value| value.as_u64().is_some());
+}
+
+/// Keeps only allowlisted keys with signed counts in a finding evidence map.
+fn mask_evidence(object: &mut Map<String, Value>) {
+    mask_map(object, "evidence", history::safe_evidence_key, |value| {
+        value.as_i64().is_some()
+    });
+}
+
+fn mask_map(
+    object: &mut Map<String, Value>,
+    member: &str,
+    safe: impl Fn(&str) -> bool,
+    numeric: impl Fn(&Value) -> bool,
+) {
+    match object.get_mut(member) {
+        Some(Value::Object(entries)) => {
+            entries.retain(|key, value| safe(key) && numeric(value));
+        }
+        Some(value) => *value = json!({}),
+        None => {}
     }
 }
 
@@ -2159,15 +2243,19 @@ pub(crate) fn analyst_key(key: &str) -> bool {
 }
 
 /// The source label shape telemetry admits and analyst projections keep:
-/// the source registry permits multiword, unbounded names, so only
-/// structural hygiene applies — non-empty, control-free, no path
-/// separators. The journal replay projection shares this rule.
+/// the source registry permits long multiword names, so structural hygiene
+/// applies — non-empty, control-free, no path separators, and at most
+/// `SOURCE_LABEL_LIMIT` encoded bytes. The journal replay projection shares
+/// this rule.
 pub(crate) fn safe_source(text: &str) -> bool {
     !text.is_empty()
+        && text.len() <= SOURCE_LABEL_LIMIT
         && text
             .chars()
             .all(|ch| !ch.is_control() && ch != '/' && ch != '\\')
 }
+
+const SOURCE_LABEL_LIMIT: usize = 128;
 
 /// Masks one keyed row for the analyst: the label becomes a short
 /// prefix of a well-formed key, and a missing or malformed key nulls
@@ -2292,6 +2380,8 @@ fn row_json(row: &history::Row) -> Value {
             object.insert("at".into(), json!(minute * 60));
             object.insert("state".into(), json!("zero"));
             object.insert("source".into(), Value::Null);
+            object.insert("agent".into(), Value::Null);
+            object.insert("controller".into(), Value::Null);
             let body = history::MinuteBody::default();
             if let Value::Object(rest) = body.to_wire() {
                 let mut rest = rest;
@@ -2560,6 +2650,8 @@ impl Observer for Collector {
                         .known_sources
                         .contains(source.as_str())
                         .then_some(source);
+                    let agent = agent.filter(|name| journal::safe_agent(name));
+                    let controller = controller.filter(|text| journal::safe_controller(text));
                     self.worker_atomics
                         .write()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -2813,23 +2905,22 @@ impl Observer for Collector {
                                 return None;
                             }
                             if key == 0 {
-                                Some(true)
-                            } else if entry.turn_tools.len() < TURN_TOOL_KEYS
-                                && entry.turn_tools.insert(key)
-                            {
-                                let name = format!(
-                                    "{}.{}",
-                                    tool_kind_name(kind),
-                                    tool_status_name(status)
-                                );
-                                *entry.tools.entry(name.clone()).or_default() += 1;
-                                Some(false)
-                            } else {
-                                None
+                                return Some(ToolCount::Coverage);
                             }
+                            if entry.turn_tools.contains(&key) {
+                                return None;
+                            }
+                            if entry.turn_tools.len() >= TURN_TOOL_KEYS {
+                                return Some(ToolCount::Coverage);
+                            }
+                            entry.turn_tools.insert(key);
+                            let name =
+                                format!("{}.{}", tool_kind_name(kind), tool_status_name(status));
+                            *entry.tools.entry(name.clone()).or_default() += 1;
+                            Some(ToolCount::Tracked(name))
                         });
                         match count_decision {
-                            Some(true) => {
+                            Some(ToolCount::Coverage) => {
                                 sample_update(
                                     &mut state,
                                     &workspace,
@@ -2841,12 +2932,7 @@ impl Observer for Collector {
                                     },
                                 );
                             }
-                            Some(false) => {
-                                let name = format!(
-                                    "{}.{}",
-                                    tool_kind_name(kind),
-                                    tool_status_name(status)
-                                );
+                            Some(ToolCount::Tracked(name)) => {
                                 sample_update(
                                     &mut state,
                                     &workspace,
@@ -2875,10 +2961,15 @@ impl Observer for Collector {
                         "kind": tool_kind_name(kind),
                         "status": tool_status_name(status),
                     });
-                    if let Some(detection) =
-                        state
-                            .loops
-                            .tool_call(worker, key, kind, status, Instant::now())
+                    let active_turn = state
+                        .workers
+                        .get(&worker)
+                        .is_some_and(|entry| entry.active_turn == Some(turn));
+                    if active_turn
+                        && let Some(detection) =
+                            state
+                                .loops
+                                .tool_call(worker, key, kind, status, Instant::now())
                     {
                         detections.push((
                             detection,
@@ -3056,18 +3147,30 @@ impl Observer for Collector {
                 Fact::Fallback {
                     workspace,
                     agent,
+                    controller,
                     from_source,
                     to_source,
                     reason,
                 } => {
+                    let runtime = self.runtime();
+                    let known_source = |candidate: &str| {
+                        (safe_source(candidate) && runtime.known_sources.contains(candidate))
+                            .then(|| candidate.to_owned())
+                    };
+                    let from_source = known_source(&from_source);
+                    let to_source = known_source(&to_source);
+                    let controller =
+                        controller.filter(|controller| journal::safe_controller(controller));
+                    let reason = journal::fallback_reason_allowed(&reason).then_some(reason);
+                    let agent = journal::safe_agent(&agent).then_some(agent.as_str());
                     let key = attribute(&mut state, Some(workspace_key(&workspace)));
                     let mut value = observation_base(
                         "fallback",
                         key.as_deref(),
-                        Some(&from_source),
+                        from_source.as_deref(),
                         None,
-                        Some(&agent),
-                        None,
+                        agent,
+                        controller.as_deref(),
                         0,
                     );
                     value["fromSource"] = json!(from_source);
@@ -3077,9 +3180,24 @@ impl Observer for Collector {
                 }
             }
             for (detection, key, source, agent, controller, worker) in detections {
-                self.retain_finding(
-                    &mut state, &key, source, agent, controller, detection, worker,
-                );
+                let record = history::Record::Finding {
+                    at: SystemTime::now(),
+                    partition: partition_of(&key),
+                    finding: history::Finding {
+                        detector: detection.detector.to_owned(),
+                        rule: detection.rule,
+                        severity: detection.severity,
+                        source,
+                        agent,
+                        controller,
+                        evidence: detection.evidence,
+                        worker_ref: Some(history::WorkerRef {
+                            instance: self.instance.clone(),
+                            id: worker,
+                        }),
+                    },
+                };
+                self.submit_record(&mut state, record);
             }
         }
         if let Some((mut value, key)) = observation {
@@ -3109,6 +3227,73 @@ mod tests {
             IdentityApproval::default(),
         )
         .expect("the collector starts")
+    }
+
+    #[test]
+    fn safe_source_caps_encoded_bytes() {
+        assert!(safe_source(&"s".repeat(128)));
+        assert!(!safe_source(&"s".repeat(129)));
+        let boundary = format!("{}ab", "é".repeat(63));
+        assert_eq!(boundary.len(), 128);
+        assert!(safe_source(&boundary));
+        let over = format!("{}abc", "é".repeat(63));
+        assert_eq!(over.len(), 129);
+        assert!(!safe_source(&over));
+    }
+
+    #[test]
+    fn fallback_observation_validates_sources_controller_and_reason() {
+        let history = history::History::spawn(None, 0);
+        let collector = Collector::start(
+            Telemetry::default(),
+            Limits::default(),
+            history,
+            BTreeSet::from(["peer".to_owned(), "peer3".to_owned()]),
+            None,
+            0,
+            IdentityApproval::default(),
+        )
+        .expect("the collector starts");
+        let (_, receiver) = collector.subscribe(None).expect("the observer slot");
+        let (dir, key) = workspace_dir();
+        let canonical = dir.path().canonicalize().expect("canonical");
+        collector.fact(Fact::Fallback {
+            workspace: canonical.clone(),
+            agent: "flaky".into(),
+            controller: Some("zcode".into()),
+            from_source: "peer".into(),
+            to_source: "peer3".into(),
+            reason: "start_failed".into(),
+        });
+        let value = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the observation");
+        assert_eq!(value["kind"], json!("fallback"));
+        assert_eq!(value["workspace"], json!(key));
+        assert_eq!(value["source"], json!("peer"));
+        assert_eq!(value["fromSource"], json!("peer"));
+        assert_eq!(value["toSource"], json!("peer3"));
+        assert_eq!(value["agent"], json!("flaky"));
+        assert_eq!(value["controller"], json!("zcode"));
+        assert_eq!(value["outcome"], json!("start_failed"));
+
+        collector.fact(Fact::Fallback {
+            workspace: canonical,
+            agent: "../escape/agent".into(),
+            controller: Some("/usr/bin/host".into()),
+            from_source: "unknown".into(),
+            to_source: "../escape".into(),
+            reason: "cancelled".into(),
+        });
+        let value = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the rejected observation");
+        assert_eq!(value["source"], Value::Null);
+        assert_eq!(value["fromSource"], Value::Null);
+        assert_eq!(value["toSource"], Value::Null);
+        assert_eq!(value["agent"], Value::Null);
+        assert_eq!(value["controller"], Value::Null);
+        assert_eq!(value["outcome"], Value::Null);
     }
 
     fn workspace_dir() -> (tempfile::TempDir, String) {
@@ -3422,26 +3607,136 @@ mod tests {
             let mut value = observation_base("tool_call", None, None, Some(worker), None, None, 0);
             collector.publish(&mut value, None);
         }
+        let mut value = observation_base("tool_call", None, None, Some(301), None, None, 0);
+        collector.publish(&mut value, None);
         for _ in 0..QUEUE_CAP {
             let value = receiver
                 .recv_timeout(Duration::from_secs(1))
                 .expect("the queued observation arrives");
             assert_eq!(value["kind"], json!("tool_call"));
         }
-        let mut value = observation_base("tool_call", None, None, Some(301), None, None, 0);
+        let mut value = observation_base("tool_call", None, None, Some(302), None, None, 0);
         collector.publish(&mut value, None);
         let gap = receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("the gap arrives");
         assert_eq!(gap["kind"], json!("gap"));
-        assert!(gap["measure"]["lost"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(gap["measure"]["lost"], json!(45));
+        assert_eq!(gap["measure"]["afterSeq"], json!(QUEUE_CAP as u64));
+        assert_eq!(gap["seq"], json!(301));
         let next = receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("the next observation arrives");
-        assert!(next["seq"].as_u64().unwrap_or(0) > gap["seq"].as_u64().unwrap_or(u64::MAX));
+        assert_eq!(next["seq"], json!(302));
         let daemon = collector.scope(None).expect("the daemon scope resolves");
         let snapshot = collector.snapshot(&daemon);
-        assert!(snapshot["coverage"]["lost"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(snapshot["coverage"]["lost"], json!(45));
+    }
+
+    fn submit_refused_minute(collector: &Collector, state: &mut State, minute: u64) {
+        collector.submit_record(
+            state,
+            history::Record::Minute {
+                minute,
+                partition: history::Partition::Daemon,
+                body: Box::default(),
+            },
+        );
+    }
+
+    #[test]
+    fn refused_minutes_join_only_overlapping_or_adjacent_ranges() {
+        let collector = noop_collector();
+        let mut state = lock(&collector.state);
+        for minute in [10u64, 14, 8] {
+            submit_refused_minute(&collector, &mut state, minute);
+        }
+        let ranges: Vec<(u64, u64, u64, bool)> = state
+            .loss
+            .iter()
+            .map(|loss| (loss.from, loss.to, loss.records, loss.gap_written))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![(10, 11, 1, false), (14, 15, 1, false), (8, 9, 1, false)]
+        );
+
+        submit_refused_minute(&collector, &mut state, 9);
+        let ranges: Vec<(u64, u64, u64, bool)> = state
+            .loss
+            .iter()
+            .map(|loss| (loss.from, loss.to, loss.records, loss.gap_written))
+            .collect();
+        assert_eq!(ranges, vec![(14, 15, 1, false), (8, 11, 3, false)]);
+    }
+
+    #[test]
+    fn gap_written_survives_same_extent_and_clears_on_extension() {
+        let collector = noop_collector();
+        let mut state = lock(&collector.state);
+        submit_refused_minute(&collector, &mut state, 10);
+        state.loss[0].gap_written = true;
+
+        submit_refused_minute(&collector, &mut state, 10);
+        let loss = &state.loss[0];
+        assert_eq!(
+            (loss.from, loss.to, loss.records, loss.gap_written),
+            (10, 11, 2, true)
+        );
+
+        submit_refused_minute(&collector, &mut state, 11);
+        let loss = &state.loss[0];
+        assert_eq!(
+            (loss.from, loss.to, loss.records, loss.gap_written),
+            (10, 12, 3, false)
+        );
+
+        state.loss[0].gap_written = true;
+        submit_refused_minute(&collector, &mut state, 9);
+        let loss = &state.loss[0];
+        assert_eq!(
+            (loss.from, loss.to, loss.records, loss.gap_written),
+            (9, 12, 4, false)
+        );
+
+        submit_refused_minute(&collector, &mut state, 7);
+        assert_eq!(state.loss.len(), 2);
+        let far = state
+            .loss
+            .iter()
+            .find(|loss| loss.from == 7)
+            .expect("the far refused minute starts its own range");
+        assert_eq!(
+            (far.to, far.records, far.gap_written),
+            (8, 1, false),
+            "a delayed far-left minute never bridges the gap"
+        );
+    }
+
+    #[test]
+    fn refused_loss_transfer_keeps_the_range_pending() {
+        let collector = noop_collector();
+        let mut state = lock(&collector.state);
+        submit_refused_minute(&collector, &mut state, 20);
+
+        collector.flush_loss(&mut state);
+        assert_eq!(state.loss.len(), 1);
+        let loss = &state.loss[0];
+        assert_eq!(
+            (loss.from, loss.to, loss.records, loss.gap_written),
+            (20, 21, 1, false),
+            "a refused transfer retains the range before any finding"
+        );
+
+        state.loss[0].gap_written = true;
+        collector.flush_loss(&mut state);
+        assert_eq!(state.loss.len(), 1);
+        let loss = &state.loss[0];
+        assert_eq!(
+            (loss.from, loss.to, loss.records, loss.gap_written),
+            (20, 21, 1, true),
+            "a refused transfer keeps the written gap marker"
+        );
     }
 
     #[test]
@@ -3536,15 +3831,15 @@ mod tests {
             worker: 1,
             source: "edge agent".into(),
             workspace: canonical.clone(),
-            controller: None,
-            agent: None,
+            controller: Some("zcode".into()),
+            agent: Some("coder".into()),
         });
         collector.fact(Fact::Starting {
             worker: 2,
             source: "bin/acp".into(),
             workspace: canonical.clone(),
-            controller: None,
-            agent: None,
+            controller: Some("Bad/Controller".into()),
+            agent: Some("Bad Agent".into()),
         });
         collector.traffic(
             Link::Acp,
@@ -3563,10 +3858,14 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("worker one arrives");
         assert_eq!(first["source"], json!("edge agent"));
+        assert_eq!(first["agent"], json!("coder"));
+        assert_eq!(first["controller"], json!("zcode"));
         let second = receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("worker two arrives");
         assert_eq!(second["source"], Value::Null);
+        assert_eq!(second["agent"], Value::Null);
+        assert_eq!(second["controller"], Value::Null);
         let scope = collector
             .scope(Some(canonical.to_str().expect("the path is utf-8")))
             .expect("the workspace resolves");
@@ -3594,10 +3893,42 @@ mod tests {
             workers.iter().any(|worker| worker["source"] == Value::Null),
             "the redirected worker stays counted as unattributed: {snapshot}"
         );
+        assert!(
+            workers
+                .iter()
+                .any(|worker| worker["agent"] == json!("coder")
+                    && worker["controller"] == json!("zcode")),
+            "the admitted agent and controller labels survive: {snapshot}"
+        );
+        assert!(
+            workers.iter().any(|worker| worker["source"] == Value::Null
+                && worker["agent"] == Value::Null
+                && worker["controller"] == Value::Null),
+            "the redirected worker keeps null agent and controller: {snapshot}"
+        );
         assert_eq!(
             snapshot["traffic"]["acp"]["in"]["bytes"],
             json!(90),
             "the redirected sample keeps its totals"
+        );
+    }
+
+    #[test]
+    fn zero_rows_wire_null_agent_and_controller() {
+        let zero = row_json(&history::Row::Zero { minute: 4 });
+        let zero = zero.as_object().expect("a row object");
+        assert_eq!(zero.get("state"), Some(&json!("zero")));
+        assert_eq!(zero.get("source"), Some(&Value::Null));
+        assert_eq!(zero.get("agent"), Some(&Value::Null));
+        assert_eq!(zero.get("controller"), Some(&Value::Null));
+        let gap = row_json(&history::Row::Gap {
+            minute: 5,
+            reason: "offline",
+        });
+        let gap = gap.as_object().expect("a gap object");
+        assert!(
+            gap.get("agent").is_none() && gap.get("controller").is_none(),
+            "gap rows keep their shape"
         );
     }
 
@@ -3609,25 +3940,74 @@ mod tests {
             "from": 0,
             "to": 60,
             "rows": [
-                {"at": 0, "state": "ok", "source": "edge agent", "turns": 1},
-                {"at": 60, "state": "ok", "source": "retained/bin", "turns": 2}
+                {"at": 0, "state": "data", "source": "edge agent",
+                 "agent": "coder", "controller": "zcode",
+                 "outcomes": {"end_turn": 2, "bad key": 1, "timeout": -1},
+                 "tools": {"read.completed": 3, "bad key": 4, "edit.failed": "1"}},
+                {"at": 60, "state": "data", "source": "retained/bin",
+                 "agent": "Bad/Agent", "controller": "bad controller",
+                 "outcomes": {"end_turn": 1}},
+                {"at": 120, "state": "data", "source": "edge agent"}
             ],
             "findings": [
                 {"at": 0, "detector": "collector", "rule": "rule", "severity": "info",
-                 "source": "retained/bin",
+                 "source": "edge agent", "agent": "coder", "controller": "zcode",
                  "workspace": "00000000000000000000000000000000", "label": "old",
-                 "evidence": {}}
+                 "workerRef": {"instance": "a".repeat(32), "id": 1},
+                 "evidence": {"hits": 5, "delta": -2, "bad key": 1, "ratio": 1.5, "text": "x"}},
+                {"at": 60, "detector": "Bad/Detector", "rule": "Bad-Rule",
+                 "source": "retained/bin", "agent": "Bad Agent",
+                 "controller": "Bad/Controller", "evidence": {"hits": 1}}
             ],
             "cursor": null
         });
         let masked = mask_history_for_analyst(page);
         assert_eq!(masked["rows"][0]["source"], json!("edge agent"));
+        assert_eq!(masked["rows"][0]["agent"], json!("coder"));
+        assert_eq!(masked["rows"][0]["controller"], json!("zcode"));
+        assert_eq!(
+            masked["rows"][0]["outcomes"],
+            json!({"end_turn": 2}),
+            "row outcome counts keep only allowlisted unsigned entries"
+        );
+        assert_eq!(
+            masked["rows"][0]["tools"],
+            json!({"read.completed": 3}),
+            "row tool counts keep only allowlisted unsigned entries"
+        );
         assert_eq!(
             masked["rows"][1]["source"],
             Value::Null,
             "a retained path-shaped source label masks out"
         );
-        assert_eq!(masked["findings"][0]["source"], Value::Null);
+        assert_eq!(masked["rows"][1]["agent"], Value::Null);
+        assert_eq!(masked["rows"][1]["controller"], Value::Null);
+        assert!(
+            masked["rows"][2].get("agent").is_none()
+                && masked["rows"][2].get("controller").is_none(),
+            "absent label keys stay absent: {}",
+            masked["rows"][2]
+        );
+        let finding = &masked["findings"][0];
+        assert_eq!(finding["detector"], json!("collector"));
+        assert_eq!(finding["rule"], json!("rule"));
+        assert_eq!(finding["source"], json!("edge agent"));
+        assert_eq!(finding["agent"], json!("coder"));
+        assert_eq!(finding["controller"], json!("zcode"));
+        assert_eq!(
+            finding["evidence"],
+            json!({"hits": 5, "delta": -2}),
+            "finding evidence keeps only allowlisted signed entries"
+        );
+        assert!(
+            finding.get("workerRef").is_none(),
+            "worker refs are removed"
+        );
+        assert_eq!(masked["findings"][1]["source"], Value::Null);
+        assert_eq!(masked["findings"][1]["agent"], Value::Null);
+        assert_eq!(masked["findings"][1]["controller"], Value::Null);
+        assert_eq!(masked["findings"][1]["detector"], Value::Null);
+        assert_eq!(masked["findings"][1]["rule"], Value::Null);
         assert_eq!(
             masked["workspace"]["label"],
             json!("ws-00000000"),
@@ -4043,6 +4423,37 @@ mod tests {
             json!(TURN_TOOL_KEYS as u64),
             "a turn tracks at most the capped distinct keys"
         );
+        collector.fact(Fact::ToolCall {
+            worker: 1,
+            turn: 2,
+            key: 1,
+            kind: ToolKind::Other,
+            status: ToolStatus::Failed,
+        });
+        let records = {
+            let mut state = lock(&collector.state);
+            close_minute(&mut state, 61)
+        };
+        let ws = records
+            .iter()
+            .find_map(|record| match record {
+                history::Record::Minute {
+                    partition: history::Partition::Workspace(_),
+                    body,
+                    ..
+                } => Some(body.as_ref()),
+                _ => None,
+            })
+            .expect("the workspace record");
+        assert_eq!(
+            ws.tools.get("other.failed"),
+            Some(&(TURN_TOOL_KEYS as u64)),
+            "only tracked calls reach the minute tools map"
+        );
+        assert_eq!(
+            ws.coverage_tools, 1,
+            "one untracked key past the cap is uncovered while a tracked duplicate is not"
+        );
         collector.fact(Fact::TurnEnded {
             worker: 1,
             turn: 2,
@@ -4071,6 +4482,59 @@ mod tests {
             "a new turn counts a reused key again: {tools}"
         );
         assert_eq!(tools["other.failed"], json!(TURN_TOOL_KEYS as u64));
+    }
+
+    #[test]
+    fn stale_turn_tool_failures_do_not_feed_loop_detection() {
+        let (_dir, collector) = history_collector();
+        let (ws, key) = workspace_dir();
+        let canonical = ws.path().canonicalize().expect("the path is canonical");
+        let _scope = collector
+            .scope(Some(canonical.to_str().expect("the path is utf-8")))
+            .expect("the workspace resolves");
+        collector.fact(Fact::Starting {
+            worker: 1,
+            source: "peer".into(),
+            workspace: canonical,
+            controller: None,
+            agent: None,
+        });
+        collector.fact(Fact::TurnBegan {
+            worker: 1,
+            turn: 1,
+            warm: false,
+            prompt_bytes: 0,
+        });
+        for key in 1..=detect::LOOP_THRESHOLD as u32 {
+            collector.fact(Fact::ToolCall {
+                worker: 1,
+                turn: 2,
+                key,
+                kind: ToolKind::Execute,
+                status: ToolStatus::Failed,
+            });
+        }
+        assert!(
+            findings_of(&collector, &key).is_empty(),
+            "failures from a stale turn must not find a loop"
+        );
+        // Positive control: the same keys fail inside the active turn.
+        for key in 1..=detect::LOOP_THRESHOLD as u32 {
+            collector.fact(Fact::ToolCall {
+                worker: 1,
+                turn: 1,
+                key,
+                kind: ToolKind::Execute,
+                status: ToolStatus::Failed,
+            });
+        }
+        let findings = findings_of(&collector, &key);
+        assert_eq!(
+            findings.len(),
+            1,
+            "active turn failures still find the loop: {findings:?}"
+        );
+        assert_eq!(findings[0]["rule"], json!("possible_loop_execute"));
     }
 
     #[test]
@@ -4286,7 +4750,7 @@ mod tests {
 
         let (_dir, collector) = history_collector();
         let instance = collector.history.instance().to_owned();
-        let base_minute = system_time_seconds(SystemTime::now()) / 60 - 120;
+        let base_minute = system_time_seconds(SystemTime::now()) / 60 - 30;
         let first_query = || history::Query::First {
             partition: history::Partition::Daemon,
             source: None,
@@ -4620,6 +5084,52 @@ mod tests {
 
     fn history_collector() -> (tempfile::TempDir, Arc<Collector>) {
         history_collector_with(Telemetry::default())
+    }
+
+    #[test]
+    fn stop_interrupts_a_long_export_interval_and_reaps_the_worker() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("the loopback endpoint binds");
+        let port = listener.local_addr().expect("the listener address").port();
+        drop(listener);
+        let telemetry = Telemetry {
+            export: Export::Otlp,
+            endpoint: Some(format!("http://127.0.0.1:{port}/v1/metrics")),
+            interval_secs: 3600,
+            ..Telemetry::default()
+        };
+        let (_dir, collector) = history_collector_with(telemetry);
+        assert!(
+            lock(&collector.exporter).is_some(),
+            "the OTLP collector starts its exporter worker"
+        );
+        let start = Instant::now();
+        collector.stop();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "stop interrupts the export interval instead of waiting it out"
+        );
+        assert!(lock(&collector.exporter).is_none());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while exporter_threads() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            exporter_threads(),
+            0,
+            "stop joins and reaps the exporter worker"
+        );
+    }
+
+    fn exporter_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .expect("the task list is readable")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|comm| comm.starts_with("telemetry-expo"))
+            })
+            .count()
     }
 
     #[test]
@@ -5394,7 +5904,6 @@ mod tests {
             BTreeSet::from(["peer".to_owned(), "fx".to_owned()]),
             IdentityApproval::from_registry(&reg),
             next_limits,
-            None,
         );
         // Existing worker keeps its starting approval (empty), so fx/glm-5 is not approved for worker 1.
         collector.fact(Fact::Ready {

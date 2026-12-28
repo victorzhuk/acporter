@@ -1,0 +1,24 @@
+# Tasks
+
+## 1. Fallback Schema, Journal Deadlock, Recovery, and Bounds
+
+- [x] 1.1 Thread `controller` through `Fact::Fallback` (`crates/session/src/supervisor.rs`), sanitize `fromSource`/`toSource` in `crates/acporter/src/telemetry/mod.rs`, add `"fallback"` to `EVENT_KINDS` and fallback fault codes to `OUTCOMES` in `crates/acporter/src/telemetry/journal.rs`, and align `Accum::line` validation with `project_event`; verify with fallback-to-replay unit and integration tests.
+- [x] 1.2 Decouple `self.producer` from `CommandQueue::wait_space` in `Journal::stop()` and `Writer::next_wait()` (`journal.rs`), run `Writer::recover()` synchronously in `Journal::build`, and back off `next_wait` when expired segments fail removal or root validation fails; verify with queue-full stop, immediate post-start replay, and unremovable-segment backoff tests.
+- [x] 1.3 Compute true `max_at_ms` in `journal.rs::read_tail` (or mark reopened segments `bounds_unknown`), include fixed `events` wrapper bytes in `Journal::replay`, raise `PAGE_RESERVE` in `crates/acporter-client/src/ipc.rs` for modern MCP envelope plus `ID_LIMIT`, cap `safe_source` length, use `saturating_add` in `Accum::line`, and remove dead `Writer::rolled_back` / `QueueState::closed`; verify with clock-rollback restart and max-frame MCP replay tests.
+
+## 2. History Hardening, Pagination, Merging, and Collector Fixes
+
+- [x] 2.1 Check `history::Writer::page_next` retention against `daemon` coverage instead of exclusively `w-<key>/`, fix `fill_page` (`if rows.is_empty()`) and `dense_chunk_indices` (`if used + entry_cost > budget`), merge duplicate `(minute, bucket)` records on disk, and record `heartbeats` only for `(None, None, None, false)` (`crates/acporter/src/telemetry/history.rs`); verify with idle-workspace cursor, dense-minute boundary, and duplicate-record unit tests.
+- [x] 2.2 Enforce `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, `uid`, `mode & 0o077 == 0`, `(dev, ino)` checks, size/`WORKSPACE_CAP` bounds, and `partition_accepted` across `register`, `load_workspaces`, `scan_partition` truncation, `prune_with_reserve` (`is_dir_empty` returning `false` on error), and segment opens in `history.rs`; back off `next_expiry_wait` on unremovable segments, reset `health.state = "ok"` when `lost.is_empty()`, push `repaired_gap` before returning write errors, clamp `offline` gaps to 14 d, keep `recent_findings` hour-ordered, and report `History::register` drops; verify with `history.rs` tests.
+- [x] 2.3 Allowlist disk-loaded `agent`, `controller`, `detector`, `rule`, `outcomes`, `tools`, and `evidence` keys in `history.rs` / `mask_history_for_analyst` (`telemetry/mod.rs`), apply `safe_agent`/`safe_controller` in `Fact::Starting`, fix live `observe` gap overtaking, fix `submit_record` lower bound / `gap_written` reset / `flush_loss` duplicate `history_lost`, gate `state.loops.tool_call` on `active_turn == Some(turn)`, increment `coverage_tools` beyond `TURN_TOOL_KEYS`, fix `Row::Zero` keys, remove dead `CollectorRuntime.controllers`, and add clean shutdown for `export_loop`; verify with `telemetry` tests.
+
+## 3. OTLP Exporter, Anomaly Engines, and Analyst/Bridge Parity
+
+- [x] 3.1 Always emit `NumberDataPoint.as_int` (field 6) and `HistogramDataPoint.sum` (field 5 when `count > 0`) in `crates/acporter/src/telemetry/export.rs`, decode `Transfer-Encoding: chunked`, truncate to `Content-Length`, and reject port `0` in `parse_endpoint`; verify with `export.rs` wire/HTTP unit tests.
+- [x] 3.2 Fix inverted `EINTR` in `engine.rs::poll_writable` (`crates/acporter/src/telemetry/engine.rs`), advance `state.findings`/`cited`/`finding_times` only after `try_send` succeeds, reset `state.last_sent = 0` on restart, move undrained queued frames from `delivered` to `dropped`/`pending_lost` on teardown, fix detached threads/`End::Input`/`stderr_thread.join()`, check `fcntl` in `crates/acporter/src/bin/engine_peer.rs`, and keep `engine_peer` out of default release installs; verify with `anomaly` tests.
+- [x] 3.3 Update `crates/acporter/src/analyst.rs` and `crates/acporter/src/telemetry_bridge.rs` to add `"unknown_workspace"` to `read_code`, map `ConnectError::Refused` via `read_code`, reject empty `cwd: ""`, fix `"non-negative span"` text, reject inverted `history` `from > to`, sanitize map keys in `analyst::pairs`, avoid double `to_string()`, and check `emit()` errors; verify with `telemetry_bridge` and `analyst` tests.
+
+## 4. Docs and Verification
+
+- [x] 4.1 Update `docs/native-telemetry.md`, `docs/telemetry-access.md`, and `docs/anomaly-engines.md` for `"fallback"` events, `fromSource`/`toSource`/`controller`, `history` `from > to`, and chunked OTLP support; verify examples match actual CLI/MCP output.
+- [x] 4.2 Run `umask 0022 && timeout 5m cargo test --locked -j 2 -p acporter --test telemetry --test telemetry_bridge --test anomaly -- --test-threads=2` (and unit tests in `telemetry`) confirming all pass.

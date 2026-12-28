@@ -44,16 +44,18 @@ The daemon and the engine exchange one JSON object per line, with `type` first.
 | Daemon to engine | `{"type":"hello","version":1}` |
 | Engine to daemon | `{"type":"ready","version":1}` |
 | Daemon to engine | The observation object with `"type":"observation"` added first |
-| Daemon to engine | `{"type":"gap","afterSeq":42,"lost":3}`. `afterSeq` is the last sequence this engine received, or `0` if none. `lost` is the number dropped. |
+| Daemon to engine | `{"type":"gap","afterSeq":42,"lost":3}`. `afterSeq` is the last observation sequence queued for this process, or `0` before any. `lost` is the number dropped. |
 | Daemon to engine | `{"type":"ping","nonce":1}` |
 | Engine to daemon | `{"type":"pong","nonce":1}`. Echo the unsigned 64-bit nonce. |
 | Engine to daemon | `{"type":"finding","seq":42,"rule":"stall","severity":"warning","evidence":{"elapsedMs":120000}}` |
 
 Observations carry `seq`, `kind`, `at`, `atMs`, `instance`, `workspace`, `source`, `worker`, `agent`, `controller`, `turn`, `measure`, `outcome`, and `tool`. `agent`, `controller`, and `turn` may be null. The daemon offers every observation to every engine across workspaces. The queue can drop observations. No observation contains a prompt, answer, argument, title, call ID, handle, or path.
 
+Only `fallback` observations add `fromSource` and `toSource`, the source labels before and after the fallback. Each label is null unless it is safe and registered. `source` mirrors `fromSource`, including null. Invalid `agent` and `controller` labels are also null. For `fallback`, `outcome` is `start_failed`, `worker_failed`, `worker_error`, or `timeout`. Any other reason is null.
+
 A finding has exactly the five keys in the example. `seq` is an unsigned 64-bit integer. It must refer to an observation delivered to the current engine process, which retains at most 1024 references. A rule has 1 to 64 characters and matches `[a-z][a-z0-9_]*`. Severity is `info`, `warning`, or `critical`. Evidence holds at most 16 entries with keys matching `[A-Za-z][A-Za-z0-9_]{0,31}` and signed 64-bit integer values.
 
-Rejection reasons in `lastError`: `oversized frame`, `unknown frame type`, `invalid finding`, `invalid rule`, `invalid severity`, `invalid evidence`, `invalid pong`, `unexpected ready`, `unobserved sequence`, and `duplicate finding`. The reader allows lines up to 16 KiB. The daemon accepts at most 60 findings per engine in a rolling minute and counts excess findings as throttled.
+Rejection reasons in `lastError`: `oversized frame`, `unknown frame type`, `invalid finding`, `invalid rule`, `invalid severity`, `invalid evidence`, `invalid pong`, `unexpected ready`, `unobserved sequence`, and `duplicate finding`. The reader allows lines up to 16 KiB. The daemon accepts at most 60 findings per engine in a rolling minute. A valid finding above that limit, or one that arrives when the collector queue is full, counts as `throttled`, not `findings` or `rejected`. A throttled finding does not use a slot in the rolling window or mark its sequence and rule as a duplicate.
 
 ## Engine lifecycle
 
@@ -61,9 +63,13 @@ An engine has 5 seconds to complete the handshake. Once ready, it receives a pin
 
 Each engine starts with an empty environment, `/` as its working directory, and its own process group. The daemon kills and reaps the engine as a group, including descendants in that group. The engine also dies if the daemon dies. A restart invalidates all references from the previous process.
 
+On restart, the gap marker resets to `afterSeq: 0`. The daemon counts queued observations that never went out as dropped. It adds those drops and the loss reported by any unsent gap to the next gap, before observations resume.
+
 ## Engine health
 
 The snapshot's `engines` array follows registration order. Each entry carries `name`, `state`, `restarts`, `delivered`, `dropped`, `gaps`, `findings`, `rejected`, `throttled`, and `lastError`. State is `starting`, `ready`, `backoff`, or `unsupported`. `lastError` is null or a string capped at 200 characters. For each engine, `delivered + dropped` equals the number of observations the daemon has published since startup.
+
+`findings` counts accepted findings queued for collection, not confirmed history writes. `rejected` counts invalid frames. `throttled` counts otherwise valid findings the daemon could not accept at the time.
 
 ## Limits
 

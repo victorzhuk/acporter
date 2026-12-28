@@ -234,7 +234,7 @@ Journal replay validation SHALL accept only controller labels (including `zcode`
 
 ### Requirement: Bounded-cost journal appends and idle sleep
 
-The writer SHALL track retained segments and bytes in memory without scanning the directory per append. Producer loss SHALL wake it immediately. A healthy idle writer SHALL sleep until retention expiry or the idle ceiling.
+The writer SHALL track retained segments and bytes in memory without scanning the directory per append, recover synchronously before `Journal::build` returns, stop without AB-BA deadlock when the queue is full, and back off instead of polling at 1,000 Hz when an expired segment cannot be removed.
 
 #### Scenario: Fast-path append without directory scans
 
@@ -256,9 +256,29 @@ The writer SHALL track retained segments and bytes in memory without scanning th
 - **AND** unavailable storage retains pending loss for recovery without a busy loop
 - **AND** partial writes count actual bytes and rotate before the next append
 
+#### Scenario: Queue-full stop completes without deadlock
+
+- **WHEN** `Journal::stop()` runs while the 256-entry `CommandQueue` is full
+- **THEN** `stop()` does not hold `self.producer` across `wait_space` while `Writer::next_wait()` locks it, drains pending loss and `Command::Stop`, and joins cleanly
+
+#### Scenario: Unremovable expired segment backs off
+
+- **WHEN** `fs::remove_file` fails on an expired journal segment or root validation fails
+- **THEN** `next_wait` backs off to idle ceiling rather than waking at 1,000 Hz
+
+#### Scenario: Immediate query after startup sees retained segments
+
+- **WHEN** `events` runs immediately after `Journal::start` returns
+- **THEN** synchronous `Writer::recover()` has already populated `prefix` and health state
+
 ### Requirement: Bounded replay descriptor reuse
 
-Replay SHALL decode lines with a streaming visitor and skip time ranges only with verified bounds. Emission SHALL independently open each selected segment once and bound concurrent descriptors. It SHALL fail closed on tampering or pruning.
+Replay SHALL decode lines with a streaming visitor and skip time ranges only with verified bounds. Reopened segments SHALL compute true `max_at_ms` in `read_tail()` (or remain `bounds_unknown`). Emission SHALL open each selected segment once and fail closed on tampering or pruning.
+
+#### Scenario: Reopened segment after clock step keeps pre-restart events visible
+
+- **WHEN** the daemon restarts onto a clean non-empty segment and writes an older timestamp due to backward clock step
+- **THEN** `rotate()` does not record a partial `VerifiedBounds`, and `replay()` still returns pre-restart events within `[request.from, old_at_ms]`
 
 #### Scenario: Descriptor reuse within a replay page
 
@@ -279,3 +299,31 @@ Replay SHALL decode lines with a streaming visitor and skip time ranges only wit
 - **THEN** replay scans uncertain ranges and preserves descending order, cursor ties and the original retention floor
 - **AND** gaps contribute to coverage before row filtering, including unknown loss
 - **AND** replay applies the same controller validation and private field projection as the existing analyst interface
+
+### Requirement: Allowlisted analyst history and fallback replay
+
+`history.rs` and `mask_history_for_analyst` SHALL validate disk-loaded `agent`, `controller`, `detector`, `rule`, `outcomes`, `tools`, and `evidence` keys against collector allowlists. `journal.rs` SHALL include `"fallback"` in `EVENT_KINDS`, allowlist fallback reason codes in `OUTCOMES`, and align `Accum::line` validation with `project_event` so unprojectable rows cannot break a query window.
+
+#### Scenario: Catalog fallback does not brick events queries
+
+- **WHEN** an agent falls back during a turn and a caller queries `acporter events` or `acp_events` covering that timestamp
+- **THEN** replay returns the projected `"fallback"` event cleanly instead of failing with `journal_unavailable` or `expired_cursor`
+
+#### Scenario: Tampered disk history fields sanitized before analyst output
+
+- **WHEN** a history segment contains non-allowlisted `agent`, `controller`, `detector`, `rule`, or map keys
+- **THEN** analyst history drops or nulls the unapproved fields instead of forwarding raw strings
+
+### Requirement: Event query budget accounting and bridge parity
+
+`Journal::replay` SHALL count fixed `events` reply wrapper bytes against the page budget, `PAGE_RESERVE` SHALL cover modern MCP framing plus `ID_LIMIT`, and `safe_source` SHALL have a length cap. `analyst.rs` and `telemetry_bridge.rs` SHALL match on `unknown_workspace`, `ConnectError::Refused`, empty `cwd`, `"non-negative span"` diagnostics, inverted `history` ranges, and `clean()` map keys.
+
+#### Scenario: Large modern MCP events page stays within MAX_FRAME
+
+- **WHEN** a caller queries `acp_events` over the modern MCP revision with maximum-length `id` and large low-quote `source` values
+- **THEN** the encoded frame fits within `ipc::MAX_FRAME` without consuming a cursor for an oversized `-32603` error
+
+#### Scenario: CLI and telemetry bridge agree on validation and errors
+
+- **WHEN** a caller supplies `cwd: ""`, inverted `history` bounds (`from > to`), hits `unknown_workspace`, or receives `ConnectError::Refused`
+- **THEN** both surfaces preserve the exact error code and reject invalid inputs before daemon contact
