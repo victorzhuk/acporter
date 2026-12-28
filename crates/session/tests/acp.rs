@@ -1290,7 +1290,10 @@ fn a_bundle_reports_applied_slots_and_the_untouched_default_from_the_final_reply
     ]);
     let (session, startup) =
         open_bundle(&peer, &mode_and_effort_bundle()).expect("the bundle applies");
-    let mode = startup.mode.as_ref().expect("the applied mode stays active");
+    let mode = startup
+        .mode
+        .as_ref()
+        .expect("the applied mode stays active");
     assert_eq!(mode.control_id, "mode");
     assert_eq!(mode.value, "read-only");
     let effort = startup
@@ -1376,8 +1379,7 @@ fn a_grouped_catalog_pick_selects_and_publishes_its_leaf() {
         id: "model".to_owned(),
         pick: Pick::Name("architect".to_owned()),
     }];
-    let (session, startup) =
-        open_bundle(&peer, &bundle).expect("the grouped catalog pick applies");
+    let (session, startup) = open_bundle(&peer, &bundle).expect("the grouped catalog pick applies");
     let model = startup
         .model
         .as_ref()
@@ -1409,8 +1411,8 @@ fn a_catalog_name_matching_a_group_and_its_child_selects_the_child() {
         id: "model".to_owned(),
         pick: Pick::Name("Gemini 3.8 Flash".to_owned()),
     }];
-    let (_, startup) = open_bundle(&peer, &bundle)
-        .expect("a group container is not a selectable option");
+    let (_, startup) =
+        open_bundle(&peer, &bundle).expect("a group container is not a selectable option");
     assert_eq!(
         startup.model.as_ref().map(|option| option.value.as_str()),
         Some("gemini-3-8-flash")

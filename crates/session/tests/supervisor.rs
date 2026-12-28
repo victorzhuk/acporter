@@ -2455,7 +2455,9 @@ fn a_catalog_role_binding_publishes_no_role_but_proves_raw_provenance() {
         .iter()
         .filter_map(|fact| match fact {
             Fact::Ready {
-                identity, read_only, ..
+                identity,
+                read_only,
+                ..
             } => Some((identity.role.clone(), *read_only)),
             _ => None,
         })
@@ -2743,8 +2745,14 @@ fn an_option_less_confirmation_still_publishes_the_selection() {
         .expect("close");
 
     let hidden_ws = tempfile::tempdir().unwrap();
-    let hidden = spawn_agent(&bench.supervisor, "hidden", None, hidden_ws.path(), "notify")()
-        .expect("spawn with the unapproved path");
+    let hidden = spawn_agent(
+        &bench.supervisor,
+        "hidden",
+        None,
+        hidden_ws.path(),
+        "notify",
+    )()
+    .expect("spawn with the unapproved path");
     let status = bench.supervisor.status(hidden_ws.path(), None).unwrap();
     assert_eq!(status[0].model, None);
     bench

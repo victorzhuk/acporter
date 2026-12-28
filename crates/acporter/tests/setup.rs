@@ -478,9 +478,7 @@ fn telemetry_instructions_print_the_read_only_bridge_and_write_nothing() {
         };
         assert_line(
             &output,
-            &format!(
-                "Register acporter-telemetry in {target} as a read-only stdio MCP server."
-            ),
+            &format!("Register acporter-telemetry in {target} as a read-only stdio MCP server."),
         );
         assert_line(
             &output,
@@ -904,14 +902,22 @@ fn dsh_rejects_foreign_transport_url_and_duplicate_rows() {
 #[test]
 fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
     for (host, args, dsh) in [
-        ("agy", vec!["setup", "agy", "--telemetry", "--verify"], false),
+        (
+            "agy",
+            vec!["setup", "agy", "--telemetry", "--verify"],
+            false,
+        ),
         (
             "codex",
             vec!["setup", "codex", "--telemetry", "--verify"],
             false,
         ),
         ("pi", vec!["setup", "pi", "--telemetry", "--verify"], false),
-        ("omp", vec!["setup", "omp", "--telemetry", "--verify"], false),
+        (
+            "omp",
+            vec!["setup", "omp", "--telemetry", "--verify"],
+            false,
+        ),
         (
             "dsh",
             vec![
@@ -959,7 +965,11 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
     let home = tempfile::tempdir().expect("temporary home");
     write_agent_fixture(home.path(), ".omp/agent", &omp_registration());
     let before = tree(home.path());
-    let output = run(home.path(), &["setup", "omp", "--telemetry", "--verify"], &[]);
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--telemetry", "--verify"],
+        &[],
+    );
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     assert!(stderr_of(&output).contains("does not register acporter-telemetry"));
     assert_eq!(tree(home.path()), before, "verify wrote");
@@ -1155,7 +1165,11 @@ fn telemetry_verify_refuses_a_foreign_pi_transport_without_writing() {
         let path = path_with(&bin);
         let env = [("PATH", path.as_str())];
         let before = tree(home.path());
-        let output = run(home.path(), &["setup", "pi", "--telemetry", "--verify"], &env);
+        let output = run(
+            home.path(),
+            &["setup", "pi", "--telemetry", "--verify"],
+            &env,
+        );
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -1358,7 +1372,11 @@ fn telemetry_verify_rejects_foreign_agy_readbacks_without_writing() {
         let path = path_with(&bin);
         let env = [("PATH", path.as_str())];
         let before = tree(home.path());
-        let output = run(home.path(), &["setup", "agy", "--telemetry", "--verify"], &env);
+        let output = run(
+            home.path(),
+            &["setup", "agy", "--telemetry", "--verify"],
+            &env,
+        );
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -1396,21 +1414,23 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
             &(move |home: &Path| {
                 write_agent_fixture(home, ".pi/agent", &telemetry_table("acporter-telemetry"))
             }) as &dyn Fn(&Path) -> PathBuf,
-            Some(&(move |home: &Path| {
-                let destination = home.join(".pi/agent/mcp.json");
-                let body = json!({
-                    "servers": [{
-                        "name": "acporter-telemetry",
-                        "enabled": true,
-                        "state": "connected",
-                        "transport": format!("{EXE} telemetry-bridge"),
-                        "source": destination.to_string_lossy(),
-                        "tools": TELEMETRY_TOOLS,
-                    }],
-                })
-                .to_string();
-                ("pi", format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"))
-            }) as Fake<'_>),
+            Some(
+                &(move |home: &Path| {
+                    let destination = home.join(".pi/agent/mcp.json");
+                    let body = json!({
+                        "servers": [{
+                            "name": "acporter-telemetry",
+                            "enabled": true,
+                            "state": "connected",
+                            "transport": format!("{EXE} telemetry-bridge"),
+                            "source": destination.to_string_lossy(),
+                            "tools": TELEMETRY_TOOLS,
+                        }],
+                    })
+                    .to_string();
+                    ("pi", format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"))
+                }) as Fake<'_>,
+            ),
             "pi mcp list",
         ),
         (
@@ -1425,9 +1445,8 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
         (
             "agy",
             vec!["setup", "agy", "--telemetry", "--verify"],
-            &(move |home: &Path| {
-                write_agy_fixture(home, &telemetry_table("acporter-telemetry"))
-            }) as &dyn Fn(&Path) -> PathBuf,
+            &(move |home: &Path| write_agy_fixture(home, &telemetry_table("acporter-telemetry")))
+                as &dyn Fn(&Path) -> PathBuf,
             Some(&(move |_: &Path| ("agy", agy_body.clone())) as Fake),
             "agy mcp list, bridge tools/list",
         ),
@@ -1546,7 +1565,11 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
 
     // The selected profile stays bound: a default entry cannot hijack it.
     let home = tempfile::tempdir().expect("temporary home");
-    write_agent_fixture(home.path(), ".omp/agent", &telemetry_table("acporter-telemetry"));
+    write_agent_fixture(
+        home.path(),
+        ".omp/agent",
+        &telemetry_table("acporter-telemetry"),
+    );
     let destination = write_agent_fixture(
         home.path(),
         ".omp/profiles/work/agent",
@@ -1554,7 +1577,14 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
     );
     let output = run(
         home.path(),
-        &["setup", "omp", "--profile", "work", "--telemetry", "--verify"],
+        &[
+            "setup",
+            "omp",
+            "--profile",
+            "work",
+            "--telemetry",
+            "--verify",
+        ],
         &[],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
@@ -1590,7 +1620,14 @@ fn telemetry_verify_reports_a_matching_registration_without_writing() {
     let path = path_with(&bin);
     let output = run(
         home.path(),
-        &["setup", "codex", "--profile", "work", "--telemetry", "--verify"],
+        &[
+            "setup",
+            "codex",
+            "--profile",
+            "work",
+            "--telemetry",
+            "--verify",
+        ],
         &[
             ("CODEX_HOME", codex_home.to_str().expect("utf-8 home")),
             ("PATH", path.as_str()),
@@ -1714,10 +1751,7 @@ fn telemetry_verify_refuses_a_config_changed_during_the_droid_readback() {
         home.path(),
         home.path(),
         &["setup", "droid", "--telemetry", "--verify"],
-        &[
-            ("PATH", path.as_str()),
-            ("ACP_REWRITE", rewritten.as_str()),
-        ],
+        &[("PATH", path.as_str()), ("ACP_REWRITE", rewritten.as_str())],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     assert_eq!(output.stdout, b"", "verify wrote stdout");
@@ -1731,7 +1765,11 @@ fn telemetry_verify_refuses_a_config_changed_during_the_droid_readback() {
         "{text}"
     );
     let kept = fs::read_to_string(&destination).expect("rewritten destination");
-    assert_eq!(kept, format!("{rewritten}\n"), "the intervening edit was lost");
+    assert_eq!(
+        kept,
+        format!("{rewritten}\n"),
+        "the intervening edit was lost"
+    );
 }
 
 #[test]

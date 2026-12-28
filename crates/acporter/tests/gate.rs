@@ -272,7 +272,10 @@ fn an_overlay_release_keeps_queued_bytes_for_the_source() {
     let (read, line) = answer
         .recv_timeout(Duration::from_secs(20))
         .expect("the gate did not answer the request queued behind the overlay");
-    assert!(read > 0, "the source saw no request after the overlay release");
+    assert!(
+        read > 0,
+        "the source saw no request after the overlay release"
+    );
     let response: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(response["id"], json!(1), "response: {line}");
     assert_eq!(
@@ -308,7 +311,10 @@ fn release_with(overlay: &Value) -> Vec<u8> {
 fn await_report(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !path.exists() {
-        assert!(Instant::now() < deadline, "the peer did not write its report");
+        assert!(
+            Instant::now() < deadline,
+            "the peer did not write its report"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -393,7 +399,11 @@ fn binding_turn_from_session(
         if message["method"] == "session/update"
             && message["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
         {
-            text.push_str(message["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+            text.push_str(
+                message["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .unwrap_or(""),
+            );
         }
     }
 }
@@ -456,10 +466,16 @@ fn an_overlay_reaches_the_worker_and_wins_over_the_gate_env() {
     );
     let status = child.wait().unwrap();
     assert!(status.success(), "gate exited with {status}");
-    let report: Value = serde_json::from_str(&fs::read_to_string(&overlay_report).unwrap()).unwrap();
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(&overlay_report).unwrap()).unwrap();
     assert_eq!(
         report["env_names"],
-        json!(["ACP_PEER_BULK", "ACP_PEER_LITERAL", "ACP_PEER_REPORT", "ACP_PEER_TOKEN"]),
+        json!([
+            "ACP_PEER_BULK",
+            "ACP_PEER_LITERAL",
+            "ACP_PEER_REPORT",
+            "ACP_PEER_TOKEN"
+        ]),
         "the worker environment names"
     );
 
@@ -601,7 +617,11 @@ fn values_with_a_multibyte_name_boundary() {
         output.status
     );
     let printed = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(printed.lines().count(), 2, "the child environment: {printed}");
+    assert_eq!(
+        printed.lines().count(),
+        2,
+        "the child environment: {printed}"
+    );
     assert!(
         printed.contains("APP.STATE=legacy value\n"),
         "the legacy launch name reached the worker: {printed}"
