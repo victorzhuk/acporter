@@ -6,6 +6,8 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -393,4 +395,405 @@ fn release_report() {
         !exporter_mode.is_empty(),
         "the exporter mode is present in the snapshot"
     );
+}
+
+fn run_release_script(
+    script: &str,
+    args: &[&str],
+) -> (std::process::ExitStatus, String, Vec<String>) {
+    let root = private_dir();
+    let bin = root.path().join("bin");
+    let work = root.path().join("work");
+    let tmp = root.path().join("tmp");
+    let log = root.path().join("calls");
+    for dir in [&bin, &work, &tmp] {
+        fs::create_dir_all(dir).expect("the fixture directory is created");
+    }
+    for name in ["git", "curl", "gh", "mktemp"] {
+        let shim = bin.join(name);
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\nprintf '%s\\n' {name} >> \"$ACP_SHIM_LOG\"\nexit 1\n"),
+        )
+        .expect("the shim is written");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
+            .expect("the shim is executable");
+    }
+    let output = Command::new("/bin/sh")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(script),
+        )
+        .args(args)
+        .current_dir(&work)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("TMPDIR", &tmp)
+        .env("ACP_SHIM_LOG", &log)
+        .output()
+        .expect("the release script runs");
+    let calls = fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        calls,
+    )
+}
+
+#[test]
+fn release_scripts_reject_malformed_tags_before_external_commands() {
+    const INVALID: &[&[&str]] = &[
+        &["-v1.2.3"],
+        &["--help"],
+        &[],
+        &["v1.2.3", "v1.2.4"],
+        &["v1.2.3-rc1"],
+        &["v1234567890.1.2"],
+        &["v1.2.3\njunk"],
+    ];
+    for (script, first_operation) in [
+        ("release/install.sh", "mktemp"),
+        ("release/accept.sh", "git"),
+    ] {
+        let (status, stderr, calls) = run_release_script(script, &["v1.2.3"]);
+        assert_eq!(
+            calls.first().map(String::as_str),
+            Some(first_operation),
+            "{script} with a valid tag did not reach {first_operation}; status={status:?} stderr={stderr:?} calls={calls:?}"
+        );
+        let name = script.rsplit('/').next().expect("the script has a name");
+        for args in INVALID {
+            let (status, stderr, calls) = run_release_script(script, args);
+            assert_eq!(
+                status.code(),
+                Some(2),
+                "{script} {args:?} exited with the wrong code; stderr={stderr:?} calls={calls:?}"
+            );
+            assert!(
+                stderr.contains(name)
+                    && (stderr.contains("usage:")
+                        || stderr.contains("invalid tag; expected vMAJOR.MINOR.PATCH")),
+                "{script} {args:?} stderr was not useful: {stderr:?}"
+            );
+            assert!(
+                calls.is_empty(),
+                "{script} {args:?} invoked external shims: {calls:?}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InstallGhOutcome {
+    Success,
+    CorruptAsset,
+    WrongReleaseAsset,
+    MissingEvidence,
+}
+
+impl InstallGhOutcome {
+    fn name(self) -> &'static str {
+        match self {
+            InstallGhOutcome::Success => "success",
+            InstallGhOutcome::CorruptAsset => "corrupt-asset",
+            InstallGhOutcome::WrongReleaseAsset => "wrong-release-asset",
+            InstallGhOutcome::MissingEvidence => "missing-evidence",
+        }
+    }
+}
+
+#[test]
+fn release_install_refuses_unverified_downloads() {
+    const TAG: &str = "v1.2.3";
+    const INSTALLED_BINARY: &[u8] = b"seeded installed acporter binary\n";
+    const INSTALLED_UNIT: &[u8] = b"[Unit]\nDescription=seeded installed unit\n";
+    const CURL_SHIM: &str = r#"#!/bin/sh
+printf 'curl' >> "$ACP_SHIM_LOG"
+for arg in "$@"; do
+  printf ' %s' "$arg" >> "$ACP_SHIM_LOG"
+done
+printf '\n' >> "$ACP_SHIM_LOG"
+out=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o)
+      out=$2
+      shift 2
+      ;;
+    -o*)
+      out=${1#-o}
+      shift
+      ;;
+    -[!-]*o)
+      out=$2
+      shift 2
+      ;;
+    https://*)
+      url=$1
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [ -n "$out" ]; then
+  case "$url" in
+    */acporter)
+      cp "$ACP_CANDIDATE_FIXTURE" "$out"
+      ;;
+    */acporter.service)
+      cp "$ACP_UNIT_FIXTURE" "$out"
+      ;;
+    *)
+      echo "curl shim: unexpected asset URL $url" >&2
+      exit 1
+      ;;
+  esac
+else
+  printf '%s\n' '{"tag_name":"v1.2.3","immutable":true}'
+fi
+"#;
+    const JQ_SHIM: &str = r#"#!/bin/sh
+printf 'jq' >> "$ACP_SHIM_LOG"
+for arg in "$@"; do
+  printf ' %s' "$arg" >> "$ACP_SHIM_LOG"
+done
+printf '\n' >> "$ACP_SHIM_LOG"
+input=$(cat)
+case "$input" in
+  *'"immutable":true'*)
+    printf 'true\n'
+    ;;
+  *)
+    printf 'false\n'
+    ;;
+esac
+"#;
+    const GH_SHIM: &str = r#"#!/bin/sh
+printf 'gh' >> "$ACP_SHIM_LOG"
+for arg in "$@"; do
+  printf ' %s' "$arg" >> "$ACP_SHIM_LOG"
+done
+printf '\n' >> "$ACP_SHIM_LOG"
+if [ "$1" != release ]; then
+  echo "gh shim: unexpected command $1" >&2
+  exit 1
+fi
+case "$2" in
+  verify)
+    if [ "$ACP_GH_OUTCOME" = missing-evidence ]; then
+      echo "gh: release verification evidence is missing" >&2
+      exit 1
+    fi
+    ;;
+  verify-asset)
+    asset=$4
+    case "$ACP_GH_OUTCOME:$asset" in
+      corrupt-asset:*/acporter)
+        echo "gh: asset digest mismatch: $asset" >&2
+        exit 1
+        ;;
+      wrong-release-asset:*/acporter.service)
+        echo "gh: asset belongs to another release: $asset" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "gh shim: unexpected operation $2" >&2
+    exit 1
+    ;;
+esac
+"#;
+
+    for outcome in [
+        InstallGhOutcome::Success,
+        InstallGhOutcome::CorruptAsset,
+        InstallGhOutcome::WrongReleaseAsset,
+        InstallGhOutcome::MissingEvidence,
+    ] {
+        let root = private_dir();
+        let home = root.path().join("home");
+        let bin = root.path().join("bin");
+        let run = root.path().join("run");
+        let tmp = root.path().join("tmp");
+        for dir in [&home, &bin, &run, &tmp] {
+            fs::create_dir_all(dir).expect("the fixture directory is created");
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .expect("the fixture directory is private");
+        }
+
+        let installed_binary = home.join(".local/bin/acporter");
+        let installed_unit = home.join(".config/systemd/user/acporter.service");
+        fs::create_dir_all(installed_binary.parent().expect("the binary has a parent"))
+            .expect("the installed binary directory is created");
+        fs::create_dir_all(installed_unit.parent().expect("the unit has a parent"))
+            .expect("the installed unit directory is created");
+        fs::write(&installed_binary, INSTALLED_BINARY).expect("the installed binary is seeded");
+        fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
+            .expect("the installed binary is executable");
+        fs::write(&installed_unit, INSTALLED_UNIT).expect("the installed unit is seeded");
+        fs::set_permissions(&installed_unit, fs::Permissions::from_mode(0o644))
+            .expect("the installed unit is readable");
+
+        let marker = root.path().join("candidate-marker");
+        let candidate_fixture = root.path().join("candidate-fixture");
+        fs::write(
+            &candidate_fixture,
+            "#!/bin/sh\nprintf '%s\\n' candidate-ran > \"$ACP_CANDIDATE_MARKER\"\n",
+        )
+        .expect("the candidate fixture is written");
+        fs::set_permissions(&candidate_fixture, fs::Permissions::from_mode(0o755))
+            .expect("the candidate fixture is executable");
+        let unit_fixture = root.path().join("unit-fixture");
+        fs::write(&unit_fixture, "[Unit]\nDescription=downloaded candidate\n")
+            .expect("the unit fixture is written");
+
+        for (name, body) in [("curl", CURL_SHIM), ("gh", GH_SHIM), ("jq", JQ_SHIM)] {
+            let shim = bin.join(name);
+            fs::write(&shim, body).expect("the shim is written");
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
+                .expect("the shim is executable");
+        }
+        let log = root.path().join("calls");
+        fs::write(&log, "").expect("the shim log is created");
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("release/install.sh");
+        let output = Command::new("/bin/sh")
+            .arg(&script)
+            .arg(TAG)
+            .current_dir(&run)
+            .env_clear()
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("ACP_SHIM_LOG", &log)
+            .env("ACP_GH_OUTCOME", outcome.name())
+            .env("ACP_CANDIDATE_FIXTURE", &candidate_fixture)
+            .env("ACP_UNIT_FIXTURE", &unit_fixture)
+            .env("ACP_CANDIDATE_MARKER", &marker)
+            .output()
+            .expect("the installer script runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let calls = fs::read_to_string(&log).expect("the shim log is readable");
+        let gh_calls: Vec<(&str, &str)> = calls
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                if parts.next()? != "gh" || parts.next()? != "release" {
+                    return None;
+                }
+                Some((parts.next()?, parts.next()?))
+            })
+            .collect();
+
+        match outcome {
+            InstallGhOutcome::Success => {
+                assert!(
+                    output.status.success(),
+                    "successful verification failed: stderr={stderr:?} calls={calls:?}"
+                );
+                assert_eq!(
+                    gh_calls,
+                    vec![
+                        ("verify", TAG),
+                        ("verify-asset", TAG),
+                        ("verify-asset", TAG),
+                    ],
+                    "successful verification operations: stderr={stderr:?} calls={calls:?}"
+                );
+                assert_eq!(
+                    fs::read_to_string(&marker).expect("the candidate marker is written"),
+                    "candidate-ran\n",
+                    "the verified candidate reaches the marker"
+                );
+            }
+            InstallGhOutcome::CorruptAsset => {
+                assert!(
+                    !output.status.success(),
+                    "corrupt asset succeeded: stderr={stderr:?} calls={calls:?}"
+                );
+                assert_eq!(
+                    gh_calls,
+                    vec![("verify", TAG), ("verify-asset", TAG)],
+                    "corrupt asset verification operations: stderr={stderr:?} calls={calls:?}"
+                );
+                assert!(!marker.exists(), "the corrupt candidate ran");
+            }
+            InstallGhOutcome::WrongReleaseAsset => {
+                assert!(
+                    !output.status.success(),
+                    "wrong-release asset succeeded: stderr={stderr:?} calls={calls:?}"
+                );
+                assert_eq!(
+                    gh_calls,
+                    vec![
+                        ("verify", TAG),
+                        ("verify-asset", TAG),
+                        ("verify-asset", TAG),
+                    ],
+                    "wrong-release verification operations: stderr={stderr:?} calls={calls:?}"
+                );
+                assert!(!marker.exists(), "the wrong-release candidate ran");
+            }
+            InstallGhOutcome::MissingEvidence => {
+                assert!(
+                    !output.status.success(),
+                    "missing evidence succeeded: stderr={stderr:?} calls={calls:?}"
+                );
+                assert_eq!(
+                    gh_calls,
+                    vec![("verify", TAG)],
+                    "missing evidence verification operations: stderr={stderr:?} calls={calls:?}"
+                );
+                assert!(!marker.exists(), "the unverified candidate ran");
+            }
+        }
+
+        assert_eq!(
+            fs::read(&installed_binary).expect("the installed binary is readable"),
+            INSTALLED_BINARY,
+            "{outcome:?} changed the seeded installed binary"
+        );
+        assert_eq!(
+            fs::metadata(&installed_binary)
+                .expect("the installed binary metadata is readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "{outcome:?} changed the seeded installed binary mode"
+        );
+        assert_eq!(
+            fs::read(&installed_unit).expect("the installed unit is readable"),
+            INSTALLED_UNIT,
+            "{outcome:?} changed the seeded installed unit"
+        );
+        assert_eq!(
+            fs::metadata(&installed_unit)
+                .expect("the installed unit metadata is readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "{outcome:?} changed the seeded installed unit mode"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&tmp)
+            .expect("the temp directory is readable")
+            .map(|entry| entry.expect("the temp entry is readable").file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{outcome:?} left temp entries: {leftovers:?}"
+        );
+    }
 }

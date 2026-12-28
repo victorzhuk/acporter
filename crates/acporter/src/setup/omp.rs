@@ -8,8 +8,8 @@ use std::{
 use serde_json::{Map, Value};
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    codex, launch_of, not_absolute, parse_mcp_json, read_optional, shadow,
+    Classification, Host, Launch, Registration, SetupError, Snapshot, absolute_home, codex,
+    entry_shape, launch_of, not_absolute, parse_mcp_json, read_optional, shadow,
 };
 
 #[derive(Debug)]
@@ -119,45 +119,52 @@ impl Omp {
             });
         if hidden {
             return Err(SetupError::Disabled {
+                name: registration.name,
                 source: self.destination.clone(),
             });
         }
+        if let Some(entry) = json_entry(&root, &self.destination, registration.name)? {
+            return classify_entry(self.destination.clone(), entry, registration);
+        }
         let dot_bytes = read_optional(&self.dot_mcp)?;
         let dot_root = parse_mcp_json(dot_bytes.as_deref(), &self.dot_mcp)?;
+        if let Some(entry) = json_entry(&dot_root, &self.dot_mcp, registration.name)? {
+            return classify_entry(self.dot_mcp.clone(), entry, registration);
+        }
         let codex_bytes = read_optional(&self.codex_base)?;
         let codex_entry =
             codex::read_entry(codex_bytes.as_deref(), &self.codex_base, registration.name)?;
-        let layers = [
-            (
-                self.destination.clone(),
-                json_entry(&root, &self.destination, registration.name)?,
-            ),
-            (
-                self.dot_mcp.clone(),
-                json_entry(&dot_root, &self.dot_mcp, registration.name)?,
-            ),
-            (self.codex_base.clone(), codex_entry.map(Value::Object)),
-        ];
-        for (source, entry) in layers {
-            let Some(entry) = entry else {
-                continue;
-            };
-            return match launch_of(&entry, registration) {
-                Launch::Unknown => Err(SetupError::Unrecognized {
-                    source,
-                    reason: ENTRY_SHAPE.into(),
-                }),
-                Launch::Mismatch => Err(SetupError::Conflict { source }),
-                Launch::Match => {
-                    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        Err(SetupError::Disabled { source })
-                    } else {
-                        Ok(Classification::Present { source })
-                    }
-                }
-            };
+        if let Some(entry) = codex_entry {
+            return classify_entry(self.codex_base.clone(), Value::Object(entry), registration);
         }
         Ok(Classification::Absent)
+    }
+}
+
+fn classify_entry(
+    source: PathBuf,
+    entry: Value,
+    registration: &Registration,
+) -> Result<Classification, SetupError> {
+    match launch_of(&entry, registration) {
+        Launch::Unknown => Err(SetupError::Unrecognized {
+            source,
+            reason: entry_shape(registration.name),
+        }),
+        Launch::Mismatch => Err(SetupError::Conflict {
+            name: registration.name,
+            source,
+        }),
+        Launch::Match => {
+            if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                Err(SetupError::Disabled {
+                    name: registration.name,
+                    source,
+                })
+            } else {
+                Ok(Classification::Present { source })
+            }
+        }
     }
 }
 
@@ -171,15 +178,16 @@ impl Host for Omp {
     }
 
     fn register(&self, registration: &Registration) -> String {
-        let command = registration.command.to_string_lossy();
+        let command =
+            Value::String(registration.command.to_string_lossy().into_owned()).to_string();
         let args = registration
             .args
             .iter()
-            .map(|arg| format!("\"{}\"", arg.to_string_lossy()))
+            .map(|arg| Value::String(arg.to_string_lossy().into_owned()).to_string())
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"{name}\": {{\n  \"command\": \"{command}\",\n  \"args\": [{args}]\n}}\n```",
+            "1. Register: merge this member into \"mcpServers\" of {}. Create the file and the table when absent, and keep the other servers.\n\n```json\n\"{name}\": {{\n  \"command\": {command},\n  \"args\": [{args}]\n}}\n```",
             self.destination.display(),
             name = registration.name,
         )
@@ -204,7 +212,12 @@ impl Host for Omp {
         let bytes = read_optional(&self.destination)?;
         match self.classify_from(bytes.as_deref(), registration)? {
             Classification::Present { source } if source == expected_source => {}
-            _ => return Err(shadow("the omp configuration after the update")),
+            _ => {
+                return Err(shadow(
+                    registration.name,
+                    "the omp configuration after the update",
+                ));
+            }
         }
         Ok("config readback, bridge tools/list".to_owned())
     }
@@ -227,6 +240,35 @@ mod tests {
             "{text}"
         );
     }
+    #[test]
+    fn the_instruction_escapes_a_command_and_arguments_with_metacharacters() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host(None, home_env(home.path(), &[])).unwrap();
+        let mut registration = test_fleet_registration();
+        registration.command = OsString::from("/opt/my tools/ac\"porter\\bin");
+        registration.args = vec![
+            OsString::from("telemetry-bridge"),
+            OsString::from("--fleet"),
+            OsString::from("re\\view"),
+        ];
+        let text = host.register(&registration);
+        let member = text
+            .split("```json\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n```").next())
+            .expect("the json member");
+        let parsed: Value = serde_json::from_str(&format!("{{\"mcpServers\": {{\n{member}\n}}}}"))
+            .expect("the member parses");
+        assert_eq!(
+            parsed,
+            json!({"mcpServers": {"acporter": {
+                "command": "/opt/my tools/ac\"porter\\bin",
+                "args": ["telemetry-bridge", "--fleet", "re\\view"],
+            }}}),
+            "{text}"
+        );
+    }
+
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
@@ -256,8 +298,8 @@ mod tests {
 
     fn assert_source(error: SetupError, expected: &str) {
         match error {
-            SetupError::Conflict { source }
-            | SetupError::Disabled { source }
+            SetupError::Conflict { source, .. }
+            | SetupError::Disabled { source, .. }
             | SetupError::Unrecognized { source, .. } => {
                 assert_eq!(source.to_string_lossy(), expected);
             }
@@ -479,18 +521,21 @@ mod tests {
             (
                 "[mcp_servers.acporter]\ncommand = '/bin/other'\n",
                 Err(SetupError::Conflict {
+                    name: "acporter",
                     source: codex_base.clone(),
                 }),
             ),
             (
                 "[mcp_servers.acporter]\ncommand = '/bin/acporter'\nargs = ['stdio-bridge']\nenabled = false\n",
                 Err(SetupError::Disabled {
+                    name: "acporter",
                     source: codex_base.clone(),
                 }),
             ),
             (
                 "[mcp_servers.acporter]\nurl = 'http://x'\n",
                 Err(SetupError::Conflict {
+                    name: "acporter",
                     source: codex_base.clone(),
                 }),
             ),
@@ -515,16 +560,36 @@ mod tests {
         );
 
         fs::write(&codex_base, "[broken\n").unwrap();
-        assert_source(
-            host.classify(&snapshot(&destination, ""), &test_registration())
-                .unwrap_err(),
-            codex_base.to_str().unwrap(),
+        assert_eq!(
+            host.classify(&snapshot(&destination, &matching), &test_registration()),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
+        let dot = write_agent_file(&root, ".mcp.json", &matching);
+        assert_eq!(
+            host.classify(&snapshot(&destination, ""), &test_registration()),
+            Ok(Classification::Present {
+                source: dot.clone()
+            })
         );
         let dot = write_agent_file(&root, ".mcp.json", "{oops");
+        assert_eq!(
+            host.classify(&snapshot(&destination, &matching), &test_registration()),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
         assert_source(
             host.classify(&snapshot(&destination, ""), &test_registration())
                 .unwrap_err(),
             dot.to_str().unwrap(),
+        );
+        fs::remove_file(&dot).unwrap();
+        assert_source(
+            host.classify(&snapshot(&destination, ""), &test_registration())
+                .unwrap_err(),
+            codex_base.to_str().unwrap(),
         );
     }
 }

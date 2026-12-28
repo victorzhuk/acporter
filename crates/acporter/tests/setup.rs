@@ -486,6 +486,10 @@ fn telemetry_instructions_print_the_read_only_bridge_and_write_nothing() {
             &output,
             &format!("acporter setup {host}{flag} --telemetry --verify"),
         );
+        assert_line(
+            &output,
+            "If it fails: read stderr, repair only the acporter-telemetry entry, keep every other",
+        );
         match host {
             "agy" => assert_line(
                 &output,
@@ -499,9 +503,13 @@ fn telemetry_instructions_print_the_read_only_bridge_and_write_nothing() {
                 assert_line(
                     &output,
                     &format!(
-                        "Set tool_timeout_sec = 1865 on [mcp_servers.acporter-telemetry] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
+                        "Set tool_timeout_sec = 1865 on [mcp_servers.acporter-telemetry] in {}.",
                         home.path().join(".codex/config.toml").display()
                     ),
+                );
+                assert!(
+                    !String::from_utf8_lossy(&output.stdout).contains("first turn"),
+                    "{host} telemetry mentions a turn"
                 );
             }
             "pi" => assert_line(
@@ -791,6 +799,108 @@ fn fleet_flags_conflict_with_a_registered_fleet() {
     }
 }
 
+/// One Dsh fixture family: classification and composed `--dump-config`
+/// readback reject foreign transport, a `url`, and duplicate rows, and
+/// accept the matching stdio row, without writing.
+#[test]
+fn dsh_rejects_foreign_transport_url_and_duplicate_rows() {
+    let valid = plain_row(EXE);
+    let with_line =
+        |line: &str| valid.replacen("    command:", &format!("    {line}\n    command:"), 1);
+    let cases = [
+        ("matching stdio", valid.clone(), true),
+        ("explicit sse", with_line("transport: sse"), false),
+        ("url", with_line("url: http://127.0.0.1:9/mcp"), false),
+        ("duplicate rows", format!("{valid}{valid}"), false),
+    ];
+    let dump = |row: &str| format!("#!/bin/sh\ncat <<'EOF'\n{row}EOF\n");
+    let args = ["setup", "dsh", "--profile", "acp", "--verify"];
+
+    // The variant patch is classified before the fake dump is read.
+    for (label, row, accepted) in &cases {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = prepare_dsh(home.path());
+        fs::write(&destination, row).expect("dsh patch written");
+        let bin = write_fake(home.path(), "dsh", &dump(&cases[0].1));
+        let path = path_with(&bin);
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[("PATH", path.as_str())]);
+        if *accepted {
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "patch {label}: {}",
+                stderr_of(&output)
+            );
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "patch {label}: {}",
+                stderr_of(&output)
+            );
+            assert_eq!(output.stdout, b"", "patch {label} wrote stdout");
+            let text = stderr_of(&output);
+            assert!(
+                text.starts_with("acporter: setup dsh: "),
+                "patch {label}: {text}"
+            );
+            if *label == "duplicate rows" {
+                assert!(
+                    text.contains(&format!(
+                        "cannot use {}: lists 2 acporter rows",
+                        destination.display()
+                    )),
+                    "patch {label}: {text}"
+                );
+            } else {
+                assert!(
+                    text.contains("already registers acporter with a different command"),
+                    "patch {label}: {text}"
+                );
+            }
+        }
+        assert_eq!(tree(home.path()), before, "patch {label} wrote files");
+    }
+
+    // A valid patch proves the refusal comes from the composed readback.
+    for (label, row, accepted) in &cases {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = prepare_dsh(home.path());
+        fs::write(&destination, &valid).expect("dsh patch written");
+        let bin = write_fake(home.path(), "dsh", &dump(row));
+        let path = path_with(&bin);
+        let before = tree(home.path());
+        let output = run(home.path(), &args, &[("PATH", path.as_str())]);
+        if *accepted {
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "dump {label}: {}",
+                stderr_of(&output)
+            );
+        } else {
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "dump {label}: {}",
+                stderr_of(&output)
+            );
+            assert_eq!(output.stdout, b"", "dump {label} wrote stdout");
+            let text = stderr_of(&output);
+            assert!(
+                text.starts_with("acporter: setup dsh: "),
+                "dump {label}: {text}"
+            );
+            assert!(
+                text.contains("the effective acporter registration comes from"),
+                "dump {label}: {text}"
+            );
+        }
+        assert_eq!(tree(home.path()), before, "dump {label} wrote files");
+    }
+}
+
 #[test]
 fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
     for (host, args, dsh) in [
@@ -838,7 +948,10 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
             text.starts_with(&format!("acporter: setup {host}: ")),
             "{host}: {text}"
         );
-        assert!(text.contains("does not register acporter"), "{host}: {text}");
+        assert!(
+            text.contains("does not register acporter-telemetry"),
+            "{host}: {text}"
+        );
         assert_eq!(tree(home.path()), before, "{host} verify wrote");
     }
 
@@ -848,7 +961,7 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
     let before = tree(home.path());
     let output = run(home.path(), &["setup", "omp", "--telemetry", "--verify"], &[]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
-    assert!(stderr_of(&output).contains("does not register acporter"));
+    assert!(stderr_of(&output).contains("does not register acporter-telemetry"));
     assert_eq!(tree(home.path()), before, "verify wrote");
 
     // A telemetry entry with another launch is a conflict.
@@ -934,7 +1047,7 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
             "{host}: {text}"
         );
         assert!(
-            text.contains("already registers acporter with a different command"),
+            text.contains("already registers acporter-telemetry with a different command"),
             "{host}: {text}"
         );
         assert!(
@@ -946,26 +1059,99 @@ fn telemetry_verify_distinguishes_bare_and_mismatched_without_writing() {
 }
 
 #[test]
+fn telemetry_verify_names_registration_on_early_failures() {
+    // A missing host fails before the bridge probe.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(
+        home.path(),
+        ".pi/agent",
+        &telemetry_table("acporter-telemetry"),
+    );
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "pi", "--telemetry", "--verify"],
+        &[("PATH", "/nonexistent")],
+    );
+    assert_eq!(output.status.code(), Some(1), "pi: {}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "pi wrote stdout");
+    let text = stderr_of(&output);
+    assert!(text.contains("acporter-telemetry"), "pi: {text}");
+    assert!(text.contains("pi is not on PATH"), "pi: {text}");
+    assert_eq!(tree(home.path()), before, "pi verify wrote");
+
+    // omp skips the PATH host check; a relative runtime fails the
+    // bridge before its MCP handshake.
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(
+        home.path(),
+        ".omp/agent",
+        &telemetry_table("acporter-telemetry"),
+    );
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "omp", "--telemetry", "--verify"],
+        &[("XDG_RUNTIME_DIR", "relative/runtime")],
+    );
+    assert_eq!(output.status.code(), Some(1), "omp: {}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "omp wrote stdout");
+    let text = stderr_of(&output);
+    assert!(text.contains("acporter-telemetry"), "omp: {text}");
+    assert!(
+        text.contains("telemetry-bridge") && text.contains("did not list"),
+        "omp: {text}"
+    );
+    assert!(!text.contains("first turn"), "omp: {text}");
+    assert!(!text.contains("tool timeout"), "omp: {text}");
+    assert!(!text.contains("tool_timeout_sec"), "omp: {text}");
+    assert_eq!(tree(home.path()), before, "omp verify wrote");
+}
+
+/// One fake `pi mcp list --json` body with `servers` rows.
+fn pi_servers_body(servers: &[Value]) -> String {
+    json!({"servers": servers}).to_string()
+}
+
+/// One `pi mcp list --json` server row; `transport` omitted when absent.
+fn pi_row(name: &str, transport: Option<&str>, source: &str, tools: &[&str]) -> Value {
+    let mut row = json!({
+        "name": name,
+        "enabled": true,
+        "state": "connected",
+        "source": source,
+        "tools": tools,
+    });
+    if let Some(launch) = transport {
+        row["transport"] = json!(launch);
+    }
+    row
+}
+
+#[test]
 fn telemetry_verify_refuses_a_foreign_pi_transport_without_writing() {
     // The configuration file holds the matching telemetry launch, yet pi
     // reports no transport, or a different native command. Verify refuses
     // both with the same static message and writes nothing.
     for transport in [None, Some("/bin/other telemetry-bridge")] {
         let home = tempfile::tempdir().expect("temporary home");
-        let destination =
-            write_agent_fixture(home.path(), ".pi/agent", &telemetry_table("acporter-telemetry"));
-        let mut server = json!({
-            "name": "acporter-telemetry",
-            "enabled": true,
-            "state": "connected",
-            "source": destination.to_string_lossy(),
-            "tools": TELEMETRY_TOOLS,
-        });
-        if let Some(launch) = transport {
-            server["transport"] = json!(launch);
-        }
-        let body = json!({"servers": [server]}).to_string();
-        let bin = write_fake(home.path(), "pi", &format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"));
+        let destination = write_agent_fixture(
+            home.path(),
+            ".pi/agent",
+            &telemetry_table("acporter-telemetry"),
+        );
+        let row = pi_row(
+            "acporter-telemetry",
+            transport,
+            &destination.to_string_lossy(),
+            &TELEMETRY_TOOLS,
+        );
+        let body = pi_servers_body(&[row]);
+        let bin = write_fake(
+            home.path(),
+            "pi",
+            &format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"),
+        );
         let path = path_with(&bin);
         let env = [("PATH", path.as_str())];
         let before = tree(home.path());
@@ -984,6 +1170,169 @@ fn telemetry_verify_refuses_a_foreign_pi_transport_without_writing() {
         );
         assert_eq!(tree(home.path()), before, "{transport:?} verify wrote");
     }
+}
+
+#[test]
+fn verify_checks_bare_pi_rows_and_source_identity_without_writing() {
+    let bare_table = json!({
+        "mcpServers": {"acporter": {"command": EXE, "args": ["stdio-bridge"]}},
+    })
+    .to_string();
+    let bare_launch = format!("{EXE} stdio-bridge");
+    let tools = ["acp_spawn", "acp_send", "acp_close", "acp_status"];
+    let env = |home: &Path, servers: &[Value]| {
+        let body = pi_servers_body(servers);
+        let bin = write_fake(
+            home,
+            "pi",
+            &format!("#!/bin/sh\ncat <<'EOF'\n{body}\nEOF\n"),
+        );
+        path_with(&bin)
+    };
+
+    // A matching bare row succeeds with the pi mcp list evidence.
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_agent_fixture(home.path(), ".pi/agent", &bare_table);
+    let path = env(
+        home.path(),
+        &[pi_row(
+            "acporter",
+            Some(&bare_launch),
+            &destination.to_string_lossy(),
+            &tools,
+        )],
+    );
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "pi", "--verify"],
+        &[("PATH", path.as_str())],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "pi",
+            "destination": destination.to_string_lossy(),
+            "status": "registered",
+            "evidence": "pi mcp list",
+        })
+    );
+    assert_eq!(tree(home.path()), before, "pi verify wrote");
+
+    // Duplicate rows are refused even when the first row is valid; a
+    // missing or foreign bare transport is refused too.
+    for (case, transport, duplicate, fragment) in [
+        (
+            "duplicate",
+            Some(bare_launch.as_str()),
+            true,
+            "the effective acporter registration comes from pi mcp list",
+        ),
+        (
+            "missing transport",
+            None,
+            false,
+            "the transport does not name the registered launch",
+        ),
+        (
+            "foreign transport",
+            Some("/bin/other stdio-bridge"),
+            false,
+            "the transport does not name the registered launch",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let destination = write_agent_fixture(home.path(), ".pi/agent", &bare_table);
+        let row = pi_row(
+            "acporter",
+            transport,
+            &destination.to_string_lossy(),
+            &tools,
+        );
+        let mut servers = vec![row.clone()];
+        if duplicate {
+            servers.push(row);
+        }
+        let path = env(home.path(), &servers);
+        let before = tree(home.path());
+        let output = run(
+            home.path(),
+            &["setup", "pi", "--verify"],
+            &[("PATH", path.as_str())],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{case}: {}",
+            stderr_of(&output)
+        );
+        assert_eq!(output.stdout, b"", "{case} wrote stdout");
+        let text = stderr_of(&output);
+        assert!(text.contains(fragment), "{case}: {text}");
+        assert_eq!(tree(home.path()), before, "{case} verify wrote");
+    }
+
+    // An alias of the configured file passes the regular-file identity
+    // check, while a distinct file with identical content is refused.
+    let home = tempfile::tempdir().expect("temporary home");
+    let destination = write_agent_fixture(home.path(), ".pi/agent", &bare_table);
+    let alias = home.path().join("alias.json");
+    std::os::unix::fs::symlink(&destination, &alias).expect("alias created");
+    let path = env(
+        home.path(),
+        &[pi_row(
+            "acporter",
+            Some(&bare_launch),
+            &alias.to_string_lossy(),
+            &tools,
+        )],
+    );
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "pi", "--verify"],
+        &[("PATH", path.as_str())],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output)["evidence"],
+        json!("pi mcp list"),
+        "alias verify"
+    );
+    assert_eq!(tree(home.path()), before, "alias verify wrote");
+
+    let home = tempfile::tempdir().expect("temporary home");
+    write_agent_fixture(home.path(), ".pi/agent", &bare_table);
+    let distinct = home.path().join("distinct.json");
+    fs::write(&distinct, &bare_table).expect("distinct file written");
+    let path = env(
+        home.path(),
+        &[pi_row(
+            "acporter",
+            Some(&bare_launch),
+            &distinct.to_string_lossy(),
+            &tools,
+        )],
+    );
+    let before = tree(home.path());
+    let output = run(
+        home.path(),
+        &["setup", "pi", "--verify"],
+        &[("PATH", path.as_str())],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "distinct source wrote stdout");
+    let text = stderr_of(&output);
+    assert!(
+        text.contains("the effective acporter registration comes from"),
+        "{text}"
+    );
+    assert!(
+        text.contains(distinct.to_str().expect("utf-8 distinct")),
+        "{text}"
+    );
+    assert_eq!(tree(home.path()), before, "distinct source verify wrote");
 }
 
 #[test]
@@ -1019,7 +1368,7 @@ fn telemetry_verify_rejects_foreign_agy_readbacks_without_writing() {
         assert_eq!(output.stdout, b"", "{body} wrote stdout");
         let text = stderr_of(&output);
         assert!(
-            text.contains("the effective acporter registration comes from"),
+            text.contains("the effective acporter-telemetry registration comes from"),
             "{body}: {text}"
         );
         assert_eq!(tree(home.path()), before, "{body} verify wrote");
@@ -1426,7 +1775,7 @@ fn telemetry_verify_refuses_a_source_changed_during_the_droid_readback() {
     assert_eq!(output.stdout, b"", "verify wrote stdout");
     let text = stderr_of(&output);
     assert!(
-        text.contains("the effective acporter registration comes from"),
+        text.contains("the effective acporter-telemetry registration comes from"),
         "{text}"
     );
     assert!(
@@ -1519,6 +1868,7 @@ fn verify_reports_the_registration_without_writing() {
 
     let home = tempfile::tempdir().expect("temporary home");
     let destination = write_agent_fixture(home.path(), ".omp/agent", &fixture);
+    write_codex_fixture(home.path(), "[mcp_servers.acporter");
     let before = stat(&destination);
     let output = run(home.path(), &["setup", "omp", "--verify"], &[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
@@ -2475,6 +2825,328 @@ fn codex_verify_requires_the_tool_timeout_and_a_null_disabled_reason() {
         })
     );
     assert_eq!(tree(home.path()), before, "verify wrote");
+}
+
+#[test]
+fn codex_verify_guards_inherited_profile_source_bytes() {
+    fn fixture(home: &Path) -> (PathBuf, PathBuf) {
+        let base = write_codex_fixture(
+            home,
+            &format!("[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\"]\n"),
+        );
+        let work = home.join(".codex/work.config.toml");
+        fs::write(&work, "[mcp_servers.acporter]\ntool_timeout_sec = 1865\n")
+            .expect("profile written");
+        (base, work)
+    }
+    let args = ["setup", "codex", "--profile", "work", "--verify"];
+    let get = codex_get_body(Some("1865"), Some("null"));
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let (_, work) = fixture(home.path());
+    let bin = write_fake(home.path(), "codex", &get);
+    let path = path_with(&bin);
+    let before = tree(home.path());
+    let output = run(home.path(), &args, &[("PATH", path.as_str())]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "codex",
+            "profile": "work",
+            "destination": work.to_string_lossy(),
+            "status": "registered",
+            "evidence": "codex mcp get",
+        })
+    );
+    assert_eq!(tree(home.path()), before, "verify wrote");
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let (base, work) = fixture(home.path());
+    let base_before = fs::read(&base).expect("base read");
+    let work_before = fs::read(&work).expect("profile read");
+    let body = format!(
+        "#!/bin/sh\nprintf '\\n# drift\\n' >> \"$ACP_INHERITED\"\n{}",
+        get.trim_start_matches("#!/bin/sh\n")
+    );
+    let bin = write_fake(home.path(), "codex", &body);
+    let path = path_with(&bin);
+    let output = run(
+        home.path(),
+        &args,
+        &[
+            ("PATH", path.as_str()),
+            (
+                "ACP_INHERITED",
+                base.to_str().expect("utf-8 inherited source"),
+            ),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "drift verify wrote stdout");
+    let text = stderr_of(&output);
+    assert!(text.starts_with("acporter: setup codex: "), "{text}");
+    assert!(
+        text.contains("changed during setup; the intervening edit was kept"),
+        "{text}"
+    );
+    assert!(
+        text.contains(base.to_str().expect("utf-8 inherited source")),
+        "{text}"
+    );
+    let mut expected = base_before;
+    expected.extend_from_slice(b"\n# drift\n");
+    assert_eq!(fs::read(&base).expect("inherited source"), expected);
+    assert_eq!(fs::read(&work).expect("profile file"), work_before);
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let (base, work) = fixture(home.path());
+    let work_before = fs::read(&work).expect("profile read");
+    let body = format!(
+        "#!/bin/sh\nrm -f \"$ACP_INHERITED\"\n{}",
+        get.trim_start_matches("#!/bin/sh\n")
+    );
+    let bin = write_fake(home.path(), "codex", &body);
+    let path = path_with(&bin);
+    let output = run(
+        home.path(),
+        &args,
+        &[
+            ("PATH", path.as_str()),
+            (
+                "ACP_INHERITED",
+                base.to_str().expect("utf-8 inherited source"),
+            ),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "missing source verify wrote stdout");
+    let text = stderr_of(&output);
+    assert!(
+        text.contains("changed during setup; the intervening edit was kept"),
+        "{text}"
+    );
+    assert!(
+        text.contains(base.to_str().expect("utf-8 inherited source")),
+        "{text}"
+    );
+    assert!(!base.exists(), "the inherited source was recreated");
+    assert_eq!(fs::read(&work).expect("profile file"), work_before);
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let base = write_codex_fixture(
+        home.path(),
+        &format!("[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\"]\n"),
+    );
+    let work = home.path().join(".codex/work.config.toml");
+    fs::write(
+        &work,
+        "[mcp_servers.acporter]\nurl = \"http://example.test/mcp\"\n",
+    )
+    .expect("profile written");
+    let before = tree(home.path());
+    let output = run(home.path(), &args, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(output.stdout, b"", "url conflict verify wrote stdout");
+    let text = stderr_of(&output);
+    assert!(text.starts_with("acporter: setup codex: "), "{text}");
+    assert!(
+        text.contains("already registers acporter with a different command"),
+        "{text}"
+    );
+    assert!(
+        text.contains(work.to_str().expect("utf-8 profile destination")),
+        "{text}"
+    );
+    assert!(!text.contains(base.to_str().expect("utf-8 base")), "{text}");
+    assert_eq!(tree(home.path()), before, "url conflict verify wrote");
+}
+
+#[test]
+fn codex_verify_guards_base_owned_args() {
+    fn fixture(home: &Path) -> (PathBuf, PathBuf) {
+        let base = write_codex_fixture(home, "[mcp_servers.acporter]\nargs = [\"stdio-bridge\"]\n");
+        let work = home.join(".codex/work.config.toml");
+        fs::write(
+            &work,
+            format!("[mcp_servers.acporter]\ncommand = \"{EXE}\"\ntool_timeout_sec = 1865\n"),
+        )
+        .expect("profile written");
+        (base, work)
+    }
+    let args = ["setup", "codex", "--profile", "work", "--verify"];
+    let get = codex_get_body(Some("1865"), Some("null"));
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let (_, work) = fixture(home.path());
+    let bin = write_fake(home.path(), "codex", &get);
+    let path = path_with(&bin);
+    let before = tree(home.path());
+    let output = run(home.path(), &args, &[("PATH", path.as_str())]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "codex",
+            "profile": "work",
+            "destination": work.to_string_lossy(),
+            "status": "registered",
+            "evidence": "codex mcp get",
+        })
+    );
+    assert_eq!(tree(home.path()), before, "verify wrote");
+
+    let get_body = get.trim_start_matches("#!/bin/sh\n").trim_end();
+    let profile_drifted =
+        "[mcp_servers.acporter]\ncommand = \"/different/acporter\"\ntool_timeout_sec = 1865\n";
+    for changed_is_base in [true, false] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let (base, work) = fixture(home.path());
+        let base_before = fs::read(&base).expect("base read");
+        let work_before = fs::read(&work).expect("profile read");
+        let (body, changed, unchanged, expected_changed, expected_unchanged) = if changed_is_base {
+            let body = format!(
+                "#!/bin/sh\nout=$({get_body})\nprintf '\\n# drift\\n' >> \"$ACP_CHANGED\"\nprintf '%s\\n' \"$out\"\n"
+            );
+            let mut expected = base_before.clone();
+            expected.extend_from_slice(b"\n# drift\n");
+            (body, &base, &work, expected, work_before)
+        } else {
+            let body = format!(
+                "#!/bin/sh\nout=$({get_body})\nprintf '%s' '{profile_drifted}' > \"$ACP_CHANGED\"\nprintf '%s\\n' \"$out\"\n"
+            );
+            (
+                body,
+                &work,
+                &base,
+                profile_drifted.as_bytes().to_vec(),
+                base_before,
+            )
+        };
+        let bin = write_fake(home.path(), "codex", &body);
+        let path = path_with(&bin);
+        let output = run(
+            home.path(),
+            &args,
+            &[
+                ("PATH", path.as_str()),
+                (
+                    "ACP_CHANGED",
+                    changed.to_str().expect("utf-8 changed fixture"),
+                ),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+        assert_eq!(output.stdout, b"", "drift verify wrote stdout");
+        let text = stderr_of(&output);
+        assert!(text.starts_with("acporter: setup codex: "), "{text}");
+        assert!(
+            text.contains("changed during setup; the intervening edit was kept"),
+            "{text}"
+        );
+        assert!(
+            text.contains(changed.to_str().expect("utf-8 changed fixture")),
+            "{text}"
+        );
+        assert!(
+            !text.contains(unchanged.to_str().expect("utf-8 unchanged fixture")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read(changed).expect("changed fixture"),
+            expected_changed
+        );
+        assert_eq!(
+            fs::read(unchanged).expect("unchanged fixture"),
+            expected_unchanged
+        );
+    }
+}
+
+#[test]
+fn codex_verify_guards_base_owned_timeout() {
+    fn fixture(home: &Path, profile_timeout: bool) -> (PathBuf, PathBuf) {
+        let base = write_codex_fixture(home, "[mcp_servers.acporter]\ntool_timeout_sec = 1865\n");
+        let work = home.join(".codex/work.config.toml");
+        let timeout = if profile_timeout {
+            "tool_timeout_sec = 1865\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &work,
+            format!(
+                "[mcp_servers.acporter]\ncommand = \"{EXE}\"\nargs = [\"stdio-bridge\"]\n{timeout}"
+            ),
+        )
+        .expect("profile written");
+        (base, work)
+    }
+    let args = ["setup", "codex", "--profile", "work", "--verify"];
+    let get = codex_get_body(Some("1865"), Some("null"));
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let (base, work) = fixture(home.path(), true);
+    fs::remove_file(&base).expect("base removed");
+    assert!(!base.exists());
+    let bin = write_fake(home.path(), "codex", &get);
+    let path = path_with(&bin);
+    let before = tree(home.path());
+    let output = run(home.path(), &args, &[("PATH", path.as_str())]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        json(&output),
+        json!({
+            "host": "codex",
+            "profile": "work",
+            "destination": work.to_string_lossy(),
+            "status": "registered",
+            "evidence": "codex mcp get",
+        })
+    );
+    assert_eq!(tree(home.path()), before, "verify wrote");
+    assert!(!base.exists(), "verify created base");
+
+    let get_body = get.trim_start_matches("#!/bin/sh\n").trim_end();
+    let drifted_base = "[mcp_servers.acporter]\ntool_timeout_sec = 1800\n";
+    for base_present in [true, false] {
+        let home = tempfile::tempdir().expect("temporary home");
+        let (base, work) = fixture(home.path(), !base_present);
+        if !base_present {
+            fs::remove_file(&base).expect("base removed");
+        }
+        let work_before = fs::read(&work).expect("profile read");
+        let body = format!(
+            "#!/bin/sh\nout=$({get_body})\nprintf '%s' '{drifted_base}' > \"$ACP_BASE\"\nprintf '%s\\n' \"$out\"\n"
+        );
+        let bin = write_fake(home.path(), "codex", &body);
+        let path = path_with(&bin);
+        let output = run(
+            home.path(),
+            &args,
+            &[
+                ("PATH", path.as_str()),
+                ("ACP_BASE", base.to_str().expect("utf-8 base fixture")),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+        assert_eq!(output.stdout, b"", "drift verify wrote stdout");
+        let text = stderr_of(&output);
+        assert!(text.starts_with("acporter: setup codex: "), "{text}");
+        assert!(
+            text.contains("changed during setup; the intervening edit was kept"),
+            "{text}"
+        );
+        assert!(
+            text.contains(base.to_str().expect("utf-8 base fixture")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read(&base).expect("base fixture"),
+            drifted_base.as_bytes()
+        );
+        assert_eq!(fs::read(&work).expect("profile fixture"), work_before);
+    }
 }
 
 /// Bootstraps the dsh `acp` profile with the real dsh, the way the

@@ -4,7 +4,13 @@ A named agent describes a role once and binds it to sources in priority order.
 
 ## Define an agent
 
-Add agent tables to the trusted user registry at `$XDG_CONFIG_HOME/acporter/config.toml`, or `~/.config/acporter/config.toml` when `XDG_CONFIG_HOME` is not absolute. A binding must name a packaged or user-defined source.
+Define agents in the trusted user registry. Use `$XDG_CONFIG_HOME/acporter/config.toml` when `XDG_CONFIG_HOME` is absolute, or `$HOME/.config/acporter/config.toml` when `HOME` is absolute and `XDG_CONFIG_HOME` is unset or relative.
+
+The loader applies packaged profiles first, then `config.toml` if present, then its sibling `conf.d/*.toml` drop-ins in lexicographic filename order. Agent names cannot repeat across files. A later source definition replaces the whole source record. A binding must name a registered source in the merged registry.
+
+Run `acporter config check` to validate the merged registry offline. To check a candidate, use `acporter config check --file PATH`. It uses the candidate's sibling `conf.d` unless you pass `--drop-in-dir DIR` to select an existing trusted directory instead. Executable warnings use your shell's `PATH`, which may differ from the daemon's.
+
+See the [registry schema](../skills/acporter-configure/references/config-schema.md) for trust requirements, source rules, `[limits]` and `[budgets]`.
 
 | Table or key | Requirement |
 | --- | --- |
@@ -12,6 +18,7 @@ Add agent tables to the trusted user registry at `$XDG_CONFIG_HOME/acporter/conf
 | `name` | Required and unique. Use 1 to 64 lowercase letters, digits or `-`, starting with a letter. |
 | `description` | Required. Use 1 to 1024 characters without control characters. |
 | `disabled`, `read_only` | Booleans. Each defaults to `false`. |
+| `fallback_on` | Optional array of `"start_failed"`, `"worker_error"` or `"timeout"`. Defaults to `[]`. |
 | `[[agent.bind]]` | Each agent needs 1 to 8 bindings, ordered by priority. |
 | `source` | Required in each binding. Use a non-empty source name without control characters. Sources must be distinct within an agent. |
 | `set` | Each binding needs 1 to 8 selection tables with distinct IDs. |
@@ -20,14 +27,17 @@ Add agent tables to the trusted user registry at `$XDG_CONFIG_HOME/acporter/conf
 
 Lengths count Unicode characters. A `name` matches only an exact advertised display name. A `value` matches only an exact advertised value. The daemon applies selections in order and confirms the whole bundle before the first prompt.
 
+This minimal `review-code` example assumes `codex` is registered as shown under [Read-only agents](#read-only-agents). For the full core catalog, follow the [operator seed](../skills/acporter-configure/SKILL.md#concise-core-seed). The operator subagent matrix supplies the model and effort selections.
+
 ```toml
 [[agent]]
-name = "z-architect"
-description = "Plans a change before anyone edits code."
+name = "review-code"
+description = "Reviews code changes without editing them."
+read_only = true
 
 [[agent.bind]]
-source = "dsh"
-set = [{ id = "role", value = "z-architect" }]
+source = "codex"
+set = [{ id = "mode", name = "Read-only" }]
 ```
 
 ### Body and environment
@@ -67,7 +77,11 @@ If the worker does not advertise the capability, spawn returns `agent_unavailabl
 
 ## Select an agent
 
-Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and optionally `source` to `acp_spawn`. Without a pin, the first runnable binding wins. A `source` pin selects one binding and never falls through to another. The daemon checks fleet membership, the pin, read-only qualification, and executable availability before inspecting a body. A binding that passes those checks is runnable if its body is usable or absent.
+Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and optionally `source` to `acp_spawn`. Without a pin, the daemon tries the first runnable binding in priority order. It checks fleet membership, read-only qualification and executable availability before inspecting the body. The body must be usable or absent. A source pin selects only the named binding.
+
+Skipping an unrunnable binding does not require `fallback_on`. The setting lets an unpinned spawn try the next runnable binding for an eligible failure before the daemon commits to the attempt. `start_failed` matches startup faults, `worker_error` matches worker failures and RPC errors, and `timeout` matches timeout faults. Not every failure is eligible. Once the daemon publishes the session start, an update or an approval request, it does not fall back. It never falls back from a pinned spawn or replays a later turn on another binding.
+
+`--role` selects a role advertised by a raw source, not a catalog agent. For example, `acporter spawn --role ROLE dsh "prompt"` requires `dsh` to advertise `ROLE` and does not require a matching `[[agent]]` entry. The core seed preserves the `dsh` source for raw launches without seeding retired stack roles.
 
 | Error code | Meaning |
 | --- | --- |
@@ -77,9 +91,15 @@ Use `acporter spawn --agent NAME [--source NAME] "prompt"`, or pass `agent` and 
 
 ## Read-only agents
 
-A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount, and the daemon refuses the worker's approval requests without prompting the client. This build qualifies the Codex `Read-only` bundle: `source = "codex"` requiring `{ id = "mode", name = "Read-only" }` (matched by exact display name, not `value`), with any subset of distinct extra controls `model`, `reasoning_effort`, and `fast-mode` (by exact `name` or `value`, in any configured order).
+A read-only agent needs a qualified binding. Its worker receives a verified read-only workspace mount before the source starts. Later turns do not lift the mount, and the daemon refuses the worker's approval requests without prompting the client.
+
+If `[sources.<name>.read_only]` is configured, its selection, body and environment rules take precedence for that source. A binding that fails the configured rule does not fall back to built-in qualification. A matching rule or successful offline check does not prove that the provider honors its read-only mode. Verify the installed bundle using the [read-only qualification procedure](../skills/acporter-configure/SKILL.md#read-only-qualification).
+
+Without a source-specific rule, this build qualifies the Codex `Read-only` bundle: `source = "codex"` requiring `{ id = "mode", name = "Read-only" }` (matched by exact display name, not `value`), with any subset of distinct extra controls `model`, `reasoning_effort`, and `fast-mode` (by exact `name` or `value`, in any configured order).
 
 A trusted `body` is allowed on this qualified Codex binding and undergoes normal spawn-time body inspection before process creation. Nonempty `env` or any unlisted control (such as `collaboration_mode`) disqualifies a read-only binding. An empty `env` does not affect qualification.
+
+This build packages no Codex profile. The source table below is an example registration for the Codex ACP adapter. Keep an existing registration instead of adding it again. The `review-arch` example uses only the mode selection. Use the operator matrix and qualified lens for a full seed binding.
 
 ```toml
 [sources.codex]
@@ -88,33 +108,18 @@ args = []
 env = ["CODEX_API_KEY", "OPENAI_API_KEY"]
 
 [[agent]]
-name = "z-review-general"
-description = "Reviews a change for acceptance gaps. Read-only."
+name = "review-arch"
+description = "Reviews architecture without editing it."
 read_only = true
 
 [[agent.bind]]
 source = "codex"
 set = [{ id = "mode", name = "Read-only" }]
-
-[[agent]]
-name = "z-review-arch"
-description = "Reviews architecture with pinned inference settings and role body. Read-only."
-read_only = true
-
-[[agent.bind]]
-source = "codex"
-set = [
-  { id = "mode", name = "Read-only" },
-  { id = "model", value = "gpt-6.2-sol" },
-  { id = "reasoning_effort", name = "Low" },
-  { id = "fast-mode", value = "off" },
-]
-body = "/home/user/.agents/agents/z-review-arch.md"
 ```
 
-`acporter agents` shows qualified read-only agents as `read-only`. The source table is the operator's registration of the Codex ACP adapter; this build packages no Codex profile.
+`acporter agents` shows qualified read-only agents as `read-only`.
 
-For example, this binding is not qualified:
+Without a source-specific rule for `droid`, this binding is not qualified:
 
 ```toml
 [[agent]]
@@ -150,11 +155,11 @@ In unscoped and fleet-scoped catalog JSON, each binding includes `body` as the c
 
 ## Prompt limit
 
-`[limits] max_prompt_bytes` accepts 1 to 67,108,864 bytes (64 MiB) in the registry. The IPC transport caps one frame at `ipc::MAX_FRAME` = 1,048,576 bytes (1 MiB), including the JSON envelope overhead. A prompt that does not fit in one frame cannot cross the socket, so the effective wire ceiling is below 1 MiB. The supervisor still checks the configured limit on spawn, send, and Message before turn admission.
+`[limits] max_prompt_bytes` accepts 1 to 67,108,864 bytes (64 MiB). The supervisor checks this limit on spawn, send and Message before turn admission. The IPC transport independently caps each frame at `ipc::MAX_FRAME` = 1,048,576 bytes (1 MiB), including the JSON envelope. A prompt must fit inside that envelope, so the effective wire ceiling is below 1 MiB.
 
 ## Fleets
 
-Define fleets in the same trusted user registry as agents. Each fleet sets separate allow-lists for agent names and source names.
+Define fleets in the same registry or drop-ins as agents. Each fleet sets separate allow-lists for agent names and source names.
 
 | Table or key | Requirement |
 | --- | --- |
@@ -165,21 +170,23 @@ Define fleets in the same trusted user registry as agents. Each fleet sets separ
 | `mesh` | Optional boolean (default `false`). When `true`, `[backends.omp-mesh]` is enabled, and the daemon advertises `fleetMesh: true`, allows `mesh_peers` and `mesh_send` on bridges using this fleet. |
 | `mesh_scope` | Optional string: `"workspace"` (default, exact bridge cwd) or `"subtree"` (bridge cwd and child directories). Set it only when the effective `mesh` is `true`; otherwise the daemon rejects the registry with `fleets.<name>.mesh_scope must be empty when mesh is false`. |
 
-Omit a list to allow all registered names of that kind. Set it to `[]` to allow none. For example, `agents = []` permits raw source launches if the source list allows them. With `sources = []`, no raw source or agent binding can launch. The daemon rejects invalid definitions and unknown names at startup.
+Omit a list to allow all registered names of that kind. Set it to `[]` to allow none. For example, `agents = []` permits raw source launches if the source list allows them. With `sources = []`, no raw source or agent binding can launch. The loader rejects invalid definitions and unknown names.
 
-`conf.d/*.toml` drop-ins merge each `[fleets.<name>]` table key by key over earlier definitions in sorted filename order. A drop-in that sets only `mesh` or `mesh_scope` keeps the fleet's earlier `agents` and `sources` allow-lists. Any drop-in validation error rejects the whole load and names the file and key.
+Each drop-in merges `[fleets.<name>]` key by key over earlier definitions. A list supplied by a later file replaces the earlier list rather than appending to it. A drop-in that sets only `mesh` or `mesh_scope` keeps the fleet's earlier `agents` and `sources` allow-lists. An invalid fleet definition rejects the whole load and reports the file and offending key or member.
 
-Add this fleet to the `z-architect` example above, then restart the daemon to load the registry changes:
+Add this fleet to the registry that defines `review-arch` above:
 
 ```toml
 [fleets.review]
-description = "Architecture review on dsh."
-agents = ["z-architect"]
-sources = ["dsh"]
+description = "Architecture review on Codex."
+agents = ["review-arch"]
+sources = ["codex"]
 ```
 
+Check the merged registry before reloading. A successful reload applies the fleet without restarting active sessions. A rejected reload leaves the live configuration intact.
+
 ```sh
-systemctl --user restart acporter
+acporter config check && acporter reload
 ```
 
 List the fleet or start a session, assuming the source is ready:
@@ -187,8 +194,7 @@ List the fleet or start a session, assuming the source is ready:
 ```sh
 acporter agents --fleet review
 acporter --json agents --fleet review
-acporter spawn --fleet review --agent z-architect "review this design"
-acporter spawn --fleet review --role z-architect dsh "review this design"
+acporter spawn --fleet review --agent review-arch --source codex "review this design"
 ```
 
 Put `--fleet` before the spawn operands. A repeated flag, a missing value, or a malformed name exits 2 before contacting the daemon.
@@ -197,7 +203,7 @@ A scoped catalog lists permitted sources and enabled, permitted agents with at l
 
 The built-in `default` fleet permits all registered agents and sources. A spawn or bridge without a fleet flag adds no membership restriction. `acporter agents` without a flag is the full operator inventory, including disabled and unavailable rows. `acporter agents --fleet default` applies the scoped catalog rules instead. With the mesh backend enabled, `default` allows mesh in `workspace` scope, so `--fleet default` has the same mesh scope as omitting `--fleet` while still using the explicit fleet path. Explicit `--fleet` requires a fleet-capable daemon, even for `default`. Fleet-scoped mesh requests additionally require `fleetMesh: true`; an older daemon refuses them before writing a frame and MCP reports `mesh_unavailable`. The client never retries unscoped.
 
-An unpinned spawn skips excluded and non-runnable bindings before starting a worker. A pin never falls through to another binding. Once a worker starts, a failure does not trigger another launch. Fleet membership does not relax read-only requirements or let a nested worker spawn.
+Fleet exclusions apply to both the initial binding and any [fallback](#select-an-agent). Fleet membership does not relax read-only requirements or let a nested worker spawn.
 
 | Error code | Meaning |
 | --- | --- |
@@ -214,7 +220,7 @@ The bridge allows ten seconds for a stdout message to reach the host pipe. If th
 Register the host to launch `acporter stdio-bridge --fleet review`. See [Register a fleet](host-registration.md#register-a-fleet) for host-specific instructions. The bridge takes the fleet from its launch arguments, not from individual tool calls. For example, after `tools/list`, call `acp_spawn` with:
 
 ```json
-{"agent": "z-architect", "source": "dsh", "prompt": "review this design"}
+{"agent": "review-arch", "source": "codex", "prompt": "review this design"}
 ```
 
 On each `tools/list` request, the bridge asks for that fleet's catalog. The `acp_spawn` description advertises only agents and sources from that catalog. An unknown fleet returns a discovery error with `error.data.code` set to `unknown_fleet`. If the daemon is unreachable or lacks fleet support, discovery lists only the four base tools without catalog entries. The bridge does not cache the fallback, retry unscoped, or let a spawn escape the fleet.

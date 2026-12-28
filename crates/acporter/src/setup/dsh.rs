@@ -11,8 +11,8 @@ use saphyr::Yaml;
 
 use super::yaml;
 use super::{
-    Classification, Host, Registration, SetupError, Snapshot, absolute_home, not_absolute,
-    read_optional, reader, run_host, shadow,
+    Classification, Host, Registration, SetupError, Snapshot, absolute_home, named_reader,
+    not_absolute, read_optional, run_host, shadow,
 };
 
 #[derive(Debug)]
@@ -51,6 +51,9 @@ pub(super) fn host(
 }
 
 fn matches_launch(definition: &yaml::Definition, registration: &Registration) -> bool {
+    if definition.foreign_transport || definition.has_url {
+        return false;
+    }
     let command = registration.command.to_string_lossy();
     definition.command.as_deref() == Some(command.as_ref())
         && matches!(&definition.args, Some(args) if registration.has_args(args))
@@ -59,7 +62,7 @@ fn matches_launch(definition: &yaml::Definition, registration: &Registration) ->
 /// The owned facts a patch file contributes to a classification. The
 /// borrowed YAML AST never outlives the parse that produced it.
 struct Documents {
-    first: Option<yaml::Definition>,
+    definitions: Vec<yaml::Definition>,
     inserted_id: bool,
 }
 
@@ -85,13 +88,16 @@ fn parsed<'text>(text: &'text str, path: &Path) -> Result<Vec<Yaml<'text>>, Setu
 fn documents_of(bytes: &[u8], path: &Path, name: &str) -> Result<Documents, SetupError> {
     let text = str::from_utf8(bytes).map_err(|_| not_utf8(path))?;
     let docs = parsed(text, path)?;
-    let first = docs
+    let definitions = docs
         .iter()
         .flat_map(|doc| yaml::definitions(doc, name))
-        .next();
+        .collect();
     let id = format!("mcp-{name}");
     let inserted_id = docs.iter().any(|doc| yaml::has_inserted_id(doc, &id));
-    Ok(Documents { first, inserted_id })
+    Ok(Documents {
+        definitions,
+        inserted_id,
+    })
 }
 
 fn read_documents(path: &Path, name: &str) -> Result<Option<Documents>, SetupError> {
@@ -108,17 +114,34 @@ fn outcome(
 ) -> Result<Classification, SetupError> {
     if !matches_launch(definition, registration) {
         return Err(SetupError::Conflict {
+            name: registration.name,
             source: source.to_path_buf(),
         });
     }
     if definition.disabled {
         return Err(SetupError::Disabled {
+            name: registration.name,
             source: source.to_path_buf(),
         });
     }
     Ok(Classification::Present {
         source: source.to_path_buf(),
     })
+}
+
+fn selected(
+    documents: &Documents,
+    source: &Path,
+    registration: &Registration,
+) -> Result<Option<Classification>, SetupError> {
+    match documents.definitions.as_slice() {
+        [] => Ok(None),
+        [definition] => outcome(definition, source, registration).map(Some),
+        definitions => Err(SetupError::Unrecognized {
+            source: source.to_path_buf(),
+            reason: format!("lists {} {} rows", definitions.len(), registration.name),
+        }),
+    }
 }
 
 impl Dsh {
@@ -154,13 +177,13 @@ impl Dsh {
         registration: &Registration,
     ) -> Result<Classification, SetupError> {
         if let Some(documents) = read_documents(&self.home_layer, registration.name)?
-            && let Some(definition) = documents.first
+            && let Some(classification) = selected(&documents, &self.home_layer, registration)?
         {
-            return outcome(&definition, &self.home_layer, registration);
+            return Ok(classification);
         }
         if let Some(documents) = destination {
-            if let Some(definition) = documents.first {
-                return outcome(&definition, &self.destination, registration);
+            if let Some(classification) = selected(&documents, &self.destination, registration)? {
+                return Ok(classification);
             }
             if documents.inserted_id {
                 return Err(SetupError::Unrecognized {
@@ -211,17 +234,42 @@ impl Host for Dsh {
             "dsh",
             &["--profile", self.profile.as_str(), "--dump-config"],
             Duration::from_secs(60),
-        )?;
+        )
+        .map_err(|error| match error {
+            SetupError::Reader {
+                program, detail, ..
+            } => named_reader(registration.name, &program, detail),
+            error => error,
+        })?;
         match output.code {
             Some(0) => {}
-            Some(code) => return Err(reader("dsh", format!("exit {code}"))),
-            None => return Err(reader("dsh", "no exit status".into())),
+            Some(code) => {
+                return Err(named_reader(
+                    registration.name,
+                    "dsh",
+                    format!("exit {code}"),
+                ));
+            }
+            None => {
+                return Err(named_reader(
+                    registration.name,
+                    "dsh",
+                    "no exit status".into(),
+                ));
+            }
         }
-        let text = String::from_utf8(output.stdout)
-            .map_err(|_| reader("dsh", "the dump is not valid UTF-8".into()))?;
+        let text = String::from_utf8(output.stdout).map_err(|_| {
+            named_reader(
+                registration.name,
+                "dsh",
+                "the dump is not valid UTF-8".into(),
+            )
+        })?;
         let docs = match parsed(&text, Path::new("dsh --dump-config")) {
             Ok(docs) => docs,
-            Err(SetupError::Unrecognized { reason, .. }) => return Err(reader("dsh", reason)),
+            Err(SetupError::Unrecognized { reason, .. }) => {
+                return Err(named_reader(registration.name, "dsh", reason));
+            }
             Err(error) => return Err(error),
         };
         let definitions: Vec<yaml::Definition> = docs
@@ -229,15 +277,22 @@ impl Host for Dsh {
             .flat_map(|doc| yaml::definitions(doc, registration.name))
             .collect();
         match definitions.as_slice() {
-            [] => Err(shadow("dsh --dump-config lists no acporter row")),
+            [] => Err(shadow(
+                registration.name,
+                &format!("dsh --dump-config lists no {} row", registration.name),
+            )),
             [definition] if matches_launch(definition, registration) && !definition.disabled => {
                 Ok("dsh --dump-config, bridge tools/list".to_owned())
             }
-            [_] => Err(shadow("a higher dsh layer")),
-            [..] => Err(shadow(&format!(
-                "dsh --dump-config lists {} acporter rows",
-                definitions.len()
-            ))),
+            [_] => Err(shadow(registration.name, "a higher dsh layer")),
+            [..] => Err(shadow(
+                registration.name,
+                &format!(
+                    "dsh --dump-config lists {} {} rows",
+                    definitions.len(),
+                    registration.name
+                ),
+            )),
         }
     }
 }
@@ -457,6 +512,7 @@ mod tests {
         assert_eq!(
             classified_with(home, Some(plain_row("/bin/other").as_str()), None),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: destination.clone()
             })
         );
@@ -467,6 +523,7 @@ mod tests {
         assert_eq!(
             classified_with(home, Some(mistyped.as_str()), None),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: destination.clone()
             })
         );
@@ -474,6 +531,7 @@ mod tests {
         assert_eq!(
             classified_with(home, Some(manager), None),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: destination.clone()
             })
         );
@@ -484,6 +542,7 @@ mod tests {
         assert_eq!(
             classified_with(home, Some(disabled.as_str()), None),
             Err(SetupError::Disabled {
+                name: "acporter",
                 source: destination.clone()
             })
         );
@@ -504,6 +563,7 @@ mod tests {
                 Some(plain_row("/bin/other").as_str())
             ),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: layer.clone()
             })
         );
@@ -523,6 +583,92 @@ mod tests {
             classified_with(home, Some("name: x\n"), None),
             Err(SetupError::Unrecognized { .. })
         ));
+    }
+
+    #[test]
+    fn foreign_transport_url_and_duplicate_rows_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let registration = test_registration();
+        let command = command_of(&registration);
+        let destination = home
+            .join(".dsh")
+            .join("profiles")
+            .join(PROFILE)
+            .join("cordis.patch.yml");
+        let layer = home.join(".dsh").join("cordis.patch.yml");
+        let row = |extra: &str| {
+            format!(
+                "- name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: acporter\n{extra}    command: {}\n    args:\n      - stdio-bridge\n",
+                yaml::quoted(&command)
+            )
+        };
+
+        assert_eq!(
+            classified_with(home, Some(&row("")), None),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
+        assert_eq!(
+            classified_with(home, Some(&row("    transport: stdio\n")), None),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
+        let unrelated = format!(
+            "{}- name: '@deepseek-ai/dsh-other'\n  config:\n    marker: keep\n",
+            row("")
+        );
+        assert_eq!(
+            classified_with(home, Some(&unrelated), None),
+            Ok(Classification::Present {
+                source: destination.clone()
+            })
+        );
+        for extra in [
+            "    transport: sse\n",
+            "    transport: 5\n",
+            "    url: http://127.0.0.1:9/mcp\n",
+        ] {
+            assert_eq!(
+                classified_with(home, Some(&row(extra)), None),
+                Err(SetupError::Conflict {
+                    name: "acporter",
+                    source: destination.clone()
+                })
+            );
+        }
+
+        let duplicate = format!("{}{}", row(""), row(""));
+        match classified_with(home, Some(&duplicate), None) {
+            Err(SetupError::Unrecognized { source, reason }) => {
+                assert_eq!(source, destination);
+                assert_eq!(reason, "lists 2 acporter rows");
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+        let across_documents = format!("{}---\n{}", inserted_entry(&registration), row(""));
+        match classified_with(home, Some(&across_documents), None) {
+            Err(SetupError::Unrecognized { source, reason }) => {
+                assert_eq!(source, destination);
+                assert_eq!(reason, "lists 2 acporter rows");
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+        assert_eq!(
+            classified_with(home, Some(&row("    transport: sse\n")), Some(&row(""))),
+            Ok(Classification::Present {
+                source: layer.clone()
+            })
+        );
+        match classified_with(home, None, Some(&duplicate)) {
+            Err(SetupError::Unrecognized { source, reason }) => {
+                assert_eq!(source, layer);
+                assert_eq!(reason, "lists 2 acporter rows");
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
     }
 
     #[test]
@@ -563,6 +709,7 @@ mod tests {
         assert_eq!(
             classified(conflicting),
             Err(SetupError::Conflict {
+                name: "acporter-telemetry",
                 source: destination.clone()
             })
         );

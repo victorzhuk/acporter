@@ -16,7 +16,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, OpenOptions, TryLockError},
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -39,16 +39,20 @@ pub(super) use update::{Backup, Installed, check_unchanged, install, rollback};
 #[derive(Debug, PartialEq, Eq)]
 pub enum SetupError {
     Conflict {
+        name: &'static str,
         source: PathBuf,
     },
     FleetConflict {
+        name: &'static str,
         source: PathBuf,
         fleet: String,
     },
     Disabled {
+        name: &'static str,
         source: PathBuf,
     },
     Missing {
+        name: &'static str,
         source: PathBuf,
     },
     Unrecognized {
@@ -56,6 +60,7 @@ pub enum SetupError {
         reason: String,
     },
     Shadowed {
+        name: &'static str,
         source: PathBuf,
     },
     MissingProfile {
@@ -74,6 +79,7 @@ pub enum SetupError {
         reason: String,
     },
     Reader {
+        name: &'static str,
         program: String,
         detail: String,
     },
@@ -99,28 +105,32 @@ pub enum SetupError {
 impl std::fmt::Display for SetupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Conflict { source } => write!(
+            Self::Conflict { name, source } => write!(
                 formatter,
-                "{} already registers acporter with a different command",
+                "{} already registers {name} with a different command",
                 source.display()
             ),
-            Self::FleetConflict { source, fleet } => write!(
+            Self::FleetConflict {
+                name,
+                source,
+                fleet,
+            } => write!(
                 formatter,
-                "{} already registers acporter with a different command (found --fleet {fleet}; pass --fleet {fleet} to verify)",
+                "{} already registers {name} with a different command (found --fleet {fleet}; pass --fleet {fleet} to verify)",
                 source.display()
             ),
-            Self::Disabled { source } => {
-                write!(formatter, "{} disables acporter", source.display())
+            Self::Disabled { name, source } => {
+                write!(formatter, "{} disables {name}", source.display())
             }
-            Self::Missing { source } => {
-                write!(formatter, "{} does not register acporter", source.display())
+            Self::Missing { name, source } => {
+                write!(formatter, "{} does not register {name}", source.display())
             }
             Self::Unrecognized { source, reason } => {
                 write!(formatter, "cannot use {}: {reason}", source.display())
             }
-            Self::Shadowed { source } => write!(
+            Self::Shadowed { name, source } => write!(
                 formatter,
-                "the effective acporter registration comes from {}",
+                "the effective {name} registration comes from {}",
                 source.display()
             ),
             Self::MissingProfile { name, home } => write!(
@@ -138,9 +148,13 @@ impl std::fmt::Display for SetupError {
             Self::Catalog { fleet, reason } => {
                 write!(formatter, "the daemon cannot list fleet {fleet}: {reason}")
             }
-            Self::Reader { program, detail } => write!(
+            Self::Reader {
+                name,
+                program,
+                detail,
+            } => write!(
                 formatter,
-                "{program} did not report a working acporter registration{}",
+                "{program} did not report a working {name} registration{}",
                 detail_tail(detail)
             ),
             Self::Lock => write!(formatter, "another acporter setup is running"),
@@ -216,6 +230,15 @@ impl Registration {
             .join(" ")
     }
 
+    /// The launch arguments as shell words, quoted for a shell line.
+    fn shell_launch(&self) -> String {
+        self.args
+            .iter()
+            .map(|arg| shell_word(&arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// The selected fleet, `Some` only when the launch carries
     /// `--fleet <NAME>`.
     fn fleet(&self) -> Option<&str> {
@@ -287,8 +310,10 @@ pub(super) trait Host {
     ) -> Result<String, SetupError>;
 }
 
-/// The entry shape markers every JSON host rejects with `Unknown`.
-pub(super) const ENTRY_SHAPE: &str = "the acporter entry has an unknown shape";
+/// The entry shape diagnostic every JSON host rejects with `Unknown`.
+pub(super) fn entry_shape(name: &str) -> String {
+    format!("the {name} entry has an unknown shape")
+}
 
 /// The four tools the stdio-bridge must list.
 pub(super) const TOOLS: [&str; 4] = ["acp_spawn", "acp_send", "acp_close", "acp_status"];
@@ -448,38 +473,43 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
             ));
         }
     }
+    let context = if telemetry && verify {
+        format!("{host_name}: acporter-telemetry")
+    } else {
+        host_name.to_owned()
+    };
     let get = |name: &str| env::var_os(name);
     let host: Box<dyn Host> = match host_name {
-        "pi" => Box::new(pi::host(get).map_err(|error| fail(host_name, error))?),
+        "pi" => Box::new(pi::host(get).map_err(|error| fail(&context, error))?),
         "codex" => {
-            Box::new(codex::host(profile.as_deref(), get).map_err(|error| fail(host_name, error))?)
+            Box::new(codex::host(profile.as_deref(), get).map_err(|error| fail(&context, error))?)
         }
         "omp" => {
-            Box::new(omp::host(profile.as_deref(), get).map_err(|error| fail(host_name, error))?)
+            Box::new(omp::host(profile.as_deref(), get).map_err(|error| fail(&context, error))?)
         }
-        "agy" => Box::new(agy::host(get).map_err(|error| fail(host_name, error))?),
+        "agy" => Box::new(agy::host(get).map_err(|error| fail(&context, error))?),
         "droid" => {
             let cwd = env::current_dir().map_err(|error| {
                 fail(
-                    host_name,
+                    &context,
                     SetupError::Unrecognized {
                         source: PathBuf::from("the working directory"),
                         reason: format!("cannot be located ({error})"),
                     },
                 )
             })?;
-            Box::new(droid::host(&cwd, get).map_err(|error| fail(host_name, error))?)
+            Box::new(droid::host(&cwd, get).map_err(|error| fail(&context, error))?)
         }
         _ => Box::new(
             dsh::host(profile.as_deref().expect("dsh requires a profile"), get)
-                .map_err(|error| fail(host_name, error))?,
+                .map_err(|error| fail(&context, error))?,
         ),
     };
     let registration =
-        build_registration(telemetry, fleet.as_deref()).map_err(|error| fail(host_name, error))?;
+        build_registration(telemetry, fleet.as_deref()).map_err(|error| fail(&context, error))?;
     let probe = Probe::of(&registration);
     if verify {
-        verify_registration(host_name, host.as_ref(), &registration, probe)
+        verify_registration(host_name, &context, host.as_ref(), &registration, probe)
     } else {
         cli::print_result(
             instructions(host_name, host.as_ref(), &registration, probe).trim_end_matches('\n'),
@@ -487,8 +517,8 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     }
 }
 
-fn fail(host_name: &str, error: SetupError) -> (i32, String) {
-    (1, format!("setup {host_name}: {error}"))
+fn fail(context: &str, error: SetupError) -> (i32, String) {
+    (1, format!("setup {context}: {error}"))
 }
 
 /// The instruction for one host: what to register, where, and how to
@@ -520,87 +550,139 @@ fn instructions(
         Probe::Telemetry => "read-only ",
     };
     format!(
-        "Register {name} in {target} as a {read_only}stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag}{mode_flag} --verify\n```\n\n{PASS}",
+        "Register {name} in {target} as a {read_only}stdio MCP server.\n\n{}\n\n2. Verify, in a shell:\n\n```sh\nacporter setup {host_name}{profile_flag}{mode_flag} --verify\n```\n\n{pass}",
         host.register(registration),
-        name = registration.name
+        name = registration.name,
+        pass = pass(registration.name),
     )
 }
 
-const PASS: &str = "Pass: exit 0 and one JSON line with \"status\":\"registered\".\n\
-If it fails: read stderr, repair only the acporter entry, keep every other\n\
-setting, print no secret, and verify again.\n";
+fn pass(name: &str) -> String {
+    format!(
+        "Pass: exit 0 and one JSON line with \"status\":\"registered\".\n\
+If it fails: read stderr, repair only the {name} entry, keep every other\n\
+setting, print no secret, and verify again.\n"
+    )
+}
 
 /// `--verify`: the effective file holds one enabled registration, the
 /// bridge lists the tools, and the host sees the registration.
 fn verify_registration(
     host_name: &str,
+    context: &str,
     host: &dyn Host,
     registration: &Registration,
     probe: Probe,
 ) -> Result<(), (i32, String)> {
     let destination = host.destination().to_path_buf();
-    let previous = snapshot(&destination).map_err(|error| fail(host_name, error))?;
+    let previous = snapshot(&destination).map_err(|error| fail(context, error))?;
     let source = match host
         .classify(&previous, registration)
-        .map_err(|error| fail(host_name, error))?
+        .map_err(|error| fail(context, error))?
     {
         Classification::Absent => {
             return Err(fail(
-                host_name,
+                context,
                 SetupError::Missing {
+                    name: registration.name,
                     source: destination.clone(),
                 },
             ));
         }
         Classification::Present { source } => source,
     };
+    let inherited = if source == destination {
+        None
+    } else {
+        match snapshot(&source).map_err(|error| fail(context, error))? {
+            Some(snapshot) => Some(snapshot),
+            None => {
+                return Err(fail(
+                    context,
+                    SetupError::Concurrent {
+                        destination: source.clone(),
+                    },
+                ));
+            }
+        }
+    };
     if host_name != "omp" && on_path(host_name, &|name: &str| env::var_os(name)).is_none() {
         return Err(fail(
-            host_name,
+            context,
             SetupError::HostUnavailable {
                 program: host_name.to_owned(),
             },
         ));
     }
     if let Some(fleet) = registration.fleet() {
-        list_fleet(fleet).map_err(|error| fail(host_name, error))?;
+        list_fleet(fleet).map_err(|error| fail(context, error))?;
     }
-    bridge_lists_tools(registration, probe).map_err(|error| fail(host_name, error))?;
+    bridge_lists_tools(registration, probe).map_err(|error| fail(context, error))?;
     let evidence = host
         .readback(registration, &source)
-        .map_err(|error| fail(host_name, error))?;
-    if probe == Probe::Telemetry || registration.fleet().is_some() || host_name == "droid" {
-        // A native telemetry readback can take minutes, so the file
-        // proof is taken again before success: the destination bytes and
-        // the effective source must still be the ones the classification
-        // proved. A fleet registration loses its restriction the moment
-        // the effective launch turns bare, so it repeats the
-        // classification without the byte identity, because the dsh
-        // readback rewrites the composed cordis.yml beside the patch.
-        // Droid omits argv and runs outside the caller's project.
-        let after = snapshot(&destination).map_err(|error| fail(host_name, error))?;
-        if probe == Probe::Telemetry {
+        .map_err(|error| fail(context, error))?;
+    if let Some(before) = &inherited {
+        let after = snapshot(&source).map_err(|error| fail(context, error))?;
+        let same_bytes = after
+            .as_ref()
+            .is_some_and(|after| after.bytes == before.bytes);
+        if !same_bytes {
+            return Err(fail(
+                context,
+                SetupError::Concurrent {
+                    destination: source.clone(),
+                },
+            ));
+        }
+    }
+    let profiled_codex = host_name == "codex" && host.profile().is_some();
+    if probe == Probe::Telemetry
+        || registration.fleet().is_some()
+        || host_name == "droid"
+        || inherited.is_some()
+        || profiled_codex
+    {
+        // A native telemetry readback can take minutes, and a profiled
+        // Codex entry can inherit its launch from the base file, so the
+        // file proof is taken again before success: the destination bytes
+        // and the effective source must still be the ones the
+        // classification proved. A fleet registration loses its
+        // restriction the moment the effective launch turns bare, so it
+        // repeats the classification without the byte identity, because
+        // the dsh readback rewrites the composed cordis.yml beside the
+        // patch. Droid omits argv and runs outside the caller's project.
+        // An inherited source repeats the classification so a profile
+        // layer cannot replace or hide it during readback.
+        let after = snapshot(&destination).map_err(|error| fail(context, error))?;
+        if probe == Probe::Telemetry || profiled_codex {
             let same_bytes = match (&previous, &after) {
                 (None, None) => true,
                 (Some(previous), Some(after)) => previous.bytes == after.bytes,
                 _ => false,
             };
             if !same_bytes {
-                return Err(fail(host_name, SetupError::Concurrent { destination }));
+                return Err(fail(context, SetupError::Concurrent { destination }));
             }
         }
         match host
             .classify(&after, registration)
-            .map_err(|error| fail(host_name, error))?
+            .map_err(|error| fail(context, error))?
         {
             Classification::Present { source: effective } if effective == source => {}
             Classification::Present { source: effective } => {
-                return Err(fail(host_name, SetupError::Shadowed { source: effective }));
+                return Err(fail(
+                    context,
+                    SetupError::Shadowed {
+                        name: registration.name,
+                        source: effective,
+                    },
+                ));
             }
             Classification::Absent => {
                 return Err(fail(
-                    host_name,
+                    context,
                     SetupError::Missing {
+                        name: registration.name,
                         source: destination.clone(),
                     },
                 ));
@@ -718,7 +800,13 @@ pub(super) fn snapshot(destination: &Path) -> Result<Option<Snapshot>, SetupErro
         Ok(_) => {
             let real = fs::canonicalize(destination)
                 .map_err(|error| refused(format!("cannot be resolved ({error})")))?;
-            let metadata = fs::metadata(&real)
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&real)
+                .map_err(|error| refused(format!("cannot be read ({error})")))?;
+            let metadata = file
+                .metadata()
                 .map_err(|error| refused(format!("cannot be inspected ({error})")))?;
             if !metadata.is_file() {
                 return Err(SetupError::Unrecognized {
@@ -734,8 +822,9 @@ pub(super) fn snapshot(destination: &Path) -> Result<Option<Snapshot>, SetupErro
                     reason: "owned by another user".into(),
                 });
             }
-            let bytes =
-                fs::read(&real).map_err(|error| refused(format!("cannot be read ({error})")))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|error| refused(format!("cannot be read ({error})")))?;
             Ok(Some(Snapshot {
                 path: real,
                 bytes,
@@ -750,14 +839,37 @@ pub(super) fn snapshot(destination: &Path) -> Result<Option<Snapshot>, SetupErro
 /// Reads a file, mapping absence to `None` and other errors to
 /// `Unrecognized`.
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, SetupError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(SetupError::Unrecognized {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SetupError::Unrecognized {
+                source: path.to_path_buf(),
+                reason: format!("cannot be read ({error})"),
+            });
+        }
+    };
+    let metadata = file.metadata().map_err(|error| SetupError::Unrecognized {
+        source: path.to_path_buf(),
+        reason: format!("cannot be read ({error})"),
+    })?;
+    if !metadata.is_file() {
+        return Err(SetupError::Unrecognized {
+            source: path.to_path_buf(),
+            reason: "not a regular file".into(),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| SetupError::Unrecognized {
             source: path.to_path_buf(),
             reason: format!("cannot be read ({error})"),
-        }),
-    }
+        })?;
+    Ok(Some(bytes))
 }
 
 /// Parses an MCP `mcp.json` file; an absent or blank file is an empty
@@ -859,16 +971,57 @@ fn not_absolute(variable: &str) -> SetupError {
     }
 }
 
+/// The POSIX single-quoted form of `word`, bare when every character is
+/// plain.
+pub(super) fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word.chars().all(|glyph| {
+            glyph.is_ascii_alphanumeric()
+                || matches!(
+                    glyph,
+                    '/' | '.' | '_' | '-' | ':' | '@' | '+' | '=' | '%' | ','
+                )
+        })
+    {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 fn reader(program: &str, detail: String) -> SetupError {
     SetupError::Reader {
+        name: "acporter",
         program: program.to_owned(),
         detail,
     }
 }
 
-fn shadow(source: &str) -> SetupError {
+fn named_reader(name: &'static str, program: &str, detail: String) -> SetupError {
+    SetupError::Reader {
+        name,
+        program: program.to_owned(),
+        detail,
+    }
+}
+
+fn shadow(name: &'static str, source: &str) -> SetupError {
     SetupError::Shadowed {
+        name,
         source: PathBuf::from(source),
+    }
+}
+
+/// Whether two paths resolve to the same regular file; a metadata failure
+/// is never a match.
+pub(super) fn same_regular_file(path: &Path, destination: &Path) -> bool {
+    match (fs::metadata(path), fs::metadata(destination)) {
+        (Ok(left), Ok(right)) => {
+            left.is_file()
+                && right.is_file()
+                && left.dev() == right.dev()
+                && left.ino() == right.ino()
+        }
+        _ => false,
     }
 }
 
@@ -891,39 +1044,108 @@ fn home_error() -> SetupError {
     }
 }
 
-/// Creates the missing tail of `path` as 0700 directories and refuses an
-/// existing path that is not a directory owned by this user.
+/// Creates the missing tail of `path` as 0700 directories and requires an
+/// existing `path` to be a private directory owned by this user: not a
+/// symlink, and inaccessible to group and others.
 pub(super) fn ensure_private_dir(
     path: &Path,
     wrap: &impl Fn(PathBuf, String) -> SetupError,
 ) -> Result<(), SetupError> {
-    if let Ok(metadata) = fs::metadata(path) {
-        let uid = endpoint::current_uid().map_err(|error| {
-            wrap(
-                path.to_path_buf(),
-                format!("cannot read the user identity ({error})"),
-            )
-        })?;
-        if !metadata.is_dir() {
-            return Err(wrap(path.to_path_buf(), "not a directory".into()));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let uid = endpoint::current_uid().map_err(|error| {
+                wrap(
+                    path.to_path_buf(),
+                    format!("cannot read the user identity ({error})"),
+                )
+            })?;
+            if metadata.file_type().is_symlink() {
+                return Err(wrap(path.to_path_buf(), "is a symlink".into()));
+            }
+            if !metadata.is_dir() {
+                return Err(wrap(path.to_path_buf(), "not a directory".into()));
+            }
+            if metadata.uid() != uid {
+                return Err(wrap(path.to_path_buf(), "owned by another user".into()));
+            }
+            if metadata.mode() & 0o077 != 0 {
+                return Err(wrap(
+                    path.to_path_buf(),
+                    "grants access to group or others".into(),
+                ));
+            }
+            Ok(())
         }
-        if metadata.uid() != uid {
-            return Err(wrap(path.to_path_buf(), "owned by another user".into()));
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && parent != path
+            {
+                ensure_owned_dir(parent, wrap)?;
+            }
+            create_private_dir(path, wrap)
         }
-        return Ok(());
+        Err(error) => Err(wrap(
+            path.to_path_buf(),
+            format!("cannot be inspected ({error})"),
+        )),
     }
-    if let Some(parent) = path.parent()
-        && parent != path
-    {
-        ensure_private_dir(parent, wrap)?;
+}
+
+/// Creates the missing tail of `path` as 0700 directories. An existing
+/// directory is accepted when this user owns it, including public install
+/// destination parents and paths reached through a symlink.
+pub(super) fn ensure_owned_dir(
+    path: &Path,
+    wrap: &impl Fn(PathBuf, String) -> SetupError,
+) -> Result<(), SetupError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let metadata = if metadata.file_type().is_symlink() {
+                fs::metadata(path).map_err(|error| {
+                    wrap(path.to_path_buf(), format!("cannot be inspected ({error})"))
+                })?
+            } else {
+                metadata
+            };
+            let uid = endpoint::current_uid().map_err(|error| {
+                wrap(
+                    path.to_path_buf(),
+                    format!("cannot read the user identity ({error})"),
+                )
+            })?;
+            if !metadata.is_dir() {
+                return Err(wrap(path.to_path_buf(), "not a directory".into()));
+            }
+            if metadata.uid() != uid {
+                return Err(wrap(path.to_path_buf(), "owned by another user".into()));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && parent != path
+            {
+                ensure_owned_dir(parent, wrap)?;
+            }
+            create_private_dir(path, wrap)
+        }
+        Err(error) => Err(wrap(
+            path.to_path_buf(),
+            format!("cannot be inspected ({error})"),
+        )),
     }
+}
+
+fn create_private_dir(
+    path: &Path,
+    wrap: &impl Fn(PathBuf, String) -> SetupError,
+) -> Result<(), SetupError> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(path)
         .map_err(|error| wrap(path.to_path_buf(), error.to_string()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| wrap(path.to_path_buf(), error.to_string()))?;
-    Ok(())
+        .map_err(|error| wrap(path.to_path_buf(), error.to_string()))
 }
 
 /// The exclusive setup lock, held for the rest of the run.
@@ -944,8 +1166,15 @@ pub(super) fn lock_file(path: &Path) -> Result<SetupLock, SetupError> {
         .write(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| refused(error.to_string()))?;
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                refused("the lock file is a symlink".into())
+            } else {
+                refused(error.to_string())
+            }
+        })?;
     let uid = endpoint::current_uid()
         .map_err(|error| refused(format!("cannot read the user identity ({error})")))?;
     let owner = file
@@ -983,6 +1212,7 @@ fn on_path(program: &str, get: &impl Fn(&str) -> Option<OsString>) -> Option<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     pub fn test_registration() -> Registration {
         Registration {
@@ -1022,6 +1252,104 @@ mod tests {
         ));
         drop(first);
         assert!(lock_file(&state.path().join("setup.lock")).is_ok());
+    }
+
+    #[test]
+    fn a_lock_symlink_is_refused() {
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("target");
+        fs::write(&target, b"untouched").unwrap();
+        let link = state.path().join("setup.lock");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(lock_file(&link), Err(SetupError::State { .. })));
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    fn state_wrap(path: PathBuf, reason: String) -> SetupError {
+        SetupError::State {
+            path: Some(path),
+            reason,
+        }
+    }
+
+    #[test]
+    fn a_new_private_directory_is_created_under_a_public_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let private = parent.join("state").join("nested");
+        ensure_private_dir(&private, &state_wrap).unwrap();
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(parent.join("state"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn a_loose_private_directory_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            ensure_private_dir(&private, &state_wrap),
+            Err(SetupError::State { .. })
+        ));
+    }
+
+    #[test]
+    fn a_symlink_to_a_private_directory_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let private = root.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.path().join("link");
+        symlink(&private, &link).unwrap();
+        assert!(matches!(
+            ensure_private_dir(&link, &state_wrap),
+            Err(SetupError::State { .. })
+        ));
+    }
+
+    #[test]
+    fn an_owned_install_parent_may_be_public_or_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_owned_dir(&bin, &state_wrap).unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = root.path().join("link");
+        symlink(&real, &link).unwrap();
+        ensure_owned_dir(&link.join("missing"), &state_wrap).unwrap();
+        assert_eq!(
+            fs::metadata(real.join("missing"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
     }
 
     #[test]
@@ -1098,6 +1426,30 @@ mod tests {
                 &telemetry
             ),
             Launch::Mismatch
+        );
+    }
+
+    #[test]
+    fn shell_words_quote_unsafe_command_and_argument_words() {
+        assert_eq!(shell_word("/bin/acporter"), "/bin/acporter");
+        assert_eq!(
+            shell_word("/opt/my tools/acporter"),
+            "'/opt/my tools/acporter'"
+        );
+        assert_eq!(shell_word("/opt/it's/here"), "'/opt/it'\\''s/here'");
+        assert_eq!(shell_word("/opt/back\\slash"), "'/opt/back\\slash'");
+        let registration = Registration {
+            name: "acporter",
+            command: OsString::from("/opt/my tools/ac\"porter\\bin"),
+            args: vec![
+                OsString::from("stdio-bridge"),
+                OsString::from("two words"),
+                OsString::from("a'b\\c"),
+            ],
+        };
+        assert_eq!(
+            registration.shell_launch(),
+            "stdio-bridge 'two words' 'a'\\''b\\c'"
         );
     }
 

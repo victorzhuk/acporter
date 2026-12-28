@@ -9,8 +9,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Probe, Registration, SetupError, Snapshot,
-    absolute_home, launch_of, parse_mcp_json, reader,
+    Classification, Host, Launch, Probe, Registration, SetupError, Snapshot, absolute_home,
+    entry_shape, launch_of, named_reader, parse_mcp_json, same_regular_file, shell_word,
 };
 
 #[derive(Debug)]
@@ -55,7 +55,10 @@ impl Pi {
                         .any(|item| item.as_str() == Some("-builtin:mcp"))
                 });
             if disabled {
-                return Err(SetupError::Disabled { source: settings });
+                return Err(SetupError::Disabled {
+                    name: registration.name,
+                    source: settings,
+                });
             }
         }
         let root = parse_mcp_json(previous, &self.destination)?;
@@ -75,9 +78,10 @@ impl Pi {
         match launch_of(entry, registration) {
             Launch::Unknown => Err(SetupError::Unrecognized {
                 source: self.destination.clone(),
-                reason: ENTRY_SHAPE.into(),
+                reason: entry_shape(registration.name),
             }),
             Launch::Mismatch => Err(SetupError::Conflict {
+                name: registration.name,
                 source: self.destination.clone(),
             }),
             Launch::Match => {
@@ -85,6 +89,7 @@ impl Pi {
                     || entry.get("exposure").and_then(Value::as_str) == Some("hidden");
                 if hidden {
                     Err(SetupError::Disabled {
+                        name: registration.name,
                         source: self.destination.clone(),
                     })
                 } else {
@@ -110,9 +115,9 @@ impl Host for Pi {
         format!(
             "1. Register, in a shell:\n\n```sh\npi mcp add {name} -- {command} {launch}\n```\n\nThis writes {}.",
             self.destination.display(),
-            name = registration.name,
-            command = registration.command.to_string_lossy(),
-            launch = registration.launch(),
+            name = shell_word(registration.name),
+            command = shell_word(&registration.command.to_string_lossy()),
+            launch = registration.shell_launch(),
         )
     }
 
@@ -127,7 +132,7 @@ impl Host for Pi {
     fn readback(
         &self,
         registration: &Registration,
-        _expected_source: &Path,
+        expected_source: &Path,
     ) -> Result<String, SetupError> {
         // `pi mcp list` exits nonzero when any enabled server is broken, so
         // the exit status only matters while the output fails to parse.
@@ -137,11 +142,14 @@ impl Host for Pi {
             std::time::Duration::from_secs(120),
         )
         .map_err(|error| match error {
-            SetupError::Reader { detail, .. } => reader("pi mcp list", detail),
+            SetupError::Reader { detail, .. } => {
+                named_reader(registration.name, "pi mcp list", detail)
+            }
             error => error,
         })?;
         let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-            reader(
+            named_reader(
+                registration.name,
                 "pi mcp list",
                 match output.code {
                     Some(code) if code != 0 => format!("exit {code}"),
@@ -152,11 +160,22 @@ impl Host for Pi {
         let servers = value
             .get("servers")
             .and_then(Value::as_array)
-            .ok_or_else(|| reader("pi mcp list", "the output has no servers list".into()))?;
-        let server = servers
+            .ok_or_else(|| {
+                named_reader(
+                    registration.name,
+                    "pi mcp list",
+                    "the output has no servers list".into(),
+                )
+            })?;
+        let mut named = servers
             .iter()
-            .find(|server| server.get("name").and_then(Value::as_str) == Some(registration.name))
-            .ok_or_else(|| super::shadow("pi mcp list"))?;
+            .filter(|server| server.get("name").and_then(Value::as_str) == Some(registration.name));
+        let Some(server) = named.next() else {
+            return Err(super::shadow(registration.name, "pi mcp list"));
+        };
+        if named.next().is_some() {
+            return Err(super::shadow(registration.name, "pi mcp list"));
+        }
         let enabled = server
             .get("enabled")
             .and_then(Value::as_bool)
@@ -173,24 +192,22 @@ impl Host for Pi {
                 .chars()
                 .take(200)
                 .collect::<String>();
-            return Err(reader("pi mcp list", detail));
+            return Err(named_reader(registration.name, "pi mcp list", detail));
         }
-        if Probe::of(registration) == Probe::Telemetry || registration.fleet().is_some() {
-            // Pi reports the native transport as the joined command
-            // line; the telemetry and fleet registrations must match
-            // it exactly.
-            let launch = format!(
-                "{} {}",
-                registration.command.to_string_lossy(),
-                registration.launch()
-            );
-            let transport = server.get("transport").and_then(Value::as_str);
-            if transport != Some(launch.as_str()) {
-                return Err(reader(
-                    "pi mcp list",
-                    "the transport does not name the registered launch".into(),
-                ));
-            }
+        // Pi reports the native transport as the joined command line;
+        // every registration must match it exactly.
+        let launch = format!(
+            "{} {}",
+            registration.command.to_string_lossy(),
+            registration.launch()
+        );
+        let transport = server.get("transport").and_then(Value::as_str);
+        if transport != Some(launch.as_str()) {
+            return Err(named_reader(
+                registration.name,
+                "pi mcp list",
+                "the transport does not name the registered launch".into(),
+            ));
         }
         let tools = server.get("tools");
         let missing: Vec<&str> = Probe::of(registration)
@@ -200,7 +217,8 @@ impl Host for Pi {
             .filter(|tool| !super::has_tool(tools, tool))
             .collect();
         if !missing.is_empty() {
-            return Err(reader(
+            return Err(named_reader(
+                registration.name,
                 "pi mcp list",
                 format!("the bridge tools {} are missing", missing.join(" ")),
             ));
@@ -209,15 +227,16 @@ impl Host for Pi {
             .get("source")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if source != self.destination.to_string_lossy() {
-            return Err(super::shadow(source));
+        let source_path = Path::new(source);
+        if !source_path.is_absolute() || !same_regular_file(source_path, expected_source) {
+            return Err(super::shadow(registration.name, source));
         }
         if server.get("override").is_some_and(|value| !value.is_null()) {
             let source = server
                 .get("override")
                 .and_then(Value::as_str)
                 .unwrap_or("the pi mcp list override");
-            return Err(super::shadow(source));
+            return Err(super::shadow(registration.name, source));
         }
         Ok("pi mcp list".to_owned())
     }
@@ -244,6 +263,25 @@ mod tests {
             "{text}"
         );
     }
+    #[test]
+    fn the_instruction_quotes_a_command_path_with_metacharacters() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host(env(&[(
+            "PI_CODING_AGENT_DIR",
+            home.path().to_str().unwrap(),
+        )]))
+        .unwrap();
+        let mut registration = test_fleet_registration();
+        registration.command = OsString::from("/opt/my tools/ac\"porter\\bin");
+        let text = host.register(&registration);
+        assert!(
+            text.contains(
+                "pi mcp add acporter -- '/opt/my tools/ac\"porter\\bin' stdio-bridge --fleet review"
+            ),
+            "{text}"
+        );
+    }
+
     use serde_json::json;
     use std::collections::HashMap;
 

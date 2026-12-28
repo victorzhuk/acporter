@@ -790,9 +790,14 @@ mod tests {
 
     /// Loads a registry from `text` in a private directory.
     fn registry_from(text: &str) -> Registry {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().expect("the temp directory is created");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("the temp directory is private");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, text).expect("the registry is written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("the registry is private");
         Registry::load(&path, current_uid().expect("the user identity is known"))
             .expect("the registry loads")
     }

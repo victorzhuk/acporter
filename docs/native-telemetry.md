@@ -6,7 +6,7 @@ Snapshots include worker state, resource samples, rejection and backpressure cou
 
 ## Private IPC reads
 
-Use the same-user daemon socket after the normal handshake. These operator operations accept optional `cwd`. It must resolve to an existing absolute directory. An invalid directory returns `invalid_workspace`. To read daemon scope, omit `cwd` and, for `history` and `events`, omit `workspace`. The CLI and read-only MCP use analyst projections and have different default scopes. See [Telemetry access](telemetry-access.md).
+Use the same-user daemon socket after the normal handshake. These operator operations accept optional `cwd`. It must resolve to an existing absolute directory. An invalid directory returns `invalid_workspace`. To read daemon scope, omit `cwd` and, for `history` and `events`, omit `workspace`. The CLI and MCP use a [read-only analyst projection](telemetry-access.md#privacy-and-coverage) with different default scopes. See [CLI scope and filters](telemetry-access.md#cli) and the [MCP tool list](telemetry-access.md#mcp-setup).
 
 | `op` | Request and result |
 |---|---|
@@ -44,11 +44,11 @@ An operator `history` finding can include `workerRef: {"instance": "...", "id": 
 
 The event journal is separate from minute history, under the `journal` subdirectory. It retains up to three days and 64 MiB. A snapshot reports journal health, retained bytes, the oldest retained time, drops and gaps. A gap can have an unknown loss count. Queue pressure, write errors or a truncated tail can leave event coverage incomplete. Event pages report gaps even when filters hide the gap rows.
 
-A source fallback records `kind: "fallback"`. `fromSource` names the source the daemon left, and `toSource` names the replacement. `controller` names the controller when available, and `outcome` records the reason, such as `start_failed`. Only safe, registered source labels and safe controller labels appear. Missing or disallowed labels are `null`.
+A source fallback records `kind: "fallback"`. `fromSource` names the source the daemon left, and `toSource` names the replacement. `controller` names the controller when available, and `outcome` records the reason, such as `start_failed`. Only safe, registered source labels and safe controller labels appear. Missing or disallowed labels are `null`. See the [binding selection and fallback policy](agents.md#select-an-agent).
 
 ## Optional export
 
-Export defaults to `noop` and opens no collector connection. Local collection and history remain active. To enable export, add this table to the daemon's `config.toml`:
+Export defaults to `noop` and opens no collector connection. Local collection and history remain active. To enable export, add this table to the daemon's `config.toml` or a trusted sibling `conf.d/*.toml` drop-in. The loader applies drop-ins in filename order after `config.toml`. Later `[telemetry]` values override earlier values for the same key.
 
 ```toml
 [telemetry]
@@ -62,6 +62,8 @@ The endpoint must be HTTP with a loopback IP literal and an explicit, nonzero po
 Export attributes are limited to enumerated link, direction, operation, outcome, and reason, plus configured registry source labels. The snapshot reports `mode`, `lastSuccess`, `attempted`, `succeeded`, `failed`, `rejected`, `partial`, and `lastError`. Requests and retries are bounded. Failed batches are not replayed from disk.
 
 The exporter accepts chunked HTTP responses up to 64 KiB of decoded body and 8 KiB of chunk framing, including trailers. It reads through the final chunk and trailers without waiting for the collector to close the connection. An oversized body fails the export. A malformed or truncated chunked body on HTTP 200 fails without retry.
+
+Check the merged registry with `acporter config check`. A successful `acporter reload` updates the snapshot's configured sources and limits, and applies the new identity approval rules to new workers. Existing workers keep their approved startup labels. An invalid reload leaves the live configuration intact. Changes to export mode, endpoint, interval, or detector configuration require a daemon restart.
 
 ## Turn telemetry
 

@@ -82,7 +82,7 @@ History shows completed turns and bytes for all four traffic directions. Each ce
 
 ## Attached peers
 
-When the daemon advertises `peerMessaging`, press `a` on Main to open the separate Attached peers view. Older daemons and disabled backends omit the footer hint and ignore `a`.
+When the daemon advertises `peerMessaging` at connection time, press `a` on Main to open Attached peers. Without that capability, the board omits the hint and ignores `a`. If you enable the [OMP mesh backend](mesh-peers.md#enable-the-backend) by reloading the daemon, reopen the board to negotiate the capability. Attached peers does not select an MCP fleet.
 
 - The view follows the board launch scope (current workspace by default, every workspace with `--all`). Peers never appear in the Workers table, worker totals, slots, kill, interrupt, or permission controls.
 - Rows show peer status, workspace label, title, activity age, and subagent count. Duplicate titles gain a short reference suffix so rows stay distinguishable. Rows without an unambiguous session reference cannot open the message editor.
@@ -104,7 +104,7 @@ Changing a History filter or requesting another History page discards outstandin
 
 - `workers[].workspace` names the worker's workspace key, or is null if unattributed.
 - `workers[].label` gives its workspace display label, or is null if unattributed.
-- `workers[].controller` names the parent host the spawning connection came from (`agy`, `codex`, `omp`, `dsh`, `pi`, `gemini`), resolved from `/proc` ancestry at accept time, or null when unattributed.
+- `workers[].controller` names the parent host of the spawning connection, resolved from `/proc` ancestry at accept time, or is null when unattributed. Built-in labels include `agy`, `codex`, `omp`, `dsh`, `pi`, `gemini`, and `droid`. Tern maps to `omp` unless an explicit alias overrides it. To recognize `zcode` as itself, include it in `known` under `[controllers]`. This list replaces the built-in list. To attribute `zcode` to another host instead, map it to a recognized label in `[controllers.aliases]`.
 - `workers[].model`, `role`, `provider`, `effort`, and `mode` give approved startup labels, or `null` when unavailable. Catalog spawns use `agent` for the catalog name and leave `role` null.
 - `workers[].readOnly` is null until ready. `uptimeMs`, `turns`, and `lastTurnMs` describe this worker's lifetime. `tools` counts completed and failed calls by kind, and `traffic.acp` counts bytes and frames in and out.
 - Older v1 daemons may omit the new worker fields. See [Native telemetry](native-telemetry.md#live-worker-snapshot) for their definitions and approval rules.

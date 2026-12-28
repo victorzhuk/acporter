@@ -321,6 +321,7 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         support::stop_unit(UNIT);
+        let _ = self.systemctl(&["disable", "--runtime", UNIT]);
         let _ = fs::remove_file(&self.unit);
         let _ = fs::remove_dir_all(&self.drop_in_dir);
         let _ = fs::remove_file(self.wants_link());
@@ -363,17 +364,27 @@ fn path_with(dir: &Path) -> std::ffi::OsString {
 }
 
 /// Writes a `systemctl` shim below `dir` that exits 1 when the verb is
-/// `refused` and proxies every other call to the real binary; returns
-/// the shim directory for `path_with`.
-fn refusing_ctl(dir: &Path, refused: &str) -> PathBuf {
+/// `refused`, then reports `unexpected` for `is-enabled` and exits 1,
+/// proxying every other call to the real binary. Records `start` calls
+/// under the returned shim directory.
+fn refusing_ctl(dir: &Path, refused: &str, unexpected: &str) -> PathBuf {
     let fake = dir.join("fake-bin");
     expect_clean(fs::create_dir_all(&fake), &fake);
     let shim = fake.join("systemctl");
+    let marker = dir.join("broke-enable");
+    let marker = marker.display().to_string();
+    let starts = fake.join("starts");
+    let starts = starts.display().to_string();
     expect_clean(
         fs::write(
             &shim,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n*\" {refused} \"*) exit 1 ;;\n*) exec {:?} \"$@\" ;;\nesac\n",
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 *\" {refused} \"*)\n  : > {marker:?}\n  exit 1 ;;\n\
+                 *\" is-enabled \"*)\n  if [ -e {marker:?} ]; then\n    \
+                 printf '%s\\n' {unexpected:?}\n    exit 1\n  fi ;;\n\
+                 *\" start \"*)\n  printf 'start\\n' >> {starts:?} ;;\nesac\n\
+                 exec {:?} \"$@\"\n",
                 systemctl_path().display()
             ),
         ),
@@ -599,6 +610,165 @@ fn failed_upgrade_restores_files_and_each_prior_activation() {
         );
         println!("INSTALL_RECORD | rollback | prior={prior} | files=restored activation=restored");
     }
+}
+
+#[test]
+#[ignore]
+fn failed_readiness_preserves_exact_enablement() {
+    require_prerequisites();
+    let sandbox = Sandbox::open();
+    let exe = candidate();
+    let version = version();
+    let broken = broken_unit(&sandbox.home);
+    let tag = format!("v{version}");
+    let prior = previous_bytes();
+    let assert_restored = |expected: &(String, String), unit_bytes: &[u8], shim: Option<&Path>| {
+        let broken_arg = broken.to_string_lossy();
+        let args = ["install", &tag, "--unit", broken_arg.as_ref()];
+        let output = match shim {
+            Some(dir) => sandbox
+                .command(&exe, &args)
+                .env("PATH", path_with(dir))
+                .output()
+                .expect("the installer runs"),
+            None => sandbox.run(&exe, &args),
+        };
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "install: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.ends_with("; previous files and activation restored\n"),
+            "stderr: {stderr}"
+        );
+        assert_eq!(
+            fs::read(sandbox.bin()).unwrap(),
+            wrapper_bytes(&exe),
+            "the wrapper binary was not restored"
+        );
+        assert_eq!(
+            fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(fs::read(&sandbox.unit).unwrap(), unit_bytes);
+        assert_eq!(
+            fs::metadata(&sandbox.unit).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(&sandbox.state(), expected, "the enablement changed");
+        sandbox.assert_no_backups();
+    };
+
+    set_prior(&sandbox, false, false);
+    let static_unit = {
+        let text = String::from_utf8(prior.clone()).expect("the previous unit is utf-8");
+        let (before, install) = text
+            .split_once("[Install]")
+            .expect("the previous unit has an [Install] section");
+        assert!(
+            install.contains("WantedBy=default.target"),
+            "the packaged [Install] section changed"
+        );
+        before.as_bytes().to_vec()
+    };
+    expect_clean(fs::write(&sandbox.unit, &static_unit), &sandbox.unit);
+    sandbox.sandbox_exec(false);
+    let static_state = sandbox.state();
+    assert_eq!(static_state, ("inactive".to_owned(), "static".to_owned()));
+    let fake = sandbox.home.join("fake-bin");
+    expect_clean(fs::create_dir_all(&fake), &fake);
+    let shim = fake.join("systemctl");
+    let ctl = systemctl_path();
+    let observed = fake.join("observed");
+    let observed_arg = observed.display().to_string();
+    let wants_arg = sandbox.wants_link().display().to_string();
+    expect_clean(
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 *\" start \"*)\n\
+                   if [ ! -e {observed_arg:?} ]; then\n\
+                     enabled=$({:?} --user is-enabled acporter.service 2>/dev/null)\n\
+                     if [ \"$enabled\" != \"disabled\" ] || [ -e {wants_arg:?} ] || \
+                     [ -L {wants_arg:?} ]; then\n\
+                       exit 3\n\
+                     fi\n\
+                     : > {observed_arg:?}\n\
+                   fi ;;\n\
+                 esac\nexec {:?} \"$@\"\n",
+                ctl.display(),
+                ctl.display(),
+            ),
+        ),
+        &shim,
+    );
+    set_mode(&shim, 0o755);
+    assert_restored(&static_state, &static_unit, Some(&fake));
+    assert!(
+        observed.exists(),
+        "the shim did not observe the candidate start"
+    );
+
+    set_prior(&sandbox, false, false);
+    let target = sandbox.home.join("linked/acporter.service");
+    expect_clean(
+        fs::create_dir_all(target.parent().unwrap()),
+        target.parent().unwrap(),
+    );
+    expect_clean(fs::write(&target, &prior), &target);
+    set_mode(&target, 0o600);
+    expect_clean(fs::remove_file(&sandbox.unit), &sandbox.unit);
+    let canonical_target = fs::canonicalize(&target).expect("the linked target resolves");
+    expect_clean(
+        std::os::unix::fs::symlink(&target, &sandbox.unit),
+        &sandbox.unit,
+    );
+    sandbox.sandbox_exec(false);
+    let linked_state = sandbox.state();
+    assert_eq!(linked_state, ("inactive".to_owned(), "linked".to_owned()));
+    assert_restored(&linked_state, &prior, None);
+    assert_eq!(
+        fs::read_link(&sandbox.unit).expect("the unit stays a link"),
+        target
+    );
+    assert_eq!(
+        fs::canonicalize(&sandbox.unit).expect("the link still resolves"),
+        canonical_target
+    );
+    assert_eq!(fs::read(&target).expect("the target is readable"), prior);
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    expect_clean(fs::remove_file(&sandbox.unit), &sandbox.unit);
+    expect_clean(
+        fs::remove_dir_all(target.parent().unwrap()),
+        target.parent().unwrap(),
+    );
+
+    set_prior(&sandbox, false, false);
+    sandbox.systemctl(&["enable", "--runtime", UNIT]);
+    sandbox.sandbox_exec(false);
+    let runtime_state = sandbox.state();
+    assert_eq!(
+        runtime_state,
+        ("inactive".to_owned(), "enabled-runtime".to_owned())
+    );
+    assert_restored(&runtime_state, &prior, None);
+    sandbox.systemctl(&["disable", "--runtime", UNIT]);
+    sandbox.systemctl(&["daemon-reload"]);
+    assert_eq!(
+        sandbox.state(),
+        ("inactive".to_owned(), "disabled".to_owned())
+    );
+    println!(
+        "INSTALL_RECORD | exact-enablement | prior=static,linked,enabled-runtime | \
+         files=restored"
+    );
 }
 
 #[test]
@@ -1110,6 +1280,267 @@ fn failed_stop_restores_previous_activation_when_safe() {
 
 #[test]
 #[ignore]
+fn staged_unit_edit_keeps_edit_and_reports_backup() {
+    require_prerequisites();
+    let exe = candidate();
+    let tag = format!("v{}", version());
+    let sandbox = Sandbox::open();
+    set_prior(&sandbox, true, true);
+    let fake = sandbox.home.join("fake-bin");
+    expect_clean(fs::create_dir_all(&fake), &fake);
+    let shim = fake.join("systemctl");
+    let ctl = systemctl_path();
+    let edit = "\n# operator edit\n";
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\ncase \"$*\" in\n\
+             '--user stop acporter.service')\n\
+               if [ ! -e \"$HOME/stop-attempts\" ]; then\n\
+                 printf '%s\\n' stop > \"$HOME/stop-attempts\"\n\
+                 {:?} \"$@\" || exit 2\n\
+                 printf '%s' '{edit}' >> {:?} || exit 2\n\
+                 exit 0\n\
+               fi ;;\n\
+             esac\nexec {:?} \"$@\"\n",
+            ctl.display(),
+            sandbox.unit.display(),
+            ctl.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&shim, 0o755);
+    let unit = packaged_unit().to_string_lossy().into_owned();
+    let output = sandbox
+        .command(&exe, &["install", &tag, "--unit", &unit])
+        .env("PATH", path_with(&fake))
+        .output()
+        .expect("the installer runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(sandbox.home.join("stop-attempts")).unwrap(),
+        "stop\n"
+    );
+    assert!(
+        stderr.contains("changed during the install; the edit was kept"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("recovery incomplete"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("; acporter.service is stopped"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(fs::read(sandbox.bin()).unwrap(), wrapper_bytes(&exe));
+    assert_eq!(
+        fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    let mut expected = previous_bytes();
+    expected.extend_from_slice(edit.as_bytes());
+    assert_eq!(fs::read(&sandbox.unit).unwrap(), expected);
+    assert_eq!(
+        fs::metadata(&sandbox.unit).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        sandbox.state(),
+        ("inactive".to_owned(), "enabled".to_owned())
+    );
+    let calls = fs::read_to_string(sandbox.home.join("calls")).expect("calls are logged");
+    assert!(!calls.contains("daemon-reload"), "calls: {calls}");
+    assert!(
+        !calls.contains("--user start acporter.service"),
+        "calls: {calls}"
+    );
+    let backups: Vec<PathBuf> = fs::read_dir(sandbox.backups())
+        .expect("the backups directory exists")
+        .map(|entry| entry.expect("the backup entry is readable").path())
+        .collect();
+    assert_eq!(backups.len(), 1, "unexpected backups: {backups:?}");
+    let backup = &backups[0];
+    assert!(
+        stderr.contains(backup.to_string_lossy().as_ref()),
+        "stderr: {stderr}"
+    );
+    let meta: Value = serde_json::from_slice(
+        &fs::read(backup.join("meta.json")).expect("the backup meta is readable"),
+    )
+    .expect("the backup meta parses");
+    let destination = meta["destination"].as_str().expect("the destination");
+    assert!(
+        destination.ends_with("acporter.service"),
+        "unexpected backup destination: {destination}"
+    );
+    assert_eq!(
+        fs::read(backup.join("previous")).unwrap(),
+        previous_bytes(),
+        "the unit backup holds other bytes"
+    );
+    println!(
+        "INSTALL_RECORD | staged-edit | stop=ok | unit=kept | binary=restored | active=inactive"
+    );
+}
+
+#[test]
+#[ignore]
+fn candidate_stop_failure_requires_stopped_readback() {
+    require_prerequisites();
+    let exe = candidate();
+    let version = version();
+    let tag = format!("v{version}");
+    let unit = packaged_unit().to_string_lossy().into_owned();
+    for real_stop in [false, true] {
+        let sandbox = Sandbox::open();
+        set_prior(&sandbox, true, true);
+        let fake = sandbox.home.join("fake-bin");
+        expect_clean(fs::create_dir_all(&fake), &fake);
+        let shim = fake.join("systemctl");
+        let ctl = systemctl_path();
+        let recovery_stop = if real_stop {
+            format!("{:?} \"$@\" || exit 2\nexit 1", ctl.display())
+        } else {
+            "exit 1".to_owned()
+        };
+        expect_clean(
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\ncase \"$*\" in\n\
+                     '--user enable --no-reload acporter.service')\n\
+                       : > \"$HOME/entered-recovery\"\n\
+                       exit 1 ;;\n\
+                     '--user stop acporter.service')\n\
+                       if [ -e \"$HOME/entered-recovery\" ]; then\n\
+                         {recovery_stop}\n\
+                       fi ;;\n\
+                     esac\nexec {:?} \"$@\"\n",
+                    ctl.display()
+                ),
+            ),
+            &shim,
+        );
+        set_mode(&shim, 0o755);
+        let mut command = sandbox.command(&exe, &["install", &tag, "--unit", &unit]);
+        command.env("PATH", path_with(&fake));
+        let output = command.output().expect("the installer runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "systemctl --user enable --no-reload acporter.service failed: exit status 1"
+            ),
+            "stderr: {stderr}"
+        );
+        assert!(sandbox.home.join("entered-recovery").exists());
+        let calls = fs::read_to_string(sandbox.home.join("calls")).expect("calls are logged");
+        let recovery = calls
+            .split_once("--user enable --no-reload acporter.service")
+            .map(|(_, after)| after)
+            .expect("the enable call was logged");
+        if real_stop {
+            assert!(
+                recovery.contains("--user stop acporter.service"),
+                "calls: {calls}"
+            );
+            assert!(stderr.contains("recovery incomplete"), "stderr: {stderr}");
+            assert!(
+                stderr.contains("enablement links may have changed and need operator verification"),
+                "stderr: {stderr}"
+            );
+            assert!(
+                stderr.ends_with("; acporter.service is stopped\n"),
+                "stderr: {stderr}"
+            );
+            assert!(
+                !recovery.contains("--user start acporter.service"),
+                "recovery restarted the service: {calls}"
+            );
+            assert_eq!(fs::read(sandbox.bin()).unwrap(), wrapper_bytes(&exe));
+            assert_eq!(
+                fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
+                0o755
+            );
+            assert_eq!(fs::read(&sandbox.unit).unwrap(), previous_bytes());
+            assert_eq!(
+                fs::metadata(&sandbox.unit).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+            assert_eq!(
+                sandbox.state(),
+                ("inactive".to_owned(), "enabled".to_owned())
+            );
+            sandbox.assert_no_backups();
+        } else {
+            assert!(
+                stderr.contains("enablement links may have changed and need operator verification"),
+                "stderr: {stderr}"
+            );
+            assert!(stderr.contains("recovery incomplete"), "stderr: {stderr}");
+            assert!(
+                stderr.contains(
+                    "systemctl --user stop acporter.service failed: exit status 1; \
+                     acporter.service is active"
+                ),
+                "stderr: {stderr}"
+            );
+            assert!(
+                !recovery.contains("daemon-reload")
+                    && !recovery.contains("--user start acporter.service"),
+                "calls: {calls}"
+            );
+            assert_eq!(fs::read(sandbox.bin()).unwrap(), fs::read(&exe).unwrap());
+            assert_eq!(
+                fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
+                0o755
+            );
+            assert_eq!(fs::read(&sandbox.unit).unwrap(), packaged_bytes());
+            assert_eq!(
+                fs::metadata(&sandbox.unit).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+            let backups: Vec<PathBuf> = fs::read_dir(sandbox.backups())
+                .expect("the backups directory exists")
+                .map(|entry| entry.expect("the backup entry is readable").path())
+                .collect();
+            assert_eq!(backups.len(), 2, "the backups were not both retained");
+            for backup in &backups {
+                assert!(
+                    stderr.contains(backup.to_string_lossy().as_ref()),
+                    "stderr: {stderr}"
+                );
+                let meta: Value = serde_json::from_slice(
+                    &fs::read(backup.join("meta.json")).expect("the backup meta is readable"),
+                )
+                .expect("the backup meta parses");
+                let destination = meta["destination"].as_str().expect("the destination");
+                let expected = if destination.ends_with(".local/bin/acporter") {
+                    wrapper_bytes(&exe)
+                } else if destination.ends_with("acporter.service") {
+                    previous_bytes()
+                } else {
+                    panic!("unexpected backup destination: {destination}");
+                };
+                assert_eq!(
+                    fs::read(backup.join("previous")).unwrap(),
+                    expected,
+                    "backup {backup:?} holds other bytes"
+                );
+            }
+            assert_eq!(sandbox.state(), ("active".to_owned(), "enabled".to_owned()));
+            let main_pid: u32 = support::unit(UNIT)["MainPID"].parse().expect("MainPID");
+            assert!(main_pid > 0, "the candidate service has no main process");
+            let running = std::fs::read_link(format!("/proc/{main_pid}/exe"))
+                .unwrap_or_else(|error| panic!("/proc/{main_pid}/exe: {error}"));
+            assert_eq!(running, sandbox.bin(), "the service runs another binary");
+            let client = Client::connect(&socket()).expect("the candidate socket answers");
+            assert_eq!(client.build(), version, "the daemon reports another build");
+        }
+    }
+}
+
+#[test]
+#[ignore]
 fn incomplete_recovery_does_not_restart_the_service() {
     require_prerequisites();
     let sandbox = Sandbox::open();
@@ -1120,13 +1551,10 @@ fn incomplete_recovery_does_not_restart_the_service() {
     let started = String::from_utf8_lossy(&started.stdout).trim().to_owned();
     assert!(!started.is_empty(), "the prior service recorded no start");
     sandbox.sandbox_exec(false);
-    let broken = broken_unit(&sandbox.home);
-    let fake = refusing_ctl(&sandbox.home, "enable");
+    let unit = packaged_unit().to_string_lossy().into_owned();
+    let fake = refusing_ctl(&sandbox.home, "enable", "disabled");
     let tag = format!("v{version}");
-    let mut command = sandbox.command(
-        &exe,
-        &["install", &tag, "--unit", broken.to_string_lossy().as_ref()],
-    );
+    let mut command = sandbox.command(&exe, &["install", &tag, "--unit", &unit]);
     command.env("PATH", path_with(&fake));
     let output = command.output().expect("the installer runs");
     assert_eq!(
@@ -1137,10 +1565,23 @@ fn incomplete_recovery_does_not_restart_the_service() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("systemctl --user enable acporter.service failed: exit status 1"),
+        stderr.contains(
+            "systemctl --user enable --no-reload acporter.service failed: exit status 1",
+        ),
         "stderr: {stderr}"
     );
     assert!(stderr.contains("recovery incomplete"), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "systemctl --user is-enabled acporter.service failed: \
+             reports \"disabled\", expected \"enabled\""
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("enablement links may have changed and need operator verification"),
+        "stderr: {stderr}"
+    );
     assert!(
         stderr.contains("; acporter.service is stopped"),
         "stderr: {stderr}"
@@ -1159,15 +1600,102 @@ fn incomplete_recovery_does_not_restart_the_service() {
         sandbox.state(),
         ("inactive".to_owned(), "enabled".to_owned())
     );
-    let restarted = sandbox.systemctl(&["show", UNIT, "-p", "ExecMainStartTimestamp", "--value"]);
-    let restarted = String::from_utf8_lossy(&restarted.stdout).trim().to_owned();
-    assert!(
-        restarted.is_empty(),
-        "the recovery started the unit again at {restarted}"
+    assert_eq!(
+        fs::read_to_string(fake.join("starts")).expect("the candidate start was recorded"),
+        "start\n",
+        "recovery issued a second start"
     );
     sandbox.assert_no_backups();
     println!(
         "INSTALL_RECORD | incomplete-recovery | start=skipped | active=inactive enabled=enabled"
+    );
+}
+
+#[test]
+#[ignore]
+fn late_enable_failure_reports_mismatched_prior_state() {
+    require_prerequisites();
+    let sandbox = Sandbox::open();
+    let exe = candidate();
+    let version = version();
+    set_prior(&sandbox, false, false);
+    sandbox.sandbox_exec(false);
+    let tag = format!("v{version}");
+    let unit = packaged_unit().to_string_lossy().into_owned();
+    let fake = sandbox.home.join("fake-bin");
+    expect_clean(fs::create_dir_all(&fake), &fake);
+    let shim = fake.join("systemctl");
+    let ctl = systemctl_path();
+    let enabled = fake.join("enabled");
+    let starts = fake.join("starts");
+    expect_clean(
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 '--user enable --no-reload acporter.service')\n\
+                   {:?} \"$@\" || exit 2\n\
+                   : > {:?}\n\
+                   exit 1 ;;\n\
+                 *\" start \"*)\n\
+                   printf 'start\\n' >> {:?} ;;\n\
+                 esac\nexec {:?} \"$@\"\n",
+                ctl.display(),
+                enabled.display(),
+                starts.display(),
+                ctl.display()
+            ),
+        ),
+        &shim,
+    );
+    set_mode(&shim, 0o755);
+    let mut command = sandbox.command(&exe, &["install", &tag, "--unit", &unit]);
+    command.env("PATH", path_with(&fake));
+    let output = command.output().expect("the installer runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(enabled.exists(), "the real enable command did not run");
+    assert!(
+        fs::symlink_metadata(sandbox.wants_link())
+            .expect("the real enable created the persistent link")
+            .file_type()
+            .is_symlink(),
+        "the persistent link is not a symlink"
+    );
+    assert!(stderr.contains("recovery incomplete"), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "systemctl --user is-enabled acporter.service failed: \
+             reports \"enabled\", expected \"disabled\""
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("enablement links may have changed and need operator verification"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(fs::read(sandbox.bin()).unwrap(), wrapper_bytes(&exe));
+    assert_eq!(
+        fs::metadata(sandbox.bin()).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(fs::read(&sandbox.unit).unwrap(), previous_bytes());
+    assert_eq!(
+        fs::metadata(&sandbox.unit).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        sandbox.state(),
+        ("inactive".to_owned(), "enabled".to_owned())
+    );
+    assert_eq!(
+        fs::read_to_string(&starts).expect("the candidate start was recorded"),
+        "start\n",
+        "recovery issued a second start"
+    );
+    sandbox.assert_no_backups();
+    println!(
+        "INSTALL_RECORD | late-enable | prior=disabled/inactive | recovery=incomplete active=inactive enabled=enabled"
     );
 }
 

@@ -8,8 +8,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Probe, Registration, SetupError, Snapshot,
-    absolute_home, launch_of, parse_mcp_json, reader, shadow,
+    Classification, Host, Launch, Probe, Registration, SetupError, Snapshot, absolute_home,
+    entry_shape, launch_of, named_reader, parse_mcp_json, shadow, shell_word,
 };
 
 #[derive(Debug)]
@@ -36,9 +36,9 @@ impl Host for Agy {
         format!(
             "1. Register, in a shell:\n\n```sh\nagy mcp add {name} {command} {launch}\n```\n\nThis writes {}.",
             self.destination.display(),
-            name = registration.name,
-            command = registration.command.to_string_lossy(),
-            launch = registration.launch(),
+            name = shell_word(registration.name),
+            command = shell_word(&registration.command.to_string_lossy()),
+            launch = registration.shell_launch(),
         )
     }
 
@@ -65,13 +65,15 @@ impl Host for Agy {
         match launch_of(entry, registration) {
             Launch::Unknown => Err(SetupError::Unrecognized {
                 source: self.destination.clone(),
-                reason: ENTRY_SHAPE.into(),
+                reason: entry_shape(registration.name),
             }),
             Launch::Mismatch => Err(SetupError::Conflict {
+                name: registration.name,
                 source: self.destination.clone(),
             }),
             Launch::Match if entry.get("disabled").and_then(Value::as_bool) == Some(true) => {
                 Err(SetupError::Disabled {
+                    name: registration.name,
                     source: self.destination.clone(),
                 })
             }
@@ -88,7 +90,9 @@ impl Host for Agy {
     ) -> Result<String, SetupError> {
         let output = super::run_host("agy", &["mcp", "list"], std::time::Duration::from_secs(120))
             .map_err(|error| match error {
-                SetupError::Reader { detail, .. } => reader("agy mcp list", detail),
+                SetupError::Reader { detail, .. } => {
+                    named_reader(registration.name, "agy mcp list", detail)
+                }
                 error => error,
             })?;
         if output.code != Some(0) {
@@ -96,11 +100,11 @@ impl Host for Agy {
                 Some(code) => format!("exit {code}"),
                 None => "killed at the deadline".to_owned(),
             };
-            return Err(reader("agy mcp list", detail));
+            return Err(named_reader(registration.name, "agy mcp list", detail));
         }
         let text = String::from_utf8_lossy(&output.stdout);
         if !lists_launch(&text, registration) {
-            return Err(shadow("agy mcp list"));
+            return Err(shadow(registration.name, "agy mcp list"));
         }
         Ok("agy mcp list, bridge tools/list".to_owned())
     }
@@ -166,6 +170,21 @@ mod tests {
         let text = host.register(&test_fleet_registration());
         assert!(
             text.contains("agy mcp add acporter /bin/acporter stdio-bridge --fleet review"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_instruction_quotes_a_command_path_with_metacharacters() {
+        let home = tempfile::tempdir().unwrap();
+        let host = host(env(home.path())).unwrap();
+        let mut registration = test_fleet_registration();
+        registration.command = OsString::from("/opt/my tools/ac\"porter\\bin");
+        let text = host.register(&registration);
+        assert!(
+            text.contains(
+                "agy mcp add acporter '/opt/my tools/ac\"porter\\bin' stdio-bridge --fleet review"
+            ),
             "{text}"
         );
     }

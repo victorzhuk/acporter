@@ -611,7 +611,7 @@ fn omp_mesh_cli_smoke() {
             "peer-send",
             "--wait",
             "30",
-            &target,
+            target,
             "reply with smoke-correlated-reply",
         ])
         .current_dir(&sandbox.workspace)

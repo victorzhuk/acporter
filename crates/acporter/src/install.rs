@@ -6,8 +6,10 @@
 use std::{
     env,
     ffi::OsString,
-    fmt, fs,
-    os::unix::fs::MetadataExt,
+    fmt,
+    fs::{self, OpenOptions},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -40,6 +42,8 @@ const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 const BINARY_MODE: u32 = 0o755;
 /// Mode of the installed unit.
 const UNIT_MODE: u32 = 0o644;
+/// Largest unit file the installer reads.
+const UNIT_CAP: usize = 4 * 1024 * 1024;
 /// Outcome of every failure before the candidate files were replaced.
 const NOTHING_REPLACED: &str = "nothing was replaced";
 /// The enablement reports `systemctl --user is-enabled` can give for a
@@ -89,6 +93,11 @@ enum InstallError {
     Systemctl { args: String, detail: String },
     #[error("the memory controller is not enabled for this user session")]
     MemoryController,
+    #[error("cannot use the runtime directory: {source}")]
+    Runtime {
+        #[source]
+        source: endpoint::EndpointError,
+    },
     #[error("{}", state_text(.path, .reason))]
     State {
         path: Option<PathBuf>,
@@ -108,6 +117,7 @@ fn state_text(path: &Option<PathBuf>, reason: impl fmt::Display) -> String {
 }
 
 /// A failed install: why it failed and what the recovery left behind.
+#[derive(Debug)]
 struct Failure {
     cause: InstallError,
     outcome: String,
@@ -155,11 +165,34 @@ struct Paths {
     socket: PathBuf,
 }
 
-/// How the unit's activation state was found before the install.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Activity {
-    Active,
-    Inactive,
+/// The manager's activation report and whether `is-active` exited zero.
+#[derive(Clone, PartialEq, Eq)]
+struct Activity {
+    exit_zero: bool,
+    report: String,
+}
+
+impl Activity {
+    fn new(exit_zero: bool, report: String) -> Self {
+        Self { exit_zero, report }
+    }
+
+    /// Whether the unit is running: `active` or `reloading` with exit status zero.
+    fn is_active(&self) -> bool {
+        matches!(self.report.as_str(), "active" | "reloading") && self.exit_zero
+    }
+
+    /// Whether staging must stop the unit first: an active unit, or one
+    /// transitioning in either direction, whatever its exit status.
+    fn needs_stop(&self) -> bool {
+        self.is_active() || matches!(self.report.as_str(), "activating" | "deactivating")
+    }
+
+    /// Whether recovery restores the prior activation: an active or
+    /// activating unit. A deactivating or inactive unit stays stopped.
+    fn restores_activation(&self) -> bool {
+        self.is_active() || self.report == "activating"
+    }
 }
 
 /// The files and activation the install must restore on failure.
@@ -259,7 +292,7 @@ fn install(version: String, unit_path: PathBuf) -> Result<(), Failure> {
     memory_controller()?;
     let _lock = setup::lock_file(&paths.state.join("install.lock")).map_err(wrap)?;
     let prior = prior(&paths)?;
-    if prior.activity == Activity::Active {
+    if prior.activity.is_active() {
         eprintln!(
             "acporter install: replacing the running daemon expires its active session handles"
         );
@@ -267,6 +300,9 @@ fn install(version: String, unit_path: PathBuf) -> Result<(), Failure> {
     let staged = stage(&paths, &prior, &candidate_bytes, &unit_bytes)?;
     if let Err(cause) = await_ready(&paths.socket, &version) {
         return Err(recover(&paths, &prior, &staged, cause));
+    }
+    if let Err(cause) = systemctl(&["--user", "enable", "--no-reload", UNIT], SYSTEMCTL) {
+        return Err(recover_enable(&paths, &prior, &staged, cause));
     }
     staged.binary_backup.remove();
     staged.unit_backup.remove();
@@ -346,15 +382,14 @@ fn unit_file(path: &Path) -> Result<Vec<u8>, Failure> {
         }
         .into()
     };
-    let metadata = fs::symlink_metadata(path)
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| refused(format!("cannot be opened ({error})")))?;
+    let metadata = file
+        .metadata()
         .map_err(|error| refused(format!("cannot be inspected ({error})")))?;
-    if !metadata.is_file() {
-        return Err(refused("not a regular file".into()));
-    }
-    let real = fs::canonicalize(path)
-        .map_err(|error| refused(format!("cannot be inspected ({error})")))?;
-    let metadata =
-        fs::metadata(&real).map_err(|error| refused(format!("cannot be inspected ({error})")))?;
     if !metadata.is_file() {
         return Err(refused("not a regular file".into()));
     }
@@ -363,7 +398,17 @@ fn unit_file(path: &Path) -> Result<Vec<u8>, Failure> {
     if metadata.uid() != uid {
         return Err(refused("owned by another user".into()));
     }
-    let bytes = fs::read(&real).map_err(|error| refused(format!("cannot be read ({error})")))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((UNIT_CAP + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| refused(format!("cannot be read ({error})")))?;
+    if bytes.len() > UNIT_CAP {
+        return Err(refused(format!(
+            "is larger than {} MiB",
+            UNIT_CAP / (1024 * 1024)
+        )));
+    }
     if bytes.is_empty() {
         return Err(refused("is empty".into()));
     }
@@ -372,17 +417,22 @@ fn unit_file(path: &Path) -> Result<Vec<u8>, Failure> {
 
 /// The binary, unit, state and socket locations from the environment.
 fn resolve_paths() -> Result<Paths, Failure> {
-    let home = env::var_os("HOME")
+    resolve_paths_from(|name| env::var_os(name))
+}
+
+fn resolve_paths_from(get: impl Fn(&str) -> Option<OsString>) -> Result<Paths, Failure> {
+    let socket = endpoint::socket_path(&get).map_err(|source| InstallError::Runtime { source })?;
+    let home = get("HOME")
         .filter(|home| Path::new(home).is_absolute())
         .ok_or(InstallError::State {
             path: None,
             reason: String::new(),
         })?;
     let home = PathBuf::from(home);
-    let config = env::var_os("XDG_CONFIG_HOME")
+    let config = get("XDG_CONFIG_HOME")
         .filter(|config| Path::new(config).is_absolute())
         .map_or_else(|| home.join(".config"), PathBuf::from);
-    let state_base = env::var_os("XDG_STATE_HOME")
+    let state_base = get("XDG_STATE_HOME")
         .filter(|state| Path::new(state).is_absolute())
         .map_or_else(|| home.join(".local/state"), PathBuf::from);
     let state = state_base.join("acporter").join("install");
@@ -391,11 +441,6 @@ fn resolve_paths() -> Result<Paths, Failure> {
         reason,
     })
     .map_err(wrap)?;
-    let socket =
-        endpoint::socket_path(|name| env::var_os(name)).map_err(|error| InstallError::State {
-            path: None,
-            reason: error.to_string(),
-        })?;
     Ok(Paths {
         binary: home.join(".local/bin/acporter"),
         unit: config.join("systemd/user/acporter.service"),
@@ -513,11 +558,8 @@ fn prior(paths: &Paths) -> Result<Prior, Failure> {
     let binary = setup::snapshot(&paths.binary).map_err(wrap)?;
     let unit = setup::snapshot(&paths.unit).map_err(wrap)?;
     let enablement = checked_report(&["--user", "is-enabled", UNIT], CALL, ENABLED_REPORTS)?;
-    let activity = if checked_report(&["--user", "is-active", UNIT], CALL, ACTIVE_REPORTS)?.0 {
-        Activity::Active
-    } else {
-        Activity::Inactive
-    };
+    let (exit_zero, report) = checked_report(&["--user", "is-active", UNIT], CALL, ACTIVE_REPORTS)?;
+    let activity = Activity::new(exit_zero, report);
     Ok(Prior {
         binary,
         unit,
@@ -526,20 +568,39 @@ fn prior(paths: &Paths) -> Result<Prior, Failure> {
     })
 }
 
-fn recover_failed_stop(paths: &Paths, prior: &Prior) -> String {
+/// Polls `is-active` until the unit settles in `inactive` or `failed`,
+/// waiting while it reports `deactivating`, with the remaining-time
+/// discipline of `wait_active`. Only a valid non-zero report confirms
+/// the stop; any other outcome returns the reason it is unconfirmed.
+fn wait_stopped() -> Result<(), &'static str> {
     let deadline = Instant::now() + READY_DEADLINE;
     loop {
         let Some(budget) = remaining(deadline) else {
-            return "acporter.service did not finish stopping within the recovery deadline".into();
+            return Err("acporter.service did not finish stopping within the recovery deadline");
         };
-        match systemctl_report(&["--user", "is-active", UNIT], budget.min(CALL)) {
-            Ok((true, state)) if state == "active" => return "acporter.service is active".into(),
-            Ok((false, state)) if state == "inactive" || state == "failed" => break,
+        match checked_report(
+            &["--user", "is-active", UNIT],
+            budget.min(CALL),
+            ACTIVE_REPORTS,
+        ) {
+            Ok((true, state)) if state == "active" => return Err("acporter.service is active"),
+            Ok((false, state)) if matches!(state.as_str(), "inactive" | "failed") => {
+                return Ok(());
+            }
             Ok((_, state)) if state == "deactivating" => {
                 thread::sleep(READY_TICK.min(deadline.saturating_duration_since(Instant::now())));
             }
-            _ => return "systemctl cannot confirm the state of acporter.service".into(),
+            _ => return Err("systemctl cannot confirm the state of acporter.service"),
         }
+    }
+}
+
+fn recover_failed_stop(paths: &Paths, prior: &Prior) -> String {
+    if let Err(message) = wait_stopped() {
+        return message.into();
+    }
+    if !prior.activity.restores_activation() {
+        return "restart skipped because the previous service was deactivating".into();
     }
     if !matches!(
         systemctl_report(&["--user", "is-enabled", UNIT], CALL),
@@ -573,7 +634,7 @@ fn stage(
     candidate_bytes: &[u8],
     unit_bytes: &[u8],
 ) -> Result<Staged, Failure> {
-    if prior.activity == Activity::Active
+    if prior.activity.needs_stop()
         && let Err(error) = systemctl(&["--user", "stop", UNIT], SERVICE_STOP)
     {
         let service = recover_failed_stop(paths, prior);
@@ -586,6 +647,8 @@ fn stage(
     let binary_backup = match Backup::create(&paths.state, &paths.binary, &prior.binary) {
         Ok(backup) => backup,
         Err(error) => {
+            check_untouched(&paths.binary, &prior.binary, None, &mut problems);
+            check_untouched(&paths.unit, &prior.unit, None, &mut problems);
             return Err(Failure {
                 cause: candidate_change(error),
                 outcome: finish_recovery(false, prior, problems),
@@ -595,7 +658,13 @@ fn stage(
     let unit_backup = match Backup::create(&paths.state, &paths.unit, &prior.unit) {
         Ok(backup) => backup,
         Err(error) => {
-            binary_backup.remove();
+            check_untouched(
+                &paths.binary,
+                &prior.binary,
+                Some(&binary_backup),
+                &mut problems,
+            );
+            check_untouched(&paths.unit, &prior.unit, None, &mut problems);
             return Err(Failure {
                 cause: candidate_change(error),
                 outcome: finish_recovery(false, prior, problems),
@@ -605,8 +674,13 @@ fn stage(
     let binary = match setup::install(&paths.binary, &prior.binary, candidate_bytes, BINARY_MODE) {
         Ok(installed) => installed,
         Err(error) => {
-            binary_backup.remove();
-            unit_backup.remove();
+            check_untouched(
+                &paths.binary,
+                &prior.binary,
+                Some(&binary_backup),
+                &mut problems,
+            );
+            check_untouched(&paths.unit, &prior.unit, Some(&unit_backup), &mut problems);
             return Err(Failure {
                 cause: candidate_change(error),
                 outcome: finish_recovery(false, prior, problems),
@@ -616,7 +690,6 @@ fn stage(
     let unit = match setup::install(&paths.unit, &prior.unit, unit_bytes, UNIT_MODE) {
         Ok(installed) => installed,
         Err(error) => {
-            unit_backup.remove();
             rollback_file(
                 &paths.binary,
                 &prior.binary,
@@ -624,6 +697,7 @@ fn stage(
                 &binary_backup,
                 &mut problems,
             );
+            check_untouched(&paths.unit, &prior.unit, Some(&unit_backup), &mut problems);
             return Err(Failure {
                 cause: candidate_change(error),
                 outcome: finish_recovery(true, prior, problems),
@@ -636,13 +710,8 @@ fn stage(
         binary_backup,
         unit_backup,
     };
-    for args in [
-        &["--user", "daemon-reload"][..],
-        &["--user", "enable", UNIT][..],
-    ] {
-        if let Err(error) = systemctl(args, SYSTEMCTL) {
-            return Err(recover(paths, prior, &staged, error));
-        }
+    if let Err(error) = systemctl(&["--user", "daemon-reload"], SYSTEMCTL) {
+        return Err(recover(paths, prior, &staged, error));
     }
     let _ = systemctl(&["--user", "reset-failed", UNIT], SYSTEMCTL);
     if let Err(error) = systemctl(&["--user", "start", UNIT], SYSTEMCTL) {
@@ -718,20 +787,62 @@ fn await_ready(socket: &Path, expected: &str) -> Result<(), InstallError> {
 
 /// Restores the previous files and activation after a readiness failure.
 fn recover(paths: &Paths, prior: &Prior, staged: &Staged, cause: InstallError) -> Failure {
-    let mut problems = Vec::new();
-    if let Err(error) = systemctl(&["--user", "stop", UNIT], SYSTEMCTL) {
+    let problems = match rollback_staged(paths, prior, staged) {
+        Ok(problems) => problems,
+        Err(outcome) => return Failure { cause, outcome },
+    };
+    Failure {
+        cause,
+        outcome: finish_recovery(true, prior, problems),
+    }
+}
+
+/// Rolls back the candidate files after an enable failure. A failed
+/// enable can leave enablement links partly changed, so recovery
+/// reports incomplete and never restarts the prior unit from
+/// `is-enabled` alone.
+fn recover_enable(paths: &Paths, prior: &Prior, staged: &Staged, cause: InstallError) -> Failure {
+    let mut problems = match rollback_staged(paths, prior, staged) {
+        Ok(problems) => problems,
+        Err(outcome) => {
+            return Failure {
+                cause,
+                outcome: format!(
+                    "{outcome}; enablement links may have changed and need operator verification"
+                ),
+            };
+        }
+    };
+    if problems.is_empty()
+        && let Err(error) =
+            systemctl_state(&["--user", "is-enabled", UNIT], CALL, &prior.enablement.1)
+    {
         problems.push(Problem::Failed {
             detail: error.to_string(),
         });
     }
-    if !prior.enablement.0 {
-        let _ = systemctl(&["--user", "disable", UNIT], SYSTEMCTL);
-        if let Err(error) = systemctl_state(&["--user", "is-enabled", UNIT], CALL, "disabled") {
-            problems.push(Problem::Failed {
-                detail: error.to_string(),
-            });
-        }
+    problems.push(Problem::Failed {
+        detail: "enablement links may have changed and need operator verification".to_owned(),
+    });
+    Failure {
+        cause,
+        outcome: finish_recovery(true, prior, problems),
     }
+}
+
+/// Stops the candidate and rolls both staged files back, returning the
+/// incomplete outcome when the stop remains unconfirmed.
+fn rollback_staged(paths: &Paths, prior: &Prior, staged: &Staged) -> Result<Vec<Problem>, String> {
+    if let Err(error) = systemctl(&["--user", "stop", UNIT], SERVICE_STOP)
+        && let Err(readback) = wait_stopped()
+    {
+        return Err(format!(
+            "recovery incomplete: {error}; {readback}; retained backups are {} and {}",
+            staged.binary_backup.path().display(),
+            staged.unit_backup.path().display()
+        ));
+    }
+    let mut problems = Vec::new();
     rollback_file(
         &paths.binary,
         &prior.binary,
@@ -746,9 +857,35 @@ fn recover(paths: &Paths, prior: &Prior, staged: &Staged, cause: InstallError) -
         &staged.unit_backup,
         &mut problems,
     );
-    Failure {
-        cause,
-        outcome: finish_recovery(true, prior, problems),
+    Ok(problems)
+}
+
+/// Checks a destination this attempt did not replace. An edit made
+/// during the install stays in place; its backup, when one exists, is
+/// kept and the path reported.
+fn check_untouched(
+    destination: &Path,
+    previous: &Option<Snapshot>,
+    backup: Option<&Backup>,
+    problems: &mut Vec<Problem>,
+) {
+    if setup::check_unchanged(destination, previous).is_ok() {
+        if let Some(backup) = backup {
+            backup.remove();
+        }
+        return;
+    }
+    match backup {
+        Some(backup) => problems.push(Problem::Kept {
+            path: destination.to_path_buf(),
+            backup: backup.path().to_path_buf(),
+        }),
+        None => problems.push(Problem::Failed {
+            detail: format!(
+                "{} changed during the install; the edit was kept",
+                destination.display()
+            ),
+        }),
     }
 }
 
@@ -772,32 +909,28 @@ fn rollback_file(
     }
 }
 
-/// Reloads the manager and restores the prior activation, reporting what
-/// the recovery achieved or left unresolved. An incomplete recovery
-/// claims the unit stopped only when a fresh `is-active` report
-/// confirms it.
+/// Reloads the manager and verifies the previous enablement before it
+/// restores the prior activation, reporting what the recovery achieved
+/// or left unresolved. An incomplete recovery claims the unit stopped
+/// only when a fresh `is-active` report confirms it.
 fn finish_recovery(replaced: bool, prior: &Prior, mut problems: Vec<Problem>) -> String {
-    if let Err(error) = systemctl(&["--user", "daemon-reload"], SYSTEMCTL) {
+    if problems.is_empty()
+        && let Err(error) = systemctl(&["--user", "daemon-reload"], SYSTEMCTL)
+    {
         problems.push(Problem::Failed {
             detail: error.to_string(),
         });
     }
     if problems.is_empty() {
         let _ = systemctl(&["--user", "reset-failed", UNIT], SYSTEMCTL);
-        if prior.enablement.0 {
-            if let Err(error) = systemctl(&["--user", "enable", UNIT], SYSTEMCTL) {
-                problems.push(Problem::Failed {
-                    detail: error.to_string(),
-                });
-            } else if let Err(error) =
-                systemctl_state(&["--user", "is-enabled", UNIT], CALL, "enabled")
-            {
-                problems.push(Problem::Failed {
-                    detail: error.to_string(),
-                });
-            }
+        if let Err(error) =
+            systemctl_state(&["--user", "is-enabled", UNIT], CALL, &prior.enablement.1)
+        {
+            problems.push(Problem::Failed {
+                detail: error.to_string(),
+            });
         }
-        if problems.is_empty() && prior.activity == Activity::Active {
+        if problems.is_empty() && prior.activity.restores_activation() {
             match systemctl(&["--user", "start", UNIT], SYSTEMCTL) {
                 Ok(_) if wait_active() => {}
                 Ok(_) => problems.push(Problem::Failed {
@@ -810,7 +943,7 @@ fn finish_recovery(replaced: bool, prior: &Prior, mut problems: Vec<Problem>) ->
         }
     }
     if !problems.is_empty() {
-        let _ = systemctl(&["--user", "stop", UNIT], SYSTEMCTL);
+        let _ = systemctl(&["--user", "stop", UNIT], SERVICE_STOP);
         let stopped = if stopped_confirmed() {
             "acporter.service is stopped"
         } else {
@@ -876,6 +1009,35 @@ mod tests {
     }
 
     #[test]
+    fn activity_reports_decide_stop_and_restart() {
+        let cases = [
+            ("active", true, true, true),
+            ("active", false, false, false),
+            ("reloading", true, true, true),
+            ("reloading", false, false, false),
+            ("activating", false, true, true),
+            ("activating", true, true, true),
+            ("deactivating", false, true, false),
+            ("deactivating", true, true, false),
+            ("inactive", false, false, false),
+            ("failed", false, false, false),
+        ];
+        for (report, exit_zero, stop, restart) in cases {
+            let activity = Activity::new(exit_zero, report.to_owned());
+            assert_eq!(
+                activity.needs_stop(),
+                stop,
+                "stop decision for {report:?} with exit_zero={exit_zero}"
+            );
+            assert_eq!(
+                activity.restores_activation(),
+                restart,
+                "restart decision for {report:?} with exit_zero={exit_zero}"
+            );
+        }
+    }
+
+    #[test]
     fn tags_parse_to_versions() {
         assert_eq!(parse_tag("v0.1.0").as_deref(), Some("0.1.0"));
         assert_eq!(parse_tag("v10.20.30").as_deref(), Some("10.20.30"));
@@ -888,5 +1050,111 @@ mod tests {
         assert_eq!(parse_tag("v.0.0"), None);
         assert_eq!(parse_tag(""), None);
         assert_eq!(parse_tag(&format!("v{}.0.0", "1".repeat(10))), None);
+    }
+
+    #[test]
+    fn unit_file_accepts_an_owned_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("acporter.service");
+        let bytes = b"[Unit]\nDescription=acporter\n";
+        fs::write(&path, bytes).expect("the unit is written");
+        assert_eq!(unit_file(&path).expect("the unit is accepted"), bytes);
+    }
+
+    #[test]
+    fn unit_file_refuses_an_empty_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("empty.service");
+        fs::write(&path, b"").expect("the unit is written");
+        let failure = unit_file(&path).expect_err("an empty unit is refused");
+        let (_, text) = render(failure);
+        assert!(text.contains("is empty"), "{text}");
+        assert!(text.contains(NOTHING_REPLACED), "{text}");
+    }
+
+    #[test]
+    fn unit_file_refuses_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real.service");
+        fs::write(&target, b"[Unit]\n").expect("the unit is written");
+        let link = dir.path().join("link.service");
+        std::os::unix::fs::symlink(&target, &link).expect("the symlink is created");
+        let failure = unit_file(&link).expect_err("a symlink is refused");
+        let (_, text) = render(failure);
+        assert!(text.contains(&link.display().to_string()), "{text}");
+        assert!(text.contains("cannot be opened"), "{text}");
+    }
+
+    #[test]
+    fn unit_file_accepts_exactly_four_mebibytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cap.service");
+        fs::write(&path, vec![b'#'; UNIT_CAP]).expect("the unit is written");
+        let bytes = unit_file(&path).expect("the cap is accepted");
+        assert_eq!(bytes.len(), UNIT_CAP);
+        assert!(bytes.iter().all(|&byte| byte == b'#'));
+    }
+
+    #[test]
+    fn unit_file_refuses_one_byte_past_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("over.service");
+        fs::write(&path, vec![b'#'; UNIT_CAP + 1]).expect("the unit is written");
+        let failure = unit_file(&path).expect_err("an oversized unit is refused");
+        let (_, text) = render(failure);
+        assert!(text.contains("is larger than 4 MiB"), "{text}");
+    }
+
+    #[test]
+    fn resolve_paths_reports_a_missing_runtime_directory_before_state() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let state = home.path().join("state");
+        let map = [
+            ("HOME", home.path().as_os_str().to_os_string()),
+            ("XDG_STATE_HOME", state.as_os_str().to_os_string()),
+        ];
+        let failure = resolve_paths_from(|name| {
+            map.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .err()
+        .expect("a missing runtime directory is refused");
+        let (_, text) = render(failure);
+        assert_eq!(
+            text,
+            format!(
+                "install: cannot use the runtime directory: \
+                 XDG_RUNTIME_DIR is not set; a shared fallback is refused; {NOTHING_REPLACED}"
+            )
+        );
+        assert!(
+            !state.exists(),
+            "the state directory was created before the runtime directory was validated"
+        );
+    }
+
+    #[test]
+    fn resolve_paths_reports_a_relative_runtime_directory() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let map = [
+            ("HOME", home.path().as_os_str().to_os_string()),
+            ("XDG_RUNTIME_DIR", OsString::from("relative/run")),
+        ];
+        let failure = resolve_paths_from(|name| {
+            map.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .err()
+        .expect("a relative runtime directory is refused");
+        let (_, text) = render(failure);
+        assert_eq!(
+            text,
+            format!(
+                "install: cannot use the runtime directory: \
+                 the runtime directory must be absolute; {NOTHING_REPLACED}"
+            )
+        );
     }
 }

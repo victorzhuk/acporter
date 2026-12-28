@@ -9,8 +9,9 @@ use std::{
 use serde_json::{Map, Value};
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Registration, SetupError, Snapshot, absolute_home,
-    detected_fleet, launch_of, not_absolute, read_optional, reader, run_host, shadow,
+    Classification, Host, Launch, Probe, Registration, SetupError, Snapshot, absolute_home,
+    detected_fleet, entry_shape, launch_of, named_reader, not_absolute, read_optional, run_host,
+    shadow, shell_word, snapshot,
 };
 
 /// The smallest `tool_timeout_sec` a Codex registration may report: one
@@ -67,11 +68,15 @@ pub(super) fn read_entry(
         reason: "invalid TOML".into(),
     })?;
     let servers = match table.get("mcp_servers") {
-        Some(servers) => servers.as_table().ok_or_else(|| unknown_shape(source))?,
+        Some(servers) => servers
+            .as_table()
+            .ok_or_else(|| unknown_shape(source, name))?,
         None => return Ok(None),
     };
     let entry = match servers.get(name) {
-        Some(entry) => entry.as_table().ok_or_else(|| unknown_shape(source))?,
+        Some(entry) => entry
+            .as_table()
+            .ok_or_else(|| unknown_shape(source, name))?,
         None => return Ok(None),
     };
     let mut view = Map::new();
@@ -79,7 +84,7 @@ pub(super) fn read_entry(
         Some(toml::Value::String(command)) => {
             view.insert("command".to_owned(), Value::String(command.clone()));
         }
-        Some(_) => return Err(unknown_shape(source)),
+        Some(_) => return Err(unknown_shape(source, name)),
         None => {}
     }
     match entry.get("args") {
@@ -89,37 +94,37 @@ pub(super) fn read_entry(
                 .map(|item| item.as_str().map(str::to_owned))
                 .collect();
             let Some(items) = items else {
-                return Err(unknown_shape(source));
+                return Err(unknown_shape(source, name));
             };
             view.insert(
                 "args".to_owned(),
                 Value::Array(items.into_iter().map(Value::String).collect()),
             );
         }
-        Some(_) => return Err(unknown_shape(source)),
+        Some(_) => return Err(unknown_shape(source, name)),
         None => {}
     }
     match entry.get("enabled") {
         Some(toml::Value::Boolean(enabled)) => {
             view.insert("enabled".to_owned(), Value::Bool(*enabled));
         }
-        Some(_) => return Err(unknown_shape(source)),
+        Some(_) => return Err(unknown_shape(source, name)),
         None => {}
     }
     match entry.get("url") {
         Some(toml::Value::String(url)) => {
             view.insert("url".to_owned(), Value::String(url.clone()));
         }
-        Some(_) => return Err(unknown_shape(source)),
+        Some(_) => return Err(unknown_shape(source, name)),
         None => {}
     }
     Ok(Some(view))
 }
 
-fn unknown_shape(source: &Path) -> SetupError {
+fn unknown_shape(source: &Path, name: &str) -> SetupError {
     SetupError::Unrecognized {
         source: source.to_path_buf(),
-        reason: ENTRY_SHAPE.into(),
+        reason: entry_shape(name),
     }
 }
 
@@ -191,24 +196,32 @@ impl Codex {
                         &self.base,
                     )
                 },
-                reason: ENTRY_SHAPE.into(),
+                reason: entry_shape(registration.name),
             }),
             Launch::Mismatch => {
                 let source = setter_of(
                     overlay_entry.as_ref(),
-                    &["command", "args"],
+                    &["command", "args", "url"],
                     &self.destination,
                     &self.base,
                 );
                 if let Some(fleet) = detected_fleet(&entry, registration) {
-                    Err(SetupError::FleetConflict { source, fleet })
+                    Err(SetupError::FleetConflict {
+                        name: registration.name,
+                        source,
+                        fleet,
+                    })
                 } else {
-                    Err(SetupError::Conflict { source })
+                    Err(SetupError::Conflict {
+                        name: registration.name,
+                        source,
+                    })
                 }
             }
             Launch::Match => {
                 if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
                     Err(SetupError::Disabled {
+                        name: registration.name,
                         source: setter_of(
                             overlay_entry.as_ref(),
                             &["enabled"],
@@ -241,15 +254,26 @@ impl Host for Codex {
     }
 
     fn register(&self, registration: &Registration) -> String {
-        let command = registration.command.to_string_lossy();
+        let timeout = match Probe::of(registration) {
+            Probe::Telemetry => format!(
+                "Set tool_timeout_sec = {} on [mcp_servers.{}] in {}.",
+                TOOL_TIMEOUT_MIN_SECS,
+                registration.name,
+                self.destination.display()
+            ),
+            Probe::Session => format!(
+                "Set tool_timeout_sec = {} on [mcp_servers.{}] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
+                TOOL_TIMEOUT_MIN_SECS,
+                registration.name,
+                self.destination.display()
+            ),
+        };
         let mut text = format!(
-            "1. Register, in a shell:\n\n```sh\ncodex mcp add {name} -- {command} {launch}\n```\n\nThis writes {}.\nSet tool_timeout_sec = {} on [mcp_servers.{name}] in {}. Codex otherwise applies its default tool timeout and can cancel a valid first turn.",
+            "1. Register, in a shell:\n\n```sh\ncodex mcp add {name} -- {command} {launch}\n```\n\nThis writes {}.\n{timeout}",
             self.base.display(),
-            TOOL_TIMEOUT_MIN_SECS,
-            self.destination.display(),
-            name = registration.name,
-            command = command,
-            launch = registration.launch(),
+            name = shell_word(registration.name),
+            command = shell_word(&registration.command.to_string_lossy()),
+            launch = registration.shell_launch(),
         );
         if let Some(profile) = &self.profile {
             text.push_str(&format!(
@@ -274,8 +298,25 @@ impl Host for Codex {
     fn readback(
         &self,
         registration: &Registration,
-        _expected_source: &Path,
+        expected_source: &Path,
     ) -> Result<String, SetupError> {
+        let base_before = if self.profile.is_some() && expected_source == self.destination {
+            let overlay = read_optional(&self.destination)?;
+            let entry = read_entry(overlay.as_deref(), &self.destination, registration.name)?;
+            let before = snapshot(&self.base)?;
+            if entry
+                .as_ref()
+                .is_some_and(|entry| !entry.contains_key("args"))
+                && before.is_none()
+            {
+                return Err(SetupError::Concurrent {
+                    destination: self.base.clone(),
+                });
+            }
+            Some(before)
+        } else {
+            None
+        };
         let args: Vec<String> = match &self.profile {
             Some(name) => vec![
                 "--profile".into(),
@@ -293,9 +334,16 @@ impl Host for Codex {
             ],
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = run_host("codex", &args, Duration::from_secs(60))?;
+        let output =
+            run_host("codex", &args, Duration::from_secs(60)).map_err(|error| match error {
+                SetupError::Reader {
+                    program, detail, ..
+                } => named_reader(registration.name, &program, detail),
+                error => error,
+            })?;
         if output.code != Some(0) {
-            return Err(reader(
+            return Err(named_reader(
+                registration.name,
                 "codex mcp get",
                 match output.code {
                     Some(code) => format!("exit {code}"),
@@ -303,10 +351,16 @@ impl Host for Codex {
                 },
             ));
         }
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|_| reader("codex mcp get", "unparsable output".into()))?;
+        let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+            named_reader(
+                registration.name,
+                "codex mcp get",
+                "unparsable output".into(),
+            )
+        })?;
         if value.get("enabled").and_then(Value::as_bool) != Some(true) {
-            return Err(reader(
+            return Err(named_reader(
+                registration.name,
                 "codex mcp get",
                 "the registration is not enabled".into(),
             ));
@@ -314,28 +368,45 @@ impl Host for Codex {
         match value.get("disabled_reason") {
             None | Some(Value::Null) => {}
             Some(_) => {
-                return Err(reader(
+                return Err(named_reader(
+                    registration.name,
                     "codex mcp get",
                     "the registration is disabled".into(),
                 ));
             }
         }
         let Some(transport) = value.get("transport") else {
-            return Err(reader(
+            return Err(named_reader(
+                registration.name,
                 "codex mcp get",
                 "the output has no transport".into(),
             ));
         };
         if !transport_matches(transport, registration) {
-            return Err(shadow("codex mcp get"));
+            return Err(shadow(registration.name, "codex mcp get"));
         }
         if !timeout_is_sufficient(&value) {
-            return Err(reader(
+            return Err(named_reader(
+                registration.name,
                 "codex mcp get",
                 format!(
-                    "set tool_timeout_sec to at least {TOOL_TIMEOUT_MIN_SECS} in the effective acporter entry"
+                    "set tool_timeout_sec to at least {TOOL_TIMEOUT_MIN_SECS} in the effective {} entry",
+                    registration.name
                 ),
             ));
+        }
+        if let Some(before) = base_before {
+            let after = snapshot(&self.base)?;
+            let unchanged = match (&before, &after) {
+                (None, None) => true,
+                (Some(before), Some(after)) => before.bytes == after.bytes,
+                _ => false,
+            };
+            if !unchanged {
+                return Err(SetupError::Concurrent {
+                    destination: self.base.clone(),
+                });
+            }
         }
         Ok("codex mcp get".to_owned())
     }
@@ -403,6 +474,31 @@ mod tests {
             &bare
         ));
     }
+    #[test]
+    fn the_instruction_quotes_a_command_path_with_metacharacters() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_in(dir.path(), None);
+        let mut registration = test_registration();
+        registration.command = OsString::from("/opt/my tools/ac\"porter\\bin");
+        let text = host.register(&registration);
+        assert!(
+            text.contains("codex mcp add acporter -- '/opt/my tools/ac\"porter\\bin' stdio-bridge"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_telemetry_instruction_omits_the_turn_timeout_rationale() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_in(dir.path(), None);
+        let text = host.register(&test_telemetry_registration());
+        assert!(
+            text.contains("Set tool_timeout_sec = 1865 on [mcp_servers.acporter-telemetry]"),
+            "{text}"
+        );
+        assert!(!text.contains("first turn"), "{text}");
+    }
+
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
@@ -466,6 +562,7 @@ mod tests {
             assert_eq!(
                 classified(&path).unwrap_err(),
                 SetupError::Conflict {
+                    name: "acporter",
                     source: base.clone()
                 }
             );
@@ -478,6 +575,7 @@ mod tests {
         assert_eq!(
             classified(&path).unwrap_err(),
             SetupError::Disabled {
+                name: "acporter",
                 source: base.clone()
             }
         );
@@ -520,12 +618,14 @@ mod tests {
         assert_eq!(
             classified(&table("command = '/bin/acporter'\nenabled = false\n")),
             Err(SetupError::Disabled {
+                name: "acporter",
                 source: overlay.clone()
             })
         );
         assert_eq!(
             classified(&table("command = '/bin/other'\nargs = ['stdio-bridge']\n")),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: overlay.clone()
             })
         );
@@ -542,6 +642,7 @@ mod tests {
                 "command = '/bin/acporter'\nargs = ['stdio-bridge']\n"
             )),
             Err(SetupError::Disabled {
+                name: "acporter",
                 source: base.clone()
             })
         );
@@ -558,6 +659,7 @@ mod tests {
         assert_eq!(
             classified(&table("enabled = true\n")),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: base.clone()
             })
         );
@@ -572,6 +674,7 @@ mod tests {
         assert_eq!(
             classified(&table("command = '/bin/acporter'\nargs = ['other']\n")),
             Err(SetupError::Conflict {
+                name: "acporter",
                 source: overlay.clone()
             })
         );
@@ -720,6 +823,7 @@ mod tests {
         assert_eq!(
             classified("command = '/bin/other'\nargs = ['telemetry-bridge']\n"),
             Err(SetupError::Conflict {
+                name: "acporter-telemetry",
                 source: base.clone()
             })
         );
@@ -760,6 +864,7 @@ mod tests {
         assert_eq!(
             err,
             SetupError::FleetConflict {
+                name: "acporter",
                 source: base.clone(),
                 fleet: "codex".to_owned(),
             }
@@ -774,6 +879,7 @@ mod tests {
         assert_eq!(
             wrong_fleet,
             SetupError::FleetConflict {
+                name: "acporter",
                 source: base.clone(),
                 fleet: "codex".to_owned(),
             }
@@ -787,6 +893,12 @@ mod tests {
         let bare_against_fleet = host
             .classify(&snapshot(&base).unwrap(), &test_fleet_registration())
             .unwrap_err();
-        assert_eq!(bare_against_fleet, SetupError::Conflict { source: base });
+        assert_eq!(
+            bare_against_fleet,
+            SetupError::Conflict {
+                name: "acporter",
+                source: base,
+            }
+        );
     }
 }

@@ -2280,8 +2280,8 @@ fn config_check_reports_telemetry_export() {
 
 #[test]
 fn config_and_startup_reject_the_same_private_endpoint_without_echoing_it() {
-    let (dir, path) =
-        config_fixture("[telemetry]\nexport = \"otlp\"\nendpoint = \"private-value\"\n");
+    let content = "[telemetry]\nexport = \"otlp\"\nendpoint = \"private-value\"\n";
+    let (dir, path) = config_fixture(content);
     let file = path.to_str().unwrap();
     let output = run_config(&["--json", "config", "check", "--file", file], &[]);
     assert_eq!(output.status.code(), Some(1));
@@ -2292,9 +2292,7 @@ fn config_and_startup_reject_the_same_private_endpoint_without_echoing_it() {
         "telemetry.endpoint: must be an http URL on a loopback address"
     );
     assert!(output.stderr.is_empty());
-    let config_dir = dir.path().join("acporter");
-    fs::create_dir(&config_dir).unwrap();
-    fs::copy(path, config_dir.join("config.toml")).unwrap();
+    planted_config(dir.path(), &[], content);
     let startup = run_config(
         &["daemon"],
         &[("XDG_CONFIG_HOME", &dir.path().to_owned().into_os_string())],

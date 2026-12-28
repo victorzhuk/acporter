@@ -1,8 +1,8 @@
 CARGO ?= cargo
 JOBS ?= 2
+TIMEOUT ?= 5m
 TARGET := x86_64-unknown-linux-musl
 BIN := target/$(TARGET)/release-musl/acporter
-UNIT := $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/systemd/user/acporter.service
 
 .DEFAULT_GOAL := help
 .PHONY: help build clean test properties install
@@ -19,15 +19,18 @@ clean: ## Remove target/
 	$(CARGO) clean
 
 test: ## Default workspace tests
-	$(CARGO) test --locked -j $(JOBS) --workspace -- --test-threads=2
+	timeout --kill-after=2s $(TIMEOUT) $(CARGO) test --locked -j $(JOBS) --workspace -- --test-threads=2
 
 properties: ## Ephyra property tests
-	$(CARGO) test --locked -j $(JOBS) --workspace -- properties --test-threads=2
+	timeout --kill-after=2s $(TIMEOUT) $(CARGO) test --locked -j $(JOBS) --workspace -- properties --test-threads=2
 
 install: build ## Binary to ~/.local/bin, user unit, daemon restarted
-	install -Dm0755 $(BIN) $(HOME)/.local/bin/acporter
-	install -Dm0644 release/acporter.service $(UNIT)
-	systemctl --user daemon-reload
-	systemctl --user import-environment PATH
-	systemctl --user enable acporter
+	@set -eu; \
+	config="$${XDG_CONFIG_HOME:-$$HOME/.config}"; \
+	case "$$config" in /*) ;; *) echo "XDG_CONFIG_HOME must be absolute: $$config" >&2; exit 1 ;; esac; \
+	install -Dm0755 "$(BIN)" "$$HOME/.local/bin/acporter"; \
+	install -Dm0644 "release/acporter.service" "$$config/systemd/user/acporter.service"; \
+	systemctl --user daemon-reload; \
+	systemctl --user import-environment PATH; \
+	systemctl --user enable acporter; \
 	systemctl --user restart acporter

@@ -15,6 +15,11 @@ pub(super) struct Definition {
     pub(super) args: Option<Vec<String>>,
     pub(super) disabled: bool,
     pub(super) id: Option<String>,
+    /// `true` when the selected client row sets a `transport` other than
+    /// the `stdio` default, including a non-string value.
+    pub(super) foreign_transport: bool,
+    /// `true` when the selected client row declares a `url`.
+    pub(super) has_url: bool,
 }
 
 /// Parses every YAML document in `text`; a parse failure is an
@@ -96,6 +101,10 @@ fn row_definition(row: &Yaml<'_>, name: &str) -> Vec<Definition> {
                 args: string_list(config.as_mapping_get("args")),
                 disabled: row.as_mapping_get("disabled").and_then(Yaml::as_bool) == Some(true),
                 id,
+                foreign_transport: config
+                    .as_mapping_get("transport")
+                    .is_some_and(|transport| transport.as_str() != Some("stdio")),
+                has_url: config.as_mapping_get("url").is_some(),
             }]
         }
         Some("@deepseek-ai/dsh-mcp-manager") => {
@@ -110,6 +119,8 @@ fn row_definition(row: &Yaml<'_>, name: &str) -> Vec<Definition> {
                 args: None,
                 disabled: managed.as_mapping_get("enabled").and_then(Yaml::as_bool) == Some(false),
                 id,
+                foreign_transport: false,
+                has_url: false,
             }]
         }
         _ => Vec::new(),

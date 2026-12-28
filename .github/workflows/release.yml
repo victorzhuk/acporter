@@ -2,7 +2,7 @@ name: release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*"] # Prefilter only; the tag gate validates the version format.
 
 permissions:
   contents: write
@@ -17,11 +17,18 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       TARGET: x86_64-unknown-linux-musl
     steps:
+      - name: Validate release tag
+        run: |
+          set -eu
+          printf '%s\n' "$GITHUB_REF_NAME" | LC_ALL=C grep -Eq '^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$' || {
+            echo "release tag must match vMAJOR.MINOR.PATCH: $GITHUB_REF_NAME" >&2
+            exit 1
+          }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -30,10 +37,17 @@ jobs:
           set -eu
           rustup show
           rustup target add "$TARGET"
+      - name: Format
+        run: timeout 300s cargo fmt --all -- --check
+      - name: Clippy
+        run: timeout 300s cargo clippy --locked -j 2 --workspace --all-targets -- -D warnings
       - name: Workspace tests
         run: timeout 300s make test
       - name: Build
-        run: cargo build --locked --profile release-musl -j 2 --target "$TARGET" -p acporter --bin acporter
+        run: |
+          set -eu
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/workspace"
+          cargo build --locked --profile release-musl -j 2 --target "$TARGET" -p acporter --bin acporter
       - name: Tag matches the build version
         run: |
           set -eu

@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{SetupError, Snapshot, ensure_private_dir, snapshot};
+use super::{SetupError, Snapshot, ensure_owned_dir, ensure_private_dir, snapshot};
 use session::random_hex;
 
 /// A verified private copy of the previous destination bytes.
@@ -100,6 +100,7 @@ impl Backup {
 /// The identity of the installed file, used to detect later edits; the
 /// exact bytes and mode this run wrote.
 pub(crate) struct Installed {
+    canonical_path: PathBuf,
     dev: u64,
     ino: u64,
     bytes: Vec<u8>,
@@ -128,7 +129,7 @@ pub(crate) fn install(
     let parent = target
         .parent()
         .ok_or_else(|| refused("has no parent directory".into()))?;
-    ensure_private_dir(parent, &|path, reason| SetupError::Install {
+    ensure_owned_dir(parent, &|path, reason| SetupError::Install {
         destination: path,
         reason,
     })?;
@@ -169,11 +170,26 @@ pub(crate) fn install(
     check_unchanged(destination, previous).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })?;
+    let canonical_path = match previous {
+        Some(snapshot) => snapshot.path.clone(),
+        None => match (fs::canonicalize(parent), target.file_name()) {
+            (Ok(parent), Some(name)) => parent.join(name),
+            (Err(error), _) => {
+                let _ = fs::remove_file(&temp);
+                return Err(refused(error.to_string()));
+            }
+            (_, None) => {
+                let _ = fs::remove_file(&temp);
+                return Err(refused("has no file name".into()));
+            }
+        },
+    };
     if let Err(error) = fs::rename(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(refused(error.to_string()));
     }
     Ok(Installed {
+        canonical_path,
         dev: identity.dev(),
         ino: identity.ino(),
         bytes: candidate.to_vec(),
@@ -229,13 +245,11 @@ pub(crate) fn rollback(
     let still_installed = |found: Result<Option<Snapshot>, SetupError>| -> Result<(), SetupError> {
         match found {
             Ok(Some(current))
-                if current.dev == installed.dev
+                if current.path == installed.canonical_path
+                    && current.dev == installed.dev
                     && current.ino == installed.ino
                     && current.bytes == installed.bytes
-                    && current.mode == installed.mode
-                    && previous
-                        .as_ref()
-                        .is_none_or(|snapshot| current.path == snapshot.path) =>
+                    && current.mode == installed.mode =>
             {
                 Ok(())
             }
@@ -419,6 +433,32 @@ mod tests {
         rollback(&destination, &None, &installed, &backup).unwrap();
         assert!(!destination.exists());
         assert!(!backup.path().exists());
+    }
+
+    #[test]
+    fn a_moved_new_file_blocks_rollback_through_a_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_dir(home.path());
+        let destination = home.path().join("mcp.json");
+        let alias = home.path().join("alias.json");
+        let backup = Backup::create(&state, &destination, &None).unwrap();
+        let installed = install(&destination, &None, b"new", 0o600).unwrap();
+        fs::rename(&destination, &alias).unwrap();
+        symlink(&alias, &destination).unwrap();
+        assert!(matches!(
+            rollback(&destination, &None, &installed, &backup),
+            Err(SetupError::Concurrent { .. })
+        ));
+        assert_eq!(fs::read_link(&destination).unwrap(), alias);
+        assert_eq!(fs::read(&alias).unwrap(), b"new");
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(backup.path().exists());
+        assert!(
+            !fs::read_dir(home.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        );
     }
 
     #[test]

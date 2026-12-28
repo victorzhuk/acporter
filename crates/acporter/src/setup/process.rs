@@ -23,8 +23,17 @@ pub(crate) struct HostOutput {
     pub(crate) code: Option<i32>,
 }
 
-/// Stdout is captured up to this size; extra bytes are discarded.
+/// Stdout is captured up to this size; the first extra byte fails the command.
 const STDOUT_CAP: usize = 4 * 1024 * 1024;
+
+/// The fixed detail for a command whose stdout exceeds `STDOUT_CAP`.
+const OUTPUT_OVERFLOW: &str = "output exceeds 4 MiB";
+
+/// What the stdout capture thread reports to the caller.
+enum Capture {
+    Complete(Vec<u8>),
+    Overflow,
+}
 
 /// One reply line may hold at most this many bytes.
 const LINE_CAP: usize = 4 * 1024 * 1024;
@@ -98,7 +107,7 @@ pub(crate) fn run_program(
     })
 }
 
-/// Captures up to 4 MiB of stdout until the command exits and closes its output.
+/// Captures stdout up to 4 MiB and fails past the cap or the deadline.
 fn run_with(
     program: &Path,
     deadline: Duration,
@@ -125,20 +134,23 @@ fn run_with(
         let mut chunk = [0u8; 16 * 1024];
         loop {
             match stdout.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    let _ = sender.send(Capture::Complete(buffer));
+                    break;
+                }
                 Ok(read) => {
-                    if buffer.len() < STDOUT_CAP {
-                        let keep = read.min(STDOUT_CAP - buffer.len());
-                        buffer.extend_from_slice(&chunk[..keep]);
+                    if read > STDOUT_CAP - buffer.len() {
+                        let _ = sender.send(Capture::Overflow);
+                        break;
                     }
+                    buffer.extend_from_slice(&chunk[..read]);
                 }
             }
         }
-        let _ = sender.send(buffer);
     });
     // Keep the leader unreaped while a descendant can still hold stdout open.
-    if let Ok(stdout) = receiver.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        loop {
+    match receiver.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        Ok(Capture::Complete(stdout)) => loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     return Ok(HostOutput {
@@ -154,21 +166,21 @@ fn run_with(
                     thread::sleep(POLL.min(remaining));
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    reclaim(&mut child);
                     return Err(reader(
                         &program.to_string_lossy(),
                         format!("cannot be waited ({error})"),
                     ));
                 }
             }
+        },
+        Ok(Capture::Overflow) => {
+            reclaim(&mut child);
+            return Err(reader(&program.to_string_lossy(), OUTPUT_OVERFLOW.into()));
         }
+        Err(_) => {}
     }
-    // SAFETY: this child started a private group, and its unreaped PID still
-    // reserves that group ID even if the child has already exited.
-    let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-    let _ = child.kill();
-    let _ = child.wait();
+    reclaim(&mut child);
     Err(reader(&program.to_string_lossy(), "timeout".into()))
 }
 
@@ -193,6 +205,7 @@ impl JsonlTalk {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()?;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
@@ -256,7 +269,7 @@ impl JsonlTalk {
         }
     }
 
-    /// Closes the child's stdin, waits until `deadline`, then kills it.
+    /// Closes the child's stdin, waits until `deadline`, then kills its group.
     pub(super) fn finish(mut self, deadline: Instant) {
         drop(self.stdin.take());
         if let Some(mut child) = self.child.take() {
@@ -271,8 +284,7 @@ impl JsonlTalk {
 impl Drop for JsonlTalk {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            reclaim(&mut child);
         }
     }
 }
@@ -389,15 +401,57 @@ fn exact_tools(tools: &[Value], expected: &[&str]) -> bool {
     true
 }
 
+/// Reports whether the child has exited without reaping it, so its PID still
+/// owns the private process group.
+fn leader_exited(pid: u32) -> io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` is writable, and `WNOWAIT` leaves the child waitable.
+        let status = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if status == 0 {
+            // SAFETY: a successful `waitid` wrote the reported child ID.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
+    }
+}
+
+/// Kills the child's private process group while its unreaped leader still
+/// reserves the group ID.
+fn kill_group(child: &mut Child) {
+    // SAFETY: the child created a private group with `process_group(0)`, and
+    // the caller keeps the leader unreaped until `reclaim` waits on it.
+    if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
+        let _ = child.kill();
+    }
+}
+
+/// Reclaims the child's group, then reaps the leader.
+fn reclaim(child: &mut Child) {
+    kill_group(child);
+    let _ = child.wait();
+}
+
 fn stop(child: &mut Child, grace: Duration) -> io::Result<()> {
     let started = Instant::now();
     while started.elapsed() < grace {
-        if child.try_wait()?.is_some() {
-            return child.wait().map(|_| ());
+        if leader_exited(child.id())? {
+            break;
         }
         thread::sleep(POLL);
     }
-    let _ = child.kill();
+    kill_group(child);
     child.wait().map(|_| ())
 }
 
@@ -405,6 +459,85 @@ fn stop(child: &mut Child, grace: Duration) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    /// Waits until `pid` is a zombie or gone, as after its group is killed.
+    fn assert_reclaimed(pid: u32) {
+        let status = format!("/proc/{pid}/status");
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            match fs::read_to_string(&status) {
+                Ok(contents) if contents.lines().any(|line| line.starts_with("State:\tZ")) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Ok(_) => {}
+                Err(error) => panic!("cannot read helper status: {error}"),
+            }
+            assert!(
+                Instant::now() < end,
+                "helper {pid} survived its group cleanup"
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    fn wait_for_file(path: &Path) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while !path.exists() {
+            assert!(Instant::now() < end, "fixture did not become ready");
+            thread::sleep(POLL);
+        }
+    }
+
+    fn wait_for_zombie(pid: u32) {
+        let status = format!("/proc/{pid}/status");
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            match fs::read_to_string(&status) {
+                Ok(contents) if contents.lines().any(|line| line.starts_with("State:\tZ")) => {
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("cannot read leader status: {error}"),
+            }
+            assert!(Instant::now() < end, "leader {pid} did not exit");
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Spawns a shell leader that starts `sleep`, writes the readiness file,
+    /// and exits unreaped while the sleep child holds stdout open.
+    fn jsonl_with_exited_leader_and_sleep_child() -> (JsonlTalk, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let sleep_file = dir.path().join("sleep.pid");
+        let leader_file = dir.path().join("leader.pid");
+        let ready_file = dir.path().join("ready");
+        let talk = JsonlTalk::spawn(
+            "sh",
+            [
+                OsStr::new("-c"),
+                OsStr::new("sleep 10 & echo $! >\"$1\"; echo $$ >\"$2\"; : >\"$3\""),
+                OsStr::new("fixture"),
+                sleep_file.as_os_str(),
+                leader_file.as_os_str(),
+                ready_file.as_os_str(),
+            ],
+        )
+        .unwrap();
+        wait_for_file(&ready_file);
+        let sleep_pid: u32 = fs::read_to_string(&sleep_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let leader_pid: u32 = fs::read_to_string(&leader_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_for_zombie(leader_pid);
+        let status = fs::read_to_string(format!("/proc/{sleep_pid}/status")).unwrap();
+        assert!(!status.lines().any(|line| line.starts_with("State:\tZ")));
+        (talk, sleep_pid)
+    }
 
     #[test]
     fn native_timeout_reclaims_helpers_even_after_command_exit() {
@@ -420,22 +553,39 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let status = format!("/proc/{pid}/status");
-        let end = Instant::now() + Duration::from_secs(1);
-        loop {
-            match fs::read_to_string(&status) {
-                Ok(contents) if contents.lines().any(|line| line.starts_with("State:\tZ")) => break,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                Ok(_) => {}
-                Err(error) => panic!("cannot read helper status: {error}"),
-            }
-            assert!(
-                Instant::now() < end,
-                "helper {pid} survived its command deadline"
-            );
-            thread::sleep(POLL);
-        }
+        assert_reclaimed(pid);
         assert!(matches!(result, Err(SetupError::Reader { detail, .. }) if detail == "timeout"));
+    }
+
+    #[test]
+    fn stdout_accepts_exactly_the_cap() {
+        let count = STDOUT_CAP.to_string();
+        let result = run_with(Path::new("/bin/sh"), Duration::from_secs(20), |command| {
+            command
+                .args(["-c", "head -c \"$1\" /dev/zero", "host"])
+                .arg(count.as_str());
+        });
+        let output = result.unwrap();
+        assert_eq!(output.stdout.len(), STDOUT_CAP);
+        assert_eq!(output.code, Some(0));
+    }
+
+    #[test]
+    fn stdout_rejects_the_first_byte_past_the_cap_while_open() {
+        let count = (STDOUT_CAP + 1).to_string();
+        let started = Instant::now();
+        let result = run_with(Path::new("/bin/sh"), Duration::from_secs(20), |command| {
+            command
+                .args(["-c", "head -c \"$1\" /dev/zero; sleep 10", "host"])
+                .arg(count.as_str());
+        });
+        let detail = match result {
+            Err(SetupError::Reader { detail, .. }) => detail,
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("oversized stdout was accepted"),
+        };
+        assert_eq!(detail, "output exceeds 4 MiB");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -456,6 +606,20 @@ mod tests {
         let start = Instant::now();
         talk.finish(start);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn finish_reclaims_the_group_after_the_leader_exits() {
+        let (talk, sleep_pid) = jsonl_with_exited_leader_and_sleep_child();
+        talk.finish(Instant::now() + Duration::from_secs(1));
+        assert_reclaimed(sleep_pid);
+    }
+
+    #[test]
+    fn drop_reclaims_the_group_after_the_leader_exits() {
+        let (talk, sleep_pid) = jsonl_with_exited_leader_and_sleep_child();
+        drop(talk);
+        assert_reclaimed(sleep_pid);
     }
 
     /// A registration whose command is a script answering the MCP

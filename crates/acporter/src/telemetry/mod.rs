@@ -4539,8 +4539,10 @@ mod tests {
 
     #[test]
     fn identity_slots_publish_only_approved_labels() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().expect("the registry directory is created");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("the registry directory is private");
         let path = dir.path().join("registry.toml");
         std::fs::write(
             &path,
@@ -4564,6 +4566,8 @@ mod tests {
             ),
         )
         .expect("the registry is written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("the registry is private");
         let registry = session::registry::Registry::load(
             &path,
             dir.path()
@@ -5888,6 +5892,8 @@ mod tests {
         .expect("registry writes");
         {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(reg_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
             std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600))
                 .expect("chmod");
         }

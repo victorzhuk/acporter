@@ -12,6 +12,34 @@ dist=${1:?usage: publish.sh DIST}
 tag=${GH_REF_NAME:-${GITHUB_REF_NAME:-}}
 repo=${GH_REPO:-}
 [ -n "$tag" ] && [ -n "$repo" ] || { echo "GH_REPO and GH_REF_NAME or GITHUB_REF_NAME are required" >&2; exit 2; }
+valid_tag() {
+  case $1 in
+    v*) version=${1#v} ;;
+    *) return 1 ;;
+  esac
+  case $version in
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+  case $version in
+    *.*.*.*) return 1 ;;
+  esac
+  major=${version%%.*}
+  rest=${version#*.}
+  minor=${rest%%.*}
+  patch=${rest#*.}
+  for part in "$major" "$minor" "$patch"; do
+    [ -n "$part" ] && [ "${#part}" -le 9 ] || return 1
+    case $part in
+      *[!0123456789]*) return 1 ;;
+    esac
+  done
+  return 0
+}
+valid_tag "$tag" || {
+  echo "publish.sh: invalid tag; expected vMAJOR.MINOR.PATCH" >&2
+  exit 2
+}
 # The immutable-releases GET is a repository-administration read that the
 # workflow token cannot answer. Actions must supply the administration
 # token; elsewhere the ambient gh credentials of an administrator answer.
@@ -64,6 +92,8 @@ immutable=$(gh api "repos/$repo/releases/tags/$tag" --jq .immutable) || {
 echo "RELEASE_RECORD | verify | release=$tag repo=$repo | immutable-release=verified"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 gh release download "$tag" --repo "$repo" --dir "$work"
 for asset in acporter acporter.service install.sh; do
   gh release verify-asset "$tag" "$work/$asset" --repo "$repo" >/dev/null
@@ -85,7 +115,7 @@ reject wrong-repository gh release verify-asset "$tag" "$work/acporter" --repo e
 cp "$work/acporter" "$work/acporter.pristine"
 orig=$(dd if="$work/acporter" bs=1 skip=64 count=1 status=none | od -An -tu1 | tr -d '[:space:]')
 [ -n "$orig" ] || { echo "cannot read byte 64 of $work/acporter" >&2; exit 1; }
-printf '%b' "\\$(printf '%03o' $(( (orig + 1) % 256 )))" | dd of="$work/acporter" bs=1 seek=64 conv=notrunc status=none
+printf '%b' "\\0$(printf '%03o' $(( (orig + 1) % 256 )))" | dd of="$work/acporter" bs=1 seek=64 count=1 conv=notrunc status=none
 if cmp -s "$work/acporter" "$work/acporter.pristine"; then
   echo "RELEASE_RECORD | verify | damaged-asset=unchanged" >&2
   exit 1

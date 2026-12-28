@@ -1,11 +1,11 @@
 # acporter
 
-A same-user broker for ACP coding agents. A parent agent (Codex, agy, Pi, omp, dsh, droid) hands turns to local ACP sources (`agy`, `dsh`, `omp`, `droid`) through four MCP tools or the `acporter` CLI. One daemon owns every worker under a memory limit, a workspace scope and a session state.
+A same-user broker for ACP coding agents. A parent agent hands turns to local ACP sources through MCP or the `acporter` CLI. One daemon owns every worker under a memory limit, a workspace scope and a session state.
 
 ## Install
 
-- Release: follow the [verified installation steps](docs/release.md).
-- Checkout: install the musl target with `rustup target add x86_64-unknown-linux-musl` if missing, then run `make install`. It builds the binary, installs the user unit, and enables and restarts the daemon.
+- Release: see [prerequisites and verified installation steps](docs/release.md#install). The release installer calls `acporter install`, which does not import `PATH` into the systemd user manager. Before installing, make sure the manager's `PATH` includes the source executables that the daemon must find by name.
+- Checkout: install the musl target with `rustup target add x86_64-unknown-linux-musl` if missing, then run `make install`. It builds the binary, installs the user unit, imports `PATH` from the caller into the systemd user manager, and enables and restarts the daemon.
 
 Both paths require a systemd user manager with the memory controller enabled. Run `acporter --help` to check the commands supported by the installed version.
 
@@ -49,17 +49,17 @@ Use the full handle from the selected spawn result. Run `send` and `close` from 
 
 `acporter board` follows the launch workspace. Use `acporter board --all` for every workspace on the daemon. The board shows live workers, findings, and broker traffic without session handles. Its inspector shows approved startup identity and per-worker measurements. Filter or sort the Workers table on Main, or select a worker to interrupt, close, or message it when controls are available. Press `q` to quit outside editors (including help and kill confirmation); Ctrl-C quits from anywhere. Bracketed paste during kill confirmation is ignored. See the [board guide](docs/live-board.md) for keys and terminal sizes.
 
-To select a role or model for a new session, pass the advertised role value or the exact model name. The source must confirm the selection before the first prompt:
+For a direct source launch, pass the role value or exact model name advertised by that source. The source must confirm the selection before the first prompt:
 
-```sh
-acporter spawn --role z-architect dsh "review the design"
+```text
+acporter spawn --role <ROLE_OR_MODEL> <SOURCE> <PROMPT>
 ```
 
-A catalog agent selects a role across sources:
+To use a configured catalog agent instead, choose a name from `acporter agents`. For example, if the catalog includes `scout`:
 
 ```sh
 acporter agents
-acporter spawn --agent z-review-general "review this change"
+acporter spawn --agent scout "map this crate's public API"
 ```
 
 Use a fleet to restrict discovery and new sessions to configured agents and sources:
@@ -81,9 +81,17 @@ acporter --json send "$handle" "list its public API"
 acporter --json close "$handle"
 ```
 
-Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Sources are the packaged profiles `agy`, `dsh`, `omp`, and `droid`; `[sources.<name>]` in `~/.config/acporter/config.toml` adds more. Parent hosts are Codex, agy, Pi, omp, dsh, and droid. A host registration gives the parent the `acp_spawn`, `acp_send`, `acp_close`, and `acp_status` MCP tools. When the daemon answers the catalog, a host registration also lists the read-only `acp_agents` catalog tool.
+Sessions belong to the working directory of the call and close after 15 idle minutes. A worker cannot start another session. Packaged source profiles are `agy`, `dsh`, `omp`, and `droid`. Add other sources with `[sources.<name>]` in the user registry. Parent hosts are Codex, agy, Pi, omp, dsh, and droid.
 
-For content-free analyst reads, use `acporter telemetry`, `acporter history`, and `acporter events`. Register the separate read-only MCP server with `acporter setup codex --telemetry`. See [Telemetry access](docs/telemetry-access.md) for scopes, filters, paging, privacy, and other hosts.
+### Check and reload configuration
+
+`acporter config check` validates the user registry offline, including sibling `conf.d/*.toml` drop-ins. Use `--file <PATH>` to check a different registry and `--drop-in-dir <DIR>` to check drop-ins from another directory. `acporter reload` applies valid registry and drop-in changes without interrupting active sessions. If validation fails, the daemon keeps its current configuration. See the [agent catalog and fleet schema](docs/agents.md).
+
+### MCP tools
+
+The session bridge exposes `acp_spawn`, `acp_send`, `acp_close`, and `acp_status`. Successful catalog discovery adds the read-only `acp_agents` tool. It also adds `mesh_peers` and `mesh_send` if the daemon supports mesh and has it enabled. Both a bare registration and a named fleet can expose mesh tools, but a named fleet also requires fleet-scoped mesh support and `mesh = true`. See the [host registration runbook](docs/host-registration.md) and [mesh peer discovery rules](docs/mesh-peers.md#mcp-tools).
+
+For content-free analyst reads, use `acporter telemetry`, `acporter history`, and `acporter events`. Register the separate read-only MCP server with `acporter setup codex --telemetry`. It exposes `acp_telemetry`, `acp_history`, and `acp_events` and does not take a fleet. See [Telemetry access](docs/telemetry-access.md) for scopes, filters, paging, privacy, and other hosts.
 
 ## agy swarm board
 

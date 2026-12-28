@@ -4,7 +4,47 @@
 # bounded time and one worker, and writes the release report.
 # usage: release/accept.sh TAG   (run on master at or after the tagged commit)
 set -eu
-tag=${1:?usage: release/accept.sh TAG}
+[ "$#" -eq 1 ] || {
+  echo "usage: release/accept.sh TAG" >&2
+  exit 2
+}
+tag=$1
+newline='
+'
+case $tag in
+  *"$newline"*)
+    echo "release/accept.sh: invalid tag; expected vMAJOR.MINOR.PATCH" >&2
+    exit 2
+    ;;
+esac
+valid_tag() {
+  case $1 in
+    v*) version=${1#v} ;;
+    *) return 1 ;;
+  esac
+  case $version in
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+  case $version in
+    *.*.*.*) return 1 ;;
+  esac
+  major=${version%%.*}
+  rest=${version#*.}
+  minor=${rest%%.*}
+  patch=${rest#*.}
+  for part in "$major" "$minor" "$patch"; do
+    [ -n "$part" ] && [ "${#part}" -le 9 ] || return 1
+    case $part in
+      *[!0123456789]*) return 1 ;;
+    esac
+  done
+  return 0
+}
+valid_tag "$tag" || {
+  echo "release/accept.sh: invalid tag; expected vMAJOR.MINOR.PATCH" >&2
+  exit 2
+}
 repo=victorzhuk/acporter
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -39,19 +79,41 @@ gh release verify "$tag" --repo "$repo" || {
   echo "release/accept.sh: $tag in $repo does not report immutable=true" >&2
   exit 1
 }
-gh release download "$tag" --repo "$repo" --dir "$out" --clobber \
+stage=$(mktemp -d "$out/stage-XXXXXX")
+cleanup() {
+  rm -rf "$stage"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+gh release download "$tag" --repo "$repo" --dir "$stage" --clobber \
   --pattern acporter --pattern acporter.service --pattern install.sh
 for asset in acporter acporter.service install.sh; do
-  gh release verify-asset "$tag" "$out/$asset" --repo "$repo" >/dev/null
+  gh release verify-asset "$tag" "$stage/$asset" --repo "$repo" >/dev/null
 done
 for asset in acporter.service install.sh; do
-  cmp "release/$asset" "$out/$asset" || {
+  cmp "release/$asset" "$stage/$asset" || {
     echo "release/accept.sh: release/$asset differs from the $tag asset; check out a commit whose release/$asset matches $tag" >&2
     exit 1
   }
 done
-chmod 0755 "$out/acporter"
-[ "$("$out/acporter" --version)" = "acporter ${tag#v}" ]
+chmod 0755 "$stage/acporter"
+[ "$("$stage/acporter" --version)" = "acporter ${tag#v}" ] || {
+  echo "release/accept.sh: $tag candidate reports an unexpected --version" >&2
+  exit 1
+}
+LC_ALL=C release/inspect-elf.sh "$stage/acporter" > "$stage/elf.txt" || {
+  echo "release/accept.sh: release/inspect-elf.sh failed for the $tag candidate" >&2
+  exit 1
+}
+grep '^RELEASE_RECORD | elf |' "$stage/elf.txt" > "$stage/elf.records" || {
+  echo "release/accept.sh: release/inspect-elf.sh printed no ELF record for the $tag candidate" >&2
+  exit 1
+}
+mv -f "$stage/acporter" "$out/acporter"
+mv -f "$stage/acporter.service" "$out/acporter.service"
+mv -f "$stage/install.sh" "$out/install.sh"
+mv -f "$stage/elf.records" "$out/elf.records"
 digest=$(sha256sum "$out/acporter")
 digest=${digest%% *}
 : > "$out/scenarios"
@@ -99,6 +161,7 @@ done
 require_record() {
   grep -qF "$2" "$1" || echo "$2 missing" >> "$out/scenarios"
 }
+require_record "$out/elf.records" 'RELEASE_RECORD | elf |'
 require_record "$out/release.records" 'RELEASE_RECORD | release |'
 require_record "$out/release.records" 'RELEASE_RECORD | host |'
 require_record "$out/release.records" 'RELEASE_RECORD | cold-spawn |'
@@ -175,6 +238,7 @@ report="docs/releases/$tag.md"
   echo "## Build and performance evidence"
   echo
   echo '```text'
+  cat "$out/elf.records"
   cat "$out/release.records"
   echo '```'
   echo

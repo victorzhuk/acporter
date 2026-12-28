@@ -14,8 +14,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Classification, ENTRY_SHAPE, Host, Launch, Probe, Registration, SetupError, Snapshot,
-    absolute_home, launch_of, omp, parse_mcp_json, process, reader,
+    Classification, Host, Launch, Registration, SetupError, Snapshot, absolute_home, entry_shape,
+    launch_of, named_reader, omp, parse_mcp_json, process, same_regular_file, shell_word,
 };
 
 #[derive(Debug)]
@@ -31,17 +31,19 @@ pub(super) fn host(
     cwd: &Path,
     get: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Droid, SetupError> {
-    let override_home = get("FACTORY_HOME_OVERRIDE").map(|value| {
-        let given = PathBuf::from(value);
-        if given.is_absolute() {
-            given
-        } else {
-            // A relative override binds to the calling directory here, and
-            // the resolved absolute path travels to the native readback,
-            // which runs from `/`.
-            cwd.join(given)
-        }
-    });
+    let override_home = get("FACTORY_HOME_OVERRIDE")
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let given = PathBuf::from(value);
+            if given.is_absolute() {
+                given
+            } else {
+                // A relative override binds to the calling directory here,
+                // and the resolved absolute path travels to the native
+                // readback, which runs from `/`.
+                cwd.join(given)
+            }
+        });
     let base = match &override_home {
         Some(home) => home.clone(),
         None => absolute_home(&get)?,
@@ -95,7 +97,7 @@ impl Droid {
     fn refuse_project_override(&self, registration: &Registration) -> Result<(), SetupError> {
         for dir in scan_dirs(self.cwd.ancestors()) {
             let path = dir.join(".factory/mcp.json");
-            if path == self.destination {
+            if path == self.destination || same_regular_file(&path, &self.destination) {
                 continue;
             }
             let bytes = read_capped(&path)?;
@@ -106,10 +108,16 @@ impl Droid {
             return match launch_of(&entry, registration) {
                 Launch::Unknown => Err(SetupError::Unrecognized {
                     source: path,
-                    reason: ENTRY_SHAPE.into(),
+                    reason: entry_shape(registration.name),
                 }),
-                Launch::Match => Err(SetupError::Shadowed { source: path }),
-                Launch::Mismatch => Err(SetupError::Conflict { source: path }),
+                Launch::Match => Err(SetupError::Shadowed {
+                    name: registration.name,
+                    source: path,
+                }),
+                Launch::Mismatch => Err(SetupError::Conflict {
+                    name: registration.name,
+                    source: path,
+                }),
             };
         }
         Ok(())
@@ -128,13 +136,15 @@ impl Droid {
         match launch_matches(&entry, registration) {
             Launch::Unknown => Err(SetupError::Unrecognized {
                 source: self.destination.clone(),
-                reason: ENTRY_SHAPE.into(),
+                reason: entry_shape(registration.name),
             }),
             Launch::Mismatch => Err(SetupError::Conflict {
+                name: registration.name,
                 source: self.destination.clone(),
             }),
             Launch::Match if entry.get("disabled").and_then(Value::as_bool) == Some(true) => {
                 Err(SetupError::Disabled {
+                    name: registration.name,
                     source: self.destination.clone(),
                 })
             }
@@ -162,9 +172,9 @@ impl Host for Droid {
         if registration.args.len() == 1 {
             return format!(
                 "1. Register, in a shell:\n\n```sh\ndroid mcp add {name} {command} {subcommand}\n```\n\nThis writes {destination}.",
-                name = registration.name,
+                name = shell_word(registration.name),
                 command = shell_word(&registration.command.to_string_lossy()),
-                subcommand = registration.subcommand(),
+                subcommand = shell_word(registration.subcommand().as_ref()),
             );
         }
         // Values are serialized, never interpolated: droid stores the
@@ -225,7 +235,9 @@ impl Host for Droid {
             Duration::from_secs(120),
         )
         .map_err(|error| match error {
-            SetupError::Reader { detail, .. } => reader("droid mcp list", detail),
+            SetupError::Reader { detail, .. } => {
+                named_reader(registration.name, "droid mcp list", detail)
+            }
             error => error,
         })?;
         if output.code != Some(0) {
@@ -233,7 +245,7 @@ impl Host for Droid {
                 Some(code) => format!("exit {code}"),
                 None => "killed at the deadline".to_owned(),
             };
-            return Err(reader("droid mcp list", detail));
+            return Err(named_reader(registration.name, "droid mcp list", detail));
         }
         listed_row(&output.stdout, registration)
     }
@@ -242,23 +254,6 @@ impl Host for Droid {
 /// The largest project `mcp.json` the scan reads; a larger file is
 /// refused without parsing any of its content.
 const PROJECT_READ_MAX: usize = 64 * 1024;
-
-/// The POSIX single-quoted form of `word`, bare when every character is
-/// plain.
-fn shell_word(word: &str) -> String {
-    if !word.is_empty()
-        && word.chars().all(|glyph| {
-            glyph.is_ascii_alphanumeric()
-                || matches!(
-                    glyph,
-                    '/' | '.' | '_' | '-' | ':' | '@' | '+' | '=' | '%' | ','
-                )
-        })
-    {
-        return word.to_owned();
-    }
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
 
 /// Reads a regular file without following a symlink planted at its final
 /// component, without waiting on a FIFO swapped in after the check, and
@@ -324,31 +319,33 @@ fn read_capped(path: &Path) -> Result<Option<Vec<u8>>, SetupError> {
 
 /// Reads the `<name>` row of `droid mcp list`: the native columns must
 /// be exactly `<name> connected user stdio`, and the row carries no
-/// launch tail to compare against. Telemetry refuses a second row
-/// naming the registration; the session row keeps its first match.
+/// launch tail to compare against. Any second row naming the
+/// registration is refused because the native output cannot say which
+/// layer droid applies.
 fn listed_row(stdout: &[u8], registration: &Registration) -> Result<String, SetupError> {
-    const SHADOWED: &str = "the effective acporter registration comes from droid mcp list";
     let name = registration.name;
+    let shadowed = || format!("the effective {name} registration comes from droid mcp list");
     let text = String::from_utf8_lossy(stdout);
     let mut named = text.lines().filter(|line| is_named_row(line, name));
     let Some(line) = named.next() else {
-        return Err(reader("droid mcp list", SHADOWED.to_owned()));
+        return Err(named_reader(name, "droid mcp list", shadowed()));
     };
-    if Probe::of(registration) == Probe::Telemetry && named.next().is_some() {
-        // A second telemetry row means another layer claims it, and the
-        // native output cannot say which one droid applies.
-        return Err(reader("droid mcp list", SHADOWED.to_owned()));
+    if named.next().is_some() {
+        // A second row means another layer claims it, and the native
+        // output cannot say which one droid applies.
+        return Err(named_reader(name, "droid mcp list", shadowed()));
     }
     let cleaned = clean_line(line);
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     if tokens.get(1) != Some(&"connected") {
-        return Err(reader(
+        return Err(named_reader(
+            name,
             "droid mcp list",
             format!("the {name} row is not connected"),
         ));
     }
     if tokens.get(2) != Some(&"user") || tokens.get(3) != Some(&"stdio") {
-        return Err(reader("droid mcp list", SHADOWED.to_owned()));
+        return Err(named_reader(name, "droid mcp list", shadowed()));
     }
     Ok("droid mcp list, bridge tools/list".to_owned())
 }
@@ -505,9 +502,9 @@ mod tests {
 
     fn assert_source(error: SetupError, expected: &str) {
         match error {
-            SetupError::Conflict { source }
-            | SetupError::Disabled { source }
-            | SetupError::Shadowed { source }
+            SetupError::Conflict { source, .. }
+            | SetupError::Disabled { source, .. }
+            | SetupError::Shadowed { source, .. }
             | SetupError::Unrecognized { source, .. } => {
                 assert_eq!(source.to_string_lossy(), expected);
             }
@@ -550,10 +547,35 @@ mod tests {
             Some(absolute)
         );
         assert!(droid_in(cwd.path(), home.path()).factory_home.is_none());
+        let empty = host_in(
+            cwd.path(),
+            &[
+                ("HOME", home.path().to_str().unwrap()),
+                ("FACTORY_HOME_OVERRIDE", ""),
+            ],
+        );
+        assert_eq!(empty.destination(), home.path().join(".factory/mcp.json"));
+        assert!(empty.factory_home.is_none());
         assert!(matches!(
             host(cwd.path(), env(&[])),
             Err(SetupError::Unrecognized { reason, .. }) if reason.contains("HOME")
         ));
+
+        let user_file = write_layer(home.path(), &table(entry(&[])));
+        let project = cwd.path().join(".factory/mcp.json");
+        fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&user_file, &project).unwrap();
+        assert_eq!(
+            classified(cwd.path(), home.path(), &table(entry(&[]))),
+            Ok(Classification::Present { source: user_file }),
+            "a symlinked destination alias was refused as a project layer"
+        );
+        fs::remove_file(&project).unwrap();
+        let distinct = write_layer(cwd.path(), &table(entry(&[])));
+        assert_source(
+            project_error(cwd.path(), home.path()),
+            distinct.to_str().unwrap(),
+        );
     }
 
     #[test]
@@ -790,7 +812,9 @@ mod tests {
 
         write_layer(&cwd, &table(json!({"command": 3})));
         match project_error(&cwd, home.path()) {
-            SetupError::Unrecognized { reason, .. } => assert_eq!(reason, ENTRY_SHAPE),
+            SetupError::Unrecognized { reason, .. } => {
+                assert_eq!(reason, entry_shape("acporter"))
+            }
             other => panic!("unexpected error: {other:?}"),
         }
     }
@@ -801,13 +825,32 @@ mod tests {
                       SERVER    STATUS     SOURCE  TRANSPORT  TOOLS  PROTOCOL\n";
         let evidence = "droid mcp list, bridge tools/list";
         let session = test_registration();
+        let fleet = test_fleet_registration();
         let telemetry = test_telemetry_registration();
         let listed = format!(
             "{header}other      failed    project  stdio          \u{2014}  \u{2014}\n\
              acporter  connected  user    stdio          4  2025-11-25\n"
         );
         assert_eq!(listed_row(listed.as_bytes(), &session).unwrap(), evidence);
+        assert_eq!(listed_row(listed.as_bytes(), &fleet).unwrap(), evidence);
         let shadowed = "the effective acporter registration comes from droid mcp list";
+        let expect_rejected =
+            |registration: &Registration, name: &str, output: &str| match listed_row(
+                output.as_bytes(),
+                registration,
+            ) {
+                Err(SetupError::Reader {
+                    program, detail, ..
+                }) => {
+                    assert_eq!(program, "droid mcp list", "{name}");
+                    if name == "wrong state" || name == "state prefix" {
+                        assert_eq!(detail, "the acporter row is not connected", "{name}");
+                    } else {
+                        assert_eq!(detail, shadowed, "{name}");
+                    }
+                }
+                other => panic!("{name}: unexpected {other:?}"),
+            };
         for (name, output) in [
             (
                 "no row",
@@ -836,53 +879,56 @@ mod tests {
                 format!("{header}other  connected  user  stdio  acporter\n"),
             ),
         ] {
-            match listed_row(output.as_bytes(), &session) {
-                Err(SetupError::Reader { program, detail }) => {
-                    assert_eq!(program, "droid mcp list", "{name}");
-                    if name == "wrong state" || name == "state prefix" {
-                        assert_eq!(detail, "the acporter row is not connected", "{name}");
-                    } else {
-                        assert_eq!(detail, shadowed, "{name}");
-                    }
-                }
-                other => panic!("{name}: unexpected {other:?}"),
-            }
+            expect_rejected(&session, name, &output);
+            expect_rejected(&fleet, name, &output);
         }
-        // Duplicate rows shadow telemetry only: the native output cannot
-        // say which layer droid applies, whatever their order. The
-        // session row keeps its first match.
+        // Duplicate rows are refused for every registration: the native
+        // output cannot say which layer droid applies, whatever their order.
         let duplicates = |first: &str, second: &str| {
             format!(
                 "{header}{first}  connected  user    stdio          4  2025-11-25\n\
                  {second}  connected  project  stdio          4  2025-11-25\n"
             )
         };
-        for (name, rows) in [
+        for (name, rows, registration, expected) in [
             (
-                "duplicate rows, user then project",
+                "duplicate telemetry rows, user then project",
                 duplicates("acporter-telemetry", "acporter-telemetry"),
+                &telemetry,
+                "the effective acporter-telemetry registration comes from droid mcp list",
             ),
             (
-                "duplicate rows, project then user",
+                "duplicate telemetry rows, project then user",
                 format!(
                     "{header}acporter-telemetry  connected  project  stdio          4  2025-11-25\n\
                      acporter-telemetry  connected  user    stdio          4  2025-11-25\n"
                 ),
+                &telemetry,
+                "the effective acporter-telemetry registration comes from droid mcp list",
+            ),
+            (
+                "duplicate bare rows, user then project",
+                duplicates("acporter", "acporter"),
+                &session,
+                shadowed,
+            ),
+            (
+                "duplicate fleet rows, user then project",
+                duplicates("acporter", "acporter"),
+                &fleet,
+                shadowed,
             ),
         ] {
-            match listed_row(rows.as_bytes(), &telemetry) {
-                Err(SetupError::Reader { program, detail }) => {
+            match listed_row(rows.as_bytes(), registration) {
+                Err(SetupError::Reader {
+                    program, detail, ..
+                }) => {
                     assert_eq!(program, "droid mcp list", "{name}");
-                    assert_eq!(detail, shadowed, "{name}");
+                    assert_eq!(detail, expected, "{name}");
                 }
                 other => panic!("{name}: unexpected {other:?}"),
             }
         }
-        assert_eq!(
-            listed_row(duplicates("acporter", "acporter").as_bytes(), &session).unwrap(),
-            evidence,
-            "duplicate session rows keep the first match"
-        );
     }
 
     #[test]
@@ -923,6 +969,12 @@ mod tests {
             droid
                 .register(&test_registration())
                 .contains("droid mcp add acporter /bin/acporter stdio-bridge")
+        );
+        registration.command = OsString::from("/opt/my tools/ac\"porter\\bin");
+        assert!(
+            droid
+                .register(&registration)
+                .contains("droid mcp add acporter '/opt/my tools/ac\"porter\\bin' stdio-bridge")
         );
     }
 }

@@ -36,7 +36,11 @@ Run the printed `codex mcp add` command. It contains the absolute path of the `a
 acporter setup codex --verify
 ```
 
-Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks used. Setup prints instructions and does not write the host registration. Verification checks the effective registration, the bridge tool list, and host-specific readback. It does not update the registration, though dsh readback has the side effect described below. Telemetry verification reads the effective file again after the native readback: changed destination bytes or a moved effective source fail the verification. Fleet verification classifies the effective registration again after the native readback: a registration that no longer holds the requested fleet fails the verification.
+Success is exit 0 and one JSON line containing `"status":"registered"`. The `evidence` field identifies the readback and bridge checks. Setup prints instructions and does not write the registration. Verification checks the effective registration, bridge tool list, and host readback without updating the registration. The dsh readback does rewrite its composed file, as described below.
+
+After readback, telemetry verification rejects changed destination bytes or a different effective source. Fleet verification rechecks the requested launch and the effective source. When the effective source differs from the destination, verification also rejects changed or missing source bytes.
+
+See the [session bridge tool list](../README.md#mcp-tools), [mesh discovery rules](mesh-peers.md#mcp-tools), and [read-only telemetry tool list](telemetry-access.md#mcp-setup).
 
 For the other parent hosts, use `acporter setup <HOST> [--profile <NAME>]`, apply the printed step, and run the same command with `--verify`. See `acporter help setup` and the host details below.
 
@@ -44,7 +48,9 @@ Native readback commands must exit and close stdout within their deadline. On ti
 
 ## Register a fleet
 
-Define the [fleet](agents.md#fleets) and restart the daemon. Print the registration for the selected host and profile. For Codex:
+Define the [fleet](agents.md#fleets) in the user registry or its drop-ins. Run `acporter config check` and review any warnings. If validation succeeds, run `acporter reload`, then check the live catalog with `acporter agents --fleet review`. Reload does not interrupt active sessions. A rejected reload leaves the live configuration intact.
+
+Print the registration for the selected host and profile. For Codex:
 
 ```sh
 acporter setup codex --fleet review
@@ -93,7 +99,7 @@ The instruction is `pi mcp add acporter -- <acporter> stdio-bridge`, which write
 
 For `review`, setup prints `pi mcp add acporter -- <acporter> stdio-bridge --fleet review`. Verify with `acporter setup pi --fleet review --verify`.
 
-`pi mcp list --json` starts every enabled Pi server. Only the `acporter` entry determines success: it must connect, list the four tools, and come from the expected user file without an override. Verify reads no project file. A project override reported by Pi blocks verification.
+`pi mcp list --json` starts every enabled Pi server. Verification requires exactly one row for the registration. It must connect, report the exact stdio launch, list the required tools, and identify the expected user file without an override. Verify reads no project file. A project override reported by Pi blocks verification.
 
 ## Codex
 
@@ -103,7 +109,7 @@ For `review`, setup prints `codex mcp add acporter -- <acporter> stdio-bridge --
 
 Set `tool_timeout_sec = 1865` on `[mcp_servers.acporter]` in the destination printed by setup. This covers up to 60 seconds for startup, 1800 seconds for a turn, and five seconds for reply cleanup. `codex mcp get acporter --json` checks the effective command, arguments, enabled status, and minimum timeout with the same profile selection. It does not start the server.
 
-Verify uses native cfg readback and an independent bridge `tools/list` check. It does not prove that Codex can load or call the tools.
+Verify uses native config readback and an independent bridge `tools/list` check. If a profile inherits the command from `config.toml`, verification compares that file's bytes before and after readback and rechecks that it still supplies the launch. This does not prove that Codex can load or call the tools.
 
 In a disposable Codex 0.172.0 `app-server`, the MCP child started without `XDG_RUNTIME_DIR`. The bridge refused a shared fallback and exited before `initialize`. Passing the daemon's private runtime directory as `XDG_RUNTIME_DIR` in `[mcp_servers.acporter.env]` let Codex list all four tools. The thread-scoped bridge inherited the thread workspace. The separate bridge started for global discovery ran in `CODEX_HOME`.
 
@@ -126,7 +132,7 @@ For `review`, merge the printed member into `mcpServers` in the printed destinat
 
 Verify with `acporter setup omp --fleet review --verify`. If setup printed a profile, include it as `--profile <NAME>`.
 
-`disabledServers` in that file takes priority. Otherwise verify checks `mcp.json`, `.mcp.json` in the same agent directory, and `$HOME/.codex/config.toml` in that order. The first definition wins. omp cannot list MCP tools headless without a model, so verify reads the effective entry from these files and checks the bridge tool list independently. It does not inspect project files or imports other than Codex.
+`disabledServers` in `mcp.json` takes priority. Otherwise verify looks for the entry in `mcp.json`, `.mcp.json` in the same agent directory, then `$HOME/.codex/config.toml`. It reads each lower-priority file only if no earlier file defines the entry. A disabled or conflicting entry does not fall through. omp cannot list MCP tools headless without a model, so verify reads the effective entry and checks the bridge tool list independently. It does not inspect project files or imports other than Codex.
 
 ## dsh
 
@@ -150,15 +156,15 @@ For `review` and an existing profile named `acp`, run `acporter setup dsh --prof
 
 Verify with `acporter setup dsh --profile acp --fleet review --verify`.
 
-`dsh --profile <name> --dump-config` checks that the composed profile contains one matching enabled row. It rewrites `<profile dir>/cordis.yml`, as dsh does at boot. Verify checks the bridge tool list independently.
+`dsh --profile <name> --dump-config` must show exactly one row for the registration with the expected command and arguments. The row must be enabled, set `transport: stdio` or omit `transport`, and omit `url`. The command rewrites `<profile dir>/cordis.yml`, as dsh does at boot. Verify checks the bridge tool list independently.
 
 ## droid
 
 The instruction is `droid mcp add acporter <acporter> stdio-bridge`. It writes
 `mcpServers.acporter` in `$HOME/.factory/mcp.json`, or
-`$FACTORY_HOME_OVERRIDE/.factory/mcp.json` when the override is set. A relative
-override resolves against the caller's working directory. droid does not accept
-`--profile`.
+`$FACTORY_HOME_OVERRIDE/.factory/mcp.json` when the override is nonempty. An
+empty override is treated as unset. A relative override resolves against the
+caller's working directory. droid does not accept `--profile`.
 
 For `review`, merge the printed JSON member into `mcpServers` in that destination. Create the file and object if absent. Keep the other servers:
 
@@ -180,10 +186,9 @@ In the droid 1.23.0 probe, nearer folder definitions took precedence over the Gi
 root and user definitions. Files above the Git root and `.mcp.json` imports
 were not applied.
 
-Verification runs `droid mcp list` from `/` with the C locale and requires a
-`connected user stdio` row. Session verification uses the first matching row.
-Telemetry verification rejects duplicate rows because the output cannot identify
-which layer droid applies.
+Verification runs `droid mcp list` from `/` with the C locale. It requires exactly
+one row for the registration, with `connected user stdio`. Duplicate rows fail
+verification because the output cannot identify which layer droid applies.
 
 The row omits the launch command. After readback, verification checks the exact
 command and arguments in the user file again and repeats the project scan.

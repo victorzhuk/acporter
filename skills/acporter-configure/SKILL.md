@@ -5,13 +5,15 @@ description: Validate and install an acporter registry and fleet registrations w
 
 # Configure acporter
 
-Use this procedure to change sources, agent bindings, fleets, or session bridge registrations. See the [registry schema](references/config-schema.md). The daemon loads registry changes at restart. A fleet limits one registration, not other callers running as the same user.
+Use this procedure to change sources, agent bindings, fleets, or session bridge registrations. See the [registry schema](references/config-schema.md). The daemon loads the registry and its sibling `conf.d/*.toml` at startup. For supported registry changes, `acporter reload` rereads both without disrupting active sessions. The daemon keeps its live configuration if it rejects a reload. Telemetry export mode and endpoint changes still require a restart. Reload does not replace the verified rollout and restart procedure below. A fleet limits one registration, not other callers running as the same user.
 
 ## Procedure
 
 ### 1. Check the baseline
 
-Run `acporter --json config check` on the operator's installed build. Require exit 0 and `ok: true` before continuing. Inspect each warning. Resolve the live path as `Registry::user_path` does: use `$XDG_CONFIG_HOME/acporter/config.toml` when `XDG_CONFIG_HOME` is absolute. Otherwise use `$HOME/.config/acporter/config.toml` when `HOME` is absolute. Ensure the daemon resolves the same live path. If neither variable gives an absolute path, inspect packaged defaults but stop before making a candidate or installing. If the resolved file is absent, record absence. The implicit check uses packaged defaults in that case.
+Run `acporter --json config check` on the operator's installed build. Require exit 0 and `ok: true` before continuing. Inspect each warning. Resolve the live path as `Registry::user_path` does: use `$XDG_CONFIG_HOME/acporter/config.toml` when `XDG_CONFIG_HOME` is absolute. Otherwise use `$HOME/.config/acporter/config.toml` when `HOME` is absolute. Ensure the daemon resolves the same live path. If neither variable gives an absolute path, inspect packaged defaults but stop before making a candidate or installing. If the resolved base file is absent, record its absence. The implicit check skips only the base layer. Packaged defaults and trusted sibling drop-ins still apply.
+
+Privately inspect the effective `conf.d/*.toml` beside the live registry. The loader applies these files after the base registry in sorted filename order, even if the base file is absent. Identify drop-ins that affect the proposed sources, agents, or fleets.
 
 ### 2. Confirm the scope
 
@@ -33,19 +35,24 @@ Read original bytes only through trusted paths and with authorized, private hand
 
 Record each target path, file identity, bytes, and any absence. For a host file, also record the exact acporter entry and whether that entry exists. Reject symlinks for write targets and staging paths. Check the file type, owner, and permissions before using existing inputs. Confirm the effective host destination and any profile overlays. Use `acporter setup <host> --fleet <fleet>` for registration instructions. Include `--profile <name>` when applicable. Do not execute a generated registration command as part of this procedure.
 
+Record the names, identities, and bytes of the effective drop-ins, or record their absence. Keep these records private. This procedure does not install drop-ins.
+
 Start with the original registry bytes, not the check summary. Preserve unrelated TOML, comments, source overrides, and fields that the summary omits. Start with an empty registry if the original is absent. Prepare targeted host-entry edits that preserve unrelated settings and sibling servers. Do not include secrets in questions, previews, diffs, journals, or reports.
 
 ### 4. Create and validate the private candidate
 
 Create a unique candidate file in the live registry directory. Use exclusive creation without following symlinks. Reject path collisions. Use mode `0600` for the file and `0700` for any new private directory. If the registry directory is absent, create it privately only when authorized. Never replace an unrelated file or change its permissions.
 
-Run `acporter --json config check --file "$candidate"`, where `candidate` is the candidate path. Require exit 0 and `ok: true`. On exit 1, record the safe diagnostic and stop before installation. This includes invalid TOML, an untrusted file, and an explicitly missing file. The check never contacts the daemon.
+Run `acporter --json config check --file "$candidate"`, where `candidate` is the candidate path. The check uses the candidate's sibling `conf.d` by default. To specify a directory explicitly, set `drop_in_dir` to the effective drop-in directory. Run `acporter --json config check --file "$candidate" --drop-in-dir "$drop_in_dir"`. The explicit directory must exist. It replaces the sibling `conf.d` for this check only.
+
+Require exit 0 and `ok: true` for the registry and drop-ins that the daemon will load. On exit 1, record the safe diagnostic and stop before installation. This includes invalid TOML, an untrusted file, and an explicitly missing file or directory. The check never contacts the daemon.
 
 Inspect every warning. A missing executable reports `agent <a>: source <s> executable not found` for each affected binding. A source with no configured binding reports `source <s> executable not found`. Warnings do not change eligibility, read-only status, or fleet counts. An unset or invalid calling-process `PATH` prevents checks of PATH-relative commands. Absolute commands are still checked. Verify the daemon service's PATH separately when relevant. Treat offline success as validation, not proof that a binding can launch or enforce read-only access.
 
 ### 5. Preview and obtain approval
 
 Compute SHA-256 from the exact validated candidate bytes. Build the manual registry preview from that candidate and the recorded original. Show intended source names, agent and binding changes, fleet filters, and omissions. Do not show raw file diffs, source arguments, environment values, prompt bodies, or credentials.
+Identify any drop-in effects on the proposed catalog without showing private contents.
 
 For each host edit, identify the host, profile, destination, and acporter entry. Verify the exact before and after deltas against the recorded entry. Show only `command`, `args`, and `tool_timeout_sec` lines from that entry. Identify an absent entry or allowed field as absent. Show no other entry fields or sibling servers. If an exact delta contains a secret or needs another field, stop. Do not seek approval on a redacted or incomplete delta.
 
@@ -68,8 +75,9 @@ Verify the backup bytes against the recorded originals and check each absence re
 ### 8. Recheck before installation and restart
 
 Immediately before installation, recheck the candidate hash, original file identities and bytes or absence, and the exact affected host entries. Recheck the live worker count with step 6. Stop on any conflict, unknown worker count, expired edit window, or missing confirmation.
+Stop before installation if the effective drop-ins do not match those used for candidate validation.
 
-Immediately before restart, recheck the installed registry against the approved candidate hash. Recheck unchanged targets against the recorded originals and changed targets against the exact recorded installed values. Confirm that the edit window is still open. Recheck the worker count. Renew confirmation if the observed active workers differ from those covered by the operator's answer. Do not restart if any gate fails. If a target was already changed, use steps 11 and 12.
+Immediately before restart, recheck the installed registry against the approved candidate hash. Recheck unchanged targets against the recorded originals and changed targets against the exact recorded installed values. Confirm that the effective drop-ins still match those used for candidate validation. Confirm that the edit window is still open. Recheck the worker count. Renew confirmation if the observed active workers differ from those covered by the operator's answer. Do not restart if any gate fails. If a target was already changed, use steps 11 and 12.
 
 ### 9. Install only the approved changes
 
@@ -85,7 +93,7 @@ After the final checks in step 8, run `systemctl --user restart acporter`. Requi
 
 From the intended host context, run `acporter setup <host> --fleet <fleet> --verify` for each changed fleet registration. Use the same `--profile <name>` when applicable. For a bare registration, omit `--fleet`. Require exit 0 and `"status":"registered"`. These checks verify registration and bridge discovery, not provider selection or actual controller use.
 
-Run [seed selection proof](#seed-selection-proof) when applying the seed. If a write, restart, or required verification fails, use steps 11 and 12. On success, report the verified results and delete the private backups.
+Run [seed selection proof](#seed-selection-proof) when applying the seed. If a write, restart, or required verification fails, use steps 11 and 12. On success, report the verified results. Delete the private backups only after rollout verification succeeds and any agreed recovery window ends.
 
 ### 11. Restore owned writes after failure
 
@@ -101,7 +109,7 @@ Before any recovery restart, verify the restored registry and affected entries a
 
 If no restart was attempted and the original daemon state is verified intact, verify that state without restarting. Otherwise, recheck the edit window and worker gate before a recovery restart. If the count is unknown, stop without restart and report that recovery is unverified. Obtain explicit confirmation if workers are active. Never issue a blind second restart.
 
-Verify recovery separately from the failed rollout. Check daemon activity, the registry, and the unscoped catalog against the baseline. Verify each restored registration with its original fleet and profile. Verify recorded absence by checking the entry is absent, not by requiring `registered`. Report conflicts and failed checks separately. Delete the private backups only after recovery verification succeeds.
+Verify recovery separately from the failed rollout. Check daemon activity, the registry, and the unscoped catalog against the baseline. Verify each restored registration with its original fleet and profile. Verify recorded absence by checking the entry is absent, not by requiring `registered`. Report conflicts and failed checks separately. Delete the private backups only after recovery verification succeeds and any agreed recovery window ends.
 
 ## Read-only qualification
 
@@ -115,7 +123,7 @@ Remove unqualified bindings. Omit and report each agent or alias with no qualifi
 
 ## Recorded controls
 
-Recorded 2026-12-10 for `codex` and `fx-worker`; older rows recorded 2026-11-29. These are advertised options from those checks, not universal guarantees. Reconfirm selections on the installed source.
+The `codex` and `fx-worker` rows are from 2026-12-10. The other rows are from 2026-11-29. These historical advertised options do not define seed selections. Reconfirm selections on the installed source.
 
 | Source | Controls and recorded options |
 | --- | --- |
@@ -132,43 +140,45 @@ Preserve `[sources.dsh]`, `[sources.codex]`, unrelated TOML, local overrides, `[
 
 Retire the thirteen legacy stack-split `z-*` `[[agent]]` entries on `dsh` (`z-coder`, `z-debugger`, `z-docs`, `z-go-coder`, `z-qa-analyst`, `z-qa-debugger`, `z-qa-go-test-writer`, `z-qa-spec-writer`, `z-qa-test-writer`, `z-rust-coder`, `z-ts-coder`, `z-victor-voice-writer`, `z-writer`) from the catalog. Keep `[sources.dsh]` registered so raw `acporter spawn --role <z-role> dsh ...` launches stay available on demand.
 
-Add `[sources.fx-worker]` outside `# dsh-ctl:begin..end` pointing at the general launcher mode without `dsh-ctl` manifest coupling or `dshctl-handoff` output requirements:
+Add `[sources.fx-worker]` outside `# dsh-ctl:begin..end`. Use general launcher mode without the `dsh-ctl` manifest or `dshctl-handoff` output requirements. Replace `<fx-worker-path>` with the absolute path to the general launcher. Replace `<roles-dir>` with the absolute path to the trusted role files.
 
 ```toml
 [sources.fx-worker]
-command = "/home/zhuk/Projects/own/agents/dsh/acp/fx-worker.py"
+command = "<fx-worker-path>"
 args = ["--general"]
 state_env = "FX_HOME"
 env = []
 ```
 
-General `fx-worker` accepts only `zai` or `qwen` via `FX_WORKER_ROUTE`, validates an existing `0700` user-owned non-symlink `FX_HOME` distinct from `~/.fx`, stages only the selected provider in private worker settings, and exports only the selected route credential from `~/.config/dsh-ctl/credentials.json` (`0600`). An absent or unknown route, unsafe state, or missing/unsafe credential fails before exec. Verify outgoing wire payloads for `model` and explicit reasoning fields (including `enable_thinking: true` on `qwen` and explicit `low`/`high` `reasoning_effort` on `zai`) on each deployed pair.
+General `fx-worker` accepts only `zai` or `qwen` via `FX_WORKER_ROUTE`. It requires an existing `0700` user-owned non-symlink `FX_HOME` distinct from `~/.fx`. It stages only the selected provider in private worker settings. It exports only the selected route credential from `~/.config/dsh-ctl/credentials.json` (`0600`). An absent or unknown route, unsafe state, or missing or unsafe credential fails before exec. Verify the model and explicit reasoning fields in the outgoing payload for each deployed pair. This includes `enable_thinking: true` on `qwen` and explicit `reasoning_effort` on `zai`.
 
-Seed these eight core agents:
+Seed these ten core agents. Use the operator subagent matrix for each agent's model and effort and for each worker's route. Do not use the historical options above as seed defaults. For reviewers, set `{ id = "mode", name = "Read-only" }` and the assigned `model` and `reasoning_effort`. For workers, set `FX_WORKER_ROUTE` and `provider` to the assigned route. Set `model` and `effort` from the same matrix row. Set `mode = "full-access"` on all four worker bindings.
 
-| Agent | `read_only` | Source / Route | Selections (`set`) | Body & policy |
-| --- | --- | --- | --- | --- |
-| `review-arch` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-astra" }`, `{ id = "reasoning_effort", value = "high" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-arch.md` when `allows_body = true` |
-| `review-design` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-astra" }`, `{ id = "reasoning_effort", value = "medium" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-design.md` when `allows_body = true` |
-| `review-code` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-sol" }`, `{ id = "reasoning_effort", value = "high" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-code.md` when `allows_body = true` |
-| `review-common` | `true` | `codex` | `{ id = "mode", name = "Read-only" }`, `{ id = "model", value = "gpt-6.2-sol" }`, `{ id = "reasoning_effort", value = "medium" }` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/review-common.md` when `allows_body = true` |
-| `coder` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "zai"`) | `provider = "zai"`, `model = "glm-5.3-flash"`, `effort = "high"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/coder.md` |
-| `debugger` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "qwen"`) | `provider = "qwen"`, `model = "deepseek-v4.1-flash-1017"`, `effort = "high"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/debugger.md` |
-| `architect` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "zai"`) | `provider = "zai"`, `model = "glm-5.4"`, `effort = "high"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/architect.md` (write access; body requests no edits) |
-| `scout` | `false` | `fx-worker` (`FX_WORKER_ROUTE = "zai"`) | `provider = "zai"`, `model = "glm-5.3-flash"`, `effort = "low"`, `mode = "full-access"` | `/home/zhuk/Projects/own/agents/dsh/acp/roles/scout.md` (write access; body requests no edits) |
+| Agent | `read_only` | Source | Lens or role file |
+| --- | --- | --- | --- |
+| `review-arch` | `true` | `codex` | `<roles-dir>/review-arch.md` |
+| `review-design` | `true` | `codex` | `<roles-dir>/review-design.md` |
+| `review-code` | `true` | `codex` | `<roles-dir>/review-code.md` |
+| `review-common` | `true` | `codex` | `<roles-dir>/review-common.md` |
+| `review-code-hard` | `true` | `codex` | `<roles-dir>/review-code.md` |
+| `review-common-hard` | `true` | `codex` | `<roles-dir>/review-common.md` |
+| `coder` | `false` | `fx-worker` | `<roles-dir>/coder.md` |
+| `debugger` | `false` | `fx-worker` | `<roles-dir>/debugger.md` |
+| `architect` | `false` | `fx-worker` | `<roles-dir>/architect.md` (body requests no edits) |
+| `scout` | `false` | `fx-worker` | `<roles-dir>/scout.md` (body requests no edits) |
 
-Before installing `codex` reviewers, verify exact advertised `model` and `reasoning_effort` selectors and live `Read-only` confinement against the installed `codex-acp` bundle per [read-only qualification](#read-only-qualification). When the qualified bundle has `allows_body = true`, each reviewer binding requires its trusted regular UTF-8 lens file (`<= 65,536` bytes, daemon-owned, non-group/other-writable on file and resolved parent). When `systemPrompt` append is unsupported (`allows_body = false`), omit `body` on `codex` bindings and pass the named lens in caller prompts. Do not make `architect` or `scout` `read_only = true` on `fx-worker`: `fx` exposes no qualified read-only mode, so all four `fx-worker` bindings use `mode = "full-access"` and `architect`/`scout` enforce read-only discipline by role body.
+Before installation, verify the exact advertised `model` and `reasoning_effort` selectors on the installed `codex-acp` bundle. Verify live `Read-only` confinement per [read-only qualification](#read-only-qualification). If the qualified bundle has `allows_body = true`, each reviewer binding must use its trusted lens file. Use a regular UTF-8 file of at most 65,536 bytes. The daemon user must own the file and resolved parent. Neither may be writable by group or others. If `systemPrompt` append is unsupported, qualify the bodyless binding before use. Omit `body` on that binding. Supply the named lens in each dispatch prompt. `fx-worker` has no qualified read-only mode. The `architect` and `scout` bodies request no edits but do not prevent writes.
 
-Configure controller fleets so interactive hosts see only the eight core roles while `wf-*` and `[sources.fx]` stay isolated inside `[fleets.dsh-ctl]`:
+Restrict interactive hosts to the ten core agents. Keep `wf-*` and `[sources.fx]` isolated from interactive fleets.
 
 ```toml
 [fleets.core]
 description = "Concise interactive core catalog."
-agents = ["review-arch", "review-design", "review-code", "review-common", "coder", "debugger", "architect", "scout"]
+agents = ["review-arch", "review-design", "review-code", "review-common", "review-code-hard", "review-common-hard", "coder", "debugger", "architect", "scout"]
 sources = ["codex", "fx-worker", "dsh", "agy", "omp"]
 
 [fleets.droid]
-agents = ["review-arch", "review-design", "review-code", "review-common", "coder", "debugger", "architect", "scout"]
+agents = ["review-arch", "review-design", "review-code", "review-common", "review-code-hard", "review-common-hard", "coder", "debugger", "architect", "scout"]
 sources = ["codex", "fx-worker", "dsh", "agy", "omp"]
 
 [fleets.codex]
@@ -176,7 +186,7 @@ agents = ["coder", "debugger", "architect", "scout"]
 sources = ["fx-worker", "dsh", "droid", "agy", "omp"]
 ```
 
-`[fleets.droid]` admits all eight core agents and `[sources.fx-worker]` without admitting `wf-*`, `[sources.fx]`, or self-recursive `droid`. `[fleets.codex]` admits exactly the four general workers and `[sources.fx-worker]` without admitting reviewers, `wf-*`, `[sources.fx]`, or self-recursive `codex`.
+`[fleets.droid]` admits all ten core agents and `[sources.fx-worker]`. It excludes `wf-*`, `[sources.fx]`, and self-recursive `droid`. `[fleets.codex]` admits exactly the four general workers and includes `[sources.fx-worker]`. It excludes reviewers, `wf-*`, `[sources.fx]`, and self-recursive `codex`.
 
 Apply only these registration edits after checking `FACTORY_HOME_OVERRIDE`, `CODEX_HOME`, `DSH_HOME`, `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, and `docs/host-registration.md`:
 
@@ -198,7 +208,7 @@ Run serial probes with an outer deadline in one disposable workspace against the
 acporter --json spawn --fleet core --agent "$agent" 'Reply with the single word OK. Do not use tools.'
 ```
 
-Require ACP-confirmed selection completion before the prompt on all eight launches (`review-arch`, `review-design`, `review-code`, `review-common`, `coder`, `debugger`, `architect`, `scout`). Check `acporter --json agents --fleet core` for `readOnly` (`true` on the four `review-*` entries, `false` on the four general workers), and run `acporter --json status "$handle"` from the same workspace to verify expected `agent` and `source` (`codex` or `fx-worker`). A `null` status model is valid when authenticated ACP selection evidence confirmed the expected model. Close every returned handle with `acporter close "$handle"` on success, failure, or interruption.
+Require ACP-confirmed selection completion before the prompt on all ten launches. Check `acporter --json agents --fleet core` for `readOnly`. Require `true` for the six reviewers and `false` for the four general workers. From the same workspace, run `acporter --json status "$handle"` to verify the expected `agent` and `source`. A `null` status model is valid when authenticated ACP selection evidence confirms the expected model. Close every returned handle with `acporter close "$handle"` on success, failure, or interruption.
 
 Compare exact source and agent inventories for `core`, `codex`, `droid`, and `dsh-ctl` via `acporter --json agents --fleet <name>`. Confirm `not_in_fleet` before starting a worker when spawning a reviewer on `--fleet codex` and when spawning a managed `wf-*` agent on `--fleet core`. Verify one raw `dsh` role launch (`acporter --json spawn --fleet core --role <name> dsh ...`) and close the handle.
 
