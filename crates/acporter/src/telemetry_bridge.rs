@@ -12,13 +12,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::analyst::{
-    EVENT_LOOKBACK_MS, EVENT_MAX_LIMIT, code_line, events_window_error, read_code,
-};
+use crate::analyst::{EVENT_LOOKBACK_MS, code_line, events_window_error, read_code};
 use crate::client::{CallError, Client, ConnectError};
 use crate::endpoint;
 use crate::help;
-use crate::ipc::{self, Request};
+use crate::ipc::{self, EVENTS_MAX_LIMIT, Request};
 use crate::mcp::{self, Identity, Inbound, Legacy, LegacyState, McpError, Parsed};
 
 /// Budget of one analyst read; every telemetry operation is a bounded
@@ -190,10 +188,10 @@ fn arguments_error(tool: &Tool, arguments: &Map<String, Value>) -> Option<String
             return Some(format!("{}: `worker` must be positive", tool.name));
         }
         if let Some(limit) = arguments.get("limit").and_then(Value::as_u64)
-            && (limit == 0 || limit > EVENT_MAX_LIMIT)
+            && (limit == 0 || limit > EVENTS_MAX_LIMIT)
         {
             return Some(format!(
-                "{}: `limit` must be between 1 and {EVENT_MAX_LIMIT}",
+                "{}: `limit` must be between 1 and {EVENTS_MAX_LIMIT}",
                 tool.name
             ));
         }

@@ -138,7 +138,7 @@ pub fn run(command: &str, args: &[&str], json: bool) -> Result<(), (i32, String)
                         let Ok(parsed) = value.parse::<u64>() else {
                             return Err((2, help::usage_error(command)));
                         };
-                        if parsed > crate::daemon::omp_mesh::MAX_WAIT_SECS {
+                        if parsed > crate::ipc::PEER_SEND_MAX_WAIT_SECS {
                             return Err((2, help::usage_error(command)));
                         }
                         wait_secs = Some(parsed);

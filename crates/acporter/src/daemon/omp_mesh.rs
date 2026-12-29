@@ -34,7 +34,6 @@ const FAIL_COOLDOWN: Duration = Duration::from_secs(1);
 const IDLE_LEAVE: Duration = Duration::from_secs(60);
 const RECEIPT_DEADLINE: Duration = Duration::from_secs(40);
 pub(crate) const DEFAULT_WAIT_SECS: u64 = 120;
-pub(crate) const MAX_WAIT_SECS: u64 = 1800;
 const MAX_PENDING: usize = 32;
 const WRITE_QUEUE: usize = MAX_PENDING;
 const MAX_REPLY_BYTES: usize = 128 * 1024;

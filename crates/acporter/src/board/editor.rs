@@ -1,4 +1,4 @@
-use ratatui::text::Span;
+use ratatui::{crossterm::event::KeyCode, text::Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::data::{PEER_REPLY_MAX_BYTES, hostile};
@@ -95,6 +95,21 @@ impl TextEditor {
             self.text.drain(self.cursor..end);
             self.snap_cursor();
         }
+    }
+
+    pub(super) fn edit(&mut self, code: KeyCode) -> bool {
+        let before = self.text.len();
+        match code {
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Home => self.move_home(),
+            KeyCode::End => self.move_end(),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Char(c) => self.insert_char(c),
+            _ => {}
+        }
+        before != self.text.len()
     }
 
     fn has_room(&self, bytes: usize) -> bool {

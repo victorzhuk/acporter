@@ -9,7 +9,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{SetupError, Snapshot, ensure_owned_dir, ensure_private_dir, snapshot};
+use super::lock::ensure_private_dir;
+use crate::setup::{SetupError, Snapshot, ensure_owned_dir, snapshot};
 use session::random_hex;
 
 /// A verified private copy of the previous destination bytes.

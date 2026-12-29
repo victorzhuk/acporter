@@ -57,12 +57,12 @@ pub fn window_error(from: u64, to: u64) -> Option<&'static str> {
 }
 
 const OP_MESSAGE: &str = "op must be one of status, spawn, send, close, decision, cancel, claim, snapshot, analyst-snapshot, history, analyst-history, events, observe, interrupt, kill, message, agents, reload, peers, peer-send";
-const PEER_SEND_MAX_WAIT_SECS: u64 = 1800;
+pub const PEER_SEND_MAX_WAIT_SECS: u64 = 1800;
 const PEERS_FIELDS: [&str; 4] = ["id", "op", "cwd", "fleet"];
 const PEER_SEND_FIELDS: [&str; 7] = ["id", "op", "cwd", "peer", "prompt", "waitSeconds", "fleet"];
 const EVENTS_DEFAULT_LIMIT: u64 = 500;
-const EVENTS_MAX_LIMIT: u64 = 2000;
-const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
+pub const EVENTS_MAX_LIMIT: u64 = 2000;
+pub const EVENTS_MAX_WINDOW: u64 = 24 * 60 * 60 * 1000;
 const HISTORY_FIELDS: [&str; 11] = [
     "id",
     "op",

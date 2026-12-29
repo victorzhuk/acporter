@@ -1,23 +1,42 @@
 //! ACP v1 client over one worker's stdin and stdout.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use std::rc::Rc;
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
-};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::observe::{Direction, Transfer, TransferSink};
-use crate::registry::{Pick, Selection};
+use crate::registry::Selection;
+
+mod config;
+mod usage;
+mod wire;
+
+pub use config::StartupIdentity;
+pub use usage::{Cost, TurnUsage};
+
+#[cfg(test)]
+use crate::registry::Pick;
+#[cfg(test)]
+use config::Matched;
+use config::{
+    SessionCaps, advertised_role, advertised_selection, bundle_confirmed, negotiated_version,
+    resolve_startup_identity, session_capability,
+};
+#[cfg(test)]
+use std::sync::mpsc::SyncSender;
+use usage::{TurnMeter, usage_update};
+#[cfg(test)]
+use wire::parse_line;
+pub(crate) use wire::set_nonblocking;
+use wire::{Event, Prefetch, WriteProgress, spawn_reader, spawn_stderr_reader};
 
 pub(crate) const MAX_LINE: usize = 1 << 20;
 const QUEUE: usize = 16;
@@ -130,19 +149,6 @@ pub struct ActiveOption {
     pub name: Option<String>,
 }
 
-/// The startup selections a session opened with. Every slot stays `None`
-/// unless the final state names exactly one control of that id and one
-/// active option for it, or an applied selection whose value stayed
-/// current carries the name.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StartupIdentity {
-    pub model: Option<ActiveOption>,
-    pub role: Option<ActiveOption>,
-    pub provider: Option<ActiveOption>,
-    pub effort: Option<ActiveOption>,
-    pub mode: Option<ActiveOption>,
-}
-
 pub trait TurnSink {
     #[allow(unused_variables)]
     fn started(&mut self, session: &SessionStarted) {}
@@ -181,21 +187,6 @@ pub enum AcpError {
     },
 }
 
-/// The cumulative session cost one worker reported with a usage update.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Cost {
-    pub amount: serde_json::Number,
-    pub currency: String,
-}
-
-/// The context counts and cost of one completed turn.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TurnUsage {
-    pub context_used: u64,
-    pub context_size: u64,
-    pub cost: Option<Cost>,
-}
-
 /// What one completed prompt observed: its first activity and its usage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prompted {
@@ -203,59 +194,9 @@ pub struct Prompted {
     pub usage: Option<TurnUsage>,
 }
 
-/// The initialize reply one worker gave: its negotiated version and its
-/// own capability advertisement.
-struct SessionCaps {
-    version: u64,
-    agent_capabilities: Value,
-}
-
-/// The admission state of one prompt: which session it belongs to, when
-/// it was admitted, and the activity observed while it was outstanding.
-struct TurnMeter {
-    session_id: String,
-    admitted: Instant,
-    first_update: Option<Duration>,
-    usage: Option<TurnUsage>,
-}
-
-enum Event {
-    Response {
-        id: u64,
-        result: Result<Value, (i64, String)>,
-    },
-    MalformedResponse {
-        id: u64,
-    },
-    Request {
-        id: Value,
-        method: String,
-        params: Value,
-        received: Instant,
-    },
-    Notification {
-        method: String,
-        params: Value,
-        received: Instant,
-    },
-}
-
 enum Handled {
     Continue,
     Done(Result<Value, AcpError>),
-}
-
-/// Exclusive receive access held by an exchange while its request frame is
-/// written, plus the non-notification frames set aside for after the write.
-struct Prefetch<'a> {
-    rx: &'a Receiver<Event>,
-    deferred: &'a mut Vec<Event>,
-}
-
-#[derive(Default)]
-struct WriteProgress {
-    written: usize,
-    retries: u32,
 }
 
 enum Outcome {
@@ -1308,280 +1249,8 @@ fn text_at(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_string()
 }
 
-// The descriptor is owned by the `ChildStdin` handle and stays open for the
-// duration of the call, so the two `fcntl` calls touch only a valid descriptor.
-pub(crate) fn set_nonblocking(file: &ChildStdin) -> io::Result<()> {
-    let descriptor = file.as_raw_fd();
-    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn cut(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
-}
-
-fn parse_line(line: &str, received: Instant) -> Option<Event> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    let object = value.as_object()?;
-    let id = object.get("id").and_then(Value::as_u64);
-    if let Some(method) = object.get("method") {
-        let mixed = object.contains_key("result")
-            || object.get("error").is_some_and(|error| !error.is_null());
-        if mixed {
-            return id.map(|id| Event::MalformedResponse { id });
-        }
-        if let Some(method) = method.as_str() {
-            let params = object.get("params").cloned().unwrap_or(Value::Null);
-            return match object.get("id") {
-                Some(id) if !id.is_null() => Some(Event::Request {
-                    id: id.clone(),
-                    method: method.to_string(),
-                    params,
-                    received,
-                }),
-                _ => Some(Event::Notification {
-                    method: method.to_string(),
-                    params,
-                    received,
-                }),
-            };
-        }
-    }
-    if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
-        if object.contains_key("result") {
-            return id.map(|id| Event::MalformedResponse { id });
-        }
-        let Some(error) = error.as_object() else {
-            return id.map(|id| Event::MalformedResponse { id });
-        };
-        let (Some(code), Some(message)) = (
-            error.get("code").and_then(Value::as_i64),
-            error.get("message").and_then(Value::as_str),
-        ) else {
-            return id.map(|id| Event::MalformedResponse { id });
-        };
-        return id.map(|id| Event::Response {
-            id,
-            result: Err((code, cut(message, MESSAGE_CUT))),
-        });
-    }
-    if let Some(result) = object.get("result") {
-        return id.map(|id| Event::Response {
-            id,
-            result: Ok(result.clone()),
-        });
-    }
-    id.map(|id| Event::MalformedResponse { id })
-}
-
-#[derive(Clone, Copy)]
-struct ReadStamp {
-    generation: u64,
-    at: Instant,
-}
-
-/// Stamps each successful read so buffered lines keep the read return
-/// instant instead of the later line-assembly instant.
-struct StampedReader<R> {
-    inner: R,
-    stamp: Rc<Cell<ReadStamp>>,
-}
-
-impl<R: Read> Read for StampedReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        if read > 0 {
-            let previous = self.stamp.get();
-            self.stamp.set(ReadStamp {
-                generation: previous.generation.wrapping_add(1),
-                at: Instant::now(),
-            });
-        }
-        Ok(read)
-    }
-}
-
-fn spawn_reader(
-    sender: SyncSender<Event>,
-    shared: Arc<Shared>,
-    stdout: ChildStdout,
-    transfers: TransferSink,
-) {
-    std::thread::spawn(move || {
-        let stamp = Rc::new(Cell::new(ReadStamp {
-            generation: 0,
-            at: Instant::now(),
-        }));
-        let mut reader = BufReader::new(StampedReader {
-            inner: stdout,
-            stamp: Rc::clone(&stamp),
-        });
-        let mut buffer_at = stamp.get().at;
-        let mut buffer_generation = 0u64;
-        let mut discarding = shared.is_draining();
-        'lines: loop {
-            let mut line = Vec::new();
-            let mut line_at = None;
-            let mut discarded = 0u64;
-            let outcome = 'assemble: loop {
-                if !discarding && shared.is_draining() {
-                    discarding = true;
-                }
-                if discarding && !line.is_empty() {
-                    discarded += line.len() as u64;
-                    line.clear();
-                    line_at = None;
-                }
-                let chunk = match reader.fill_buf() {
-                    Ok([]) => break 'assemble Outcome::Eof,
-                    Ok(chunk) => {
-                        let current = stamp.get();
-                        if current.generation != buffer_generation {
-                            buffer_generation = current.generation;
-                            buffer_at = current.at;
-                        }
-                        chunk
-                    }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break 'assemble Outcome::Eof,
-                };
-                if !discarding && shared.is_draining() {
-                    discarding = true;
-                    if !line.is_empty() {
-                        discarded += line.len() as u64;
-                        line.clear();
-                        line_at = None;
-                    }
-                }
-                match chunk.iter().position(|byte| *byte == b'\n') {
-                    Some(end) => {
-                        if discarding {
-                            discarded += end as u64 + 1;
-                            reader.consume(end + 1);
-                            break 'assemble Outcome::Discarded(discarded);
-                        }
-                        if line.len() + end > MAX_LINE {
-                            break 'assemble Outcome::Overflow;
-                        }
-                        if line_at.is_none() {
-                            line_at = Some(buffer_at);
-                        }
-                        line.extend_from_slice(&chunk[..end]);
-                        reader.consume(end + 1);
-                        break 'assemble Outcome::Line(
-                            std::mem::take(&mut line),
-                            line_at.unwrap_or(buffer_at),
-                        );
-                    }
-                    None => {
-                        if discarding {
-                            discarded += chunk.len() as u64;
-                            let buffered = chunk.len();
-                            reader.consume(buffered);
-                        } else {
-                            if line.len() + chunk.len() > MAX_LINE {
-                                break 'assemble Outcome::Overflow;
-                            }
-                            if line_at.is_none() {
-                                line_at = Some(buffer_at);
-                            }
-                            line.extend_from_slice(chunk);
-                            let buffered = chunk.len();
-                            reader.consume(buffered);
-                        }
-                    }
-                }
-            };
-            match outcome {
-                Outcome::Line(line, received) => {
-                    (transfers)(Transfer {
-                        direction: Direction::In,
-                        bytes: line.len() as u64 + 1,
-                        frames: 1,
-                        retries: 0,
-                    });
-                    if discarding || shared.is_draining() {
-                        discarding = true;
-                        continue;
-                    }
-                    let event = match std::str::from_utf8(&line) {
-                        Ok(text) => parse_line(text, received),
-                        Err(_) => {
-                            shared.mark_ended(Some("a line is not UTF-8"));
-                            break;
-                        }
-                    };
-                    let Some(mut event) = event else { continue };
-                    loop {
-                        if shared.is_draining() {
-                            discarding = true;
-                            break;
-                        }
-                        match sender.try_send(event) {
-                            Ok(()) => break,
-                            Err(TrySendError::Full(returned)) => {
-                                event = returned;
-                                shared.await_send_slot();
-                            }
-                            Err(TrySendError::Disconnected(_)) => break 'lines,
-                        }
-                    }
-                }
-                Outcome::Discarded(bytes) => {
-                    (transfers)(Transfer {
-                        direction: Direction::In,
-                        bytes,
-                        frames: 1,
-                        retries: 0,
-                    });
-                }
-                Outcome::Overflow => {
-                    (transfers)(Transfer {
-                        direction: Direction::In,
-                        bytes: line.len() as u64,
-                        frames: 0,
-                        retries: 0,
-                    });
-                    shared.mark_ended(Some("a line exceeds 1 MiB"));
-                    break;
-                }
-                Outcome::Eof => {
-                    let bytes = discarded + line.len() as u64;
-                    if bytes > 0 {
-                        (transfers)(Transfer {
-                            direction: Direction::In,
-                            bytes,
-                            frames: 0,
-                            retries: 0,
-                        });
-                    }
-                    break;
-                }
-            }
-        }
-        shared.mark_ended(None);
-    });
-}
-
-fn spawn_stderr_reader(shared: Arc<Shared>, stderr: ChildStderr) {
-    std::thread::spawn(move || {
-        let mut stderr = stderr;
-        let mut chunk = [0u8; DIAGNOSTIC_BYTES];
-        loop {
-            match stderr.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => shared.record_stderr(&chunk[..read]),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-    });
 }
 
 struct FlagGuard<'a> {
@@ -2208,16 +1877,6 @@ mod tests {
     }
 }
 
-/// One capability read path per negotiated protocol version: only the
-/// version's own advertisement counts, and an unimplemented version
-/// advertises nothing.
-fn session_capability(agent_capabilities: &Value, version: u64, name: &str) -> bool {
-    match version {
-        1 => agent_capabilities["sessionCapabilities"][name].is_object(),
-        _ => false,
-    }
-}
-
 /// The body's `systemPrompt` value for one worker. ACP v1 defines an
 /// object with a required mode. fx rejects that object with
 /// `invalid_params` and reads only the bare content array.
@@ -2234,281 +1893,6 @@ fn system_prompt(text: &str, fx_array: bool) -> Value {
 /// `agentCapabilities._meta.fx`, the namespace fx documents.
 fn fx_worker(agent_capabilities: &Value) -> bool {
     agent_capabilities["_meta"]["fx"].is_object()
-}
-
-/// Reads one `usage_update` as bounded context counts and an optional
-/// cost; any malformed member refuses the whole update. A missing or
-/// null cost carries no value and lets the caller retain the last one.
-fn usage_update(update: &Value) -> Option<TurnUsage> {
-    let context_used = update["used"].as_u64()?;
-    let context_size = update["size"].as_u64()?;
-    let cost = match update.get("cost") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(cost_of(value)?),
-    };
-    Some(TurnUsage {
-        context_used,
-        context_size,
-        cost,
-    })
-}
-
-/// One cost object: a numeric amount and a nonempty currency of at most
-/// 64 UTF-8 bytes without control characters.
-fn cost_of(value: &Value) -> Option<Cost> {
-    let currency = value.get("currency")?.as_str()?;
-    let amount = value.get("amount")?.as_number()?.clone();
-    let valid =
-        !currency.is_empty() && currency.len() <= 64 && !currency.chars().any(char::is_control);
-    valid.then_some(Cost {
-        amount,
-        currency: currency.to_owned(),
-    })
-}
-
-/// The negotiated protocol version: only numeric `1` is accepted. Every
-/// other or missing value becomes `ProtocolVersion` carrying a bounded,
-/// control-free rendering of what the agent returned.
-fn negotiated_version(result: &Value) -> Result<u64, AcpError> {
-    if result["protocolVersion"].as_u64() == Some(PROTOCOL_VERSION) {
-        return Ok(PROTOCOL_VERSION);
-    }
-    let returned = match result["protocolVersion"].as_str() {
-        Some(text) => text.to_string(),
-        None => result["protocolVersion"].to_string(),
-    };
-    let returned: String = returned
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(128)
-        .collect();
-    Err(AcpError::ProtocolVersion {
-        requested: PROTOCOL_VERSION,
-        returned,
-    })
-}
-
-/// The advertised option a selection resolved to.
-#[derive(Debug, PartialEq, Eq)]
-struct Matched {
-    value: String,
-    name: Option<String>,
-}
-
-/// Resolves `selection` against the controls of `state`: exactly one control
-/// with that id, exactly one option matching the pick, and a non-empty value.
-fn advertised_selection(state: &Value, selection: &Selection) -> Result<Matched, AcpError> {
-    let unavailable = || AcpError::Protocol {
-        reason: "requested selection is unavailable",
-    };
-    let Some(controls) = state["configOptions"].as_array() else {
-        return Err(unavailable());
-    };
-    let mut same_id = controls
-        .iter()
-        .filter(|control| control["id"].as_str() == Some(selection.id.as_str()));
-    let Some(control) = same_id.next() else {
-        return Err(unavailable());
-    };
-    if same_id.next().is_some() {
-        return Err(AcpError::Protocol {
-            reason: "the control is advertised more than once",
-        });
-    }
-    let mut matching = control["options"]
-        .as_array()
-        .into_iter()
-        .flat_map(|options| leaf_options(options))
-        .filter(|option| match &selection.pick {
-            Pick::Name(name) => option["name"].as_str() == Some(name.as_str()),
-            Pick::Value(value) => option["value"].as_str() == Some(value.as_str()),
-        });
-    let Some(option) = matching.next() else {
-        return Err(unavailable());
-    };
-    if matching.next().is_some() {
-        return Err(AcpError::Protocol {
-            reason: "the selection is ambiguous",
-        });
-    }
-    let Some(value) = option["value"].as_str().filter(|value| !value.is_empty()) else {
-        return Err(unavailable());
-    };
-    Ok(Matched {
-        value: value.to_owned(),
-        name: option["name"].as_str().map(str::to_owned),
-    })
-}
-
-/// Every applied selection must stay current on exactly one control of
-/// the last reply: one control per selected id, and its current value
-/// equals the applied value. A duplicated control refuses even when one
-/// copy reports the applied value.
-fn bundle_confirmed(state: &Value, applied: &[(String, Value)]) -> bool {
-    let Some(controls) = state["configOptions"].as_array() else {
-        return false;
-    };
-    applied.iter().all(|(id, value)| {
-        let mut same_id = controls
-            .iter()
-            .filter(|control| control["id"].as_str() == Some(id.as_str()));
-        let Some(control) = same_id.next() else {
-            return false;
-        };
-        same_id.next().is_none() && control["currentValue"] == *value
-    })
-}
-
-/// The advertised selection for `role`: the exact value among the
-/// `role` control's leaf options first - flat or grouped - then the
-/// requested name among the `model` control's leaf options, the
-/// `@meta` groups first and the flat entries after. The first valid
-/// option of the winning tier travels with the owning config id and a
-/// flag for whether that tier matched more than once: startup
-/// confirmation and refusal rules never change on ambiguity, but an
-/// ambiguous tier must not publish fallback provenance. Only non-empty
-/// string values qualify; `mode` and `thought_level` options never
-/// qualify.
-fn advertised_role(session: &Value, role: &str) -> Option<(String, ActiveOption, bool)> {
-    if role.is_empty() {
-        return None;
-    }
-    let controls = session["configOptions"].as_array()?;
-    let named = |option: &Value| {
-        option["name"].as_str() == Some(role)
-            && option["value"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-    };
-    let resolved = |control_id: &str, option: &Value| {
-        Some((
-            control_id.to_owned(),
-            ActiveOption {
-                control_id: control_id.to_owned(),
-                value: option["value"].as_str()?.to_owned(),
-                name: option["name"].as_str().map(str::to_owned),
-            },
-        ))
-    };
-    let mut role_values = controls
-        .iter()
-        .filter(|control| control["id"] == "role")
-        .filter_map(|control| control["options"].as_array())
-        .flat_map(|options| leaf_options(options))
-        .filter(|option| option["value"].as_str() == Some(role));
-    if let Some(option) = role_values.next() {
-        let ambiguous = role_values.next().is_some();
-        let (control_id, active) = resolved("role", option)?;
-        return Some((control_id, active, ambiguous));
-    }
-    let models = controls.iter().find(|control| control["id"] == "model")?;
-    let options = models["options"].as_array()?;
-    let mut meta = options
-        .iter()
-        .filter(|group| group["group"] == "@meta")
-        .filter_map(|group| group["options"].as_array())
-        .flatten()
-        .filter(|option| named(option));
-    if let Some(option) = meta.next() {
-        let ambiguous = meta.next().is_some();
-        let (control_id, active) = resolved("model", option)?;
-        return Some((control_id, active, ambiguous));
-    }
-    let mut flat = options.iter().filter(|option| {
-        option.get("group").is_none() && option.get("options").is_none() && named(option)
-    });
-    let option = flat.next()?;
-    let ambiguous = flat.next().is_some();
-    let (control_id, active) = resolved("model", option)?;
-    Some((control_id, active, ambiguous))
-}
-
-/// The control ids every effort control may advertise under.
-const EFFORT_CONTROLS: [&str; 3] = ["effort", "reasoning_effort", "thought_level"];
-
-/// Resolves the startup identity from the final control state: every
-/// slot names the single control of its id with the one matching active
-/// option, and effort additionally accepts exactly one recognized
-/// control. Without advertised options, an applied selection whose
-/// value stayed current carries the slot.
-fn resolve_startup_identity(
-    state: &Value,
-    explicit: &BTreeMap<String, ActiveOption>,
-) -> StartupIdentity {
-    StartupIdentity {
-        model: resolve_control(state, "model", explicit),
-        role: resolve_control(state, "role", explicit),
-        provider: resolve_control(state, "provider", explicit),
-        effort: sole_control(state, &EFFORT_CONTROLS)
-            .and_then(|id| resolve_control(state, id, explicit)),
-        mode: resolve_control(state, "mode", explicit),
-    }
-}
-
-/// The one control whose id is in `ids`; any other count is `None`.
-fn sole_control<'a>(state: &'a Value, ids: &[&str]) -> Option<&'a str> {
-    let mut matching = state["configOptions"]
-        .as_array()?
-        .iter()
-        .filter_map(|control| control["id"].as_str().filter(|id| ids.contains(id)));
-    let id = matching.next()?;
-    matching.next().is_none().then_some(id)
-}
-
-/// The active option of `control_id` in `state`: exactly one control of
-/// the id, a non-empty current value, and either one leaf option
-/// matching the value or an applied selection whose value stayed
-/// current. Missing, ambiguous, or mistyped options leave `None`.
-fn resolve_control(
-    state: &Value,
-    control_id: &str,
-    explicit: &BTreeMap<String, ActiveOption>,
-) -> Option<ActiveOption> {
-    let controls = state["configOptions"].as_array()?;
-    let mut same_id = controls
-        .iter()
-        .filter(|control| control["id"].as_str() == Some(control_id));
-    let control = same_id.next()?;
-    if same_id.next().is_some() {
-        return None;
-    }
-    let current = control["currentValue"]
-        .as_str()
-        .filter(|value| !value.is_empty())?;
-    match control.get("options") {
-        Some(Value::Array(options)) => {
-            let mut matching =
-                leaf_options(options).filter(|option| option["value"].as_str() == Some(current));
-            let option = matching.next()?;
-            if matching.next().is_some() {
-                return None;
-            }
-            Some(ActiveOption {
-                control_id: control_id.to_owned(),
-                value: current.to_owned(),
-                name: option["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned),
-            })
-        }
-        None | Some(Value::Null) => explicit
-            .get(control_id)
-            .filter(|applied| applied.value == current)
-            .cloned(),
-        Some(_) => None,
-    }
-}
-
-/// The leaf options of one control's option list: a group entry's
-/// children replace the entry, every other entry stays itself.
-fn leaf_options(options: &[Value]) -> impl Iterator<Item = &Value> {
-    options.iter().flat_map(|entry| {
-        entry["options"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(entry))
-    })
 }
 
 #[cfg(test)]

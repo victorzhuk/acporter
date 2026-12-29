@@ -25,12 +25,6 @@ const CALL: Duration = Duration::from_secs(60);
 /// before the window end.
 pub(crate) const EVENT_LOOKBACK_MS: u64 = 60 * 60 * 1000;
 
-/// The largest events window, mirrored from the daemon contract.
-pub(crate) const EVENT_MAX_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// The event limit bounds, mirrored from the daemon contract.
-pub(crate) const EVENT_MAX_LIMIT: u64 = 2000;
-
 /// The static failures of reading the current directory; the error of
 /// the operating system is never echoed.
 const CWD_ERROR: &str = "cannot read the working directory";
@@ -278,7 +272,7 @@ fn events_request(args: &[&str]) -> Result<Request, (i32, String)> {
             cursor,
         });
     }
-    if limit.is_some_and(|limit| limit == 0 || limit > EVENT_MAX_LIMIT) {
+    if limit.is_some_and(|limit| limit == 0 || limit > crate::ipc::EVENTS_MAX_LIMIT) {
         return failed();
     }
     let now = now_ms().map_err(|error| (1, error))?;
@@ -315,7 +309,7 @@ pub(crate) fn events_window(from: Option<u64>, to: Option<u64>, now: u64) -> (u6
 /// Shared with the telemetry bridge.
 pub(crate) fn events_window_error(from: Option<u64>, to: Option<u64>, now: u64) -> bool {
     let (start, end) = events_window(from, to, now);
-    end < start || end - start > EVENT_MAX_WINDOW_MS
+    end < start || end - start > crate::ipc::EVENTS_MAX_WINDOW
 }
 
 /// Unix milliseconds; the daemon still validates every window, so an

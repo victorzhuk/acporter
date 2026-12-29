@@ -847,36 +847,6 @@ impl Model {
                 self.control.input = None;
                 self.control.input_binding = None;
             }
-            KeyCode::Left => {
-                if let Some(editor) = self.control.input.as_mut() {
-                    editor.move_left();
-                }
-            }
-            KeyCode::Right => {
-                if let Some(editor) = self.control.input.as_mut() {
-                    editor.move_right();
-                }
-            }
-            KeyCode::Home => {
-                if let Some(editor) = self.control.input.as_mut() {
-                    editor.move_home();
-                }
-            }
-            KeyCode::End => {
-                if let Some(editor) = self.control.input.as_mut() {
-                    editor.move_end();
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(editor) = self.control.input.as_mut() {
-                    editor.backspace();
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(editor) = self.control.input.as_mut() {
-                    editor.delete();
-                }
-            }
             KeyCode::Enter => {
                 let prompt = self
                     .control
@@ -893,9 +863,15 @@ impl Model {
                     self.control.due = Some((binding, Demand::Message(worker, prompt)));
                 }
             }
-            KeyCode::Char(c) => {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Char(_) => {
                 if let Some(editor) = self.control.input.as_mut() {
-                    editor.insert_char(c);
+                    editor.edit(code);
                 }
             }
             _ => {}
@@ -920,45 +896,14 @@ impl Model {
                     self.sync_inspector_scroll();
                 }
             }
-            KeyCode::Left => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
                 if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.move_left();
+                    session.editor.edit(code);
                 }
             }
-            KeyCode::Right => {
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Char(_) => {
                 if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.move_right();
-                }
-            }
-            KeyCode::Home => {
-                if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.move_home();
-                }
-            }
-            KeyCode::End => {
-                if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.move_end();
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.backspace();
-                    self.main.filter.text = session.editor.text().to_owned();
-                    self.resolve_selection();
-                    self.sync_inspector_scroll();
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.delete();
-                    self.main.filter.text = session.editor.text().to_owned();
-                    self.resolve_selection();
-                    self.sync_inspector_scroll();
-                }
-            }
-            KeyCode::Char(c) => {
-                if let Some(session) = self.main.filter_session.as_mut() {
-                    session.editor.insert_char(c);
+                    session.editor.edit(code);
                     self.main.filter.text = session.editor.text().to_owned();
                     self.resolve_selection();
                     self.sync_inspector_scroll();
@@ -2741,6 +2686,56 @@ mod tests {
         assert_eq!(model.main.filter.text, "co dex ");
         model.handle(key(KeyCode::Esc));
         assert_eq!(model.main.filter.text, "");
+    }
+
+    #[test]
+    fn filter_noop_edits_reset_scrolled_finding_but_cursor_moves_preserve_it() {
+        let scrolled = || {
+            let (mut model, _) = model_with_f8();
+            model.apply_feed(
+                model.connection.control_generation,
+                &page_value(600, 660, None, "rule_a"),
+            );
+            model.resize(120, 40);
+            model.handle(key(KeyCode::Char('p')));
+            assert!(!model.main.inspector.visible);
+            model.handle(key(KeyCode::Enter));
+            assert!(model.main.inspector.visible);
+            model.handle(key(KeyCode::Char('v')));
+            assert_eq!(model.main.inspector.layout, InspectorLayout::Bottom);
+            model.resize(46, 10);
+            model.handle(key(KeyCode::Tab));
+            assert_eq!(model.main.focus, Focus::Findings);
+            model.handle(key(KeyCode::Enter));
+            assert!(model.main.inspector.overlay);
+            model.handle(key(KeyCode::PageDown));
+            assert_eq!(model.main.inspector.scroll, 3);
+            model.handle(key(KeyCode::Esc));
+            assert!(!model.main.inspector.overlay);
+            model.resize(120, 40);
+            assert_eq!(model.main.inspector.scroll, 2);
+            model
+        };
+
+        for code in [KeyCode::Backspace, KeyCode::Delete, KeyCode::Char('\n')] {
+            let mut model = scrolled();
+            model.handle(key(KeyCode::Char('/')));
+            model.handle(key(code));
+            model.handle(key(KeyCode::Esc));
+            assert_eq!(model.main.focus, Focus::Findings);
+            assert_eq!(model.main.filter.text, "");
+            assert_eq!(model.main.inspector.scroll, 0);
+        }
+
+        let mut model = scrolled();
+        model.handle(key(KeyCode::Char('/')));
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Home, KeyCode::End] {
+            model.handle(key(code));
+        }
+        model.handle(key(KeyCode::Esc));
+        assert_eq!(model.main.focus, Focus::Findings);
+        assert_eq!(model.main.filter.text, "");
+        assert_eq!(model.main.inspector.scroll, 2);
     }
 
     #[test]

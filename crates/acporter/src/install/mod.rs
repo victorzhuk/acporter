@@ -21,8 +21,12 @@ use crate::{
     client::{CallError, Client},
     endpoint, help,
     ipc::Request,
-    setup::{self, Backup, Installed, SetupError, Snapshot, run_program},
+    setup::{self, SetupError, Snapshot, run_program, state_text},
 };
+
+mod lock;
+mod update;
+use update::{Backup, Installed};
 
 /// The systemd user unit the installer replaces.
 const UNIT: &str = "acporter.service";
@@ -103,17 +107,6 @@ enum InstallError {
         path: Option<PathBuf>,
         reason: String,
     },
-}
-
-fn state_text(path: &Option<PathBuf>, reason: impl fmt::Display) -> String {
-    match path {
-        Some(path) => format!(
-            "cannot use the state directory {}: {reason}",
-            path.display()
-        ),
-        None => "cannot locate the state directory (XDG_STATE_HOME and HOME are unset or relative)"
-            .to_owned(),
-    }
 }
 
 /// A failed install: why it failed and what the recovery left behind.
@@ -290,7 +283,7 @@ fn install(version: String, unit_path: PathBuf) -> Result<(), Failure> {
         .into());
     }
     memory_controller()?;
-    let _lock = setup::lock_file(&paths.state.join("install.lock")).map_err(wrap)?;
+    let _lock = lock::lock_file(&paths.state.join("install.lock")).map_err(wrap)?;
     let prior = prior(&paths)?;
     if prior.activity.is_active() {
         eprintln!(
@@ -436,7 +429,7 @@ fn resolve_paths_from(get: impl Fn(&str) -> Option<OsString>) -> Result<Paths, F
         .filter(|state| Path::new(state).is_absolute())
         .map_or_else(|| home.join(".local/state"), PathBuf::from);
     let state = state_base.join("acporter").join("install");
-    setup::ensure_private_dir(&state, &|path, reason| SetupError::State {
+    lock::ensure_private_dir(&state, &|path, reason| SetupError::State {
         path: Some(path),
         reason,
     })
@@ -611,8 +604,8 @@ fn recover_failed_stop(paths: &Paths, prior: &Prior) -> String {
     if !stopped_confirmed() {
         return "restart skipped because the service state could not be verified".into();
     }
-    if let Err(error) = setup::check_unchanged(&paths.binary, &prior.binary)
-        .and_then(|()| setup::check_unchanged(&paths.unit, &prior.unit))
+    if let Err(error) = update::check_unchanged(&paths.binary, &prior.binary)
+        .and_then(|()| update::check_unchanged(&paths.unit, &prior.unit))
     {
         return format!("restart skipped ({error})");
     }
@@ -671,7 +664,7 @@ fn stage(
             });
         }
     };
-    let binary = match setup::install(&paths.binary, &prior.binary, candidate_bytes, BINARY_MODE) {
+    let binary = match update::install(&paths.binary, &prior.binary, candidate_bytes, BINARY_MODE) {
         Ok(installed) => installed,
         Err(error) => {
             check_untouched(
@@ -687,7 +680,7 @@ fn stage(
             });
         }
     };
-    let unit = match setup::install(&paths.unit, &prior.unit, unit_bytes, UNIT_MODE) {
+    let unit = match update::install(&paths.unit, &prior.unit, unit_bytes, UNIT_MODE) {
         Ok(installed) => installed,
         Err(error) => {
             rollback_file(
@@ -869,7 +862,7 @@ fn check_untouched(
     backup: Option<&Backup>,
     problems: &mut Vec<Problem>,
 ) {
-    if setup::check_unchanged(destination, previous).is_ok() {
+    if update::check_unchanged(destination, previous).is_ok() {
         if let Some(backup) = backup {
             backup.remove();
         }
@@ -897,7 +890,7 @@ fn rollback_file(
     backup: &Backup,
     problems: &mut Vec<Problem>,
 ) {
-    match setup::rollback(destination, previous, installed, backup) {
+    match update::rollback(destination, previous, installed, backup) {
         Ok(()) => {}
         Err(SetupError::Concurrent { destination }) => problems.push(Problem::Kept {
             path: destination,

@@ -4,11 +4,39 @@
 //! modern 2026-07-28 clients are detected per request and suspend pending
 //! permissions as input-required continuations.
 
+mod dispatch;
+mod elicitation;
+mod protocol;
+mod tools;
+
+use dispatch::{CallContext, InflightGuard, spawn_bounded, tool_call};
+#[cfg(test)]
+use dispatch::{agents_result, reserve_inflight, retry_call, simple_call, validate_arguments};
+use elicitation::{Continuations, Gate, Pending, Provisional, Tombstones, decision_from_answer};
+#[cfg(test)]
+use elicitation::{claim_spawn, finish_live, register_live};
+#[cfg(test)]
+use protocol::MAX_LINE;
+pub(crate) use protocol::{
+    Inbound, McpError, Parsed, classify, decode_line, envelope, modern_guard, read_line,
+};
+use protocol::{Output, emit, handle_text, reply};
+#[cfg(test)]
+use std::io::BufRead;
+pub(crate) use tools::SPAWN_BASE;
+use tools::discovered_tools;
+pub(crate) use tools::tools_list_result;
+#[cfg(test)]
+use tools::{
+    DESCRIPTION_LIMIT, TOOLS, Tool, find_tool, mesh_send_tool_entry, spawn_description,
+    tools_with_spawn,
+};
+
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     ffi::{OsStr, OsString},
-    io::{self, BufRead, Write},
+    io::{self, Write},
     path::PathBuf,
     process,
     sync::{
@@ -21,9 +49,10 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
+#[cfg(test)]
+use session::acp::Permission;
 use session::{
-    acp::{Decision, Permission, PermissionOption},
-    random_hex,
+    acp::{Decision, PermissionOption},
     registry::valid_fleet_name,
 };
 
@@ -33,24 +62,9 @@ use crate::{
     ipc::{self, Request},
 };
 
-/// One inbound JSON-RPC line; longer lines are refused without parsing.
-const MAX_LINE: usize = 1 << 20;
-
 /// Bound of concurrent tool calls; past this the call is refused with
 /// code 100 instead of queueing without end.
 const MAX_INFLIGHT: usize = 64;
-
-/// Budget of the catalog round trip that fills the spawn description.
-/// One absolute cutoff covers the connection, the request write and the
-/// reply wait.
-const DISCOVERY: Duration = Duration::from_secs(2);
-
-/// Character budget of the spawn tool description.
-const DESCRIPTION_LIMIT: usize = 6_000;
-
-/// The spawn description before the catalog fills it; also the fallback
-/// when the daemon is unreachable.
-pub(crate) const SPAWN_BASE: &str = "Start a session in the current workspace and run the first prompt. Pass agent (a catalog role; source is then optional and picks one of its bindings) or source (a raw ACP source profile, optionally with role). Keep the returned {handle, stopReason, answer} for acp_send and acp_close. role selects one source-advertised role or model by exact name and never an approval or sandbox mode. Sessions close after 15 idle minutes.";
 
 /// Bound of suspended permission continuations; past this a fresh
 /// permission is declined instead of deferred, so nothing is granted
@@ -102,657 +116,6 @@ const INSTRUCTIONS: &str = "Each tool call delegates one turn to a local ACP sou
 const TIMEOUT_MESSAGE: &str = "the daemon did not answer in time";
 const CLOSED_MESSAGE: &str = "the daemon closed the connection";
 const INVALID_CATALOG_MESSAGE: &str = "the daemon catalog answer has an unexpected shape";
-
-/// The MCP surface: tool order and schemas are part of the contract.
-struct Tool {
-    name: &'static str,
-    title: &'static str,
-    description: &'static str,
-    fields: &'static [&'static str],
-    required: &'static [&'static str],
-    read_only: bool,
-}
-
-const TOOLS: &[Tool] = &[
-    Tool {
-        name: "acp_spawn",
-        title: "Spawn ACP session",
-        description: SPAWN_BASE,
-        fields: &["source", "prompt", "role", "agent"],
-        required: &["prompt"],
-        read_only: false,
-    },
-    Tool {
-        name: "acp_send",
-        title: "Send ACP prompt",
-        description: "Run one follow-up prompt on an existing session and return {stopReason, answer}.",
-        fields: &["handle", "prompt"],
-        required: &["handle", "prompt"],
-        read_only: false,
-    },
-    Tool {
-        name: "acp_close",
-        title: "Close ACP session",
-        description: "Close a session and stop its worker.",
-        fields: &["handle"],
-        required: &["handle"],
-        read_only: false,
-    },
-    Tool {
-        name: "acp_status",
-        title: "ACP session status",
-        description: "List sessions in the current workspace with source, state, model, memory and CPU. With a handle, report that session only.",
-        fields: &["handle"],
-        required: &[],
-        read_only: true,
-    },
-];
-
-const AGENTS_TOOL: Tool = Tool {
-    name: "acp_agents",
-    title: "ACP agent catalog",
-    description: "List the agents this workspace may use with name, description, state, readOnly and binding sources.",
-    fields: &[],
-    required: &[],
-    read_only: true,
-};
-
-const MESH_PEERS_DESCRIPTION: &str = "List live OMP sessions in the current workspace from the local OMP agent mesh. Peers are external sessions not owned by acporter; acporter cannot spawn, close, interrupt, or approve them.";
-const MESH_SEND_DESCRIPTION: &str = "Send one message to the main agent of an external live OMP session in the current workspace and wait for a delivery receipt and optional correlated reply. Peers are external sessions not owned by acporter. Each message is sent at most once and never retried automatically. Delivery is unconfirmed: the peer may have received this message; repeating it could duplicate work.";
-
-const MESH_PEERS_TOOL: Tool = Tool {
-    name: "mesh_peers",
-    title: "List OMP mesh peers",
-    description: MESH_PEERS_DESCRIPTION,
-    fields: &[],
-    required: &[],
-    read_only: true,
-};
-
-const MESH_SEND_TOOL: Tool = Tool {
-    name: "mesh_send",
-    title: "Send OMP mesh message",
-    description: MESH_SEND_DESCRIPTION,
-    fields: &["peer", "prompt", "waitSeconds"],
-    required: &["peer", "prompt"],
-    read_only: false,
-};
-
-fn find_tool(name: &str) -> Option<&'static Tool> {
-    TOOLS
-        .iter()
-        .chain([&AGENTS_TOOL, &MESH_PEERS_TOOL, &MESH_SEND_TOOL])
-        .find(|tool| tool.name == name)
-}
-
-fn mesh_send_tool_entry() -> Value {
-    json!({
-        "name": MESH_SEND_TOOL.name,
-        "title": MESH_SEND_TOOL.title,
-        "description": MESH_SEND_TOOL.description,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "peer": {"type": "string"},
-                "prompt": {"type": "string"},
-                "waitSeconds": {"type": ["integer", "null"], "minimum": 0, "maximum": 1800},
-            },
-            "required": ["peer", "prompt"],
-            "additionalProperties": false,
-        },
-    })
-}
-
-fn tools_value() -> Value {
-    Value::Array(TOOLS.iter().map(tool_entry).collect())
-}
-
-/// The static tool list with the spawn description substituted. A
-/// catalog-backed listing appends the read-only agents tool.
-fn tools_with_spawn(description: &str, catalog: bool) -> Value {
-    let mut tools = tools_value();
-    let entry = tools
-        .as_array_mut()
-        .expect("the tool list is an array")
-        .iter_mut()
-        .find(|entry| entry["name"] == "acp_spawn");
-    if let Some(entry) = entry {
-        entry["description"] = Value::String(description.to_owned());
-    }
-    if catalog {
-        tools
-            .as_array_mut()
-            .expect("the tool list is an array")
-            .push(tool_entry(&AGENTS_TOOL));
-    }
-    tools
-}
-
-/// The spawn description: one line per eligible agent in reply order,
-/// then the sources. Over the character budget, whole agent lines leave
-/// from the end and an omission line counts them; a source list that
-/// still does not fit keeps the complete names that fit in reply order
-/// and counts the omitted ones. Without eligible agents the description
-/// keeps the sources only.
-fn spawn_description(catalog: Option<&Value>) -> String {
-    let Some(catalog) = catalog else {
-        return SPAWN_BASE.to_owned();
-    };
-    let lines: Vec<String> = catalog
-        .get("agents")
-        .and_then(Value::as_array)
-        .map(|agents| {
-            agents
-                .iter()
-                .filter(|agent| agent.get("eligible").and_then(Value::as_bool) == Some(true))
-                .filter_map(|agent| {
-                    let name = agent.get("name").and_then(Value::as_str)?;
-                    let description = agent.get("description").and_then(Value::as_str)?;
-                    Some(format!("  {name}: {description}"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let sources: Vec<&str> = catalog
-        .get("sources")
-        .and_then(Value::as_array)
-        .map(|sources| sources.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let header = if lines.is_empty() {
-        SPAWN_BASE.to_owned()
-    } else {
-        format!("{SPAWN_BASE}\n\nAgents:\n")
-    };
-    let sources_prefix = if lines.is_empty() {
-        "\n\nSources: "
-    } else {
-        "\nSources: "
-    };
-    let joined = sources.join(", ");
-    let mut omission = String::new();
-    for kept in (0..=lines.len()).rev() {
-        let dropped = lines.len() - kept;
-        omission = if dropped > 0 {
-            format!("  (+{dropped} agents omitted)\n")
-        } else {
-            String::new()
-        };
-        let mut body = String::new();
-        for line in &lines[..kept] {
-            body.push_str(line);
-            body.push('\n');
-        }
-        let text = format!("{header}{body}{omission}{sources_prefix}{joined}");
-        if text.chars().count() <= DESCRIPTION_LIMIT {
-            return text;
-        }
-    }
-    // No candidate fits with the whole source list, so the complete
-    // names that fit stay, in reply order, and the suffix counts the
-    // rest.
-    let prefix = format!("{header}{omission}{sources_prefix}");
-    if let Some(text) = trimmed_sources(&prefix, &sources) {
-        return text;
-    }
-    // Even zero names with the suffix exceed the budget, so the sources
-    // segment goes entirely.
-    format!("{header}{omission}")
-}
-
-/// The source footer with the complete names that fit, in reply order,
-/// and the exact count of the omitted ones. `None` when even zero names
-/// with the suffix exceed the budget.
-fn trimmed_sources(prefix: &str, sources: &[&str]) -> Option<String> {
-    let mut kept: Vec<&str> = Vec::new();
-    for &source in sources {
-        kept.push(source);
-        let omitted = sources.len() - kept.len();
-        if source_footer(prefix, &kept, omitted).chars().count() > DESCRIPTION_LIMIT {
-            kept.pop();
-        }
-    }
-    let omitted = sources.len() - kept.len();
-    let text = source_footer(prefix, &kept, omitted);
-    (text.chars().count() <= DESCRIPTION_LIMIT).then_some(text)
-}
-
-fn source_footer(prefix: &str, kept: &[&str], omitted: usize) -> String {
-    let names = kept.join(", ");
-    if omitted == 0 {
-        format!("{prefix}{names}")
-    } else {
-        format!("{prefix}{names} (+{omitted} sources omitted)")
-    }
-}
-
-fn tool_entry(tool: &Tool) -> Value {
-    let properties = tool
-        .fields
-        .iter()
-        .map(|field| (field.to_string(), json!({"type": "string"})))
-        .collect::<Map<String, Value>>();
-    let mut entry = json!({
-        "name": tool.name,
-        "title": tool.title,
-        "description": tool.description,
-        "inputSchema": {
-            "type": "object",
-            "properties": Value::Object(properties),
-            "required": tool.required,
-            "additionalProperties": false,
-        },
-    });
-    if tool.read_only {
-        entry["annotations"] = json!({"readOnlyHint": true});
-    }
-    entry
-}
-
-/// The protocol identity one bridge serves: its server name and the
-/// instructions line both revisions present to clients.
-pub(crate) struct Identity {
-    pub(crate) name: &'static str,
-    pub(crate) instructions: &'static str,
-}
-
-impl Identity {
-    /// The serverInfo value of this identity.
-    pub(crate) fn server_info(&self) -> Value {
-        json!({"name": self.name, "version": crate::ipc::BUILD})
-    }
-}
-
-/// The identity of the session bridge.
-const IDENTITY: Identity = Identity {
-    name: "acporter",
-    instructions: INSTRUCTIONS,
-};
-
-/// The modern `server/discover` result for one identity: the public
-/// cache scope, since the result does not depend on any client state.
-pub(crate) fn discover_result(identity: &Identity) -> Value {
-    let mut meta = Map::new();
-    meta.insert(SERVER_INFO_META.to_string(), identity.server_info());
-    json!({
-        "resultType": "complete",
-        "supportedVersions": [MODERN],
-        "capabilities": {"tools": {}},
-        "_meta": Value::Object(meta),
-        "instructions": identity.instructions,
-        "ttlMs": 3_600_000i64,
-        "cacheScope": "public",
-    })
-}
-
-/// One JSON-RPC error reply.
-#[derive(Debug)]
-pub(crate) struct McpError {
-    pub(crate) code: i64,
-    pub(crate) message: String,
-    pub(crate) data: Option<Value>,
-}
-
-impl McpError {
-    pub(crate) fn invalid_params(message: impl Into<String>) -> McpError {
-        McpError {
-            code: -32602,
-            message: message.into(),
-            data: None,
-        }
-    }
-
-    pub(crate) fn method_not_found(message: impl Into<String>) -> McpError {
-        McpError {
-            code: -32601,
-            message: message.into(),
-            data: None,
-        }
-    }
-
-    pub(crate) fn reply(&self, id: &Value) -> Value {
-        let mut error = json!({"code": self.code, "message": self.message});
-        if let Some(data) = &self.data {
-            error["data"] = data.clone();
-        }
-        json!({"jsonrpc": "2.0", "id": id, "error": error})
-    }
-}
-
-/// One inbound line after the JSON-RPC envelope check.
-pub(crate) enum Parsed {
-    /// Not a valid JSON-RPC message: `-32600` with this id.
-    Invalid {
-        id: Value,
-    },
-    Request {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-    Notification {
-        method: String,
-        params: Value,
-    },
-    Response {
-        id: Value,
-        message: Value,
-    },
-}
-
-/// Whether a JSON-RPC id is a string or an integral signed/unsigned number.
-fn is_valid_id(value: &Value) -> bool {
-    match value {
-        Value::String(_) => true,
-        Value::Number(number) => number.is_i64() || number.is_u64(),
-        _ => false,
-    }
-}
-
-/// Pure envelope classification: era and state are decided later.
-pub(crate) fn classify(message: &Value) -> Parsed {
-    let Some(object) = message.as_object() else {
-        return Parsed::Invalid { id: Value::Null };
-    };
-    let id = match object.get("id") {
-        Some(id) if is_valid_id(id) => id.clone(),
-        _ => Value::Null,
-    };
-    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Parsed::Invalid { id };
-    }
-    if object
-        .get("params")
-        .is_some_and(|params| !params.is_object())
-    {
-        return Parsed::Invalid { id };
-    }
-    let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
-    let method = object.get("method").and_then(Value::as_str);
-    let id_key = object.contains_key("id");
-    let has_valid_id = object.get("id").is_some_and(is_valid_id);
-    match (method, has_valid_id) {
-        (Some(method), true) => Parsed::Request {
-            id: object["id"].clone(),
-            method: method.to_owned(),
-            params,
-        },
-        (Some(method), false) if !id_key => Parsed::Notification {
-            method: method.to_owned(),
-            params,
-        },
-        (_, true)
-            if method.is_none()
-                && object.contains_key("result") != object.contains_key("error") =>
-        {
-            Parsed::Response {
-                id,
-                message: message.clone(),
-            }
-        }
-        _ => Parsed::Invalid { id },
-    }
-}
-
-/// Modern requests must name the supported version and present client
-/// capabilities before any method dispatch.
-pub(crate) fn modern_guard(params: &Value) -> Result<(), McpError> {
-    let meta = &params["_meta"];
-    if !meta.get(CLIENT_CAPABILITIES).is_some_and(Value::is_object) {
-        return Err(McpError::invalid_params(
-            "_meta.io.modelcontextprotocol/clientCapabilities is required",
-        ));
-    }
-    let requested = meta.get(MODERN_META).cloned().unwrap_or(Value::Null);
-    if requested.as_str() != Some(MODERN) {
-        return Err(McpError {
-            code: -32022,
-            message: "Unsupported protocol version".to_owned(),
-            data: Some(json!({"supported": [MODERN], "requested": requested})),
-        });
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum LegacyState {
-    #[default]
-    Fresh,
-    Initializing,
-    Ready,
-}
-
-#[derive(Default)]
-pub(crate) struct Legacy {
-    pub(crate) state: LegacyState,
-    pub(crate) elicitation: bool,
-}
-
-/// The legacy `initialize` decision, pure so the error table is
-/// testable. `capabilities` carries the client capabilities the caller
-/// serves elicitation with; the envelope carries `identity`.
-pub(crate) fn legacy_initialize(
-    legacy: &mut Legacy,
-    identity: &Identity,
-    capabilities: &Value,
-    params: &Value,
-) -> Result<Value, McpError> {
-    let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) else {
-        return Err(McpError::invalid_params("protocolVersion must be a string"));
-    };
-    if legacy.state != LegacyState::Fresh {
-        return Err(McpError {
-            code: -32600,
-            message: "Invalid Request: already initialized".to_owned(),
-            data: None,
-        });
-    }
-    legacy.state = LegacyState::Initializing;
-    legacy.elicitation = capabilities
-        .get("elicitation")
-        .is_some_and(form_elicitation);
-    let negotiated = SUPPORTED_LEGACY
-        .iter()
-        .copied()
-        .find(|&version| version == requested)
-        .unwrap_or(PROTOCOL);
-    Ok(json!({
-        "protocolVersion": negotiated,
-        "capabilities": {"tools": {}},
-        "serverInfo": identity.server_info(),
-        "instructions": identity.instructions,
-    }))
-}
-
-/// One tool call waiting for its terminal frame, with the JSON-RPC id
-/// that cancels it. The key is a bridge-lifetime serial, not the daemon
-/// operation id, so a reconnect cannot route a cancellation into a new
-/// operation that reused the id.
-struct LiveOp {
-    op: Arc<Op>,
-    gate: Arc<Gate>,
-    mcp_id: Option<Value>,
-}
-
-/// Publish cancellation under the live registry lock, then serialize
-/// the cancel frame with any decision already in progress.
-#[derive(Default)]
-struct Gate {
-    cancelled: AtomicBool,
-    writer: Mutex<()>,
-}
-
-impl Gate {
-    fn decide(&self, op: &Op, action: &str, decision: &Decision) -> Result<(), Failure> {
-        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.cancelled.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        op.decide(action, decision)
-    }
-}
-
-/// A permission deferred as `input_required`, retryable through its
-/// request state. The op stays inside the record so the retry drives the
-/// same turn instead of starting a second one.
-struct Pending {
-    op: Arc<Op>,
-    client: Arc<Client>,
-    action: String,
-    fingerprint: String,
-    expires: Instant,
-    choices: Vec<(String, String)>,
-    fallback: Decision,
-}
-
-/// Bounded set of retired string keys: used request states and
-/// cancelled request ids. The oldest entry is evicted so a hostile host
-/// cannot grow it without end.
-#[derive(Default)]
-struct Tombstones {
-    set: HashSet<Arc<str>>,
-    order: VecDeque<Arc<str>>,
-}
-
-impl Tombstones {
-    fn insert(&mut self, state: Arc<str>) {
-        if self.set.contains(&*state) {
-            return;
-        }
-        if self.set.len() >= TOMBSTONE_CAP
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&*oldest);
-        }
-        self.set.insert(Arc::clone(&state));
-        self.order.push_back(state);
-    }
-
-    fn contains(&self, state: &str) -> bool {
-        self.set.contains(state)
-    }
-
-    fn remove(&mut self, state: &str) -> bool {
-        if !self.set.remove(state) {
-            return false;
-        }
-        if let Some(index) = self.order.iter().position(|entry| &**entry == state) {
-            self.order.remove(index);
-        }
-        true
-    }
-}
-
-/// One spawned handle the bridge still tracks until the host names it or
-/// the retention ends.
-struct ProvisionalEntry {
-    workspace: PathBuf,
-    /// When the published reply reached stdout; `None` while the claim
-    /// or announcement is still in progress.
-    published: Option<Instant>,
-}
-
-impl ProvisionalEntry {
-    fn expires(&self) -> Option<Instant> {
-        self.published.map(|at| at + PROVISIONAL_TTL)
-    }
-}
-
-/// Spawned handles the host has not named yet. An in-progress claim stays
-/// until its announcement succeeds or disconnect cleanup drains it; those
-/// records are bounded by the `MAX_INFLIGHT` workers. Published records
-/// are capped and expire without closing their sessions.
-#[derive(Default)]
-struct Provisional {
-    entries: HashMap<String, ProvisionalEntry>,
-    /// Published handles in publication order, for oldest-first eviction.
-    order: VecDeque<String>,
-}
-
-impl Provisional {
-    fn register(&mut self, handle: String, workspace: PathBuf) {
-        let replaced = self.entries.insert(
-            handle.clone(),
-            ProvisionalEntry {
-                workspace,
-                published: None,
-            },
-        );
-        if replaced.is_some()
-            && let Some(index) = self.order.iter().position(|entry| entry == &handle)
-        {
-            self.order.remove(index);
-        }
-    }
-
-    fn remove(&mut self, handle: &str) -> Option<ProvisionalEntry> {
-        let entry = self.entries.remove(handle)?;
-        if entry.published.is_some()
-            && let Some(index) = self.order.iter().position(|entry| entry == handle)
-        {
-            self.order.remove(index);
-        }
-        Some(entry)
-    }
-
-    /// Marks a claimed handle published at `now` and drops the oldest
-    /// published record past the cap. Dropping a record never closes its
-    /// session; the daemon idle cleanup remains the fallback.
-    fn publish(&mut self, handle: &str, now: Instant) -> bool {
-        let Some(entry) = self.entries.get_mut(handle) else {
-            return false;
-        };
-        if entry.published.is_some() {
-            return false;
-        }
-        entry.published = Some(now);
-        self.order.push_back(handle.to_owned());
-        while self.order.len() > PROVISIONAL_CAP {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            let _ = self.entries.remove(&oldest);
-        }
-        true
-    }
-
-    /// Drops published records whose retention ended at `now` and returns
-    /// the earliest remaining deadline for the sweeper.
-    fn sweep(&mut self, now: Instant) -> Option<Instant> {
-        let expired: Vec<String> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.expires().is_some_and(|at| now >= at))
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        for handle in expired {
-            let _ = self.remove(&handle);
-        }
-        self.entries
-            .values()
-            .filter_map(ProvisionalEntry::expires)
-            .min()
-    }
-
-    /// Takes every record shutdown should close: in-progress claims and
-    /// unexpired published handles. Expired published records are dropped
-    /// without closing them.
-    fn drain(&mut self, now: Instant) -> Vec<(String, PathBuf)> {
-        let _ = self.sweep(now);
-        self.order.clear();
-        self.entries
-            .drain()
-            .map(|(handle, entry)| (handle, entry.workspace))
-            .collect()
-    }
-}
-
-#[derive(Default)]
-struct Continuations {
-    pending: HashMap<String, Pending>,
-    consumed: Tombstones,
-    expired: Tombstones,
-    stopped: bool,
-}
 
 /// Outcome of presenting a request state to the continuation table.
 enum Retry {
@@ -826,12 +189,109 @@ fn sweep_expired(continuations: &mut Continuations, now: Instant) {
     }
 }
 
-/// Per-request context of one tool call.
-struct CallContext {
-    modern: bool,
-    elicitation: bool,
-    progress_token: Option<Value>,
-    answers: Option<Value>,
+/// The protocol identity one bridge serves: its server name and the
+/// instructions line both revisions present to clients.
+pub(crate) struct Identity {
+    pub(crate) name: &'static str,
+    pub(crate) instructions: &'static str,
+}
+
+impl Identity {
+    /// The serverInfo value of this identity.
+    pub(crate) fn server_info(&self) -> Value {
+        json!({"name": self.name, "version": crate::ipc::BUILD})
+    }
+}
+
+/// The identity of the session bridge.
+const IDENTITY: Identity = Identity {
+    name: "acporter",
+    instructions: INSTRUCTIONS,
+};
+
+/// The modern `server/discover` result for one identity: the public
+/// cache scope, since the result does not depend on any client state.
+pub(crate) fn discover_result(identity: &Identity) -> Value {
+    let mut meta = Map::new();
+    meta.insert(SERVER_INFO_META.to_string(), identity.server_info());
+    json!({
+        "resultType": "complete",
+        "supportedVersions": [MODERN],
+        "capabilities": {"tools": {}},
+        "_meta": Value::Object(meta),
+        "instructions": identity.instructions,
+        "ttlMs": 3_600_000i64,
+        "cacheScope": "public",
+    })
+}
+
+/// Whether a JSON-RPC id is a string or an integral signed/unsigned number.
+fn is_valid_id(value: &Value) -> bool {
+    match value {
+        Value::String(_) => true,
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LegacyState {
+    #[default]
+    Fresh,
+    Initializing,
+    Ready,
+}
+
+#[derive(Default)]
+pub(crate) struct Legacy {
+    pub(crate) state: LegacyState,
+    pub(crate) elicitation: bool,
+}
+
+/// The legacy `initialize` decision, pure so the error table is
+/// testable. `capabilities` carries the client capabilities the caller
+/// serves elicitation with; the envelope carries `identity`.
+pub(crate) fn legacy_initialize(
+    legacy: &mut Legacy,
+    identity: &Identity,
+    capabilities: &Value,
+    params: &Value,
+) -> Result<Value, McpError> {
+    let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) else {
+        return Err(McpError::invalid_params("protocolVersion must be a string"));
+    };
+    if legacy.state != LegacyState::Fresh {
+        return Err(McpError {
+            code: -32600,
+            message: "Invalid Request: already initialized".to_owned(),
+            data: None,
+        });
+    }
+    legacy.state = LegacyState::Initializing;
+    legacy.elicitation = capabilities
+        .get("elicitation")
+        .is_some_and(form_elicitation);
+    let negotiated = SUPPORTED_LEGACY
+        .iter()
+        .copied()
+        .find(|&version| version == requested)
+        .unwrap_or(PROTOCOL);
+    Ok(json!({
+        "protocolVersion": negotiated,
+        "capabilities": {"tools": {}},
+        "serverInfo": identity.server_info(),
+        "instructions": identity.instructions,
+    }))
+}
+
+/// One tool call waiting for its terminal frame, with the JSON-RPC id
+/// that cancels it. The key is a bridge-lifetime serial, not the daemon
+/// operation id, so a reconnect cannot route a cancellation into a new
+/// operation that reused the id.
+struct LiveOp {
+    op: Arc<Op>,
+    gate: Arc<Gate>,
+    mcp_id: Option<Value>,
 }
 
 /// The workspace as a path and its wire form.
@@ -858,16 +318,6 @@ impl Drop for ConnectGuard<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .connecting = false;
         self.cv.notify_all();
-    }
-}
-
-/// Releases one reserved inflight slot when its worker ends, unwinds,
-/// or fails to start.
-struct InflightGuard(Arc<Server>);
-
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -961,105 +411,6 @@ pub fn run(args: &[OsString]) -> Result<(), (i32, String)> {
     serve(&server)
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum Inbound {
-    Eof,
-    Rejected,
-    Text(String),
-}
-
-/// One bounded read step over the stdin buffer.
-enum Step {
-    /// A complete line was appended; consume this many bytes.
-    Done(usize),
-    /// The line ran past the budget; consume and skip the rest.
-    Reject(usize),
-    /// A partial line was appended; consume and continue.
-    Keep(usize),
-}
-
-/// Reads one newline-terminated line within `MAX_LINE`: chunks arrive
-/// through `fill_buf`, an oversized line is dropped whole and the
-/// reader is left positioned after its newline.
-pub(crate) fn read_line(reader: &mut impl BufRead) -> Inbound {
-    let mut bytes = Vec::new();
-    loop {
-        let step = {
-            let chunk = match reader.fill_buf() {
-                Ok([]) => break,
-                Ok(chunk) => chunk,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Inbound::Eof,
-            };
-            match chunk.iter().position(|byte| *byte == b'\n') {
-                Some(newline) => {
-                    bytes.extend_from_slice(&chunk[..newline]);
-                    Step::Done(newline + 1)
-                }
-                None if bytes.len() + chunk.len() > MAX_LINE => Step::Reject(chunk.len()),
-                None => {
-                    bytes.extend_from_slice(chunk);
-                    Step::Keep(chunk.len())
-                }
-            }
-        };
-        match step {
-            Step::Done(consumed) => {
-                reader.consume(consumed);
-                return decode_line(bytes);
-            }
-            Step::Reject(consumed) => {
-                reader.consume(consumed);
-                skip_line(reader);
-                return Inbound::Rejected;
-            }
-            Step::Keep(consumed) => reader.consume(consumed),
-        }
-    }
-    if bytes.is_empty() {
-        return Inbound::Eof;
-    }
-    decode_line(bytes)
-}
-
-/// Discards bytes through the next newline, so a rejected line cannot
-/// resurface as follow-up messages.
-fn skip_line(reader: &mut impl BufRead) {
-    loop {
-        let (consumed, complete) = {
-            let chunk = match reader.fill_buf() {
-                Ok([]) => return,
-                Ok(chunk) => chunk,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return,
-            };
-            match chunk.iter().position(|byte| *byte == b'\n') {
-                Some(newline) => (newline + 1, true),
-                None => (chunk.len(), false),
-            }
-        };
-        reader.consume(consumed);
-        if complete {
-            return;
-        }
-    }
-}
-
-pub(crate) fn decode_line(bytes: Vec<u8>) -> Inbound {
-    if bytes.len() > MAX_LINE {
-        return Inbound::Rejected;
-    }
-    match String::from_utf8(bytes) {
-        Ok(mut text) => {
-            while text.ends_with('\n') || text.ends_with('\r') {
-                text.pop();
-            }
-            Inbound::Text(text)
-        }
-        Err(_) => Inbound::Rejected,
-    }
-}
-
 /// Reads stdin until EOF; every tool call runs on its own thread. The
 /// process ends through `fail_disconnect`, never by returning.
 fn serve(server: &Arc<Server>) -> ! {
@@ -1080,47 +431,6 @@ fn serve(server: &Arc<Server>) -> ! {
             }
             Inbound::Text(text) => handle_text(server, &text),
         }
-    }
-}
-
-fn handle_text(server: &Arc<Server>, text: &str) {
-    let Ok(message) = serde_json::from_str::<Value>(text) else {
-        let error = McpError {
-            code: -32700,
-            message: "Parse error".to_owned(),
-            data: None,
-        };
-        reply(server, &error.reply(&Value::Null));
-        return;
-    };
-    if let Some(id) = message.get("id")
-        && matches!(id, Value::String(_) | Value::Number(_))
-        && oversized(id)
-    {
-        let response = message.get("method").and_then(Value::as_str).is_none()
-            && (message.get("result").is_some() || message.get("error").is_some());
-        if !response {
-            let error = McpError {
-                code: -32600,
-                message: "Invalid Request: the id exceeds the size limit".to_owned(),
-                data: None,
-            };
-            reply(server, &error.reply(&Value::Null));
-        }
-        return;
-    }
-    match classify(&message) {
-        Parsed::Invalid { id } => {
-            let error = McpError {
-                code: -32600,
-                message: "Invalid Request".to_owned(),
-                data: None,
-            };
-            reply(server, &error.reply(&id));
-        }
-        Parsed::Request { id, method, params } => route_request(server, id, &method, &params, text),
-        Parsed::Notification { method, params } => handle_notification(server, &method, &params),
-        Parsed::Response { id, message } => route_response(server, &id, message),
     }
 }
 
@@ -1162,23 +472,6 @@ pub(crate) fn is_modern(params: &Value) -> bool {
         .get("_meta")
         .and_then(Value::as_object)
         .is_some_and(|meta| meta.contains_key(MODERN_META))
-}
-
-fn route_request(server: &Arc<Server>, id: Value, method: &str, params: &Value, text: &str) {
-    let modern = is_modern(params);
-    let outcome = if modern {
-        modern_request(server, &id, method, params, text)
-    } else {
-        legacy_request(server, &id, method, params, text)
-    };
-    match outcome {
-        Outcome::Result(result) => reply(
-            server,
-            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        ),
-        Outcome::Error(error) => reply(server, &error.reply(&id)),
-        Outcome::Deferred => {}
-    }
 }
 
 fn modern_request(
@@ -1332,23 +625,6 @@ fn handle_notification(server: &Arc<Server>, method: &str, params: &Value) {
     }
 }
 
-fn route_response(server: &Arc<Server>, id: &Value, message: Value) {
-    let Some(elicitation_id) = id.as_str() else {
-        return;
-    };
-    if oversized(id) {
-        return;
-    }
-    let sender = server
-        .elicitations
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(elicitation_id);
-    if let Some(sender) = sender {
-        let _ = sender.send(message);
-    }
-}
-
 /// Charges one inflight slot without refusing at the admission bound: a
 /// cancellation that already targeted a live worker is admitted past
 /// `MAX_INFLIGHT` so no cancel is dropped, and each live worker adds at
@@ -1356,42 +632,6 @@ fn route_response(server: &Arc<Server>, id: &Value, message: Value) {
 fn charge_inflight(server: &Arc<Server>) -> InflightGuard {
     server.inflight.fetch_add(1, Ordering::AcqRel);
     InflightGuard(Arc::clone(server))
-}
-
-/// Reserves one inflight slot or refuses with the capacity error.
-fn reserve_inflight(server: &Arc<Server>) -> Result<InflightGuard, McpError> {
-    if server.inflight.load(Ordering::Acquire) >= MAX_INFLIGHT {
-        return Err(McpError {
-            code: 100,
-            message: "too many in-flight requests".to_owned(),
-            data: None,
-        });
-    }
-    Ok(charge_inflight(server))
-}
-
-/// Runs one bounded worker; the reservation releases the slot when the
-/// worker ends, unwinds, or cannot start.
-fn spawn_bounded<F>(server: &Arc<Server>, work: F) -> Outcome
-where
-    F: FnOnce(Arc<Server>) + Send + 'static,
-{
-    let reservation = match reserve_inflight(server) {
-        Ok(reservation) => reservation,
-        Err(error) => return Outcome::Error(error),
-    };
-    let worker = Arc::clone(server);
-    match thread::Builder::new().spawn(move || {
-        let _reservation = reservation;
-        work(worker);
-    }) {
-        Ok(_) => Outcome::Deferred,
-        Err(error) => Outcome::Error(McpError {
-            code: -32603,
-            message: format!("cannot start a worker thread: {error}"),
-            data: None,
-        }),
-    }
 }
 
 /// Bounds concurrent tool calls and hands each one its own thread; the
@@ -1415,346 +655,6 @@ fn start_discovery(server: &Arc<Server>, id: Value, modern: bool) -> Outcome {
         };
         reply(&worker, &message);
     })
-}
-
-/// The `tools/list` envelope. The listing follows the agent catalog, so
-/// the modern shape caches privately; the static `server/discover`
-/// result keeps its public scope.
-pub(crate) fn tools_list_result(modern: bool, tools: &Value) -> Value {
-    if modern {
-        json!({
-            "resultType": "complete",
-            "tools": tools,
-            "ttlMs": 3_600_000i64,
-            "cacheScope": "private",
-        })
-    } else {
-        json!({"tools": tools})
-    }
-}
-
-/// One bounded catalog round trip for the spawn description, scoped to
-/// the launch fleet when one was given. The connection gets the
-/// discovery budget; the request write and the reply share one absolute
-/// cutoff, so the whole attempt ends there. On a scoped bridge a daemon
-/// fault answers this one discovery as a JSON-RPC error; a bare bridge
-/// keeps the static base description on every failure, faults included,
-/// like a daemon without catalog or fleet support. A scoped bridge
-/// never falls back to an unscoped request.
-fn discovered_tools(server: &Arc<Server>) -> Result<Value, McpError> {
-    let deadline = Instant::now() + DISCOVERY;
-    let listing = connected_until(server, deadline).ok().map(|client| {
-        let peer_messaging = client.peer_messaging();
-        let fleet_mesh = client.fleet_mesh();
-        let catalog = client.call_bounded(
-            Request::Agents {
-                fleet: server.fleet.clone(),
-            },
-            deadline,
-        );
-        (peer_messaging, fleet_mesh, catalog)
-    });
-    match listing {
-        Some((hello_peer_messaging, fleet_mesh, Ok(catalog))) => {
-            let wire_allows = match &server.fleet {
-                Some(_) => fleet_mesh && catalog.get("mesh") == Some(&Value::Bool(true)),
-                None => hello_peer_messaging || fleet_mesh,
-            };
-            let live_enabled = match catalog.get("peerMessaging") {
-                Some(value) => value == &Value::Bool(true),
-                None => !fleet_mesh && server.fleet.is_none() && hello_peer_messaging,
-            };
-            let scope = catalog.get("meshScope").and_then(Value::as_str);
-            let mut tools = tools_with_spawn(&spawn_description(Some(&catalog)), true);
-            if live_enabled && wire_allows {
-                let arr = tools.as_array_mut().expect("the tool list is an array");
-                arr.push(mesh_peers_tool_entry(scope));
-                arr.push(mesh_send_tool_entry_for(scope));
-            }
-            Ok(tools)
-        }
-        Some((_, _, Err(CallError::Fault { code, message }))) if server.fleet.is_some() => {
-            Err(McpError {
-                code: -32603,
-                message: format!("{code}: {message}"),
-                data: Some(json!({"code": code})),
-            })
-        }
-        _ => Ok(tools_with_spawn(&spawn_description(None), false)),
-    }
-}
-
-fn mesh_scope_phrase(scope: Option<&str>) -> &'static str {
-    if scope == Some("subtree") {
-        "the current workspace and its subdirectories"
-    } else {
-        "the current workspace"
-    }
-}
-
-fn mesh_peers_tool_entry(scope: Option<&str>) -> Value {
-    let mut entry = tool_entry(&MESH_PEERS_TOOL);
-    entry["description"] = Value::String(format!(
-        "List live OMP sessions in {} from the local OMP agent mesh. Peers are external sessions not owned by acporter; acporter cannot spawn, close, interrupt, or approve them.",
-        mesh_scope_phrase(scope)
-    ));
-    entry
-}
-
-fn mesh_send_tool_entry_for(scope: Option<&str>) -> Value {
-    let mut entry = mesh_send_tool_entry();
-    entry["description"] = Value::String(format!(
-        "Send one message to the main agent of an external live OMP session in {} and wait for a delivery receipt and optional correlated reply. Peers are external sessions not owned by acporter. Each message is sent at most once and never retried automatically. Delivery is unconfirmed: the peer may have received this message; repeating it could duplicate work.",
-        mesh_scope_phrase(scope)
-    ));
-    entry
-}
-
-fn tool_call(server: &Arc<Server>, id: &Value, params: &Value) {
-    let modern = is_modern(params);
-    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-        return tool_error(server, id, &McpError::invalid_params("name is required"));
-    };
-    let arguments = match params.get("arguments") {
-        None => Map::new(),
-        Some(Value::Object(arguments)) => arguments.clone(),
-        Some(_) => {
-            return tool_error(
-                server,
-                id,
-                &McpError::invalid_params("arguments must be an object"),
-            );
-        }
-    };
-    let Some(tool) = find_tool(tool_name) else {
-        return tool_error(
-            server,
-            id,
-            &McpError::invalid_params(format!("Unknown tool: {tool_name}")),
-        );
-    };
-    if let Err(message) = validate_arguments(tool, &arguments) {
-        return tool_failure(server, id, modern, "invalid_arguments", &message);
-    }
-    if params
-        .get("requestState")
-        .is_some_and(|state| !state.is_string())
-    {
-        return tool_error(
-            server,
-            id,
-            &McpError::invalid_params("requestState must be a string"),
-        );
-    }
-    if matches!(
-        tool.name,
-        "acp_close" | "acp_status" | "acp_agents" | "mesh_peers" | "mesh_send"
-    ) && params.get("requestState").is_some()
-    {
-        return tool_error(
-            server,
-            id,
-            &McpError::invalid_params(format!("requestState is not valid for {}", tool.name)),
-        );
-    }
-    // The catalog call carries only the fleet scope, so it answers
-    // without a workspace; every other tool resolves the site first.
-    if tool.name == "acp_agents" {
-        return simple_call(
-            server,
-            id,
-            modern,
-            Request::Agents {
-                fleet: server.fleet.clone(),
-            },
-            Some(agents_result),
-        );
-    }
-    let site = match &server.workspace {
-        Ok(dir) => {
-            let Some(text) = dir.to_str() else {
-                return tool_failure(
-                    server,
-                    id,
-                    modern,
-                    "invalid_workspace",
-                    crate::cli::CWD_UTF8_ERROR,
-                );
-            };
-            Site {
-                text: text.to_owned(),
-                path: dir.clone(),
-            }
-        }
-        Err(message) => {
-            return tool_failure(server, id, modern, "invalid_workspace", message);
-        }
-    };
-    // A handle the host names now is the host's responsibility, even if
-    // this call fails: the bridge never closes it behind the host's back.
-    if let Some(handle) = arguments.get("handle").and_then(Value::as_str) {
-        let _ = server
-            .provisional
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(handle);
-    }
-    let context = CallContext {
-        modern,
-        elicitation: elicitation_capable(server, params, modern),
-        progress_token: params
-            .get("_meta")
-            .and_then(|meta| meta.get("progressToken"))
-            .filter(|token| token.is_string() || token.is_number())
-            .cloned(),
-        answers: params.get("inputResponses").cloned(),
-    };
-    let state = params.get("requestState").and_then(Value::as_str);
-    match (tool.name, state) {
-        ("acp_spawn" | "acp_send", Some(state)) => {
-            retry_call(server, id, tool, &arguments, state, context, &site)
-        }
-        ("acp_spawn", None) => turn_call(
-            server,
-            id,
-            tool,
-            &arguments,
-            context,
-            &site,
-            Request::Spawn {
-                cwd: site.text.clone(),
-                source: arguments
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                role: arguments
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                agent: arguments
-                    .get("agent")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                fleet: server.fleet.clone(),
-                prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
-            },
-        ),
-        ("acp_send", None) => turn_call(
-            server,
-            id,
-            tool,
-            &arguments,
-            context,
-            &site,
-            Request::Send {
-                cwd: site.text.clone(),
-                handle: arguments["handle"].as_str().expect("validated").to_owned(),
-                prompt: arguments["prompt"].as_str().expect("validated").to_owned(),
-            },
-        ),
-        ("acp_close", None) => simple_call(
-            server,
-            id,
-            modern,
-            Request::Close {
-                cwd: site.text.clone(),
-                handle: arguments["handle"].as_str().expect("validated").to_owned(),
-            },
-            None,
-        ),
-        ("acp_status", None) => simple_call(
-            server,
-            id,
-            modern,
-            Request::Status {
-                cwd: site.text.clone(),
-                handle: arguments
-                    .get("handle")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            },
-            None,
-        ),
-        ("mesh_peers", None) => simple_call(
-            server,
-            id,
-            modern,
-            Request::Peers {
-                cwd: Some(site.text.clone()),
-                fleet: server.fleet.clone(),
-            },
-            None,
-        ),
-        ("mesh_send", None) => mesh_send_call(server, id, modern, &site, &arguments),
-        _ => unreachable!("validated tool and request state"),
-    }
-}
-
-/// Schema validation of one call's arguments; failures are tool
-/// execution errors, not protocol errors.
-fn validate_arguments(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), String> {
-    if tool.name == "mesh_send" {
-        for key in arguments.keys() {
-            if !tool.fields.contains(&key.as_str()) {
-                return Err(format!("mesh_send: unknown argument `{key}`"));
-            }
-        }
-        for required in ["peer", "prompt"] {
-            match arguments.get(required).and_then(Value::as_str) {
-                Some(text) if !text.is_empty() => {}
-                _ => {
-                    return Err(format!(
-                        "mesh_send: `{required}` must be a non-empty string"
-                    ));
-                }
-            }
-        }
-        if let Some(wait) = arguments.get("waitSeconds")
-            && !wait.is_null()
-        {
-            let valid = wait
-                .as_u64()
-                .is_some_and(|secs| secs <= crate::daemon::omp_mesh::MAX_WAIT_SECS);
-            if !valid {
-                return Err(
-                    "mesh_send: `waitSeconds` must be an integer between 0 and 1800".to_owned(),
-                );
-            }
-        }
-        return Ok(());
-    }
-    for field in tool.fields {
-        match arguments.get(*field) {
-            None => {
-                if tool.required.contains(field) {
-                    return Err(format!("{}: `{field}` is required", tool.name));
-                }
-            }
-            Some(value) => {
-                if value.as_str().is_none_or(str::is_empty) {
-                    return Err(format!(
-                        "{}: `{field}` must be a non-empty string",
-                        tool.name
-                    ));
-                }
-            }
-        }
-    }
-    for key in arguments.keys() {
-        if !tool.fields.contains(&key.as_str()) {
-            return Err(format!("{}: unknown argument `{key}`", tool.name));
-        }
-    }
-    if tool.name == "acp_spawn" {
-        let agent = arguments.contains_key("agent");
-        if !arguments.contains_key("source") && !agent {
-            return Err("acp_spawn: `source` or `agent` is required".to_owned());
-        }
-        if agent && arguments.contains_key("role") {
-            return Err("acp_spawn: `role` and `agent` exclude each other".to_owned());
-        }
-    }
-    Ok(())
 }
 
 /// Whether a client `elicitation` capability declares form mode: an
@@ -1807,320 +707,6 @@ fn tool_success(server: &Arc<Server>, id: &Value, modern: bool, ok: &Value) {
     );
 }
 
-pub(crate) fn envelope(
-    identity: &Identity,
-    modern: bool,
-    structured: &Value,
-    error: bool,
-) -> Value {
-    let text = serde_json::to_string(structured).expect("tool values are valid JSON");
-    let mut result = json!({
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": structured,
-        "isError": error,
-    });
-    if modern {
-        let mut meta = Map::new();
-        meta.insert(SERVER_INFO_META.to_string(), identity.server_info());
-        result["resultType"] = json!("complete");
-        result["_meta"] = Value::Object(meta);
-    }
-    result
-}
-
-fn mesh_send_call(
-    server: &Arc<Server>,
-    id: &Value,
-    modern: bool,
-    site: &Site,
-    arguments: &Map<String, Value>,
-) {
-    let peer = arguments["peer"].as_str().expect("validated").to_owned();
-    let prompt = arguments["prompt"].as_str().expect("validated").to_owned();
-    let wait_seconds = arguments.get("waitSeconds").and_then(Value::as_u64);
-    let client = match connected(server) {
-        Ok(client) => client,
-        Err(message) => {
-            return tool_failure(server, id, modern, "daemon_unavailable", &message);
-        }
-    };
-    let op = match client.peer_send_for_fleet(
-        Some(&site.text),
-        server.fleet.as_deref(),
-        &peer,
-        &prompt,
-        wait_seconds,
-    ) {
-        Ok(op) => Arc::new(op),
-        Err(failure) => {
-            return tool_failure(
-                server,
-                id,
-                modern,
-                &daemon_code(&failure),
-                &daemon_message(&failure),
-            );
-        }
-    };
-    let (key, gate) = register_live(server, &op, id);
-    let wait = wait_seconds.unwrap_or(crate::daemon::omp_mesh::DEFAULT_WAIT_SECS);
-    let end = Instant::now() + Duration::from_secs(wait.saturating_add(60));
-    let outcome = loop {
-        let now = Instant::now();
-        if now >= end {
-            break Drive::Fault {
-                code: "daemon_timeout".to_owned(),
-                message: TIMEOUT_MESSAGE.to_owned(),
-            };
-        }
-        match op.next(end - now) {
-            Ok(Some(Frame::Ok(value))) => break Drive::Ok(value),
-            Ok(Some(Frame::Error { code, message })) => break Drive::Fault { code, message },
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                break Drive::Fault {
-                    code: "daemon_timeout".to_owned(),
-                    message: TIMEOUT_MESSAGE.to_owned(),
-                };
-            }
-            Err(failure) => {
-                break Drive::Fault {
-                    code: daemon_code(&failure),
-                    message: daemon_message(&failure),
-                };
-            }
-        }
-    };
-    let cancelled = finish_live(server, key);
-    server
-        .cancelled
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&id.to_string());
-    if cancelled || gate.cancelled.load(Ordering::Acquire) {
-        return;
-    }
-    match outcome {
-        Drive::Ok(value) => {
-            let is_error = !matches!(
-                value.get("outcome").and_then(Value::as_str),
-                Some("replied" | "no_reply")
-            );
-            reply(
-                server,
-                &json!({"jsonrpc": "2.0", "id": id, "result": envelope(&server.identity, modern, &value, is_error)}),
-            );
-        }
-        Drive::Fault { code, message } => tool_failure(server, id, modern, &code, &message),
-        Drive::InputRequired(_) => unreachable!("mesh_send never emits input_required"),
-    }
-}
-
-fn simple_call(
-    server: &Arc<Server>,
-    id: &Value,
-    modern: bool,
-    request: Request,
-    shape: Option<fn(&Value) -> Option<Value>>,
-) {
-    let client = match connected(server) {
-        Ok(client) => client,
-        Err(message) => return tool_failure(server, id, modern, "daemon_unavailable", &message),
-    };
-    match client.call(request, client::CALL) {
-        Ok(ok) => {
-            let shaped = match shape {
-                // A shaper that rejects the daemon reply leaks none of
-                // it: the failure message is a fixed string.
-                Some(shape) => match shape(&ok) {
-                    Some(shaped) => shaped,
-                    None => {
-                        return tool_failure(
-                            server,
-                            id,
-                            modern,
-                            "invalid_catalog",
-                            INVALID_CATALOG_MESSAGE,
-                        );
-                    }
-                },
-                None => ok,
-            };
-            tool_success(server, id, modern, &shaped)
-        }
-        Err(CallError::Fault { code, message }) => {
-            tool_failure(server, id, modern, &code, &message)
-        }
-        Err(CallError::Timeout) => {
-            tool_failure(server, id, modern, "daemon_timeout", TIMEOUT_MESSAGE)
-        }
-        Err(CallError::Closed) => {
-            tool_failure(server, id, modern, "daemon_unavailable", CLOSED_MESSAGE)
-        }
-        Err(CallError::Io(error)) => {
-            tool_failure(server, id, modern, io_code(&error), &error.to_string())
-        }
-    }
-}
-
-fn agents_result(catalog: &Value) -> Option<Value> {
-    let agents = catalog.get("agents").and_then(Value::as_array)?;
-    let sources = catalog.get("sources").and_then(Value::as_array)?;
-    let agents = agents
-        .iter()
-        .map(|agent| {
-            json!({
-                "name": agent.get("name").and_then(Value::as_str),
-                "description": agent.get("description").and_then(Value::as_str),
-                "state": crate::cli::agent_state(agent),
-                "readOnly": agent.get("readOnly").and_then(Value::as_bool),
-                "bindings": agent
-                    .get("binds")
-                    .and_then(Value::as_array)
-                    .map(|binds| {
-                        binds
-                            .iter()
-                            .filter_map(|binding| {
-                                binding
-                                    .get("source")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-            })
-        })
-        .collect::<Vec<_>>();
-    let sources = sources.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-    // Only typed public scalars cross the projection; a reply of an
-    // unexpected shape crosses as nothing.
-    Some(json!({ "agents": agents, "sources": sources }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn turn_call(
-    server: &Arc<Server>,
-    id: &Value,
-    tool: &'static Tool,
-    arguments: &Map<String, Value>,
-    context: CallContext,
-    site: &Site,
-    request: Request,
-) {
-    let client = match connected(server) {
-        Ok(client) => client,
-        Err(message) => {
-            return tool_failure(server, id, context.modern, "daemon_unavailable", &message);
-        }
-    };
-    let op = match client.request_with_progress(request, context.progress_token.is_some()) {
-        Ok(op) => Arc::new(op),
-        Err(failure) => {
-            return tool_failure(
-                server,
-                id,
-                context.modern,
-                &daemon_code(&failure),
-                &daemon_message(&failure),
-            );
-        }
-    };
-    let (key, gate) = register_live(server, &op, id);
-    let outcome = drive(server, &op, &client, &context, tool.name, arguments, &gate);
-    conclude(server, id, key, tool, outcome, &context, site, client);
-}
-
-fn retry_call(
-    server: &Arc<Server>,
-    id: &Value,
-    tool: &'static Tool,
-    arguments: &Map<String, Value>,
-    state: &str,
-    context: CallContext,
-    site: &Site,
-) {
-    if !context.modern || !context.elicitation {
-        return tool_failure(
-            server,
-            id,
-            context.modern,
-            "elicitation_unsupported",
-            "requestState requires a modern client with form elicitation",
-        );
-    }
-    let fingerprint_value = fingerprint(tool.name, arguments);
-    let taken = {
-        let mut continuations = server
-            .continuations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        retry_outcome(
-            &mut continuations,
-            state,
-            &fingerprint_value,
-            Instant::now(),
-        )
-    };
-    let (op, client, action, choices, fallback) = match taken {
-        Retry::Take {
-            op,
-            client,
-            action,
-            choices,
-            fallback,
-        } => (op, client, action, choices, fallback),
-        Retry::Consumed => {
-            return tool_failure(
-                server,
-                id,
-                context.modern,
-                "consumed_decision",
-                "the request state was already used",
-            );
-        }
-        Retry::Expired => {
-            return tool_failure(
-                server,
-                id,
-                context.modern,
-                "expired_decision",
-                "the request state expired",
-            );
-        }
-        Retry::Unknown => {
-            return tool_failure(
-                server,
-                id,
-                context.modern,
-                "unknown_decision",
-                "unknown or foreign request state",
-            );
-        }
-        Retry::Mismatch => {
-            return tool_error(
-                server,
-                id,
-                &McpError::invalid_params("requestState does not belong to these arguments"),
-            );
-        }
-    };
-    // Registration precedes the decision, and the gate keeps the
-    // decision frame behind any cancellation the bridge records.
-    let decision = retry_decision(context.answers.as_ref(), &choices, &fallback);
-    let (key, gate) = register_live(server, &op, id);
-    let submitted = gate
-        .decide(&op, &action, &decision)
-        .map_err(|failure| (daemon_code(&failure), daemon_message(&failure)));
-    // A rejection means the daemon no longer holds the action; nothing
-    // re-grants it, so driving on can only end in the daemon's decline.
-    let outcome = match submitted {
-        Err((code, message)) => Drive::Fault { code, message },
-        Ok(()) => drive(server, &op, &client, &context, tool.name, arguments, &gate),
-    };
-    conclude(server, id, key, tool, outcome, &context, site, client);
-}
-
 /// The decision a retry submits. Anything other than a listed choice
 /// keeps the non-permissive fallback.
 fn retry_decision(
@@ -2131,49 +717,6 @@ fn retry_decision(
     match answers.and_then(|answers| answers.get("permission")) {
         Some(answer) => decision_from_answer(answer, choices, fallback),
         None => fallback.clone(),
-    }
-}
-
-fn register_live(server: &Arc<Server>, op: &Arc<Op>, id: &Value) -> (u64, Arc<Gate>) {
-    let key = server.next_live.fetch_add(1, Ordering::Relaxed) + 1;
-    let gate = Arc::new(Gate::default());
-    let cancelled = {
-        let mut live = server.live.lock().unwrap_or_else(PoisonError::into_inner);
-        let cancelled = server
-            .cancelled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id.to_string());
-        gate.cancelled.store(cancelled, Ordering::Release);
-        live.insert(
-            key,
-            LiveOp {
-                op: Arc::clone(op),
-                gate: Arc::clone(&gate),
-                mcp_id: Some(id.clone()),
-            },
-        );
-        cancelled
-    };
-    if cancelled {
-        // The cancellation arrived before registration; the reply is
-        // lost and the turn stops here.
-        stop_turn(server, op, &gate);
-    }
-    (key, gate)
-}
-
-/// Removes the live entry and reports whether the host cancelled the
-/// JSON-RPC request; a cancelled call loses its reply.
-fn finish_live(server: &Arc<Server>, key: u64) -> bool {
-    match server
-        .live
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&key)
-    {
-        Some(live) => live.gate.cancelled.load(Ordering::Acquire),
-        None => false,
     }
 }
 
@@ -2287,103 +830,6 @@ fn stop_turn(server: &Arc<Server>, op: &Arc<Op>, gate: &Gate) {
     drop(retire_continuations(server, op));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn conclude(
-    server: &Arc<Server>,
-    id: &Value,
-    key: u64,
-    tool: &'static Tool,
-    outcome: Drive,
-    context: &CallContext,
-    site: &Site,
-    client: Arc<Client>,
-) {
-    let cancelled = finish_live(server, key);
-    server
-        .cancelled
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&id.to_string());
-    if cancelled {
-        // The host cancelled this request; it gets no reply and no
-        // continuation record survives to grant anything later.
-        return;
-    }
-    match outcome {
-        Drive::Ok(value) => {
-            if tool.name == "acp_spawn" {
-                claim_spawn(server, id, client, &value, site, context.modern);
-            } else {
-                tool_success(server, id, context.modern, &value);
-            }
-        }
-        Drive::Fault { code, message } => tool_failure(server, id, context.modern, &code, &message),
-        Drive::InputRequired(result) => {
-            reply(
-                server,
-                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            );
-        }
-    }
-}
-
-/// Takes ownership of a spawned session for the host. Provisional
-/// ownership is registered before the claim, so a disconnect always
-/// sees the handle, and the claim uses the client that carried the
-/// turn. A claim that lands after disconnect cleanup closes what it
-/// revived and follows the shutdown: the host never sees a session the
-/// bridge cannot vouch for.
-fn claim_spawn(
-    server: &Arc<Server>,
-    id: &Value,
-    client: Arc<Client>,
-    value: &Value,
-    site: &Site,
-    modern: bool,
-) {
-    let Some(handle) = value
-        .get("handle")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
-        tool_success(server, id, modern, value);
-        return;
-    };
-    server
-        .provisional
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .register(handle.clone(), site.path.clone());
-    if let Err(error) = client.claim(&site.text, &handle) {
-        close_failed_claim(server, &site.text, &handle, &client);
-        tool_failure(server, id, modern, "claim_failed", &error.to_string());
-        return;
-    }
-    if server.disconnected.load(Ordering::Acquire) {
-        // Disconnect cleanup ran while the claim was in flight and may
-        // have missed this handle; close it here without waiting.
-        let _ = client.call(
-            Request::Close {
-                cwd: site.text.clone(),
-                handle,
-            },
-            client::CALL,
-        );
-        fail_disconnect(server, 1);
-    }
-    tool_success(server, id, modern, value);
-    // The handle reached the host only when `tool_success` returns; a
-    // failed stdout write already handed the record to disconnect cleanup.
-    let published = server
-        .provisional
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .publish(&handle, Instant::now());
-    if published {
-        notify_sweeper(server);
-    }
-}
-
 /// Closes a handle whose claim failed while its record stays
 /// registered. The record is removed only when the daemon confirms the
 /// close or reports `unknown_handle`; otherwise it is retained under
@@ -2466,268 +912,11 @@ enum PermissionStep {
     Fault { code: String, message: String },
 }
 
-fn drive(
-    server: &Arc<Server>,
-    op: &Arc<Op>,
-    client: &Arc<Client>,
-    context: &CallContext,
-    tool_name: &'static str,
-    arguments: &Map<String, Value>,
-    gate: &Gate,
-) -> Drive {
-    let end = Instant::now() + client::TURN;
-    let mut inbox: VecDeque<Frame> = VecDeque::new();
-    let mut progress = 0u64;
-    loop {
-        let frame = match inbox.pop_front() {
-            Some(frame) => frame,
-            None => {
-                let now = Instant::now();
-                if now >= end {
-                    return Drive::Fault {
-                        code: "daemon_timeout".to_owned(),
-                        message: TIMEOUT_MESSAGE.to_owned(),
-                    };
-                }
-                match op.next(end - now) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => continue,
-                    Err(failure) => {
-                        return Drive::Fault {
-                            code: daemon_code(&failure),
-                            message: daemon_message(&failure),
-                        };
-                    }
-                }
-            }
-        };
-        match frame {
-            Frame::Update(update) => {
-                progress += 1;
-                if !gate.cancelled.load(Ordering::Acquire) {
-                    emit_progress(server, context, progress, &update);
-                }
-            }
-            Frame::Permission {
-                action,
-                request,
-                expires_in,
-            } => {
-                let step = if !context.elicitation {
-                    match gate.decide(op, &action, &request.decline()) {
-                        Ok(()) => PermissionStep::Continue,
-                        Err(failure) => PermissionStep::Fault {
-                            code: daemon_code(&failure),
-                            message: daemon_message(&failure),
-                        },
-                    }
-                } else if context.modern {
-                    let _writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
-                    if gate.cancelled.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    input_required(
-                        server, op, client, gate, &action, tool_name, arguments, &request,
-                        expires_in,
-                    )
-                } else {
-                    legacy_elicitation(server, op, &action, &request, expires_in, &mut inbox, gate)
-                };
-                match step {
-                    PermissionStep::Continue => {}
-                    PermissionStep::InputRequired(result) => {
-                        return Drive::InputRequired(result);
-                    }
-                    PermissionStep::Terminal(frame) => return terminal(frame),
-                    PermissionStep::Fault { code, message } => {
-                        return Drive::Fault { code, message };
-                    }
-                }
-            }
-            // A decision acceptance is bookkeeping; a rejection means the
-            // daemon no longer holds the action and has declined or will
-            // decline at its deadline, so nothing is granted either way.
-            // A session frame only announces a spawn; its terminal reply
-            // carries the handle.
-            Frame::Started { .. }
-            | Frame::Accepted(_)
-            | Frame::Rejected { .. }
-            | Frame::Observation(_) => {}
-            Frame::Ok(value) => return Drive::Ok(value),
-            Frame::Error { code, message } => return Drive::Fault { code, message },
-        }
-    }
-}
-
 fn terminal(frame: Frame) -> Drive {
     match frame {
         Frame::Ok(value) => Drive::Ok(value),
         Frame::Error { code, message } => Drive::Fault { code, message },
         _ => unreachable!("only terminal frames are passed here"),
-    }
-}
-
-/// Defers one permission as `input_required`. Without capacity or a
-/// request state the permission is declined: a deferred decision is a
-/// tracked resource, never an implied grant.
-#[allow(clippy::too_many_arguments)]
-fn input_required(
-    server: &Arc<Server>,
-    op: &Arc<Op>,
-    client: &Arc<Client>,
-    gate: &Gate,
-    action: &str,
-    tool_name: &'static str,
-    arguments: &Map<String, Value>,
-    request: &Permission,
-    expires_in: Duration,
-) -> PermissionStep {
-    let fallback = request.decline();
-    let Some(state) = random_hex(32) else {
-        let _ = op.decide(action, &fallback);
-        return PermissionStep::Continue;
-    };
-    let choices: Vec<(String, String)> = labels(&request.options)
-        .into_iter()
-        .zip(request.options.iter().map(|option| option.id.clone()))
-        .collect();
-    {
-        let mut continuations = server
-            .continuations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if gate.cancelled.load(Ordering::Acquire) {
-            return PermissionStep::Continue;
-        }
-        sweep_expired(&mut continuations, Instant::now());
-        if continuations.pending.len() >= PENDING_CAP {
-            drop(continuations);
-            let _ = op.decide(action, &fallback);
-            return PermissionStep::Continue;
-        }
-        continuations.pending.insert(
-            state.clone(),
-            Pending {
-                op: Arc::clone(op),
-                client: Arc::clone(client),
-                action: action.to_owned(),
-                fingerprint: fingerprint(tool_name, arguments),
-                expires: Instant::now() + expires_in,
-                choices,
-                fallback: fallback.clone(),
-            },
-        );
-        server.continuations_cv.notify_one();
-    }
-    let mut params = Map::new();
-    params.insert(
-        "message".to_owned(),
-        json!(format!("{}: choose a permission option", request.title)),
-    );
-    params.insert(
-        "requestedSchema".to_owned(),
-        requested_schema(&labels(&request.options)),
-    );
-    PermissionStep::InputRequired(json!({
-        "resultType": "input_required",
-        "inputRequests": {
-            "permission": {"method": "elicitation/create", "params": Value::Object(params)},
-        },
-        "requestState": state,
-    }))
-}
-
-/// Asks on the legacy elicitation channel and waits for the answer,
-/// watching the operation for a terminal frame so a cancelled turn never
-/// blocks on a host that stopped reading.
-fn legacy_elicitation(
-    server: &Arc<Server>,
-    op: &Arc<Op>,
-    action: &str,
-    request: &Permission,
-    expires_in: Duration,
-    inbox: &mut VecDeque<Frame>,
-    gate: &Gate,
-) -> PermissionStep {
-    let schema_labels = labels(&request.options);
-    let choices: Vec<(String, String)> = schema_labels
-        .iter()
-        .cloned()
-        .zip(request.options.iter().map(|option| option.id.clone()))
-        .collect();
-    let fallback = request.decline();
-    let serial = server.next_elicitation.fetch_add(1, Ordering::Relaxed) + 1;
-    let elicitation_id = format!("acporter-{serial}");
-    let (sender, receiver) = mpsc::channel::<Value>();
-    server
-        .elicitations
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(elicitation_id.clone(), sender);
-    let message = json!({
-        "jsonrpc": "2.0",
-        "id": elicitation_id,
-        "method": "elicitation/create",
-        "params": {
-            "message": format!("{}: choose a permission option", request.title),
-            "requestedSchema": requested_schema(&schema_labels),
-        },
-    });
-    if !emit(server, &message) {
-        server
-            .elicitations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&elicitation_id);
-        fail_disconnect(server, 1);
-    }
-    enum Waited {
-        Decision(Decision),
-        Terminal(Frame),
-        Lost(Failure),
-    }
-    let end = Instant::now() + expires_in;
-    let waited = loop {
-        match receiver.recv_timeout(POLL) {
-            Ok(response) => {
-                break Waited::Decision(decision_from_response(&response, &choices, &fallback));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break Waited::Decision(fallback.clone()),
-        }
-        match op.next(Duration::ZERO) {
-            Ok(Some(frame @ (Frame::Ok(_) | Frame::Error { .. }))) => {
-                break Waited::Terminal(frame);
-            }
-            Ok(Some(frame)) => inbox.push_back(frame),
-            Ok(None) => {}
-            Err(failure) => break Waited::Lost(failure),
-        }
-        if Instant::now() >= end {
-            break Waited::Decision(fallback.clone());
-        }
-    };
-    server
-        .elicitations
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&elicitation_id);
-    match waited {
-        Waited::Decision(decision) => {
-            if let Err(failure) = gate.decide(op, action, &decision) {
-                PermissionStep::Fault {
-                    code: daemon_code(&failure),
-                    message: daemon_message(&failure),
-                }
-            } else {
-                PermissionStep::Continue
-            }
-        }
-        Waited::Terminal(frame) => PermissionStep::Terminal(frame),
-        Waited::Lost(failure) => PermissionStep::Fault {
-            code: daemon_code(&failure),
-            message: daemon_message(&failure),
-        },
     }
 }
 
@@ -2761,29 +950,6 @@ fn labels(options: &[PermissionOption]) -> Vec<String> {
             }
         })
         .collect()
-}
-
-/// Maps an elicitation answer to a decision. Anything that is not an
-/// explicit accept of a listed choice declines.
-fn decision_from_answer(
-    answer: &Value,
-    choices: &[(String, String)],
-    fallback: &Decision,
-) -> Decision {
-    match answer.get("action").and_then(Value::as_str) {
-        Some("accept") => match answer
-            .get("content")
-            .and_then(|content| content.get("choice"))
-            .and_then(Value::as_str)
-            .and_then(|choice| choices.iter().find(|(label, _)| label.as_str() == choice))
-        {
-            Some((_, option_id)) => Decision::Select(option_id.clone()),
-            None => fallback.clone(),
-        },
-        Some("decline") => fallback.clone(),
-        Some("cancel") => Decision::Cancel,
-        _ => fallback.clone(),
-    }
 }
 
 fn decision_from_response(
@@ -2929,11 +1095,6 @@ fn connected_until(server: &Server, deadline: Instant) -> Result<Arc<Client>, St
     Ok(client)
 }
 
-struct Output {
-    line: String,
-    sent: mpsc::Sender<bool>,
-}
-
 // A host can keep the pipe open without reading. Only the writer may
 // block in stdout, so disconnect cleanup can still finish.
 fn stdout_writer() -> Result<mpsc::SyncSender<Output>, io::Error> {
@@ -2951,23 +1112,6 @@ fn stdout_writer() -> Result<mpsc::SyncSender<Output>, io::Error> {
         }
     })?;
     Ok(sender)
-}
-
-fn emit(server: &Server, message: &Value) -> bool {
-    if server.disconnected.load(Ordering::Acquire) {
-        return true;
-    }
-    let mut line = serde_json::to_string(message).expect("messages are valid JSON");
-    line.push('\n');
-    let (sent, result) = mpsc::channel();
-    server.out.try_send(Output { line, sent }).is_ok()
-        && result.recv_timeout(WRITE).unwrap_or(false)
-}
-
-fn reply(server: &Server, message: &Value) {
-    if !emit(server, message) {
-        fail_disconnect(server, 1);
-    }
 }
 
 /// Tears the bridge down after stdin EOF or a failed stdout write: marks
