@@ -10,7 +10,7 @@ mod gate;
 mod support;
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -361,6 +361,9 @@ set = [\n  {}\n]\n\
     let registry_home = TempDir::new().unwrap();
     fs::set_permissions(registry_home.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let registry_file = support::registry_path(registry_home.path(), &text);
+    if let Some(parent) = user_registry.parent() {
+        copy_drop_ins(&parent.join("conf.d"), registry_home.path());
+    }
     let registry = Registry::load(&registry_file, uid).expect("registry loads");
 
     let alias = TempDir::new().unwrap();
@@ -823,6 +826,31 @@ fn default_attach(
 fn reclaim(manager: &Manager, unit: &str, child: &mut Child) {
     let _ = manager.stop(unit);
     let _ = child.wait();
+}
+
+/// Copies the operator's `conf.d/*.toml` drop-ins into `home/conf.d`,
+/// so the probe registry resolves the same sources as the operator
+/// registry. A registry without drop-ins copies nothing.
+fn copy_drop_ins(source: &Path, home: &Path) {
+    let Ok(entries) = fs::read_dir(source) else {
+        return;
+    };
+    let target = home.join("conf.d");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if !path.is_file() || path.extension() != Some(OsStr::new("toml")) {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let copied = target.join(name);
+        fs::copy(&path, &copied).unwrap();
+        fs::set_permissions(&copied, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 /// Seeds the four-step fixture the prompt asks Codex to modify.
