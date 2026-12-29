@@ -1984,7 +1984,7 @@ fn acp_spawn_agent_arguments_fail_before_the_daemon() {
     );
 
     bridge.send_raw(
-        r#"{"jsonrpc":"2.0","id":"r3","method":"tools/call","params":{"name":"acp_spawn","arguments":{"agent":"a","agent":"b","prompt":"p"}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":"r3","method":"tools/call","params":{"name":"acp_spawn","arguments":{"agent":"a","agent":"b","prompt":"p"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
     );
     let repeated = bridge.wait_response("r3", AWAIT);
     assert_eq!(repeated["result"]["isError"], true, "{repeated}");
