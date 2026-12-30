@@ -5,10 +5,10 @@
 Tagged releases are immutable. The tag workflow builds the binary from the tagged commit and publishes three assets: `acporter`, `acporter.service`, and `install.sh`. A `gh` release with the `release` attestation proves the assets come from this repository and tag. The commands need a GitHub CLI with `gh release verify-asset` (present since 2.105.0; older releases lack the subcommand). When the verifier authenticates with a fine-grained personal access token, grant it the repository permission `Attestations` at `Read-only`: both commands read the release attestation, and the attestation API rejects fine-grained tokens without it. The workflow token carries the equivalent as `attestations: read` in the release workflow.
 
 ```sh
-gh release verify v0.2.1 --repo victorzhuk/acporter
-gh release verify-asset v0.2.1 ./acporter --repo victorzhuk/acporter
-gh release verify-asset v0.2.1 ./acporter.service --repo victorzhuk/acporter
-gh release verify-asset v0.2.1 ./install.sh --repo victorzhuk/acporter
+gh release verify v0.2.2 --repo victorzhuk/acporter
+gh release verify-asset v0.2.2 ./acporter --repo victorzhuk/acporter
+gh release verify-asset v0.2.2 ./acporter.service --repo victorzhuk/acporter
+gh release verify-asset v0.2.2 ./install.sh --repo victorzhuk/acporter
 ```
 
 `gh release verify` fails when the release is missing or carries no release attestation, which means the release is not the immutable one this workflow publishes. `gh release verify-asset` fails when the local bytes do not match the attested asset under that tag: a wrong tag, a wrong file, or a damaged download. Every verification failure must stop any installation.

@@ -3043,15 +3043,14 @@ fn codex_verify_guards_base_owned_args() {
         let base_before = fs::read(&base).expect("base read");
         let work_before = fs::read(&work).expect("profile read");
         let (body, changed, unchanged, expected_changed, expected_unchanged) = if changed_is_base {
-            let body = format!(
-                "#!/bin/sh\nout=$({get_body})\nprintf '\\n# drift\\n' >> \"$ACP_CHANGED\"\nprintf '%s\\n' \"$out\"\n"
-            );
+            let body =
+                format!("#!/bin/sh\nprintf '\\n# drift\\n' >> \"$ACP_CHANGED\"\n{get_body}\n");
             let mut expected = base_before.clone();
             expected.extend_from_slice(b"\n# drift\n");
             (body, &base, &work, expected, work_before)
         } else {
             let body = format!(
-                "#!/bin/sh\nout=$({get_body})\nprintf '%s' '{profile_drifted}' > \"$ACP_CHANGED\"\nprintf '%s\\n' \"$out\"\n"
+                "#!/bin/sh\nprintf '%s' '{profile_drifted}' > \"$ACP_CHANGED\"\n{get_body}\n"
             );
             (
                 body,
@@ -3154,9 +3153,7 @@ fn codex_verify_guards_base_owned_timeout() {
             fs::remove_file(&base).expect("base removed");
         }
         let work_before = fs::read(&work).expect("profile read");
-        let body = format!(
-            "#!/bin/sh\nout=$({get_body})\nprintf '%s' '{drifted_base}' > \"$ACP_BASE\"\nprintf '%s\\n' \"$out\"\n"
-        );
+        let body = format!("#!/bin/sh\nprintf '%s' '{drifted_base}' > \"$ACP_BASE\"\n{get_body}\n");
         let bin = write_fake(home.path(), "codex", &body);
         let path = path_with(&bin);
         let output = run(
